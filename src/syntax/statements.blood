@@ -1,0 +1,473 @@
+namespace luau_lsp
+
+/// Leaves the keyword that closes the block for the caller. At the top level nothing can close
+/// the block, so it runs to the end of the file.
+priv fn parse_block(mut p: Parser, top_level: bool) {
+    if !enter(mut p) {
+        return
+    }
+    let m = mark(p)
+    let exports = false
+    while peek(p) != .Eof {
+        if ends_block(peek(p)) {
+            if !top_level {
+                break
+            }
+            unexpected_statement(mut p)
+            continue
+        }
+        parse_statement(mut p, top_level)
+        let last = last_kind(p)
+        if last == .Export && p.tree.nodes[p.tree.nodes.len() - 2].kind is .Local | .LocalFunction {
+            exports = true
+        }
+        eat(mut p, .Semicolon)
+        if last is .Return | .Break | .Continue && !ends_block(peek(p)) {
+            problem(mut p, "Nothing can follow 'return', 'break' or 'continue' in a block")
+        }
+    }
+    finish(mut p, m, .Block)
+    if exports {
+        check_module_returns(mut p)
+    }
+    leave(mut p)
+}
+
+/// Reports every `return` of a module that exports values, as opposed to those of its functions.
+priv fn check_module_returns(mut p: Parser) {
+    // Children come before their parent in `nodes`, so going backwards meets a function before
+    // anything inside it, and everything before the function starts before it.
+    let function_start = std.u32.MAX
+    let at = p.tree.nodes.len()
+    while at > 0 {
+        at -= 1
+        let node = p.tree.nodes[at]
+        if node.first < function_start {
+            if node.kind == .FunctionBody {
+                function_start = node.first
+            } else if node.kind == .Return {
+                let end = node.end.to_u64()
+                problem_over(mut p, node.first.to_u64(), end, "A module that exports values cannot also return")
+            }
+        }
+    }
+}
+
+priv fn ends_block(k: TokenKind) -> bool {
+    k is .Eof | .ReservedEnd | .ReservedElse | .ReservedElseif | .ReservedUntil
+}
+
+priv fn starts_statement(k: TokenKind) -> bool {
+    match k {
+        .Name | .LParen | .Attribute | .AttributeOpen => true,
+        .ReservedIf | .ReservedWhile | .ReservedDo | .ReservedFor | .ReservedRepeat => true,
+        .ReservedFunction | .ReservedLocal | .ReservedReturn | .ReservedBreak => true,
+        _ => false,
+    }
+}
+
+/// Consumes a `k` if it is the current token, or the next one on the same line: a single stray
+/// token is skipped, as in Luau. Otherwise emits `Missing` and returns false.
+priv fn expect_soon(mut p: Parser, k: TokenKind) -> bool {
+    if eat(mut p, k) {
+        return true
+    }
+    if ahead(p) != k || line_break(p) || ends_block(peek(p)) {
+        absent(mut p, k)
+        return false
+    }
+    wanted(mut p, spelling(k))
+    leaf(mut p, .Error)
+    eat(mut p, k)
+}
+
+/// Consumes the `then` or `do` that opens a block, or the other one written in its place.
+priv fn open_block(mut p: Parser, k: TokenKind) {
+    if peek(p) is .ReservedThen | .ReservedDo && peek(p) != k && ahead(p) != k && !line_break(p) {
+        wanted(mut p, spelling(k))
+        leaf(mut p, .Error)
+    } else {
+        let _ = expect_soon(mut p, k)
+    }
+}
+
+/// Consumes the `k` that closes a block. Without one, the error names the `opener` at token `at`,
+/// since the block usually runs on to a place that has nothing to do with the mistake.
+priv fn close_block(mut p: Parser, k: TokenKind, opener: TokenKind, at: u64) {
+    if eat(mut p, k) {
+        return
+    }
+    // Finding the line reads the file, so not for an error that would be dropped.
+    if can_report(p, p.pos, p.pos + 1) {
+        let line = std.bytes.count_byte(p.source[..p.tokens[at].start.to_u64()], '\n') + 1
+        let message = "Expected ${spelling(k)} to close ${spelling(opener)} at line $line, got ${found(p)}"
+        problem(mut p, message)
+    }
+    empty(mut p)
+}
+
+priv fn unexpected_statement(mut p: Parser) {
+    wanted(mut p, "a statement")
+    leaf(mut p, .Error)
+}
+
+priv fn wanted(mut p: Parser, expected: str) {
+    if can_report(p, p.pos, p.pos + 1) {
+        let message = "Expected $expected, got ${found(p)}"
+        problem(mut p, message)
+    }
+}
+
+priv fn parse_statement(mut p: Parser, top_level: bool) {
+    let m = mark(p)
+    match peek(p) {
+        .Name => parse_name_statement(mut p, m, top_level),
+        .LParen => parse_expression_statement(mut p, m),
+        .ReservedLocal => {
+            bump(mut p)
+            parse_local(mut p, m, false, false)
+        }
+        .ReservedFunction => parse_function(mut p, m),
+        .ReservedIf => parse_if(mut p, m),
+        .ReservedReturn => {
+            bump(mut p)
+            if !ends_block(peek(p)) && peek(p) != .Semicolon {
+                parse_values(mut p)
+            }
+            finish(mut p, m, .Return)
+        }
+        .ReservedFor => parse_for(mut p, m),
+        .ReservedWhile => {
+            bump(mut p)
+            parse_condition(mut p)
+            open_block(mut p, .ReservedDo)
+            parse_loop_block(mut p)
+            close_block(mut p, .ReservedEnd, .ReservedWhile, m.pos)
+            finish(mut p, m, .While)
+        }
+        .ReservedRepeat => {
+            bump(mut p)
+            parse_loop_block(mut p)
+            if peek(p) == .ReservedUntil {
+                bump(mut p)
+                parse_expression(mut p)
+            } else {
+                close_block(mut p, .ReservedUntil, .ReservedRepeat, m.pos)
+            }
+            finish(mut p, m, .Repeat)
+        }
+        .ReservedDo => {
+            bump(mut p)
+            parse_block(mut p, false)
+            close_block(mut p, .ReservedEnd, .ReservedDo, m.pos)
+            finish(mut p, m, .Do)
+        }
+        .ReservedBreak => parse_jump(mut p, .Break),
+        .Attribute | .AttributeOpen => parse_attributed_statement(mut p, m, top_level),
+        _ => unexpected_statement(mut p),
+    }
+}
+
+priv fn parse_name_statement(mut p: Parser, m: Mark, top_level: bool) {
+    if !is_plain_name(p) {
+        if word(p, b"type") {
+            parse_type_statement(mut p, m)
+            return
+        }
+        if word(p, b"continue") {
+            parse_jump(mut p, .Continue)
+            return
+        }
+        if word(p, b"const") {
+            bump(mut p)
+            parse_local(mut p, m, true, false)
+            return
+        }
+        if word(p, b"export") && ahead(p) is .Name | .ReservedLocal | .ReservedFunction {
+            parse_export(mut p, m, top_level, false)
+            return
+        }
+        if p.mode == .Definition && word(p, b"declare") {
+            parse_declaration(mut p, m)
+            return
+        }
+    }
+    parse_expression_statement(mut p, m)
+}
+
+/// Whether what follows the name at the cursor makes it a variable, whatever its spelling, as in
+/// `type = 1` or `continue()`.
+priv fn is_plain_name(p: Parser) -> bool {
+    match ahead(p) {
+        .Dot | .Colon | .LBracket | .LParen | .LBrace | .QuotedString | .RawString | .Comma | .Assign => true,
+        // `type<<T>>()` is a call, and `type<T>` lacks a name.
+        .Less => {
+            let less = skip_comments(p.tokens, p.pos + 1)
+            p.tokens[skip_comments(p.tokens, less + 1)].kind == .Less
+        }
+        k => is_compound_assign(k),
+    }
+}
+
+priv fn is_compound_assign(k: TokenKind) -> bool {
+    match k {
+        .AddAssign | .SubAssign | .MulAssign | .DivAssign => true,
+        .FloorDivAssign | .ModAssign | .PowAssign | .ConcatAssign => true,
+        _ => false,
+    }
+}
+
+/// The left side of `=` becomes one `Bindings` of expressions.
+priv fn parse_expression_statement(mut p: Parser, m: Mark) {
+    let errors = p.tree.errors.len()
+    parse_prefix(mut p)
+    if peek(p) is .Comma | .Assign {
+        check_target(mut p, m, errors)
+        while eat(mut p, .Comma) {
+            let target = mark(p)
+            let before = p.tree.errors.len()
+            if peek(p) is .Name | .LParen {
+                parse_prefix(mut p)
+                check_target(mut p, target, before)
+            } else {
+                name(mut p)
+            }
+        }
+        finish(mut p, m, .Bindings)
+        if expect_soon(mut p, .Assign) {
+            parse_values(mut p)
+        }
+        finish(mut p, m, .Assign)
+    } else if is_compound_assign(peek(p)) {
+        check_target(mut p, m, errors)
+        bump(mut p)
+        parse_expression(mut p)
+        finish(mut p, m, .CompoundAssign)
+    } else if last_kind(p) == .Call {
+        finish(mut p, m, .CallStatement)
+    } else {
+        if p.tree.errors.len() == errors {
+            problem_over(mut p, m.pos, p.after, "Incomplete statement: expected assignment or a function call")
+        }
+        finish(mut p, m, .Error)
+    }
+}
+
+/// `errors` is how many there were before the expression since `m`: one that is already broken
+/// needs no second error.
+priv fn check_target(mut p: Parser, m: Mark, errors: u64) {
+    if p.tree.errors.len() == errors && !(last_kind(p) is .Name | .Member | .Index) {
+        problem_over(mut p, m.pos, p.after, "Assigned expression must be a variable or a field")
+    }
+}
+
+priv fn parse_jump(mut p: Parser, k: NodeKind) {
+    if p.loop_depth == 0 {
+        problem(mut p, if k == .Break { "'break' must be inside a loop" } else { "'continue' must be inside a loop" })
+    }
+    leaf(mut p, k)
+}
+
+priv fn parse_if(mut p: Parser, m: Mark) {
+    parse_branch(mut p)
+    // In Luau each `elseif` is an `if` inside the one before it, and spends depth as such.
+    let depth = p.depth
+    while peek(p) == .ReservedElseif && deepen(mut p) {
+        let branch = mark(p)
+        parse_branch(mut p)
+        finish(mut p, branch, .ElseIf)
+    }
+    if peek(p) == .ReservedElse {
+        let branch = mark(p)
+        bump(mut p)
+        parse_block(mut p, false)
+        finish(mut p, branch, .Else)
+    }
+    p.depth = depth
+    close_block(mut p, .ReservedEnd, .ReservedIf, m.pos)
+    finish(mut p, m, .If)
+}
+
+priv fn parse_branch(mut p: Parser) {
+    bump(mut p)
+    parse_condition(mut p)
+    open_block(mut p, .ReservedThen)
+    parse_block(mut p, false)
+}
+
+priv fn parse_loop_block(mut p: Parser) {
+    p.loop_depth += 1
+    parse_block(mut p, false)
+    p.loop_depth -= 1
+}
+
+/// A numeric `for` has a single `Binding`, and its bounds and step in `Values`.
+priv fn parse_for(mut p: Parser, m: Mark) {
+    bump(mut p)
+    let start = mark(p)
+    parse_binding(mut p)
+    let numeric = peek(p) == .Assign
+    if numeric {
+        bump(mut p)
+        parse_range(mut p)
+    } else {
+        parse_more_bindings(mut p)
+        finish(mut p, start, .Bindings)
+        // In `for k, v pairs(t) do` only the keyword is missing.
+        if expect_soon(mut p, .ReservedIn) || starts_statement(peek(p)) && peek(p) != .ReservedDo && !line_break(p) {
+            parse_values(mut p)
+        }
+    }
+    open_block(mut p, .ReservedDo)
+    parse_loop_block(mut p)
+    close_block(mut p, .ReservedEnd, .ReservedFor, m.pos)
+    finish(mut p, m, if numeric { .For } else { .ForIn })
+}
+
+priv fn parse_range(mut p: Parser) {
+    let m = mark(p)
+    parse_expression(mut p)
+    if expect_soon(mut p, .Comma) {
+        parse_expression(mut p)
+        if eat(mut p, .Comma) {
+            parse_expression(mut p)
+        }
+    }
+    finish(mut p, m, .Values)
+}
+
+priv fn parse_more_bindings(mut p: Parser) {
+    while eat(mut p, .Comma) {
+        parse_binding(mut p)
+    }
+}
+
+/// `m` is where the statement starts, with its attributes.
+priv fn parse_function(mut p: Parser, m: Mark) {
+    bump(mut p)
+    let start = mark(p)
+    name(mut p)
+    // The loop does not recurse, but each part nests the ones before it in the tree.
+    let depth = p.depth
+    while eat(mut p, .Dot) {
+        name(mut p)
+        finish(mut p, start, .Member)
+        if !deepen(mut p) {
+            break
+        }
+    }
+    p.depth = depth
+    if eat(mut p, .Colon) {
+        name(mut p)
+        finish(mut p, start, .Method)
+    }
+    parse_function_body(mut p)
+    finish(mut p, m, .Function)
+}
+
+/// The cursor is past `local` or `const`, or on the `function` after `export`.
+priv fn parse_local(mut p: Parser, m: Mark, constant: bool, attributed: bool) {
+    if eat(mut p, .ReservedFunction) {
+        name(mut p)
+        parse_function_body(mut p)
+        finish(mut p, m, .LocalFunction)
+        return
+    }
+    let errors = p.tree.errors.len()
+    if attributed {
+        misplaced_attributes(mut p)
+    }
+    let bindings = mark(p)
+    parse_binding(mut p)
+    parse_more_bindings(mut p)
+    finish(mut p, bindings, .Bindings)
+    let count = p.tree.nodes[p.tree.nodes.len() - 1].child_count
+    let initialized = eat(mut p, .Assign)
+    if initialized {
+        parse_values(mut p)
+    }
+    if constant && p.tree.errors.len() == errors && !(initialized && fills(p, count)) {
+        problem_over(mut p, m.pos, p.after, "Missing initializer in const declaration")
+    }
+    finish(mut p, m, .Local)
+}
+
+/// Whether the `Values` just parsed can give `count` variables a value each. A last call or `...`
+/// may have any number of them.
+priv fn fills(p: Parser, count: u32) -> bool {
+    let values = p.tree.nodes[p.tree.nodes.len() - 1]
+    let ids = children_of(p.tree, values)
+    let last = p.tree.nodes[ids[ids.len() - 1].to_u64()]
+    last.kind is .Call | .Vararg || values.child_count == count
+}
+
+priv fn parse_type_statement(mut p: Parser, m: Mark) {
+    bump(mut p)
+    if eat(mut p, .ReservedFunction) {
+        name(mut p)
+        parse_function_body(mut p)
+        finish(mut p, m, .TypeFunction)
+        return
+    }
+    name(mut p)
+    if peek(p) == .Less {
+        parse_generics(mut p, true)
+    }
+    if expect_soon(mut p, .Assign) || !line_break(p) && peek(p) != .Eof {
+        parse_type(mut p)
+    }
+    finish(mut p, m, .TypeAlias)
+}
+
+priv fn parse_export(mut p: Parser, m: Mark, top_level: bool, attributed: bool) {
+    bump(mut p)
+    let inner = mark(p)
+    if word(p, b"type") {
+        if attributed {
+            misplaced_attributes(mut p)
+        }
+        parse_type_statement(mut p, inner)
+        finish(mut p, m, .Export)
+        return
+    }
+    if !top_level {
+        problem_over(mut p, m.pos, p.after, "'export' may only be applied to top-level statements")
+    }
+    let constant = word(p, b"const")
+    if constant || peek(p) == .ReservedLocal {
+        if ahead(p) == .ReservedFunction {
+            problem(mut p, "An exported function is written 'export function'")
+        }
+        bump(mut p)
+        parse_local(mut p, inner, constant, attributed)
+    } else if peek(p) == .ReservedFunction {
+        parse_local(mut p, inner, true, attributed)
+    } else {
+        problem(mut p, "'export' must be followed by 'type', 'local', 'const' or 'function'")
+        finish(mut p, m, .Error)
+        return
+    }
+    finish(mut p, m, .Export)
+}
+
+priv fn parse_attributed_statement(mut p: Parser, m: Mark, top_level: bool) {
+    parse_attributes(mut p)
+    if peek(p) == .ReservedFunction {
+        parse_function(mut p, m)
+    } else if peek(p) == .ReservedLocal || word(p, b"const") {
+        let constant = peek(p) == .Name
+        bump(mut p)
+        parse_local(mut p, m, constant, true)
+    } else if word(p, b"export") {
+        parse_export(mut p, m, top_level, true)
+    } else if p.mode == .Definition && word(p, b"declare") {
+        parse_declaration(mut p, m)
+    } else {
+        misplaced_attributes(mut p)
+        finish(mut p, m, .Error)
+    }
+}
+
+priv fn misplaced_attributes(mut p: Parser) {
+    wanted(mut p, "'function' after attributes")
+}

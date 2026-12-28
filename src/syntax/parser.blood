@@ -1,0 +1,378 @@
+namespace luau_lsp
+
+/// As in Luau. The last slot says that there were more.
+priv const MAX_ERRORS: u64 = 100
+
+/// Bounds `Parser.depth`, and so both the stack that recursive grammar uses and the tree's height.
+priv const MAX_DEPTH: u64 = 1000
+
+/// The most bytes of a token that an error message quotes, as a token can be as long as the file.
+priv const MAX_QUOTED: u64 = 64
+
+/// A cursor over the tokens, and the tree built so far. `pos` never rests on a comment, except an
+/// unfinished one, which the grammar sees as a broken token.
+///
+/// Nodes that have no parent yet wait in `open`; `finish` gives them one.
+priv struct Parser {
+    source: [u8],
+    tokens: [Token],
+    pos: u64,
+    /// One past the last consumed token, so before any comments that precede `pos`.
+    after: u64,
+    mode: ParseMode,
+    loop_depth: u64,
+    vararg: bool,
+    depth: u64,
+    /// Set once the nesting limit has skipped the rest of the file, which leaves every enclosing
+    /// construct unclosed. Those errors would only repeat the first.
+    stopped: bool,
+    open: Vec<u32>,
+    tree: Tree,
+}
+
+/// Where a node starts. It takes every node emitted since as a child.
+@derive(Copy)
+priv struct Mark {
+    pos: u64,
+    open: u64,
+}
+
+/// Builds the syntax tree of a whole file from its tokens, as `lex` returns them. Invalid syntax
+/// ends up in `errors` and in `Error` and `Missing` nodes, never in a missing tree.
+priv fn parse(source: [u8], tokens: [Token], mode: ParseMode) -> Tree {
+    let p = Parser {
+        source,
+        tokens,
+        pos: 0,
+        after: 0,
+        mode,
+        loop_depth: 0,
+        vararg: true,
+        depth: 0,
+        stopped: false,
+        open: [],
+        tree: Tree {
+            nodes: Vec.with_capacity(tokens.len()),
+            children: Vec.with_capacity(tokens.len()),
+            errors: [],
+            root: 0,
+        },
+    }
+    settle(mut p)
+    parse_block(mut p, true)
+    p.tree.root = p.open[0]
+    p.tree
+}
+
+priv fn children_of(tree: Tree, node: Node) -> [u32] from { tree } {
+    let start = node.child_start.to_u64()
+    tree.children[start..start + node.child_count.to_u64()]
+}
+
+@inline
+priv fn peek(p: Parser) -> TokenKind {
+    p.tokens[p.pos].kind
+}
+
+priv fn ahead(p: Parser) -> TokenKind {
+    if peek(p) == .Eof {
+        return .Eof
+    }
+    p.tokens[skip_comments(p.tokens, p.pos + 1)].kind
+}
+
+priv fn word(p: Parser, text: [u8]) -> bool {
+    peek(p) == .Name && token_text(p) == text
+}
+
+priv fn line_break(p: Parser) -> bool {
+    if p.after == 0 {
+        return false
+    }
+    let start = p.tokens[p.after - 1].end.to_u64()
+    let end = p.tokens[p.pos].start.to_u64()
+    std.bytes.find_byte(p.source, start, end, '\n') < end
+}
+
+priv fn bump(mut p: Parser) {
+    match peek(p) {
+        .Eof => return,
+        // Reported this late so that the grammar can say what `!` should have been.
+        .Error => problem(mut p, "Unexpected character"),
+        _ => {}
+    }
+    p.pos += 1
+    p.after = p.pos
+    settle(mut p)
+}
+
+priv fn eat(mut p: Parser, k: TokenKind) -> bool {
+    if peek(p) != k {
+        return false
+    }
+    bump(mut p)
+    true
+}
+
+priv fn expect(mut p: Parser, k: TokenKind) {
+    if !eat(mut p, k) {
+        absent(mut p, k)
+    }
+}
+
+priv fn problem(mut p: Parser, message: str) {
+    let at = p.pos
+    problem_over(mut p, at, at + 1, message)
+}
+
+/// `first..end` are token indices and must not be empty.
+priv fn problem_over(mut p: Parser, first: u64, end: u64, message: str) {
+    if !can_report(p, first, end) {
+        return
+    }
+    let last = p.tree.errors.len() + 1 == MAX_ERRORS
+    p.tree.errors.push(ParseError {
+        start: p.tokens[first].start,
+        end: p.tokens[end - 1].end,
+        message: if last { "Too many syntax errors; the rest are not shown" } else { message.clone() },
+    })
+}
+
+priv fn missing(mut p: Parser, message: str) {
+    problem(mut p, message)
+    empty(mut p)
+}
+
+priv fn unexpected(mut p: Parser, message: str) {
+    problem(mut p, message)
+    if peek(p) == .Eof {
+        empty(mut p)
+    } else {
+        leaf(mut p, .Error)
+    }
+}
+
+/// Guards one level of recursion. When it returns true, the caller owes a `leave`. When it returns
+/// false, it has emitted `Missing` and skipped the rest of the file, and the caller must return.
+priv fn enter(mut p: Parser) -> bool {
+    if deepen(mut p) {
+        return true
+    }
+    empty(mut p)
+    false
+}
+
+/// Guards a loop that wraps one mark again and again, which nests the tree without recursion. The
+/// caller restores `depth` after the loop. When it returns false, it has skipped the rest of the
+/// file and emitted nothing, and the loop must end.
+priv fn deepen(mut p: Parser) -> bool {
+    if p.depth < MAX_DEPTH {
+        p.depth += 1
+        return true
+    }
+    problem(mut p, "Exceeded allowed recursion depth; simplify your code")
+    while peek(p) != .Eof {
+        bump(mut p)
+    }
+    p.stopped = true
+    false
+}
+
+priv fn leave(mut p: Parser) {
+    p.depth -= 1
+}
+
+@inline
+priv fn mark(p: Parser) -> Mark {
+    Mark { pos: p.pos, open: p.open.len() }
+}
+
+/// Emits a node that starts at `m` and takes every node emitted since as a child. `m` can be used
+/// again to wrap that node in turn.
+priv fn finish(mut p: Parser, m: Mark, k: NodeKind) {
+    let end = if p.pos > m.pos { p.after } else { m.pos }
+    let child_start = p.tree.children.len()
+    for i in m.open..p.open.len() {
+        p.tree.children.push(p.open[i])
+    }
+    p.open.truncate(m.open)
+    p.open.push(p.tree.nodes.len().to_u32())
+    p.tree.nodes.push(Node {
+        kind: k,
+        first: m.pos.to_u32(),
+        end: end.to_u32(),
+        child_start: child_start.to_u32(),
+        child_count: (p.tree.children.len() - child_start).to_u32(),
+    })
+}
+
+priv fn leaf(mut p: Parser, k: NodeKind) {
+    let m = mark(p)
+    bump(mut p)
+    finish(mut p, m, k)
+}
+
+priv fn name(mut p: Parser) {
+    if peek(p) == .Name {
+        leaf(mut p, .Name)
+    } else {
+        absent(mut p, .Name)
+    }
+}
+
+/// At least one node must have been emitted.
+priv fn last_kind(p: Parser) -> NodeKind {
+    p.tree.nodes[p.tree.nodes.len() - 1].kind
+}
+
+priv fn empty(mut p: Parser) {
+    let m = mark(p)
+    finish(mut p, m, .Missing)
+}
+
+priv fn absent(mut p: Parser, k: TokenKind) {
+    // Checked first so that no message is built only to be dropped.
+    if can_report(p, p.pos, p.pos + 1) {
+        let message = "Expected ${spelling(k)}, got ${found(p)}"
+        problem(mut p, message)
+    }
+    empty(mut p)
+}
+
+/// One place gets one error, the first: `f(((` lacks many things at its end.
+priv fn can_report(p: Parser, first: u64, end: u64) -> bool {
+    if p.stopped || p.tree.errors.len() == MAX_ERRORS {
+        return false
+    }
+    let start = p.tokens[first].start
+    let stop = p.tokens[end - 1].end
+    for error in p.tree.errors {
+        if error.start == start && error.end == stop {
+            return false
+        }
+    }
+    true
+}
+
+priv fn skip_comments(tokens: [Token], at: u64) -> u64 {
+    let next = at
+    while tokens[next].kind is .Comment | .BlockComment {
+        next += 1
+    }
+    next
+}
+
+/// Moves off comments onto the next token. A broken one is reported here, before the grammar can
+/// complain about it, so that the error says what is wrong with the token itself.
+priv fn settle(mut p: Parser) {
+    p.pos = skip_comments(p.tokens, p.pos)
+    match peek(p) {
+        .BrokenString => {
+            let quote = p.source[p.tokens[p.pos].start.to_u64()]
+            if quote == '`' || quote == '}' {
+                problem(mut p, "Malformed interpolated string; did you forget to add a '`'?")
+            } else {
+                problem(mut p, "Malformed string; did you forget to finish it?")
+            }
+        }
+        .BrokenComment => problem(mut p, "Unfinished comment"),
+        .BrokenUnicode => {
+            let message = "Unexpected character ${found(p)}"
+            problem(mut p, message)
+        }
+        .BrokenInterpDoubleBrace => problem(
+            mut p,
+            "Double braces are not permitted within interpolated strings; did you mean '\\{'?",
+        ),
+        _ => {}
+    }
+}
+
+priv fn token_text(p: Parser) -> [u8] from { p } {
+    let token = p.tokens[p.pos]
+    p.source[token.start.to_u64()..token.end.to_u64()]
+}
+
+priv fn found(p: Parser) -> str {
+    let text = token_text(p)
+    match peek(p) {
+        .Name | .Number | .Attribute | .BrokenUnicode | .Error if text.len() <= MAX_QUOTED => "'${std.text.from_utf8_lossy(text)}'",
+        k => spelling(k),
+    }
+}
+
+priv fn spelling(k: TokenKind) -> str {
+    match k {
+        .Eof => "<eof>",
+        .Assign => "'='",
+        .Less => "'<'",
+        .Greater => "'>'",
+        .Tilde => "'~'",
+        .Plus => "'+'",
+        .Minus => "'-'",
+        .Star => "'*'",
+        .Slash => "'/'",
+        .Percent => "'%'",
+        .Caret => "'^'",
+        .Dot => "'.'",
+        .Colon => "':'",
+        .LParen => "'('",
+        .RParen => "')'",
+        .LBracket => "'['",
+        .RBracket => "']'",
+        .LBrace => "'{'",
+        .RBrace => "'}'",
+        .Semicolon => "';'",
+        .Comma => "','",
+        .Hash => "'#'",
+        .Question => "'?'",
+        .Ampersand => "'&'",
+        .Pipe => "'|'",
+        .Equal => "'=='",
+        .LessEqual => "'<='",
+        .GreaterEqual => "'>='",
+        .NotEqual => "'~='",
+        .Dot2 => "'..'",
+        .Dot3 => "'...'",
+        .SkinnyArrow => "'->'",
+        .DoubleColon => "'::'",
+        .FloorDiv => "'//'",
+        .AddAssign => "'+='",
+        .SubAssign => "'-='",
+        .MulAssign => "'*='",
+        .DivAssign => "'/='",
+        .FloorDivAssign => "'//='",
+        .ModAssign => "'%='",
+        .PowAssign => "'^='",
+        .ConcatAssign => "'..='",
+        .AttributeOpen => "'@['",
+        .ReservedAnd => "'and'",
+        .ReservedBreak => "'break'",
+        .ReservedDo => "'do'",
+        .ReservedElse => "'else'",
+        .ReservedElseif => "'elseif'",
+        .ReservedEnd => "'end'",
+        .ReservedFalse => "'false'",
+        .ReservedFor => "'for'",
+        .ReservedFunction => "'function'",
+        .ReservedIf => "'if'",
+        .ReservedIn => "'in'",
+        .ReservedLocal => "'local'",
+        .ReservedNil => "'nil'",
+        .ReservedNot => "'not'",
+        .ReservedOr => "'or'",
+        .ReservedRepeat => "'repeat'",
+        .ReservedReturn => "'return'",
+        .ReservedThen => "'then'",
+        .ReservedTrue => "'true'",
+        .ReservedUntil => "'until'",
+        .ReservedWhile => "'while'",
+        .Name => "identifier",
+        .Number => "number",
+        .Attribute => "attribute",
+        .QuotedString | .RawString | .BrokenString => "string",
+        .InterpStringBegin | .InterpStringMid | .InterpStringEnd | .InterpStringSimple | .BrokenInterpDoubleBrace => "interpolated string",
+        .Comment | .BlockComment | .BrokenComment => "comment",
+        .BrokenUnicode | .Error => "unexpected character",
+    }
+}

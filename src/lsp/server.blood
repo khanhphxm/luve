@@ -1,0 +1,154 @@
+namespace luau_lsp
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Fresh,
+    Running,
+    Shutdown,
+}
+
+@derive(Copy, Eq)
+priv enum Method {
+    Initialize,
+    Initialized,
+    Shutdown,
+    Exit,
+    DidOpen,
+    DidChange,
+    DidClose,
+    Unknown,
+}
+
+priv struct Server {
+    phase: Phase,
+    encoding: Encoding,
+    documents: std.SecureMap<str, Document>,
+}
+
+priv fn new_server() -> Server needs { std.sys.Random } fails { std.sys.IoError } {
+    let documents = std.SecureMap.new<str, Document>() catch {
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: "system random source" },
+    }
+    Server { phase: .Fresh, encoding: .Utf16, documents }
+}
+
+priv enum Reply {
+    Initialize,
+    Shutdown,
+    Error(jsonrpc.RpcError),
+    Ignore,
+    Exit(u8),
+}
+
+priv const SERVER_NOT_INITIALIZED: i32 = -32002
+
+priv const SYNC_INCREMENTAL: u8 = 2
+
+@derive(Copy, std.Json)
+priv struct TextDocumentSyncOptions {
+    openClose: bool,
+    change: u8,
+}
+
+@derive(std.Json)
+priv struct ServerCapabilities {
+    positionEncoding: str,
+    textDocumentSync: TextDocumentSyncOptions,
+}
+
+@derive(std.Json)
+priv struct InitializeResult {
+    capabilities: ServerCapabilities,
+}
+
+priv fn dispatch(mut server: Server, method: Method, request: bool, params: [u8]) -> Reply {
+    if !request {
+        match method {
+            .Exit if void_params(params) => return .Exit(if server.phase == .Shutdown { 0 } else { 1 }),
+            .DidOpen | .DidChange | .DidClose if server.phase == .Running => {
+                sync_document(mut server.documents, server.encoding, method, params)
+            },
+            _ => {},
+        }
+        return .Ignore
+    }
+    match server.phase {
+        .Fresh => match method {
+            .Initialize => {
+                let .Some(encoding) = negotiate_encoding(params) else {
+                    return .Error(jsonrpc.RpcError.invalid_params("initialize requires an object with capabilities"))
+                }
+                server.encoding = encoding
+                server.phase = .Running
+                .Initialize
+            }
+            _ => .Error(jsonrpc.RpcError.new(SERVER_NOT_INITIALIZED, "server not initialized")),
+        },
+        .Running => match method {
+            .Initialize => .Error(jsonrpc.RpcError.invalid_request_msg("initialize may only be sent once")),
+            .Shutdown => {
+                if !void_params(params) {
+                    return .Error(jsonrpc.RpcError.invalid_params("shutdown takes no params"))
+                }
+                server.phase = .Shutdown
+                .Shutdown
+            }
+            _ => .Error(jsonrpc.RpcError.method_not_found()),
+        },
+        .Shutdown => .Error(jsonrpc.RpcError.invalid_request_msg("server is shutting down")),
+    }
+}
+
+priv fn encode_initialize(id: jsonrpc.Id, encoding: Encoding, mut out: std.bytes.Bytes) {
+    let capabilities = ServerCapabilities {
+        positionEncoding: match encoding {
+            .Utf8 => "utf-8",
+            .Utf16 => "utf-16",
+        },
+        textDocumentSync: TextDocumentSyncOptions { openClose: true, change: SYNC_INCREMENTAL },
+    }
+    jsonrpc.encode_result_into(id, InitializeResult { capabilities }, mut out)
+}
+
+// `.None` when `params` has no capabilities object. UTF-16 is the encoding every client supports.
+priv fn negotiate_encoding(params: [u8]) -> Option<Encoding> {
+    let capabilities = try {
+        let .Some(capabilities) = std.json.Cursor.new(params).get_field("capabilities")? else { return .None }
+        if capabilities.kind()? != .Object {
+            return .None
+        }
+        capabilities
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let utf8 = try { offers_utf8(capabilities)? } catch { std.json.Bad { .. } => false }
+    .Some(if utf8 { .Utf8 } else { .Utf16 })
+}
+
+priv fn offers_utf8(capabilities: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(general) = capabilities.opt_field("general")? else { return false }
+    let .Some(offered) = general.opt_field("positionEncodings")? else { return false }
+    while offered.next_elem()? is .Some(encoding) {
+        if std.json.key_eq(encoding.as_str_raw()?, "utf-8") {
+            return true
+        }
+    }
+    false
+}
+
+// Real clients send shutdown and exit with params omitted, `null`, or `{}`.
+priv fn void_params(params: [u8]) -> bool {
+    if params.is_empty() {
+        return true
+    }
+    let c = std.json.Cursor.new(params)
+    try {
+        match c.kind()? {
+            .Null => true,
+            .Object => c.next_field()?.is_none(),
+            _ => false,
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}

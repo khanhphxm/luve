@@ -1,0 +1,148 @@
+namespace luau_lsp
+
+priv layer NoEntropy: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+priv fn feed(mut r: FrameReader, chunk: [u8]) {
+    make_room(mut r)
+    r.buf.push_bytes(chunk)
+}
+
+priv fn bodies(mut r: FrameReader) -> Vec<str> fails { FrameError, std.Malformed } {
+    let got: Vec<str> = []
+    loop {
+        let .Some(body) = next_frame(mut r)? else {
+            return got
+        }
+        got.push(std.text.from_utf8_slice(r.buf.view_range(body.from, body.to))?)
+    }
+}
+
+priv fn rejection(input: [u8]) -> Option<FrameError> {
+    let r = frame_reader()
+    feed(mut r, input)
+    try {
+        next_frame(mut r)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "coalesced messages are all returned before more input is needed" {
+    let r = frame_reader()
+    feed(mut r, std.bytes.of_str("Content-Length: 2\r\n\r\n{}Content-Length: 3\r\n\r\n[1]Content-Length: 1\r\n\r\n"))
+    assert bodies(mut r)? == ["{}", "[1]"]
+    feed(mut r, std.bytes.of_str("7"))
+    assert bodies(mut r)? == ["7"]
+}
+
+test "a small message split after a large one survives the buffer being released" {
+    let large = 2 * RETAINED_BUFFER_BYTES
+    let input = std.bytes.Bytes.new()
+    input.push_str("Content-Length: $large\r\n\r\n")
+    input.resize(input.len() + large, ' ')
+    input.push_str("Content-Length: 2\r\n\r\n{")
+    let r = frame_reader()
+    feed(mut r, input)
+    let got = bodies(mut r)?
+    assert got.len() == 1 && got[0].len() == large
+    feed(mut r, std.bytes.of_str("}Content-Length: 1\r\n\r\n7"))
+    assert bodies(mut r)? == ["{}", "7"]
+}
+
+test "byte-at-a-time input reassembles split terminators and characters" {
+    let input = std.bytes.of_str("content-length: 7\r\n\r\n\"é€\"Content-Length: 2\r\n\r\n{}")
+    let r = frame_reader()
+    let got: Vec<str> = []
+    for b in input {
+        feed(mut r, [b])
+        for body in bodies(mut r)? {
+            got.push(body.clone())
+        }
+    }
+    assert got == ["\"é€\"", "{}"]
+}
+
+test "header names ignore case and lengths and charsets tolerate whitespace" {
+    let r = frame_reader()
+    feed(mut r, std.bytes.of_str("content-LENGTH:\t 2 \r\nContent-Type: application/vscode-jsonrpc; CharSet = \"UTF8\"\r\n\r\n{}"))
+    assert bodies(mut r)? == ["{}"]
+    feed(mut r, std.bytes.of_str("Content-Type: application/vscode-jsonrpc;charset=utf-8\r\nContent-Length: 0\r\n\r\n"))
+    assert bodies(mut r)? == [""]
+}
+
+test "malformed headers are rejected" {
+    let cases = [
+        ("Content-Type: x\r\n\r\n", FrameError.MissingContentLength),
+        ("\r\n\r\n", FrameError.MissingContentLength),
+        ("Content-Length: 1\r\ncontent-length: 1\r\n\r\n", FrameError.DuplicateContentLength),
+        ("Content-Length: 1a\r\n\r\n", FrameError.InvalidContentLength),
+        ("Content-Length: -1\r\n\r\n", FrameError.InvalidContentLength),
+        ("Content-Length: \r\n\r\n", FrameError.InvalidContentLength),
+        ("Content-Length: 18446744073709551616\r\n\r\n", FrameError.BodyTooLarge),
+        ("Content-Length: 16777217\r\n\r\n", FrameError.BodyTooLarge),
+        ("Content-Length: 1\nX: y\r\n\r\n", FrameError.MalformedHeader),
+        ("Content-Length: 1\r\r\n\r\n", FrameError.MalformedHeader),
+        ("\r\nContent-Length: 1\r\n\r\n", FrameError.MalformedHeader),
+        ("Content Length: 1\r\n\r\n", FrameError.MalformedHeader),
+        ("Content-Length: 1\r\nX/Y: z\r\n\r\n", FrameError.MalformedHeader),
+        ("Content-Length: 1\r\nÉ: z\r\n\r\n", FrameError.MalformedHeader),
+        ("Content-Length: 1\r\nX: é\r\n\r\n", FrameError.MalformedHeader),
+        ("Content-Length: 1\r\nX: \0\r\n\r\n", FrameError.MalformedHeader),
+        ("Content-Length: 1\r\nX: \u{7f}\r\n\r\n", FrameError.MalformedHeader),
+        ("Content-Length: 1\r\nContent-Type: text/plain; charset=latin1\r\n\r\n", FrameError.UnsupportedCharset),
+    ]
+    for (input, want) in cases {
+        assert rejection(std.bytes.of_str(input)) == .Some(want)
+    }
+}
+
+test "header block may be exactly 8192 bytes and fails as soon as it cannot end" {
+    let header = std.bytes.of_str("Content-Length: 0\r\nX: ")
+    while header.len() < MAX_HEADER_BYTES {
+        header.push('a')
+    }
+    let r = frame_reader()
+    feed(mut r, header)
+    feed(mut r, std.bytes.of_str("\r\n\r\n"))
+    assert bodies(mut r)? == [""]
+    header.push('a')
+    header.push('\r')
+    header.push('\n')
+    header.push('\r')
+    assert rejection(header) == .Some(FrameError.HeaderTooLarge)
+}
+
+test "invalid UTF-8 bodies are passed through as bytes" {
+    let input = std.bytes.of_str("Content-Length: 2\r\n\r\n")
+    input.push(0xff)
+    input.push(0xfe)
+    let r = frame_reader()
+    feed(mut r, input)
+    match next_frame(mut r)? {
+        .Some(body) => assert r.buf.view_range(body.from, body.to) == [0xff, 0xfe],
+        .None => assert false,
+    }
+}
+
+test "input ending inside a message exits with an error" {
+    provide { std.sys.Stdio.Capture, std.sys.Random.Fixed } {
+        std.sys.Stdio.Capture.feed_text("Content-Length: 5\r\n\r\nab")
+        assert serve() == 1
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("ended inside a message")
+    }
+}
+
+test "an entropy failure exits with an error before any reply" {
+    provide { std.sys.Stdio.Capture, NoEntropy } {
+        std.sys.Stdio.Capture.feed_text("Content-Length: 44\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}")
+        assert serve() == 1
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("system random source")
+    }
+}

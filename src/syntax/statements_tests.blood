@@ -1,0 +1,264 @@
+namespace luau_lsp
+
+priv fn syntax_of(source: str, mode: ParseMode) -> Tree {
+    parse(source, lex(source), mode)
+}
+
+priv fn kinds_in(tree: Tree, node: Node) -> Vec<NodeKind> {
+    [tree.nodes[id.to_u64()].kind for id in children_of(tree, node)]
+}
+
+/// The kinds of the statements at the top level.
+priv fn statement_kinds(source: str) -> Vec<NodeKind> {
+    let tree = syntax_of(source, .Source)
+    kinds_in(tree, tree.nodes[tree.root.to_u64()])
+}
+
+/// The kinds of the children of the first `kind` to be completed.
+priv fn parts_of(source: str, kind: NodeKind) -> Vec<NodeKind> {
+    let tree = syntax_of(source, .Source)
+    for node in tree.nodes {
+        if node.kind == kind {
+            return kinds_in(tree, node)
+        }
+    }
+    []
+}
+
+/// The text that each error points at.
+priv fn blamed(source: str) -> Vec<str> {
+    let tree = syntax_of(source, .Source)
+    [source[error.start.to_u64()..error.end.to_u64()].clone() for error in tree.errors]
+}
+
+test "keywords that are reserved only in context stay ordinary names" {
+    for word in ["type", "export", "const", "continue", "declare"] {
+        let source = "$word = 1 $word += 1 $word() $word.x = 1 $word[1] = 1 $word:x() $word'' $word{} $word, $word = 1, 2 $word<<T>>()"
+        assert blamed(source) == []
+        assert statement_kinds(source) == [
+            .Assign,
+            .CompoundAssign,
+            .CallStatement,
+            .Assign,
+            .Assign,
+            .CallStatement,
+            .CallStatement,
+            .CallStatement,
+            .Assign,
+            .CallStatement,
+        ]
+    }
+}
+
+test "statements that only a contextual keyword starts" {
+    let source = "type A<T> = T type function F(t) return t end const a = 1 const function f() end while a do continue end"
+    assert blamed(source) == []
+    assert statement_kinds(source) == [.TypeAlias, .TypeFunction, .Local, .LocalFunction, .While]
+    assert parts_of(source, .TypeAlias)[0] == .Name
+    assert parts_of(source, .TypeFunction) == [.Name, .FunctionBody]
+}
+
+test "declare is a keyword only in definition files" {
+    let source = "declare x: number"
+    assert syntax_of(source, .Definition).errors.is_empty()
+    assert !syntax_of(source, .Source).errors.is_empty()
+}
+
+test "an export holds the statement it exports" {
+    let source = "export type A = number export type function F() end export local a, b export const c = 1 @native export function f() end"
+    assert blamed(source) == []
+    let tree = syntax_of(source, .Source)
+    let root = tree.nodes[tree.root.to_u64()]
+    assert kinds_in(tree, root) == [.Export, .Export, .Export, .Export, .Export]
+    assert [kinds_in(tree, tree.nodes[id.to_u64()]) for id in children_of(tree, root)] == [
+        [NodeKind.TypeAlias],
+        [NodeKind.TypeFunction],
+        [NodeKind.Local],
+        [NodeKind.Local],
+        [NodeKind.AttributeList, NodeKind.LocalFunction],
+    ]
+}
+
+test "values are exported from the top level only, types from anywhere" {
+    assert blamed("do export type A = number end") == []
+    for (open, close) in [("do ", " end"), ("if x then ", " end"), ("repeat ", " until x"), ("function f() ", " end")] {
+        assert blamed("${open}export local a = 1$close") == ["export"]
+        assert blamed("${open}export function g() end$close") == ["export"]
+    }
+}
+
+test "only valid forms follow export" {
+    assert blamed("export local function f() end") == ["local"]
+    assert blamed("export const function f() end") == ["const"]
+    assert blamed("export if x then end") == ["export"]
+    assert blamed("export") == ["export"]
+}
+
+test "a module returns or exports values, wherever the return is" {
+    assert blamed("export local a = 1 return a") == ["return a"]
+    assert blamed("if x then return end export function f() return 1 end") == ["return"]
+    assert blamed("export local a = function() return 1 end local function f() return 2 end") == []
+    assert blamed("export type A = number return 1") == []
+}
+
+test "a condition can declare its variable" {
+    let source = "if local x: T = f() then elseif const y = g() then else end"
+    assert blamed(source) == []
+    assert parts_of(source, .If) == [.Local, .Block, .ElseIf, .Else]
+    assert parts_of(source, .ElseIf) == [.Local, .Block]
+    assert parts_of("while const x = f() do end", .While) == [.Local, .Block]
+    assert parts_of("while const do end", .While) == [.Name, .Block]
+    assert blamed("while local x, y = f() do end") == [","]
+}
+
+test "both kinds of for loop" {
+    assert parts_of("for i: number = 1, 2, 3 do end", .For) == [.Binding, .Values, .Block]
+    assert parts_of("for i = 1, 2, 3 do end", .Values).len() == 3
+    assert parts_of("for k, v: T in pairs(t) do end", .ForIn) == [.Bindings, .Values, .Block]
+    assert blamed("for i = 1 do end") == ["do"]
+}
+
+test "loops do not reach into the functions inside them" {
+    assert blamed("while x do if y then break end repeat continue until z end") == []
+    assert blamed("for _ in x do local function f() break end end") == ["break"]
+    assert blamed("for _ in x do f(function() continue end) break end") == ["continue"]
+    assert blamed("break") == ["break"]
+}
+
+test "varargs belong to the innermost function" {
+    assert blamed("local a = ... function f(...: T...) return ... end return ...") == []
+    assert blamed("function f(...) return function() return ... end end") == ["..."]
+}
+
+test "a function name is a path with at most one method" {
+    assert parts_of("function a.b.c:d<T>(x: T, ...: number): (T, ...number) end", .Function) == [.Method, .FunctionBody]
+    assert parts_of("function a.b() end", .Function) == [.Member, .FunctionBody]
+    assert parts_of("function a.b.c:d<T>(x: T, ...: number): (T, ...number) end", .FunctionBody) == [
+        .TypeParameters,
+        .Parameters,
+        .TypeReturn,
+        .Block,
+    ]
+    assert parts_of("function f(a, b: T, ...) end", .Parameters) == [.Binding, .Binding, .Vararg]
+}
+
+test "a const needs as many values as names" {
+    for source in ["const a, b = 1, 2", "const a, b, c = 1, f()", "const a, b, c = 1, ...", "const a = nil"] {
+        assert blamed(source) == []
+    }
+    for source in ["const a", "const a, b = 1", "const a, b, c = ..., 1", "const a = 1, 2", "const a, b = (f())"] {
+        assert blamed(source) == [source.clone()]
+    }
+}
+
+test "only variables and fields can be assigned to" {
+    assert blamed("a, b.c, d[1], f().x, (g).y = 1") == []
+    assert blamed("f() = 1") == ["f()"]
+    assert blamed("(a) += 1") == ["(a)"]
+    assert blamed("a, f() = 1, 2") == ["f()"]
+    assert statement_kinds("f() = 1 g()") == [.Assign, .CallStatement]
+}
+
+test "attributes" {
+    assert blamed("@native @checked local function f() end @[deprecated { use = 'g', reason = 'h' }, noinline] function g() end") == []
+    assert parts_of("@native @[checked, deprecated{}] function f() end", .Function) == [.AttributeList, .Name, .FunctionBody]
+    assert parts_of("@native @[checked, deprecated{}] function f() end", .AttributeList) == [.Attribute, .Attribute, .Attribute]
+    assert blamed("@what function f() end") == ["@what"]
+    assert blamed("@ function f() end") == ["@"]
+    assert blamed("@[] function f() end") == ["]"]
+    assert blamed("@native @[native] function f() end") == ["native"]
+    assert blamed("@[deprecated(x)] function f() end") == ["(x)"]
+    assert blamed("@[deprecated({ [x] = 1 })] function f() end") == ["({ [x] = 1 })"]
+    assert blamed("@[deprecated({ use = 1 })] function f() end") == ["use = 1"]
+    assert blamed("@[deprecated 'g'] function f() end") == ["'g'"]
+}
+
+test "misplaced attributes leave the statement after them alone" {
+    assert statement_kinds("@native f()") == [.Error, .CallStatement]
+    assert blamed("@native f()") == ["f"]
+    assert blamed("@native local x = 1") == ["x"]
+    assert statement_kinds("@native") == [.Error]
+}
+
+test "strays at the top level do not end the file" {
+    assert statement_kinds("end local a = 1 until else elseif local b = 2") == [.Error, .Local, .Error, .Error, .Error, .Local]
+    assert statement_kinds("f() end end function g() end") == [.CallStatement, .Error, .Error, .Function]
+    assert statement_kinds("+ ) local a") == [.Error, .Error, .Local]
+}
+
+test "an unfinished statement does not swallow the next" {
+    let unfinished = [
+        "local",
+        "local x =",
+        "local x, ",
+        "local x: ",
+        "x",
+        "x.",
+        "x =",
+        "x, ",
+        "x +=",
+        "f(",
+        "return",
+        "type",
+        "type A",
+        "type A =",
+        "const x =",
+        "@native",
+        "@[native",
+        "function",
+        "function f",
+        "function f.",
+        "local function",
+        "local function f",
+        "x = function",
+        "f(function)",
+        "goto",
+    ]
+    for start in unfinished {
+        let kinds = statement_kinds("$start\nlocal function after() end\nlocal last = 1")
+        let end = kinds.len()
+        assert "$start: ${kinds[end - 2]}, ${kinds[end - 1]}" == "$start: ${NodeKind.LocalFunction}, ${NodeKind.Local}"
+    }
+}
+
+test "a function whose name is still being typed keeps its end" {
+    assert statement_kinds("function f\nend\nlocal a") == [.Function, .Local]
+    assert statement_kinds("local x = function\nend\nlocal a") == [.Local, .Local]
+    assert statement_kinds("function f return 1 end local a") == [.Function, .Local]
+}
+
+test "one stray token costs one error" {
+    assert blamed("function f + (a) end") == ["+"]
+    assert blamed("function f(a, b+) return a end return f") == ["+"]
+    assert blamed("function f(..., a) end return f") == [","]
+    assert blamed("if x then return 1 then end return 2") == ["then"]
+    assert blamed("if x do f() end return 2") == ["do"]
+    assert blamed("while x then f() end return 2") == ["then"]
+    assert blamed("for k, v pairs(t) do end return 2") == ["pairs"]
+    assert blamed("function f(): number, string return 1 end return 2") == [","]
+    assert blamed("function f() -> number end") == ["->"]
+}
+
+test "statements after a return stay in its block" {
+    let source = "function f() return 1; g() h() end local a"
+    assert blamed(source) == ["g"]
+    assert statement_kinds(source) == [.Function, .Local]
+    assert parts_of(source, .Block) == [.Return, .CallStatement, .CallStatement]
+}
+
+test "a missing end names the block that lacks it" {
+    let tree = syntax_of("local a\nwhile a do\n  f()\n", .Source)
+    assert [error.message.clone() for error in tree.errors] == ["Expected 'end' to close 'while' at line 2, got <eof>"]
+}
+
+test "a semicolon ends one statement and is not one" {
+    assert blamed("local a = 1; f(); return;") == []
+    assert blamed("f();;") == [";"]
+}
+
+test "deep nesting stops with one error" {
+    for (open, close) in [("do ", "end "), ("if x then ", "end "), ("f(function() ", "end) "), ("while x do ", "end ")] {
+        let source = "${std.text.repeat(open, 5000)}${std.text.repeat(close, 5000)}"
+        assert syntax_of(source, .Source).errors.len() == 1
+    }
+}

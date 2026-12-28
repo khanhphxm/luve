@@ -1,0 +1,268 @@
+namespace luau_lsp
+
+priv const MAX_HEADER_BYTES: u64 = 8_192
+
+/// Buffers that outgrow this are released once a large message is done.
+priv const RETAINED_BUFFER_BYTES: u64 = 1_048_576
+
+@derive(Copy, Eq, std.Show)
+priv enum FrameError {
+    MissingContentLength,
+    DuplicateContentLength,
+    InvalidContentLength,
+    BodyTooLarge,
+    HeaderTooLarge,
+    MalformedHeader,
+    UnsupportedCharset,
+    Truncated,
+}
+
+priv fn FrameError.message(e: FrameError) -> str {
+    match e {
+        .MissingContentLength => "missing Content-Length header",
+        .DuplicateContentLength => "duplicate Content-Length header",
+        .InvalidContentLength => "Content-Length is not a decimal byte count",
+        .BodyTooLarge => "Content-Length exceeds the message size limit",
+        .HeaderTooLarge => "header block exceeds the size limit",
+        .MalformedHeader => "malformed header field",
+        .UnsupportedCharset => "unsupported Content-Type charset",
+        .Truncated => "input ended inside a message",
+    }
+}
+
+@derive(Copy, Eq, std.Show)
+priv struct Body {
+    from: u64,
+    to: u64,
+}
+
+/// Bytes before `start` are consumed, the terminator search resumes at `scan`, and
+/// `body` is set while a parsed header waits for the rest of its body.
+priv struct FrameReader {
+    buf: std.bytes.Bytes,
+    start: u64,
+    scan: u64,
+    body: Option<Body>,
+}
+
+priv fn frame_reader() -> FrameReader {
+    FrameReader { buf: std.bytes.Bytes.new(), start: 0, scan: 0, body: .None }
+}
+
+/// The returned span is valid until the next `make_room`.
+priv fn next_frame(mut r: FrameReader) -> Option<Body> fails { FrameError } {
+    let body = match r.body {
+        .Some(body) => body,
+        .None => {
+            let .Some(end) = r.header_end()? else {
+                return .None
+            }
+            let from = end + 4
+            let body = Body { from, to: from + content_length(r.buf.view_range(r.start, end))? }
+            r.body = .Some(body)
+            body
+        },
+    }
+    if r.buf.len() < body.to {
+        return .None
+    }
+    r.start = body.to
+    r.scan = body.to
+    r.body = .None
+    .Some(body)
+}
+
+priv fn FrameReader.header_end(mut r: FrameReader) -> Option<u64> fails { FrameError } {
+    let data = r.buf.view_of()
+    let limit = std.num.min(data.len(), r.start + MAX_HEADER_BYTES + 4)
+    let at = r.scan
+    while at + 4 <= limit {
+        let cr = std.bytes.find_byte(data, at, limit - 3, '\r')
+        if cr + 3 < limit && data[cr + 1] == '\n' && data[cr + 2] == '\r' && data[cr + 3] == '\n' {
+            return .Some(cr)
+        }
+        at = std.num.min(cr + 1, limit - 3)
+    }
+    r.scan = at
+    if limit - r.start == MAX_HEADER_BYTES + 4 {
+        fail .HeaderTooLarge
+    }
+    .None
+}
+
+/// Discards consumed bytes, then reserves space for a pending body.
+priv fn make_room(mut r: FrameReader) {
+    let shift = r.start
+    if shift > 0 {
+        let end = if r.body is .Some(body) { body.to } else { r.buf.len() }
+        if r.buf.cap() > RETAINED_BUFFER_BYTES && end - shift <= RETAINED_BUFFER_BYTES {
+            let kept = std.bytes.Bytes.with_capacity(end - shift)
+            kept.push_bytes(r.buf.view_range(shift, r.buf.len()))
+            r.buf = kept
+        } else {
+            r.buf.consume(shift)
+        }
+        r.start = 0
+        r.scan -= shift
+        if r.body is .Some(body) {
+            r.body = .Some(Body { from: body.from - shift, to: body.to - shift })
+        }
+    }
+    if r.body is .Some(body) {
+        r.buf.reserve(body.to - r.buf.len())
+    }
+}
+
+priv fn content_length(header: [u8]) -> u64 fails { FrameError } {
+    let length: Option<u64> = .None
+    let line = 0
+    while line < header.len() {
+        let end = std.bytes.find_byte(header, line, header.len(), '\r')
+        if end < header.len() && (end + 1 == header.len() || header[end + 1] != '\n') {
+            fail .MalformedHeader
+        }
+        let colon = std.bytes.find_byte(header, line, end, ':')
+        if colon == line || colon == end {
+            fail .MalformedHeader
+        }
+        for i in line..colon {
+            if !is_token_byte(header[i]) {
+                fail .MalformedHeader
+            }
+        }
+        for i in colon + 1..end {
+            if header[i] != '\t' && (header[i] < ' ' || header[i] > '~') {
+                fail .MalformedHeader
+            }
+        }
+        let value = skip_ows(header, colon + 1, end)
+        let value_end = trim_ows_end(header, value, end)
+        if std.bytes.eq_ignore_ascii_case(header, line, colon, "content-length") {
+            if length.is_some() {
+                fail .DuplicateContentLength
+            }
+            length = .Some(parse_length(header, value, value_end)?)
+        } else if std.bytes.eq_ignore_ascii_case(header, line, colon, "content-type") {
+            check_charset(header, value, value_end)?
+        }
+        line = end + 2
+    }
+    let .Some(n) = length else {
+        fail .MissingContentLength
+    }
+    n
+}
+
+priv fn parse_length(header: [u8], from: u64, to: u64) -> u64 fails { FrameError } {
+    if from == to || !std.text.is_ascii_digit(header[from]) {
+        fail .InvalidContentLength
+    }
+    let at = from
+    let n = try {
+        std.bytes.parse_u64(header, 10, mut at)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidContentLength,
+        std.Overflow { .. } => fail .BodyTooLarge,
+    }
+    if at != to {
+        fail .InvalidContentLength
+    }
+    if n > jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES {
+        fail .BodyTooLarge
+    }
+    n
+}
+
+priv fn check_charset(header: [u8], from: u64, to: u64) fails { FrameError } {
+    let at = std.bytes.find_byte(header, from, to, ';')
+    while at < to {
+        let param = skip_ows(header, at + 1, to)
+        at = std.bytes.find_byte(header, param, to, ';')
+        let eq = std.bytes.find_byte(header, param, at, '=')
+        if eq < at && std.bytes.eq_ignore_ascii_case(header, param, trim_ows_end(header, param, eq), "charset") {
+            let lo = skip_ows(header, eq + 1, at)
+            let hi = trim_ows_end(header, lo, at)
+            if hi - lo >= 2 && header[lo] == '"' && header[hi - 1] == '"' {
+                lo += 1
+                hi -= 1
+            }
+            if !std.bytes.eq_ignore_ascii_case(header, lo, hi, "utf-8") && !std.bytes.eq_ignore_ascii_case(header, lo, hi, "utf8") {
+                fail .UnsupportedCharset
+            }
+        }
+    }
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => std.text.is_ascii_alnum(b),
+    }
+}
+
+priv fn is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn skip_ows(bytes: [u8], from: u64, to: u64) -> u64 {
+    let at = from
+    while at < to && is_ows(bytes[at]) {
+        at += 1
+    }
+    at
+}
+
+priv fn trim_ows_end(bytes: [u8], from: u64, to: u64) -> u64 {
+    let at = to
+    while at > from && is_ows(bytes[at - 1]) {
+        at -= 1
+    }
+    at
+}
+
+priv fn serve() -> u8 needs { std.sys.Stdio, std.sys.Random } {
+    let reader = frame_reader()
+    let out = std.bytes.Bytes.new()
+    let header = std.bytes.Bytes.new()
+    try {
+        let server = new_server()?
+        loop {
+            if next_frame(mut reader)? is .Some(body) {
+                let status = handle_message(reader.buf.view_range(body.from, body.to), mut server, mut out)
+                if !out.is_empty() {
+                    header.clear()
+                    header.push_str("Content-Length: ")
+                    header.push_u64(out.len())
+                    header.push_str("\r\n\r\n")
+                    std.sys.Stdio.write_out_no_sigpipe(header.view_of())?
+                    std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+                    if out.cap() > RETAINED_BUFFER_BYTES {
+                        out = std.bytes.Bytes.new()
+                    } else {
+                        out.clear()
+                    }
+                }
+                if status is .Some(code) {
+                    return code
+                }
+            } else {
+                make_room(mut reader)
+                if std.sys.Stdio.read_in(mut reader.buf)? == 0 {
+                    if !reader.buf.is_empty() {
+                        fail FrameError.Truncated
+                    }
+                    return if server.phase == Phase.Shutdown { 0 } else { 1 }
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("luau-lsp: $path: $kind")
+            1
+        },
+        e => {
+            std.sys.Stdio.eprintln("luau-lsp: ${e.message()}")
+            1
+        },
+    }
+}

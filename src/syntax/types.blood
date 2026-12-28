@@ -1,0 +1,495 @@
+namespace luau_lsp
+
+// Node shapes that the kinds alone do not tell:
+// - `TypeUnion` and `TypeIntersection` are flat. `T?` is a union whose last child is a childless
+//   `TypeOptional`.
+// - `TypeProperty` holds a key and a type, `TypeIndexer` a key and a value, or only the value for
+//   `{T}`. A `read` or `write` modifier is the field's first token and has no node.
+// - `TypeFunctionSignature` holds `TypeParameters` if generic, a `TypeParameterList` and a
+//   `TypeReturn`.
+// - The last child of a field is its type, which is `Error` or `Missing` if invalid or absent. A
+//   bad `[K]` can also put an `Error` or a `Missing` between the key and the value.
+
+/// How many types Luau lets one union or intersection join.
+priv const MAX_JOINED_TYPES: u64 = 1000
+
+/// Where a parenthesized type stands, which decides what `(T)` means there.
+@derive(Copy, Eq)
+priv enum ParenRole {
+    /// `(T)` is a group.
+    Type,
+    /// `(T)` is a pack, unless an operator follows.
+    Argument,
+    /// As `Argument`, and a `:` that follows is not part of the type.
+    Return,
+}
+
+@derive(Copy)
+priv struct TypeListShape {
+    /// Excludes a pack at the end.
+    types: u64,
+    named: bool,
+    pack: bool,
+}
+
+priv fn parse_type(mut p: Parser) {
+    parse_type_in(mut p, false)
+}
+
+/// `attributes` allows an attributed function type, which only `declare name: T` can hold.
+priv fn parse_type_in(mut p: Parser, attributes: bool) {
+    if !enter(mut p) {
+        return
+    }
+    let m = mark(p)
+    let leading = peek(p) is .Pipe | .Ampersand
+    if !leading {
+        parse_simple_type(mut p, attributes)
+    }
+    parse_type_operators(mut p, m, !leading)
+    leave(mut p)
+}
+
+/// The cursor must be past the `:` or `->`.
+priv fn parse_return_type(mut p: Parser) {
+    if !enter(mut p) {
+        return
+    }
+    let m = mark(p)
+    let _ = parse_type_or_pack(mut p, .Return)
+    finish(mut p, m, .TypeReturn)
+    leave(mut p)
+}
+
+/// The cursor must be on `<`. Without `defaults`, a default is an error.
+priv fn parse_generics(mut p: Parser, defaults: bool) {
+    let m = mark(p)
+    bump(mut p)
+    let seen_pack = false
+    let seen_default = false
+    loop {
+        let parameter = mark(p)
+        name(mut p)
+        if peek(p) == .Dot3 {
+            seen_pack = true
+            bump(mut p)
+        } else if seen_pack {
+            problem(mut p, "Generic types come before generic type packs")
+        }
+        if peek(p) == .Assign {
+            if !defaults {
+                problem(mut p, "Only a type alias can give its generics default types")
+            }
+            seen_default = true
+            bump(mut p)
+            let start = p.pos
+            if !seen_pack {
+                parse_type(mut p)
+            } else if !parse_type_or_pack(mut p, .Argument) && p.pos > start {
+                let end = p.after
+                problem_over(mut p, start, end, "Expected type pack after '=', got type")
+            }
+        } else if seen_default {
+            problem(
+                mut p,
+                if seen_pack {
+                    "Expected default type pack after type pack name"
+                } else {
+                    "Expected default type after type name"
+                },
+            )
+        }
+        finish(mut p, parameter, if seen_pack { .TypeGenericPack } else { .TypeParameter })
+        if !eat(mut p, .Comma) {
+            break
+        }
+        if peek(p) == .Greater {
+            problem(mut p, "Expected type after ',' but got '>' instead")
+            break
+        }
+    }
+    close(mut p, .Greater)
+    finish(mut p, m, .TypeParameters)
+}
+
+/// The cursor must be on `<`.
+priv fn parse_type_arguments(mut p: Parser) {
+    let m = mark(p)
+    bump(mut p)
+    if peek(p) != .Greater {
+        loop {
+            let _ = parse_type_or_pack(mut p, .Argument)
+            if !eat(mut p, .Comma) {
+                break
+            }
+        }
+    }
+    close(mut p, .Greater)
+    finish(mut p, m, .TypeArguments)
+}
+
+/// In the annotation of a `...` parameter, a plain `T` is the type of each value.
+priv fn parse_vararg_type(mut p: Parser) {
+    if peek(p) == .Name && ahead(p) == .Dot3 {
+        parse_type_pack(mut p)
+        return
+    }
+    let m = mark(p)
+    parse_type(mut p)
+    finish(mut p, m, .TypeVariadic)
+}
+
+/// Returns whether it was a pack.
+priv fn parse_type_or_pack(mut p: Parser, role: ParenRole) -> bool {
+    if at_type_pack(p) {
+        parse_type_pack(mut p)
+        return true
+    }
+    if peek(p) == .LParen {
+        let m = mark(p)
+        return parse_parenthesized_type(mut p, m, role)
+    }
+    parse_type(mut p)
+    false
+}
+
+priv fn at_type_pack(p: Parser) -> bool {
+    peek(p) == .Dot3 || (peek(p) == .Name && ahead(p) == .Dot3)
+}
+
+/// Requires `at_type_pack`.
+priv fn parse_type_pack(mut p: Parser) {
+    let m = mark(p)
+    if eat(mut p, .Dot3) {
+        parse_type(mut p)
+        finish(mut p, m, .TypeVariadic)
+    } else {
+        leaf(mut p, .Name)
+        bump(mut p)
+        finish(mut p, m, .TypeGenericPack)
+    }
+}
+
+/// `operand` is false when there is no type at `m` yet, as in `| A | B`.
+priv fn parse_type_operators(mut p: Parser, m: Mark, operand: bool) {
+    let joined: u64 = if operand { 1 } else { 0 }
+    let in_union = false
+    let in_intersection = false
+    loop {
+        let token = peek(p)
+        if token == .Dot3 {
+            problem(mut p, "Unexpected '...' after type annotation")
+            bump(mut p)
+            continue
+        }
+        if !is_type_operator(token) {
+            break
+        }
+        if token == .Ampersand {
+            in_intersection = true
+        } else {
+            in_union = true
+        }
+        if token == .Question {
+            leaf(mut p, .TypeOptional)
+            continue
+        }
+        bump(mut p)
+        joined += 1
+        if joined == MAX_JOINED_TYPES + 1 {
+            problem(mut p, "Exceeded allowed type length; simplify your type annotation to make the code compile")
+        }
+        parse_simple_type(mut p, false)
+    }
+    if in_union && in_intersection {
+        let end = p.after
+        problem_over(
+            mut p,
+            m.pos,
+            end,
+            "Mixing union and intersection types is not allowed; consider wrapping in parentheses.",
+        )
+        finish(mut p, m, .Error)
+    } else if in_union {
+        finish(mut p, m, .TypeUnion)
+    } else if in_intersection {
+        finish(mut p, m, .TypeIntersection)
+    }
+}
+
+priv fn is_type_operator(k: TokenKind) -> bool {
+    k is .Pipe | .Ampersand | .Question
+}
+
+priv fn parse_simple_type(mut p: Parser, attributes: bool) {
+    let m = mark(p)
+    match peek(p) {
+        .Name => parse_named_type(mut p),
+        .LBrace => parse_table_type(mut p, attributes),
+        .LParen | .Less => {
+            let _ = parse_parenthesized_type(mut p, m, .Type)
+        }
+        .ReservedNil | .ReservedTrue | .ReservedFalse | .RawString => leaf(mut p, .TypeSingleton),
+        .QuotedString => {
+            check_literal(mut p)
+            leaf(mut p, .TypeSingleton)
+        }
+        .InterpStringSimple | .InterpStringBegin => {
+            problem(mut p, "Interpolated string literals cannot be used as types")
+            parse_expression(mut p)
+            finish(mut p, m, .Error)
+        }
+        .BrokenString => leaf(mut p, .Error),
+        .Attribute | .AttributeOpen => {
+            if attributes {
+                parse_attributes(mut p)
+                let _ = parse_parenthesized_type(mut p, m, .Type)
+            } else {
+                missing(mut p, "Attributes are only allowed on the function types of a declaration")
+            }
+        }
+        .ReservedFunction => {
+            // `function name` is the next statement, after an annotation still being written.
+            if ahead(p) == .Name {
+                missing_type(mut p)
+            } else {
+                unexpected(
+                    mut p,
+                    "Using 'function' as a type annotation is not supported, consider replacing with a function type annotation e.g. '(...any) -> ...any'",
+                )
+            }
+        }
+        _ => missing_type(mut p),
+    }
+}
+
+priv fn missing_type(mut p: Parser) {
+    if can_report(p, p.pos, p.pos + 1) {
+        let message = "Expected type, got ${found(p)}"
+        problem(mut p, message)
+    }
+    empty(mut p)
+}
+
+priv fn parse_named_type(mut p: Parser) {
+    let m = mark(p)
+    if word(p, "typeof") && !(ahead(p) is .Dot | .Dot3) {
+        bump(mut p)
+        if eat(mut p, .LParen) {
+            parse_expression(mut p)
+            close(mut p, .RParen)
+        } else {
+            expect(mut p, .LParen)
+        }
+        finish(mut p, m, .Typeof)
+        return
+    }
+    leaf(mut p, .Name)
+    if eat(mut p, .Dot) {
+        name(mut p)
+    } else if peek(p) == .Dot3 {
+        problem(mut p, "Unexpected '...' after type name; type pack is not allowed in this context")
+        bump(mut p)
+    }
+    if peek(p) == .Less {
+        parse_type_arguments(mut p)
+    }
+    finish(mut p, m, .TypeName)
+}
+
+/// The cursor must be on `<` or `(`, but `m` may start earlier, at attributes. Outside
+/// `ParenRole.Type`, this also takes the operators after a group. Returns whether it was a pack.
+priv fn parse_parenthesized_type(mut p: Parser, m: Mark, role: ParenRole) -> bool {
+    let generic = peek(p) == .Less
+    if generic {
+        parse_generics(mut p, false)
+    }
+    let parameters = mark(p)
+    let list = parse_type_list(mut p)
+    let next = peek(p)
+    let returns = next == .SkinnyArrow || (next == .Colon && role != .Return)
+    let single = list.types == 1 && !list.pack
+    if generic || list.named || returns || (role == .Type && !single) {
+        if !generic && list.types == 0 && !returns && p.pos > parameters.pos {
+            let end = p.after
+            problem_over(
+                mut p,
+                parameters.pos,
+                end,
+                "Expected '->' after '()' when parsing function type; did you mean 'nil'?",
+            )
+            finish(mut p, m, .Error)
+        } else {
+            finish(mut p, parameters, .TypeParameterList)
+            parse_function_type_tail(mut p, m)
+        }
+        if role == .Argument {
+            parse_type_operators(mut p, m, true)
+        }
+        return false
+    }
+    if role == .Type {
+        finish(mut p, m, .TypeGroup)
+        return false
+    }
+    if single && is_type_operator(next) {
+        finish(mut p, m, .TypeGroup)
+        parse_type_operators(mut p, m, true)
+        return false
+    }
+    finish(mut p, m, .TypePack)
+    // Luau accepts `(): (A, ...B)?`, where the operator belongs to `A`.
+    if role == .Return && list.types == 1 {
+        parse_type_operators(mut p, m, true)
+    }
+    true
+}
+
+priv fn parse_type_list(mut p: Parser) -> TypeListShape {
+    let list = TypeListShape { types: 0, named: false, pack: false }
+    if !eat(mut p, .LParen) {
+        expect(mut p, .LParen)
+        return list
+    }
+    if peek(p) != .RParen {
+        loop {
+            if at_type_pack(p) {
+                parse_type_pack(mut p)
+                list.pack = true
+                break
+            }
+            if peek(p) == .Name && ahead(p) == .Colon {
+                let m = mark(p)
+                leaf(mut p, .Name)
+                bump(mut p)
+                parse_type(mut p)
+                finish(mut p, m, .TypeNamedParameter)
+                list.named = true
+            } else {
+                parse_type(mut p)
+            }
+            list.types += 1
+            if !eat(mut p, .Comma) {
+                break
+            }
+            if peek(p) == .RParen {
+                problem(mut p, "Expected type after ',' but got ')' instead")
+                break
+            }
+        }
+    }
+    close(mut p, .RParen)
+    list
+}
+
+priv fn parse_function_type_tail(mut p: Parser, m: Mark) {
+    match peek(p) {
+        .SkinnyArrow => bump(mut p),
+        .Colon => {
+            problem(mut p, "Return types in function type annotations are written after '->' instead of ':'")
+            bump(mut p)
+        }
+        _ => {
+            expect(mut p, .SkinnyArrow)
+            finish(mut p, m, .TypeFunctionSignature)
+            return
+        }
+    }
+    parse_return_type(mut p)
+    finish(mut p, m, .TypeFunctionSignature)
+}
+
+priv fn parse_table_type(mut p: Parser, attributes: bool) {
+    let m = mark(p)
+    let brace = p.tokens[p.pos].start.to_u64()
+    bump(mut p)
+    let first = true
+    let indexer = false
+    while peek(p) != .RBrace {
+        let field = mark(p)
+        if at_access_modifier(p) {
+            bump(mut p)
+        }
+        if peek(p) == .LBracket {
+            parse_bracket_field(mut p, field, mut indexer, "Cannot have more than one table indexer")
+        } else if peek(p) == .Name && (!first || ahead(p) == .Colon) {
+            leaf(mut p, .Name)
+            parse_field_type(mut p, attributes)
+            finish(mut p, field, .TypeProperty)
+        } else if first {
+            parse_type(mut p)
+            finish(mut p, field, .TypeIndexer)
+            indexer = true
+            if peek(p) is .Comma | .Semicolon {
+                problem(mut p, "Expected '}' after the element type of an array")
+            }
+        } else {
+            break
+        }
+        first = false
+        if eat(mut p, .Comma) || eat(mut p, .Semicolon) {
+            continue
+        }
+        if !at_table_field(p) {
+            break
+        }
+        // As in `parse_table`, such a line is likelier the statement after an unclosed type.
+        let next = p.tokens[p.pos].start.to_u64()
+        if line_break(p) && indentation(p.source, next) <= indentation(p.source, brace) {
+            break
+        }
+        problem(mut p, "Expected ',' or ';' between the fields of a table type")
+    }
+    close(mut p, .RBrace)
+    finish(mut p, m, .TypeTable)
+}
+
+/// Whether the current token is `read` or `write` used as a modifier rather than as a key.
+priv fn at_access_modifier(p: Parser) -> bool {
+    (word(p, "read") || word(p, "write")) && ahead(p) != .Colon
+}
+
+priv fn at_table_field(p: Parser) -> bool {
+    match peek(p) {
+        .LBracket => true,
+        .Name => ahead(p) == .Colon || (at_access_modifier(p) && ahead(p) is .Name | .LBracket),
+        _ => false,
+    }
+}
+
+/// The cursor must be on `[`. `indexer` tells whether the enclosing type already has an indexer,
+/// and `duplicate` is the error for another one.
+priv fn parse_bracket_field(mut p: Parser, m: Mark, mut indexer: bool, duplicate: str) {
+    bump(mut p)
+    if peek(p) is .RawString | .QuotedString && ahead(p) == .RBracket {
+        check_string_key(mut p)
+        leaf(mut p, .String)
+        bump(mut p)
+        parse_field_type(mut p, false)
+        finish(mut p, m, .TypeProperty)
+        return
+    }
+    parse_type(mut p)
+    close(mut p, .RBracket)
+    parse_field_type(mut p, false)
+    if indexer {
+        let end = p.after
+        problem_over(mut p, m.pos, end, duplicate)
+    }
+    indexer = true
+    finish(mut p, m, .TypeIndexer)
+}
+
+/// Always emits one node, so that a field keeps its last child.
+priv fn parse_field_type(mut p: Parser, attributes: bool) {
+    if !eat(mut p, .Colon) {
+        expect(mut p, .Colon)
+        return
+    }
+    // In `a:` above `b: T`, `b` is the next field and not the type of `a`.
+    if peek(p) == .Name && ahead(p) == .Colon {
+        missing_type(mut p)
+    } else {
+        parse_type_in(mut p, attributes)
+    }
+}

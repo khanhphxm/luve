@@ -1,0 +1,189 @@
+namespace luau_lsp
+
+// LSP integer ids are int32.
+priv const ID_MIN: i64 = -2147483648
+priv const ID_MAX: i64 = 2147483647
+
+priv enum Envelope {
+    Call { id: Option<jsonrpc.Id>, method: Method, params_start: u64, params_end: u64 },
+    Response,
+    Invalid,
+    Malformed,
+}
+
+@derive(Copy, Eq)
+priv enum Field {
+    Jsonrpc,
+    Id,
+    Method,
+    Params,
+    Outcome,
+    Other,
+}
+
+priv fn handle_message(body: [u8], mut server: Server, mut out: std.bytes.Bytes) -> Option<u8> {
+    let envelope = try {
+        read_envelope(body)?
+    } catch {
+        std.json.Bad { .. } => Envelope.Malformed,
+    }
+    match envelope {
+        .Call { id, method, params_start, params_end } => {
+            let reply = dispatch(mut server, method, id.is_some(), body[params_start..params_end])
+            if reply is .Exit(status) {
+                return .Some(status)
+            }
+            let .Some(id) = id else { return .None }
+            match reply {
+                .Initialize => encode_initialize(id, server.encoding, mut out),
+                .Shutdown => jsonrpc.encode_result_null_into(id, mut out),
+                .Error(error) => jsonrpc.encode_error_into(id, error, mut out),
+                _ => {},
+            }
+        },
+        .Response => {},
+        .Invalid => jsonrpc.encode_error_into(jsonrpc.Id.Null, jsonrpc.RpcError.invalid_request(), mut out),
+        .Malformed => jsonrpc.encode_error_into(jsonrpc.Id.Null, jsonrpc.RpcError.parse_error(), mut out),
+    }
+    .None
+}
+
+// Walks the whole body before classifying it, so a syntax error anywhere wins over an
+// invalid envelope.
+priv fn read_envelope(body: [u8]) -> Envelope fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    if !(p.peek_kind()? is .Object) {
+        p.skip_value()?
+        return if p.at_end() { .Invalid } else { .Malformed }
+    }
+    p.enter_object()?
+    let invalid = false
+    let seen_version = false
+    let seen_id = false
+    let seen_method = false
+    let seen_params = false
+    let seen_outcome = false
+    let version_ok = false
+    let id: Option<jsonrpc.Id> = .None
+    let method = Method.Unknown
+    let params_null = false
+    let params_start: u64 = 0
+    let params_end: u64 = 0
+    loop {
+        let field = match p.next_field_key()? {
+            .Some(key) => field_of(key),
+            .None => break,
+        }
+        match field {
+            .Jsonrpc => {
+                invalid = invalid || seen_version
+                seen_version = true
+                version_ok = read_version(mut p)?
+            },
+            .Id => {
+                invalid = invalid || seen_id
+                seen_id = true
+                id = read_id(mut p)?
+                invalid = invalid || id.is_none()
+            },
+            .Method => {
+                invalid = invalid || seen_method
+                seen_method = true
+                if p.peek_kind()? is .Str {
+                    method = method_of(p.read_str_raw()?)
+                } else {
+                    invalid = true
+                    p.skip_value()?
+                }
+            },
+            .Params => {
+                invalid = invalid || seen_params
+                seen_params = true
+                let kind = p.peek_kind()?
+                params_null = kind is .Null
+                if kind is .Object || kind is .Array || params_null {
+                    let len = p.read_raw()?.len()
+                    params_end = p.offset()
+                    params_start = params_end - len
+                } else {
+                    invalid = true
+                    p.skip_value()?
+                }
+            },
+            .Outcome => {
+                seen_outcome = true
+                p.skip_value()?
+            },
+            .Other => p.skip_value()?,
+        }
+    }
+    if !p.at_end() {
+        return .Malformed
+    }
+    if !seen_method {
+        return if seen_outcome { .Response } else { .Invalid }
+    }
+    // `params: null` is not JSON-RPC 2.0, but some clients send it with shutdown and exit.
+    let null_allowed = method == .Shutdown || method == .Exit
+    if invalid || !version_ok || seen_outcome || (params_null && !null_allowed) {
+        return .Invalid
+    }
+    .Call { id, method, params_start, params_end }
+}
+
+priv fn field_of(key: [u8]) -> Field {
+    if std.json.key_eq(key, "jsonrpc") {
+        .Jsonrpc
+    } else if std.json.key_eq(key, "id") {
+        .Id
+    } else if std.json.key_eq(key, "method") {
+        .Method
+    } else if std.json.key_eq(key, "params") {
+        .Params
+    } else if std.json.key_eq(key, "result") || std.json.key_eq(key, "error") {
+        .Outcome
+    } else {
+        .Other
+    }
+}
+
+priv fn method_of(raw: [u8]) -> Method {
+    if std.json.key_eq(raw, "initialize") {
+        .Initialize
+    } else if std.json.key_eq(raw, "initialized") {
+        .Initialized
+    } else if std.json.key_eq(raw, "shutdown") {
+        .Shutdown
+    } else if std.json.key_eq(raw, "exit") {
+        .Exit
+    } else if std.json.key_eq(raw, "textDocument/didOpen") {
+        .DidOpen
+    } else if std.json.key_eq(raw, "textDocument/didChange") {
+        .DidChange
+    } else if std.json.key_eq(raw, "textDocument/didClose") {
+        .DidClose
+    } else {
+        .Unknown
+    }
+}
+
+priv fn read_version(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if p.peek_kind()? is .Str {
+        return std.json.key_eq(p.read_str_raw()?, jsonrpc.VERSION)
+    }
+    p.skip_value()?
+    false
+}
+
+// `.None` for a valid JSON value that is not an LSP id: null, fractions, out-of-range integers.
+priv fn read_id(mut p: std.json.Pull) -> Option<jsonrpc.Id> fails { std.json.Bad } {
+    let raw = p.read_raw()?
+    let id = jsonrpc.parse_id_bytes(raw) catch {
+        jsonrpc.Error { .. } => return .None,
+    }
+    match id {
+        .Int { value } if value < ID_MIN || value > ID_MAX => .None,
+        .Null => .None,
+        _ => .Some(id),
+    }
+}

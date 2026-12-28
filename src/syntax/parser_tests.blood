@@ -1,0 +1,172 @@
+namespace luau_lsp
+
+/// Checks what every tree promises, however broken its source: the root spans the file, and the
+/// children of each node lie inside it, in order, with no node shared or lost.
+priv fn assert_well_formed(tree: Tree, tokens: [Token]) {
+    let first: u64 = 0
+    while tokens[first].kind is .Comment | .BlockComment {
+        first += 1
+    }
+    let end = tokens.len() - 1
+    while end > first && tokens[end - 1].kind is .Comment | .BlockComment {
+        end -= 1
+    }
+    let root = tree.nodes[tree.root.to_u64()]
+    assert root.kind == .Block
+    assert (root.first.to_u64(), root.end.to_u64()) == (first, end)
+
+    let seen = Vec.filled<bool>(tree.nodes.len(), false)
+    seen[tree.root.to_u64()] = true
+    for node in tree.nodes {
+        let at = node.first
+        for id in children_of(tree, node) {
+            assert !seen[id.to_u64()]
+            seen[id.to_u64()] = true
+            let child = tree.nodes[id.to_u64()]
+            assert child.first >= at && child.end >= child.first
+            // An empty child sits on the next token, which can be past the end of its parent.
+            assert child.end <= node.end || child.first == child.end
+            at = child.end
+        }
+    }
+    assert !seen.contains(false)
+    assert tree.errors.len() <= 100
+}
+
+priv fn messages(source: str) -> Vec<str> {
+    [error.message.clone() for error in parse(source, lex(source), .Source).errors]
+}
+
+test "spans leave out the comments around a node, and a missing one sits on the next token" {
+    let source = "--a\nlocal x --b\n= --[[c]]\n--d"
+    let tree = parse(source, lex(source), .Source)
+    let root = tree.nodes[tree.root.to_u64()]
+    assert (root.first, root.end) == (1, 5)
+    assert [(node.first, node.end) for node in tree.nodes if node.kind == .Missing] == [(7, 7)]
+    assert tree.errors.len() == 1
+    assert tree.errors[0].start.to_u64() == source.len()
+}
+
+test "a file without syntax has an empty root" {
+    for source in ["", " \n", "-- only\n--[[ comments ]]"] {
+        let tokens = lex(source)
+        let tree = parse(source, tokens, .Source)
+        assert_well_formed(tree, tokens)
+        assert tree.nodes.len() == 1
+        assert tree.errors.is_empty()
+    }
+}
+
+test "a broken token is reported as such wherever it appears" {
+    let broken = [
+        ("'abc", "Malformed string; did you forget to finish it?"),
+        ("[==[abc", "Malformed string; did you forget to finish it?"),
+        ("`abc", "Malformed interpolated string; did you forget to add a '`'?"),
+        ("--[[abc", "Unfinished comment"),
+        ("é", "Unexpected character 'é'"),
+        ("`{{", "Double braces are not permitted within interpolated strings; did you mean '\\{'?"),
+    ]
+    for (text, message) in broken {
+        for before in ["", "local ", "local x = ", "local x = 1 ", "f(", "local x: ", "return {", "if ", "function ", "x.", "-- a\n"] {
+            let first = messages("$before$text")
+            assert first.len() > 0
+            assert first[0] == message
+        }
+    }
+}
+
+test "errors are bounded and the statements after them survive" {
+    let source = "${std.text.repeat("local = 1\n", 1000)}return last"
+    let tokens = lex(source)
+    let tree = parse(source, tokens, .Source)
+    assert_well_formed(tree, tokens)
+    assert tree.errors.len() == 100
+    let children = children_of(tree, tree.nodes[tree.root.to_u64()])
+    assert tree.nodes[children[children.len() - 1].to_u64()].kind == .Return
+}
+
+test "nesting too deep to parse is one error, not a crash" {
+    let nested = [
+        ("return ", "("),
+        ("return ", "{"),
+        ("return ", "not "),
+        ("return ", "a .. "),
+        ("return ", "a ^ "),
+        ("return ", "f("),
+        ("return ", "t["),
+        ("return ", "`{"),
+        ("return ", "if a then "),
+        ("return ", "function() return "),
+        ("", "do "),
+        ("", "while a do "),
+        ("", "if a then "),
+        ("", "if a then else "),
+        ("", "function f() "),
+        ("local x: ", "("),
+        ("local x: ", "{"),
+        ("local x: ", "() -> "),
+        ("local x: ", "T<"),
+        ("local x: ", "typeof("),
+    ]
+    for (before, level) in nested {
+        let source = "$before${std.text.repeat(level, MAX_DEPTH + 8)}"
+        let tokens = lex(source)
+        let tree = parse(source, tokens, .Source)
+        assert_well_formed(tree, tokens)
+        assert tree.errors.len() == 1
+        assert tree.errors[0].message.contains("recursion depth")
+    }
+}
+
+test "a chain counts towards the nesting limit, but only until it ends" {
+    let chains = [
+        ("return a", " + a", ""),
+        ("return if a then 2", " elseif b then 1", " else 3"),
+        ("return a", ".b", ""),
+        ("function a", ".b", "() end"),
+        ("if x then", " elseif a then", " end"),
+    ]
+    for (before, link, after) in chains {
+        let source = "$before${std.text.repeat(link, MAX_DEPTH + 8)}$after"
+        let tokens = lex(source)
+        let tree = parse(source, tokens, .Source)
+        assert_well_formed(tree, tokens)
+        assert tree.errors.len() == 1
+        assert tree.errors[0].message.contains("recursion depth")
+
+        let half = "do $before${std.text.repeat(link, MAX_DEPTH / 2 + 8)}$after end\n"
+        assert messages("$half$half").is_empty()
+    }
+}
+
+priv const SAMPLE: str = """
+--!strict
+local a, b: number? = 1, "two" -- names
+local function f<T, U...>(x: T, ...: U...): (T, U...)
+    if x == nil then return x elseif not x then a += 1 else b = -2 ^ 3 end
+    for i = 1, #a, 2 do continue end
+    for k, v in pairs({ [a] = b, c = 1; 2 }) do break end
+    return x :: any, ...
+end
+function a.b:c() --[[ body ]] repeat local x = `n {a.b[1]} m {f()}` until x end
+@native local function g() while true do f 'x' {}:m() end end
+export type P<T = {}> = ({ read x: T, [string]: (a: T) -> ...T } & typeof(a)) | "s"
+local y = if a then b else function() end
+"""
+
+test "a valid file has no errors" {
+    assert messages(SAMPLE).is_empty()
+}
+
+test "a file cut anywhere, or missing any token, still has a whole tree" {
+    for end in 0..SAMPLE.len() {
+        let source = SAMPLE[..end]
+        let tokens = lex(source)
+        assert_well_formed(parse(source, tokens, .Source), tokens)
+    }
+    for token in lex(SAMPLE) {
+        let source = "${SAMPLE[..token.start.to_u64()]} ${SAMPLE[token.end.to_u64()..]}"
+        let tokens = lex(source)
+        assert_well_formed(parse(source, tokens, .Source), tokens)
+    }
+}

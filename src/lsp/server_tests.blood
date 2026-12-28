@@ -1,0 +1,118 @@
+namespace luau_lsp
+
+priv fn server_in(phase: Phase) -> Server fails { std.sys.IoError } {
+    let server = provide { std.sys.Random.Fixed } { new_server()? }
+    server.phase = phase
+    server
+}
+
+priv fn lifecycle_send(body: str, mut server: Server, mut out: std.bytes.Bytes) -> Option<u8> {
+    out.clear()
+    handle_message(std.bytes.of_str(body), mut server, mut out)
+}
+
+priv fn lifecycle_outcome(out: std.bytes.Bytes) -> jsonrpc.Outcome fails { jsonrpc.Error } {
+    jsonrpc.parse_response_bytes(out)?.outcome
+}
+
+priv fn lifecycle_error_code(out: std.bytes.Bytes) -> i32 fails { jsonrpc.Error } {
+    let .Error { error } = lifecycle_outcome(out)? else { return 0 }
+    error.code
+}
+
+priv fn assert_initialized(out: std.bytes.Bytes, encoding: str) fails { jsonrpc.Error, std.json.Bad } {
+    let .Result { raw } = lifecycle_outcome(out)? else { assert false }
+    let result = std.bytes.of_str(raw)
+    let capabilities = std.json.Cursor.new(result).field("capabilities")?
+    assert capabilities.field("positionEncoding")?.as_str()? == encoding
+    let sync = capabilities.field("textDocumentSync")?
+    assert sync.field("openClose")?.as_bool()?
+    assert sync.field("change")?.as_u64()? == 2
+}
+
+test "lifecycle runs initialize, shutdown, then exit 0" {
+    let server = server_in(.Fresh)?
+    let out = std.bytes.Bytes.new()
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","id":1,"method":"textDocument/hover","params":{}}"#, mut server, mut out).is_none()
+    assert lifecycle_error_code(out)? == -32002
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#, mut server, mut out).is_none()
+    assert out.is_empty()
+    let init = r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{},"x-ext":1}}"#
+    assert lifecycle_send(init, mut server, mut out).is_none()
+    assert_initialized(out, "utf-16")?
+    assert lifecycle_send(init, mut server, mut out).is_none()
+    assert lifecycle_error_code(out)? == -32600
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{}}"#, mut server, mut out).is_none()
+    assert lifecycle_error_code(out)? == -32601
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#, mut server, mut out).is_none()
+    assert lifecycle_outcome(out)? == .Result { raw: "null" }
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","id":5,"method":"shutdown"}"#, mut server, mut out).is_none()
+    assert lifecycle_error_code(out)? == -32600
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","method":"exit"}"#, mut server, mut out) == .Some(0)
+    assert out.is_empty()
+}
+
+test "initialize without a capabilities object is rejected and can be retried" {
+    let server = server_in(.Fresh)?
+    let out = std.bytes.Bytes.new()
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":null}}"#, mut server, mut out).is_none()
+    assert lifecycle_error_code(out)? == -32602
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"capabilities":{}}}"#, mut server, mut out).is_none()
+    assert_initialized(out, "utf-16")?
+}
+
+test "wrong-direction lifecycle messages are not acted on" {
+    let server = server_in(.Fresh)?
+    let out = std.bytes.Bytes.new()
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","method":"initialize","params":{"capabilities":{}}}"#, mut server, mut out).is_none()
+    assert out.is_empty()
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","id":1,"method":"exit"}"#, mut server, mut out).is_none()
+    assert lifecycle_error_code(out)? == -32002
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"capabilities":{}}}"#, mut server, mut out).is_none()
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","method":"shutdown"}"#, mut server, mut out).is_none()
+    assert out.is_empty()
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","method":"exit","params":{}}"#, mut server, mut out) == .Some(1)
+}
+
+test "initialize picks utf-8 when offered and utf-16 otherwise" {
+    let cases = [
+        (r#"{"positionEncodings":["utf-32","utf-16","utf-8"]}"#, "utf-8"),
+        (r#"{"positionEncodings":["utf-32"]}"#, "utf-16"),
+        (r#"{"positionEncodings":[]}"#, "utf-16"),
+        (r#"{"positionEncodings":null}"#, "utf-16"),
+        ("null", "utf-16"),
+    ]
+    let out = std.bytes.Bytes.new()
+    for (general, want) in cases {
+        let server = server_in(.Fresh)?
+        let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":$general}}}"
+        assert lifecycle_send(init, mut server, mut out).is_none()
+        assert_initialized(out, want)?
+    }
+}
+
+test "documents sync only through notifications while running" {
+    let server = server_in(.Fresh)?
+    let out = std.bytes.Bytes.new()
+    let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a.luau","languageId":"luau","version":1,"text":"é = 1"}}}"#
+    let change = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a.luau","version":2},"contentChanges":[{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":4}},"text":"=="}]}}"#
+    let close_params = r#""method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///a.luau"}}}"#
+    assert lifecycle_send(open, mut server, mut out).is_none()
+    assert document_text(server.documents, "file:///a.luau").is_none()
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"general":{"positionEncodings":["utf-8"]}}}}"#
+    assert lifecycle_send(init, mut server, mut out).is_none()
+    assert lifecycle_send(open, mut server, mut out).is_none()
+    assert out.is_empty()
+    assert lifecycle_send(change, mut server, mut out).is_none()
+    assert out.is_empty()
+    assert document_text(server.documents, "file:///a.luau") == .Some(std.bytes.of_str("é == 1"))
+    assert lifecycle_send("{\"jsonrpc\":\"2.0\",\"id\":2,$close_params", mut server, mut out).is_none()
+    assert lifecycle_error_code(out)? == -32601
+    assert document_text(server.documents, "file:///a.luau").is_some()
+
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown"}"#, mut server, mut out).is_none()
+    assert lifecycle_send("{\"jsonrpc\":\"2.0\",$close_params", mut server, mut out).is_none()
+    assert out.is_empty()
+    assert document_text(server.documents, "file:///a.luau").is_some()
+}

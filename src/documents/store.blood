@@ -1,0 +1,163 @@
+namespace luau_lsp
+
+/// An open document. Once a change to it cannot be applied, `synced` is false and `text` is
+/// empty until the client sends the whole text again. `tokens` and `tree` are empty until they
+/// are asked for, and `tree_mode` is how the current `tree` was parsed.
+priv struct Document {
+    version: i32,
+    synced: bool,
+    text: std.bytes.Bytes,
+    line_starts: Vec<u32>,
+    tokens: Vec<Token>,
+    tree: Tree,
+    tree_mode: ParseMode,
+}
+
+/// The current text of an open document, or `.None` if it is closed or out of sync.
+priv fn document_text(documents: std.SecureMap<str, Document>, uri: str) -> Option<[u8]> from { documents } {
+    let .Some(document) = documents.get_view_str(uri) else { return .None }
+    if document.synced { .Some(document.text.view_of()) } else { .None }
+}
+
+/// The tokens of an open document's current text, or `.None` if it is closed or out of sync.
+priv fn document_tokens(mut documents: std.SecureMap<str, Document>, uri: str) -> Option<[Token]> from { documents } {
+    let .Some(index) = documents.index_of_str_opt(uri) else { return .None }
+    let open = documents.values_view_mut()
+    cached_tokens(mut open[index])
+}
+
+priv fn cached_tokens(mut document: Document) -> Option<[Token]> from { document } {
+    if !document.synced {
+        return .None
+    }
+    // `lex` always ends with an `Eof`, so an empty list has not been lexed.
+    if document.tokens.is_empty() {
+        document.tokens = lex(document.text)
+    }
+    .Some(document.tokens.view_of())
+}
+
+/// An open document with `tree` parsed from its current text in `mode`, or `.None` if it is
+/// closed or out of sync. Nodes index `tokens`, which index `text`, so one borrow lends all three:
+/// a separate `document_tokens` call could not run while the tree is in use.
+priv fn document_tree(
+    mut documents: std.SecureMap<str, Document>,
+    uri: str,
+    mode: ParseMode,
+) -> Option<view Document> from { documents } {
+    let .Some(index) = documents.index_of_str_opt(uri) else { return .None }
+    let open = documents.values_view_mut()
+    cached_tree(mut open[index], mode)
+}
+
+priv fn cached_tree(mut document: Document, mode: ParseMode) -> Option<view Document> from { document } {
+    let .Some(tokens) = cached_tokens(mut document) else { return .None }
+    // `parse` always emits a root, so a tree without nodes has not been parsed.
+    if document.tree.nodes.is_empty() || document.tree_mode != mode {
+        document.tree = parse(document.text, tokens, mode)
+        document.tree_mode = mode
+    }
+    .Some(document)
+}
+
+priv fn unparsed() -> Tree {
+    Tree { nodes: [], children: [], errors: [], root: 0 }
+}
+
+// The tree indexes the tokens, so neither outlives a change to the text.
+priv fn drop_syntax(mut document: Document) {
+    document.tokens = []
+    document.tree = unparsed()
+}
+
+/// Opens a document. Ignored if it is already open, unless it is out of sync.
+priv fn insert_document(
+    mut documents: std.SecureMap<str, Document>,
+    move uri: str,
+    version: i32,
+    move text: str,
+) {
+    if document_text(documents, uri).is_some() {
+        return
+    }
+    let document = Document {
+        version,
+        synced: false,
+        text: std.bytes.Bytes.new(),
+        line_starts: [],
+        tokens: [],
+        tree: unparsed(),
+        tree_mode: .Source,
+    }
+    replace_text(mut document, move text) catch {
+        std.Malformed { .. } => desync(mut document),
+    }
+    documents.insert(move uri, move document)
+}
+
+/// Takes `version` if it is newer than the document's. Otherwise the change it came with is stale.
+priv fn advance_version(mut document: Document, version: i32) -> bool {
+    if version <= document.version {
+        return false
+    }
+    document.version = version
+    true
+}
+
+priv fn replace_text(mut document: Document, move text: str) fails { std.Malformed } {
+    // Line starts are stored as u32 offsets.
+    if text.len() > std.u32.MAX.to_u64() {
+        fail std.Malformed { at: 0 }
+    }
+    document.text = std.text.into_bytes(move text)
+    document.line_starts.clear()
+    drop_syntax(mut document)
+    document.synced = true
+}
+
+/// Replaces the text from `start` to `end`. Ignored while out of sync, when there is no text to edit.
+priv fn edit_text(
+    mut document: Document,
+    encoding: Encoding,
+    start: Position,
+    end: Position,
+    text: str,
+) fails { std.Malformed } {
+    if !document.synced {
+        return
+    }
+    // Compared before conversion, which clamps columns past the end of a line to one offset.
+    let same_line = start.line == end.line
+    if start.line > end.line || (same_line && start.character > end.character) {
+        fail std.Malformed { at: 0 }
+    }
+    let at = byte_offset(document.text, mut document.line_starts, start, encoding)?
+    let old_tail = if end == start {
+        at
+    } else {
+        byte_offset(document.text, mut document.line_starts, end, encoding)?
+    }
+    let old_len = document.text.len()
+    let tail = at + text.len()
+    let new_len = tail + (old_len - old_tail)
+    if new_len > std.u32.MAX.to_u64() {
+        fail std.Malformed { at: at }
+    }
+    if new_len > old_len {
+        document.text.resize(new_len, 0)
+    }
+    if tail != old_tail {
+        document.text.copy_within(tail, old_tail, old_len - old_tail)
+    }
+    document.text.copy_from_str(at, text, 0, text.len())
+    document.text.truncate(new_len)
+    document.line_starts.clear()
+    drop_syntax(mut document)
+}
+
+priv fn desync(mut document: Document) {
+    document.synced = false
+    document.text = std.bytes.Bytes.new()
+    document.line_starts = []
+    drop_syntax(mut document)
+}
