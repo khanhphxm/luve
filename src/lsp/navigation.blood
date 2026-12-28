@@ -1,0 +1,132 @@
+namespace luau_lsp
+
+/// Answers `textDocument/definition` with a `Location` and `textDocument/references` with
+/// `Location[]`, or either with `null` if the position names nothing this file can answer for.
+priv fn respond_navigation(
+    id: jsonrpc.Id,
+    mut documents: std.SecureMap<str, Document>,
+    encoding: Encoding,
+    kind: Navigation,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } {
+    navigate(id, mut documents, encoding, kind, params, mut out) catch {
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+/// Leaves `out` empty when it fails.
+priv fn navigate(
+    id: jsonrpc.Id,
+    mut documents: std.SecureMap<str, Document>,
+    encoding: Encoding,
+    kind: Navigation,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { jsonrpc.RpcError } {
+    let request = navigation_params(params, kind) catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid navigation params"),
+    }
+    if request.uri.is_empty() {
+        fail jsonrpc.RpcError.invalid_params("textDocument.uri must be a non-empty string")
+    }
+    let resolved = resolved_document(mut documents, request.uri, parse_mode(request.uri)) catch {
+        std.sys.IoError { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "system random source failed"),
+    }
+    let .Some(document) = resolved else {
+        fail jsonrpc.RpcError.new(REQUEST_FAILED, "document is not open or is out of sync")
+    }
+    let offset = indexed_offset(document.text, document.line_starts, request.position, encoding) catch {
+        std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("position is not in the document"),
+    }
+    let w = begin_result(id, std.mem.take(mut out))
+    write_navigation(mut w, document, encoding, kind, request, offset)?
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+priv fn write_navigation(
+    mut w: std.json.Writer,
+    document: Document,
+    encoding: Encoding,
+    kind: Navigation,
+    request: NavigationParams,
+    offset: u64,
+) fails { jsonrpc.RpcError } {
+    let target: Option<BindingId> = if name_at(document.tokens, offset) is .Some(token) {
+        binding_at(document.resolution, token)
+    } else {
+        .None
+    }
+    let .Some(id) = target else {
+        w.null()
+        return
+    }
+    let cursor = TEXT_START
+    match kind {
+        .Definition => {
+            let .Some(name) = definition_token(document.resolution, id) else {
+                w.null()
+                return
+            }
+            write_name(mut w, document, encoding, request.uri, name, mut cursor, 1)?
+        },
+        .References => {
+            let .Some(names) = reference_tokens(document.resolution, id, request.include_declaration) else {
+                w.null()
+                return
+            }
+            w.begin_array()
+            for name in names {
+                write_name(mut w, document, encoding, request.uri, name, mut cursor, 2)?
+            }
+            w.end_array()
+        },
+    }
+}
+
+/// Writes the location of the token `name` and moves `cursor` to its end. Successive names are in
+/// source order, so a long line is counted once. Fails if the message would pass the size limit
+/// after the `closing` bytes that end it: every location repeats the URI, so a small request can
+/// ask for a huge response.
+priv fn write_name(
+    mut w: std.json.Writer,
+    document: Document,
+    encoding: Encoding,
+    uri: str,
+    name: u32,
+    mut cursor: PositionCursor,
+    closing: u64,
+) fails { jsonrpc.RpcError } {
+    let token = document.tokens[name.to_u64()]
+    let range = try {
+        cursor = move_cursor(document.text, document.line_starts, cursor, token.start.to_u64(), encoding)?
+        let start = cursor.position
+        cursor = move_cursor(document.text, document.line_starts, cursor, token.end.to_u64(), encoding)?
+        Range { start, end: cursor.position }
+    } catch {
+        std.Malformed { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "name has no valid position"),
+    }
+    write_location(mut w, uri, range)
+    if w.len() + closing > jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES {
+        fail jsonrpc.RpcError.new(REQUEST_FAILED, "response exceeds the message size limit")
+    }
+}
+
+priv struct NavigationParams {
+    uri: str,
+    position: Position,
+    include_declaration: bool,
+}
+
+priv fn navigation_params(params: [u8], kind: Navigation) -> NavigationParams fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(params)
+    NavigationParams {
+        uri: document_uri(params)?,
+        position: cursor.field("position")?.decode<Position>()?,
+        include_declaration: match kind {
+            .Definition => true,
+            .References => cursor.field("context")?.field("includeDeclaration")?.as_bool()?,
+        },
+    }
+}
