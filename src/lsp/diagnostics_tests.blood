@@ -1,0 +1,231 @@
+namespace luau_lsp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireDiagnostic {
+    range: Range,
+    severity: u64,
+    code: str,
+    source: str,
+    message: str,
+    relatedInformation: Vec<WireRelated> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireRelated {
+    location: ListLocation,
+    message: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireReport {
+    kind: str,
+    items: Vec<WireDiagnostic>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WirePublish {
+    uri: str,
+    version: Option<i32> = .None,
+    diagnostics: Vec<WireDiagnostic>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireLog {
+    type: u64,
+    message: str,
+}
+
+priv fn pull(
+    mut documents: std.SecureMap<str, Document>,
+    encoding: Encoding,
+    related: bool,
+    params: str,
+) -> jsonrpc.Outcome needs { std.sys.Random } fails { jsonrpc.Error } {
+    let id = jsonrpc.Id.str("a\"é")
+    let out = std.bytes.Bytes.new()
+    respond_diagnostics(id, mut documents, encoding, related, std.bytes.of_str(params), mut out)
+    let response = jsonrpc.parse_response_bytes(out)?
+    assert response.id == id
+    response.outcome
+}
+
+priv fn pulled_items(
+    mut documents: std.SecureMap<str, Document>,
+    encoding: Encoding,
+    related: bool,
+    uri: str,
+) -> Vec<WireDiagnostic> needs { std.sys.Random } fails { jsonrpc.Error, std.json.Bad } {
+    let params = "{\"textDocument\":{\"uri\":\"$uri\"},\"identifier\":null,\"previousResultId\":\"1\",\"partialResultToken\":1}"
+    let .Result { raw } = pull(mut documents, encoding, related, params)? else { assert false }
+    let report = std.json.decode<WireReport>(raw)?
+    assert report.kind == "full"
+    report.items
+}
+
+/// The params of the one notification a push encodes, which must be `method`.
+priv fn pushed<T: std.Json>(
+    mut documents: std.SecureMap<str, Document>,
+    encoding: Encoding,
+    related: bool,
+    versioned: bool,
+    uri: str,
+    method: str,
+) -> T needs { std.sys.Random } fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    publish_diagnostics(mut documents, encoding, related, versioned, uri, mut out)
+    let message = std.json.Cursor.new(out)
+    assert message.field("jsonrpc")?.as_str()? == "2.0"
+    assert message.field("method")?.as_str()? == method
+    assert message.get_field("id")?.is_none()
+    message.field("params")?.decode<T>()?
+}
+
+priv const PUBLISH: str = "textDocument/publishDiagnostics"
+priv const LOG: str = "window/logMessage"
+priv const DUPLICATE: str = "--[[𝜋]] type A = number\n--[[𝜋]] type A = string"
+
+test "pull and push report the same ranges in the session's encoding" {
+    let documents = no_documents()?
+    let uri = "file:///c%3A/a%20b/é.luau"
+    insert_document(mut documents, uri.clone(), -3, DUPLICATE.clone())
+    provide { std.sys.Random.Fixed } {
+        for encoding in [Encoding.Utf16, .Utf8] {
+            let column: u32 = if encoding == .Utf8 { 16 } else { 14 }
+            let publish = pushed<WirePublish>(mut documents, encoding, true, true, uri, PUBLISH)?
+            assert publish.uri == uri && publish.version == .Some(-3)
+            for items in [pulled_items(mut documents, encoding, true, uri)?, publish.diagnostics] {
+                assert items.len() == 1
+                let item = items[0]
+                assert item.range.start == at(1, column) && item.range.end == at(1, column + 1)
+                assert item.severity == 1 && item.source == "Luau" && item.code == "duplicate-type"
+                assert !item.message.is_empty()
+                assert item.relatedInformation.len() == 1
+                let related = item.relatedInformation[0]
+                assert related.location.uri == uri && !related.message.is_empty()
+                assert related.location.range.start == at(0, column)
+                assert related.location.range.end == at(0, column + 1)
+            }
+        }
+    }
+}
+
+test "related locations and the version are sent only to clients that support them" {
+    let documents = no_documents()?
+    insert_document(mut documents, DOC.clone(), 1, DUPLICATE.clone())
+    provide { std.sys.Random.Fixed } {
+        let items = pulled_items(mut documents, .Utf16, false, DOC)?
+        assert items.len() == 1 && items[0].relatedInformation.is_empty()
+        let publish = pushed<WirePublish>(mut documents, .Utf16, false, false, DOC, PUBLISH)?
+        assert publish.version.is_none()
+        assert publish.diagnostics.len() == 1 && publish.diagnostics[0].relatedInformation.is_empty()
+    }
+}
+
+test "each related location stays with its own diagnostic" {
+    let documents = no_documents()?
+    let text = "type A = number\ntype B = number\nconst c = 1\nc = 2\ntype B = string\ntype A = string"
+    insert_document(mut documents, DOC.clone(), 1, text)
+    provide { std.sys.Random.Fixed } {
+        let found: Vec<(u32, u32)> = []
+        for item in pulled_items(mut documents, .Utf16, true, DOC)? {
+            assert item.relatedInformation.len() == 1
+            found.push((item.range.start.line, item.relatedInformation[0].location.range.start.line))
+        }
+        assert found == [(3, 2), (4, 1), (5, 0)]
+    }
+}
+
+test "a fixed document reports an empty list" {
+    let documents = no_documents()?
+    open_as(mut documents, DOC, 1, "local = 1")
+    provide { std.sys.Random.Fixed } {
+        assert !pulled_items(mut documents, .Utf16, true, DOC)?.is_empty()
+        change_as(mut documents, DOC, 2, r#"{"text":"local a = 1"}"#)
+        assert pulled_items(mut documents, .Utf16, true, DOC)?.is_empty()
+        let publish = pushed<WirePublish>(mut documents, .Utf16, true, true, DOC, PUBLISH)?
+        assert publish.version == .Some(2) && publish.diagnostics.is_empty()
+    }
+}
+
+test "pull errors tell invalid params from documents that cannot be reported" {
+    let documents = no_documents()?
+    open_as(mut documents, DOC, 1, "local = 1")
+    open_as(mut documents, "file:///desynced.luau", 1, "local = 1")
+    change_as(mut documents, "file:///desynced.luau", 2, r#"{"range":null,"text":""}"#)
+    let cases: Vec<(str, i32)> = [
+        ("", -32602),
+        ("[]", -32602),
+        (r#"{"textDocument":{}}"#, -32602),
+        (r#"{"textDocument":{"uri":1}}"#, -32602),
+        (r#"{"textDocument":{"uri":""}}"#, -32602),
+        ("{\"textDocument\":{\"uri\":\"$DOC\"},\"identifier\":1}", -32602),
+        ("{\"textDocument\":{\"uri\":\"$DOC\"},\"previousResultId\":{}}", -32602),
+        (r#"{"textDocument":{"uri":"file:///closed.luau"}}"#, -32803),
+        (r#"{"textDocument":{"uri":"file:///desynced.luau"}}"#, -32803),
+    ]
+    provide { std.sys.Random.Fixed } {
+        for (params, code) in cases {
+            let .Error { error } = pull(mut documents, .Utf16, true, params)? else { assert false }
+            assert error.code == code
+        }
+    }
+}
+
+test "push clears a document that is out of sync or closed" {
+    let documents = no_documents()?
+    open_as(mut documents, DOC, 1, "local = 1")
+    change_as(mut documents, DOC, 2, r#"{"range":null,"text":""}"#)
+    provide { std.sys.Random.Fixed } {
+        let desynced = pushed<WirePublish>(mut documents, .Utf16, true, true, DOC, PUBLISH)?
+        assert desynced.uri == DOC && desynced.version.is_none() && desynced.diagnostics.is_empty()
+        close_as(mut documents, DOC)
+        let closed = pushed<WirePublish>(mut documents, .Utf16, true, true, DOC, PUBLISH)?
+        assert closed.uri == DOC && closed.version.is_none() && closed.diagnostics.is_empty()
+    }
+}
+
+test "without a random source, only syntax errors can be reported" {
+    let documents = no_documents()?
+    open_as(mut documents, DOC, 1, "local a = 1")
+    open_as(mut documents, "file:///broken.luau", 1, "local = 1")
+    provide { NoRandom } {
+        let params = "{\"textDocument\":{\"uri\":\"$DOC\"}}"
+        let .Error { error } = pull(mut documents, .Utf16, true, params)? else { assert false }
+        assert error.code == -32803
+        let log = pushed<WireLog>(mut documents, .Utf16, true, true, DOC, LOG)?
+        assert log.type == 1 && !log.message.is_empty()
+        assert !pulled_items(mut documents, .Utf16, true, "file:///broken.luau")?.is_empty()
+    }
+}
+
+test "related locations are dropped when they alone pass the message limit" {
+    let documents = no_documents()?
+    let uri = "file:///${std.text.repeat("a", jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES / 3)}"
+    insert_document(mut documents, uri.clone(), 1, "type A = B\ntype A = B\ntype A = B\ntype A = B")
+    provide { std.sys.Random.Fixed } {
+        for items in [
+            pulled_items(mut documents, .Utf16, true, uri)?,
+            pushed<WirePublish>(mut documents, .Utf16, true, true, uri, PUBLISH)?.diagnostics,
+        ] {
+            assert items.len() == 3
+            for item in items {
+                assert item.relatedInformation.is_empty()
+            }
+        }
+    }
+}
+
+test "a push that cannot fit the message limit is logged" {
+    let documents = no_documents()?
+    let uri = "file:///${std.text.repeat("a", jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES)}"
+    insert_document(mut documents, uri.clone(), 1, "local = 1")
+    provide { std.sys.Random.Fixed } {
+        let log = pushed<WireLog>(mut documents, .Utf16, true, true, uri, LOG)?
+        assert log.type == 1 && !log.message.is_empty()
+    }
+}

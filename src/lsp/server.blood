@@ -16,6 +16,7 @@ priv enum Method {
     DidOpen,
     DidChange,
     DidClose,
+    Diagnostic,
     DocumentSymbol,
     Definition,
     References,
@@ -31,14 +32,21 @@ priv struct Server {
     object_kind: bool = false,
     prepare_rename: bool = false,
     document_changes: bool = false,
+    pull_diagnostics: bool = false,
+    related_information: bool = false,
+    versioned_diagnostics: bool = false,
     documents: std.SecureMap<str, Document>,
+    /// The document whose diagnostics changed since they were last published.
+    pending: Option<str> = .None,
+    /// A notification to send before the reply to the current message.
+    publication: std.bytes.Bytes,
 }
 
 priv fn new_server() -> Server needs { std.sys.Random } fails { std.sys.IoError } {
     let documents = std.SecureMap.new<str, Document>() catch {
         std.sys.IoError { kind, .. } => fail std.sys.IoError { kind, path: "system random source" },
     }
-    Server { phase: .Fresh, encoding: .Utf16, documents }
+    Server { phase: .Fresh, encoding: .Utf16, documents, publication: std.bytes.Bytes.new() }
 }
 
 @derive(Copy, Eq)
@@ -56,6 +64,7 @@ priv enum RenameRequest {
 priv enum Reply {
     Initialize,
     Shutdown,
+    Diagnostics,
     DocumentSymbols,
     Navigation(Navigation),
     Rename(RenameRequest),
@@ -70,12 +79,20 @@ priv const SYNC_INCREMENTAL: u64 = 2
 
 priv const SYMBOL_KIND_OBJECT: u64 = 19
 
-priv fn dispatch(mut server: Server, method: Method, request: bool, params: [u8]) -> Reply {
+priv fn dispatch(
+    mut server: Server,
+    method: Method,
+    request: bool,
+    params: [u8],
+) -> Reply needs { std.sys.Random } {
     if !request {
         match method {
             .Exit if void_params(params) => return .Exit(if server.phase == .Shutdown { 0 } else { 1 }),
             .DidOpen | .DidChange | .DidClose if server.phase == .Running => {
-                sync_document(mut server.documents, server.encoding, method, params)
+                let changed = sync_document(mut server.documents, server.encoding, method, params)
+                if !server.pull_diagnostics && changed is .Some(uri) {
+                    schedule_publication(mut server, move uri)
+                }
             },
             _ => {},
         }
@@ -102,6 +119,7 @@ priv fn dispatch(mut server: Server, method: Method, request: bool, params: [u8]
                 server.phase = .Shutdown
                 .Shutdown
             }
+            .Diagnostic if server.pull_diagnostics => .Diagnostics,
             .DocumentSymbol => .DocumentSymbols,
             .Definition => .Navigation(.Definition),
             .References => .Navigation(.References),
@@ -113,7 +131,34 @@ priv fn dispatch(mut server: Server, method: Method, request: bool, params: [u8]
     }
 }
 
-priv fn encode_initialize(id: jsonrpc.Id, encoding: Encoding, prepare_rename: bool, mut out: std.bytes.Bytes) {
+// Only one document waits at a time, so a change to another one publishes the first.
+priv fn schedule_publication(mut server: Server, move uri: str) needs { std.sys.Random } {
+    if server.pending is .Some(pending) && pending == uri {
+        return
+    }
+    publish_pending(mut server)
+    server.pending = .Some(move uri)
+}
+
+priv fn publish_pending(mut server: Server) needs { std.sys.Random } {
+    let .Some(uri) = std.mem.take(mut server.pending) else { return }
+    publish_diagnostics(
+        mut server.documents,
+        server.encoding,
+        server.related_information,
+        server.versioned_diagnostics,
+        uri,
+        mut server.publication,
+    )
+}
+
+priv fn encode_initialize(
+    id: jsonrpc.Id,
+    encoding: Encoding,
+    prepare_rename: bool,
+    pull_diagnostics: bool,
+    mut out: std.bytes.Bytes,
+) {
     let w = begin_result(id, std.mem.take(mut out))
     w.begin_object()
     w.key("capabilities")
@@ -138,6 +183,13 @@ priv fn encode_initialize(id: jsonrpc.Id, encoding: Encoding, prepare_rename: bo
     } else {
         w.field_bool("renameProvider", true)
     }
+    if pull_diagnostics {
+        w.key("diagnosticProvider")
+        w.begin_object()
+        w.field_bool("interFileDependencies", false)
+        w.field_bool("workspaceDiagnostics", false)
+        w.end_object()
+    }
     w.end_object()
     w.end_object()
     w.end_object()
@@ -161,10 +213,14 @@ priv fn client_capabilities(params: [u8]) -> Option<std.json.Cursor> {
 priv fn negotiate(mut server: Server, capabilities: std.json.Cursor) {
     let utf8 = try { offers_utf8(capabilities)? } catch { std.json.Bad { .. } => false }
     server.encoding = if utf8 { .Utf8 } else { .Utf16 }
-    server.hierarchical = try { offers_hierarchy(capabilities)? } catch { std.json.Bad { .. } => false }
+    server.hierarchical = offers_flag(capabilities, "documentSymbol", "hierarchicalDocumentSymbolSupport")
     server.object_kind = try { offers_object_kind(capabilities)? } catch { std.json.Bad { .. } => false }
-    server.prepare_rename = try { offers_prepare_rename(capabilities)? } catch { std.json.Bad { .. } => false }
+    server.prepare_rename = offers_flag(capabilities, "rename", "prepareSupport")
     server.document_changes = try { offers_document_changes(capabilities)? } catch { std.json.Bad { .. } => false }
+    server.pull_diagnostics = try { offers_pull_diagnostics(capabilities)? } catch { std.json.Bad { .. } => false }
+    let feature = if server.pull_diagnostics { "diagnostic" } else { "publishDiagnostics" }
+    server.related_information = offers_flag(capabilities, feature, "relatedInformation")
+    server.versioned_diagnostics = offers_flag(capabilities, "publishDiagnostics", "versionSupport")
 }
 
 priv fn offers_utf8(capabilities: std.json.Cursor) -> bool fails { std.json.Bad } {
@@ -178,18 +234,31 @@ priv fn offers_utf8(capabilities: std.json.Cursor) -> bool fails { std.json.Bad 
     false
 }
 
-priv fn document_symbol_support(capabilities: std.json.Cursor) -> Option<std.json.Cursor> fails { std.json.Bad } {
+priv fn text_document_support(
+    capabilities: std.json.Cursor,
+    feature: str,
+) -> Option<std.json.Cursor> fails { std.json.Bad } {
     let .Some(text_document) = capabilities.opt_field("textDocument")? else { return .None }
-    text_document.opt_field("documentSymbol")?
+    text_document.opt_field(feature)?
 }
 
-priv fn offers_hierarchy(capabilities: std.json.Cursor) -> bool fails { std.json.Bad } {
-    let .Some(support) = document_symbol_support(capabilities)? else { return false }
-    support.bool_or("hierarchicalDocumentSymbolSupport", false)?
+priv fn offers_flag(capabilities: std.json.Cursor, feature: str, flag: str) -> bool {
+    try {
+        let .Some(support) = text_document_support(capabilities, feature)? else { return false }
+        support.bool_or(flag, false)?
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+// Every field of the capability is optional, so an empty object offers it too.
+priv fn offers_pull_diagnostics(capabilities: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(support) = text_document_support(capabilities, "diagnostic")? else { return false }
+    support.kind()? == .Object
 }
 
 priv fn offers_object_kind(capabilities: std.json.Cursor) -> bool fails { std.json.Bad } {
-    let .Some(support) = document_symbol_support(capabilities)? else { return false }
+    let .Some(support) = text_document_support(capabilities, "documentSymbol")? else { return false }
     let .Some(symbol_kind) = support.opt_field("symbolKind")? else { return false }
     let .Some(offered) = symbol_kind.opt_field("valueSet")? else { return false }
     while offered.next_elem()? is .Some(kind) {
@@ -198,12 +267,6 @@ priv fn offers_object_kind(capabilities: std.json.Cursor) -> bool fails { std.js
         }
     }
     false
-}
-
-priv fn offers_prepare_rename(capabilities: std.json.Cursor) -> bool fails { std.json.Bad } {
-    let .Some(text_document) = capabilities.opt_field("textDocument")? else { return false }
-    let .Some(rename) = text_document.opt_field("rename")? else { return false }
-    rename.bool_or("prepareSupport", false)?
 }
 
 priv fn offers_document_changes(capabilities: std.json.Cursor) -> bool fails { std.json.Bad } {

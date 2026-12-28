@@ -1,0 +1,201 @@
+namespace luau_lsp
+
+/// LSP `DiagnosticSeverity.Error` and `MessageType.Error`.
+priv const SEVERITY_ERROR: u64 = 1
+priv const MESSAGE_ERROR: u64 = 1
+
+/// The problems of one document. `positions` holds the start and end of each span, in order,
+/// followed by those of each related span if the client can show them. `version` is the document's.
+priv struct Problems {
+    version: Option<i32>,
+    diagnostics: Vec<Diagnostic>,
+    positions: Vec<Position>,
+}
+
+/// Answers `textDocument/diagnostic` with a full report. `related` tells whether the client can
+/// show related locations.
+priv fn respond_diagnostics(
+    id: jsonrpc.Id,
+    mut documents: std.SecureMap<str, Document>,
+    encoding: Encoding,
+    related: bool,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } {
+    try {
+        let uri = diagnostic_uri(params) catch {
+            std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid diagnostic params"),
+        }
+        if uri.is_empty() {
+            fail jsonrpc.RpcError.invalid_params("textDocument.uri must be a non-empty string")
+        }
+        let .Some(problems) = document_problems(mut documents, encoding, related, uri)? else {
+            fail jsonrpc.RpcError.new(REQUEST_FAILED, "document is not open or is out of sync")
+        }
+        encode_problems(problems, uri, related, { move buffer => begin_report(id, move buffer) }, mut out)?
+    } catch {
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+/// Encodes the `textDocument/publishDiagnostics` that brings the client up to date with `uri`. It
+/// clears the diagnostics of a document that is closed or out of sync, without a version because
+/// the client's is not known then. If the problems cannot be reported, it encodes a
+/// `window/logMessage` instead, because an empty list would mean there are none.
+priv fn publish_diagnostics(
+    mut documents: std.SecureMap<str, Document>,
+    encoding: Encoding,
+    related: bool,
+    versioned: bool,
+    uri: str,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } {
+    try {
+        let problems = document_problems(mut documents, encoding, related, uri)?
+            ?? Problems { version: .None, diagnostics: [], positions: [] }
+        let version: Option<i32> = if versioned { problems.version } else { .None }
+        encode_problems(problems, uri, related, { move buffer => begin_publish(uri, version, move buffer) }, mut out)?
+    } catch {
+        error => encode_log(error.message, mut out),
+    }
+}
+
+/// `.None` if the document is closed or out of sync.
+priv fn document_problems(
+    mut documents: std.SecureMap<str, Document>,
+    encoding: Encoding,
+    related: bool,
+    uri: str,
+) -> Option<Problems> needs { std.sys.Random } fails { jsonrpc.RpcError } {
+    let checked = checked_document(mut documents, uri, parse_mode(uri)) catch {
+        std.sys.IoError { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "system random source failed"),
+    }
+    let .Some(document) = checked else { return .None }
+    let diagnostics = diagnostic_report(parsed_file(document), document.resolution)
+    let offsets: Vec<u32> = Vec.with_capacity(diagnostics.len() * if related { 4 } else { 2 })
+    for diagnostic in diagnostics {
+        offsets.push(diagnostic.span.start)
+        offsets.push(diagnostic.span.end)
+    }
+    if related {
+        for diagnostic in diagnostics {
+            if diagnostic.related is .Some(span) {
+                offsets.push(span.start)
+                offsets.push(span.end)
+            }
+        }
+    }
+    let positions = positions_at(document.text.view_of(), document.line_starts, offsets, encoding) catch {
+        std.Malformed { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "diagnostics have no valid positions"),
+    }
+    .Some(Problems { version: .Some(document.version), diagnostics, positions })
+}
+
+/// Writes `problems` as the array that `begin` leaves its message ready for, two objects deep.
+/// Leaves `out` empty when it fails.
+priv fn encode_problems(
+    problems: Problems,
+    uri: str,
+    related: bool,
+    begin: (move std.bytes.Bytes) -> std.json.Writer,
+    mut out: std.bytes.Bytes,
+) fails { jsonrpc.RpcError } {
+    let w = begin(std.mem.take(mut out))
+    write_problems(mut w, problems, uri, related) catch {
+        error => {
+            if !related {
+                fail error
+            }
+            // Each related location repeats the URI, so the message may fit without them.
+            w = begin(std.bytes.Bytes.new())
+            write_problems(mut w, problems, uri, false)?
+        },
+    }
+    w.end_object()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+priv fn write_problems(
+    mut w: std.json.Writer,
+    problems: Problems,
+    uri: str,
+    related: bool,
+) fails { jsonrpc.RpcError } {
+    let positions = problems.positions
+    let next_related = problems.diagnostics.len() * 2
+    w.begin_array()
+    // `]}}`
+    check_response_size(w, 3)?
+    for i in 0..problems.diagnostics.len() {
+        let diagnostic = problems.diagnostics[i]
+        w.begin_object()
+        w.field("range", Range { start: positions[i * 2], end: positions[i * 2 + 1] })
+        w.field_u64("severity", SEVERITY_ERROR)
+        w.field_str("code", diagnostic.code)
+        w.field_str("source", "Luau")
+        w.field_str("message", diagnostic.message)
+        if related && diagnostic.related.is_some() {
+            w.key("relatedInformation")
+            w.begin_array()
+            w.begin_object()
+            w.key("location")
+            write_location(mut w, uri, Range { start: positions[next_related], end: positions[next_related + 1] })
+            w.field_str("message", "Declared here")
+            w.end_object()
+            w.end_array()
+            next_related += 2
+        }
+        w.end_object()
+        check_response_size(w, 3)?
+    }
+    w.end_array()
+}
+
+priv fn begin_report(id: jsonrpc.Id, move out: std.bytes.Bytes) -> std.json.Writer {
+    let w = begin_result(id, move out)
+    w.begin_object()
+    w.field_str("kind", "full")
+    w.key("items")
+    w
+}
+
+priv fn begin_publish(uri: str, version: Option<i32>, move out: std.bytes.Bytes) -> std.json.Writer {
+    let w = begin_notification("textDocument/publishDiagnostics", move out)
+    w.begin_object()
+    w.field_str("uri", uri)
+    if version is .Some(number) {
+        w.field_i64("version", number.to_i64())
+    }
+    w.key("diagnostics")
+    w
+}
+
+priv fn encode_log(reason: str, mut out: std.bytes.Bytes) {
+    let w = begin_notification("window/logMessage", std.mem.take(mut out))
+    w.begin_object()
+    w.field_u64("type", MESSAGE_ERROR)
+    w.field_str("message", "Cannot publish diagnostics: $reason")
+    w.end_object()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+/// Starts a notification up to its `params`. The caller writes that value and ends the object.
+priv fn begin_notification(method: str, move out: std.bytes.Bytes) -> std.json.Writer {
+    let w = std.json.Writer.from_bytes(move out)
+    w.begin_object()
+    w.field_str("jsonrpc", jsonrpc.VERSION)
+    w.field_str("method", method)
+    w.key("params")
+    w
+}
+
+/// Reports carry no result id and there is one kind of them, so the optional params only have to
+/// be valid.
+priv fn diagnostic_uri(params: [u8]) -> str fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(params)
+    let _ = cursor.opt_str_raw("identifier")?
+    let _ = cursor.opt_str_raw("previousResultId")?
+    document_uri(params)?
+}
