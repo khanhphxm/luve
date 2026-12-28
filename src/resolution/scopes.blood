@@ -1,0 +1,283 @@
+namespace luau_lsp
+
+priv const MAX_BINDING_ERRORS: u64 = 100
+
+/// Resolves a file in one walk. `names` holds what every spelling means at the current point, and
+/// `shadows` what to put back when the scopes in `frames` end.
+priv struct Resolver {
+    file: ParsedFile,
+    result: Resolution,
+    scope: ScopeId,
+    names: std.SecureMap<Vec<u8>, NameState>,
+    frames: Vec<ScopeFrame>,
+    shadows: Vec<Shadow>,
+}
+
+@derive(Copy)
+priv struct NameState {
+    value: Option<BindingId>,
+    /// What the name means as a value when `value` is `.None`.
+    declared: Option<BindingId>,
+    named_type: Option<BindingId>,
+    pack: Option<BindingId>,
+    /// Whether the file already exports a value with this name.
+    exported: bool,
+}
+
+priv const NO_NAME_STATE: NameState = NameState {
+    value: .None,
+    declared: .None,
+    named_type: .None,
+    pack: .None,
+    exported: false,
+}
+
+/// `function` and `barrier` are the innermost function and type function scopes, or the whole
+/// file. `shadows` is how many shadows the scopes around this one have.
+@derive(Copy)
+priv struct ScopeFrame {
+    shadows: u64,
+    function: ScopeId,
+    barrier: ScopeId,
+}
+
+/// `name` is an index into `Resolver.names`.
+@derive(Copy)
+priv struct Shadow {
+    name: u64,
+    space: Space,
+    previous: Option<BindingId>,
+}
+
+priv fn resolve(
+    source: [u8],
+    tokens: [Token],
+    tree: Tree,
+) -> Resolution needs { std.sys.Random } fails { std.sys.IoError } {
+    let file = ParsedFile { source, tokens, tree }
+    let chunk = ScopeId { raw: 0 }
+    let result = empty_resolution()
+    result.scopes.push(Scope { parent: .None, kind: .Chunk, start: 0, end: source.len().to_u32() + 1 })
+    let r = Resolver {
+        file,
+        result: move result,
+        scope: chunk,
+        names: std.SecureMap.new()?,
+        frames: [ScopeFrame { shadows: 0, function: chunk, barrier: chunk }],
+        shadows: [],
+    }
+    bind_block(mut r, tree.nodes[tree.root.to_u64()])
+    r.result
+}
+
+/// Enters a scope over the bytes `start..end`, cut to fit the current one.
+priv fn begin_scope(mut r: Resolver, kind: ScopeKind, start: u32, end: u32) {
+    let id = ScopeId { raw: r.result.scopes.len().to_u32() }
+    let first = std.num.clamp(start, scope_start(r), scope_end(r))
+    let last = std.num.clamp(end, first, scope_end(r))
+    let around = r.frames[r.frames.len() - 1]
+    let is_function = kind == .Function || kind == .TypeFunction
+    r.frames.push(ScopeFrame {
+        shadows: r.shadows.len(),
+        function: if is_function { id } else { around.function },
+        barrier: if kind == .TypeFunction { id } else { around.barrier },
+    })
+    r.result.scopes.push(Scope { parent: .Some(r.scope), kind, start: first, end: last })
+    r.scope = id
+}
+
+/// Leaves the current scope, which hides its names again.
+priv fn end_scope(mut r: Resolver) {
+    let .Some(parent) = current_scope(r).parent else { return }
+    let .Some(frame) = r.frames.try_pop() else { return }
+    while r.shadows.len() > frame.shadows {
+        let .Some(shadow) = r.shadows.try_pop() else { break }
+        let _ = replace_visible(mut r, shadow.name, shadow.space, shadow.previous)
+    }
+    r.scope = parent
+}
+
+priv fn current_scope(r: Resolver) -> Scope {
+    r.result.scopes[r.scope.raw.to_u64()]
+}
+
+priv fn scope_start(r: Resolver) -> u32 {
+    current_scope(r).start
+}
+
+priv fn scope_end(r: Resolver) -> u32 {
+    current_scope(r).end
+}
+
+/// Declares a name in the current scope. Uses resolved from now on can see it, and
+/// `visible_from` says the same for `lookup_at`.
+priv fn declare_name(
+    mut r: Resolver,
+    token: u32,
+    kind: BindingKind,
+    space: Space,
+    visible_from: u32,
+    constant: bool,
+    exported: bool,
+) {
+    let scope = r.scope
+    declare_binding(mut r, Binding { token, scope, kind, space, visible_from, constant, exported })
+}
+
+/// Declares a local function after its signature. If the current scope is the one for its
+/// generics, the name goes into the scope around that and stays visible after it ends.
+priv fn declare_function_name(mut r: Resolver, token: u32, visible_from: u32, constant: bool, exported: bool) {
+    let current = current_scope(r)
+    let scope = if current.kind == .Generic { current.parent ?? r.scope } else { r.scope }
+    let i = r.shadows.len()
+    declare_binding(
+        mut r,
+        Binding { token, scope, kind: .Function, space: .Value, visible_from, constant, exported },
+    )
+    if scope == r.scope || r.shadows.len() == i {
+        return
+    }
+    let top = r.frames.len() - 1
+    while i > r.frames[top].shadows {
+        r.shadows.swap(i, i - 1)
+        i -= 1
+    }
+    r.frames[top].shadows += 1
+}
+
+priv fn declare_binding(mut r: Resolver, declared: Binding) {
+    if declared.kind != .Receiver && !is_name(r.file, declared.token) {
+        return
+    }
+    let binding = declared
+    let id = BindingId { raw: r.result.bindings.len().to_u32() }
+    let name = intern_name(mut r, binding)
+    if binding.kind == .Declared {
+        let states = r.names.values_view_mut()
+        states[name].declared = .Some(id)
+        r.result.bindings.push(binding)
+        return
+    }
+    let state = r.names.values_view()[name]
+    if binding.exported && binding.space == .Value {
+        if state.exported {
+            binding.exported = false
+            report_binding(mut r, binding.token, .DuplicateExport)
+        } else {
+            let states = r.names.values_view_mut()
+            states[name].exported = true
+        }
+    }
+    if repeats_type(r.result, state, binding) {
+        binding.visible_from = NEVER_VISIBLE
+        report_binding(mut r, binding.token, .DuplicateType)
+    } else {
+        let previous = replace_visible(mut r, name, binding.space, .Some(id))
+        r.shadows.push(Shadow { name, space: binding.space, previous })
+    }
+    r.result.bindings.push(binding)
+}
+
+/// Whether a type has the name of an earlier one in the same scope. Generics may repeat: the last
+/// one wins.
+priv fn repeats_type(result: Resolution, state: NameState, binding: Binding) -> bool {
+    if binding.space != .Type || binding.kind == .Generic {
+        return false
+    }
+    let .Some(earlier) = state.named_type else { return false }
+    result.bindings[earlier.raw.to_u64()].scope == binding.scope
+}
+
+/// The index in `r.names` of a binding's name, which is added if it is new. Names are never
+/// removed, so an index stays valid.
+priv fn intern_name(mut r: Resolver, binding: Binding) -> u64 {
+    let name = binding_name(r.file, binding)
+    if r.names.index_of_slice_opt(name) is .Some(index) {
+        return index
+    }
+    let index = r.names.len()
+    r.names.insert(name.to_vec(), NO_NAME_STATE)
+    index
+}
+
+/// Changes what a name means in one space, and returns what it meant before.
+priv fn replace_visible(
+    mut r: Resolver,
+    name: u64,
+    space: Space,
+    id: Option<BindingId>,
+) -> Option<BindingId> {
+    let states = r.names.values_view_mut()
+    match space {
+        .Value => std.mem.replace(mut states[name].value, id),
+        .Type => std.mem.replace(mut states[name].named_type, id),
+        .Pack => std.mem.replace(mut states[name].pack, id),
+    }
+}
+
+/// Records a use of a name, resolved to what is visible now.
+priv fn use_name(mut r: Resolver, token: u32, space: Space, access: Access) {
+    if !is_name(r.file, token) {
+        return
+    }
+    let frame = r.frames[r.frames.len() - 1]
+    let state = name_state(r, token)
+    let target: Target = match space {
+        .Value => {
+            // Assigning to the name of a type makes a global.
+            let named_type: Option<BindingId> = if access == .Read { state.named_type } else { .None }
+            value_target(r.result, frame.barrier, first_bound(state.value, state.declared), named_type)
+        }
+        .Type => if state.named_type is .Some(id) { .Bound(id) } else { .UnresolvedType },
+        .Pack => if state.pack is .Some(id) { .Bound(id) } else { .UnresolvedPack },
+    }
+    let captured = false
+    if target is .Bound(id) {
+        let binding = r.result.bindings[id.raw.to_u64()]
+        captured = binding.space == .Value
+            && binding.kind != .Declared
+            && binding.scope.raw < frame.function.raw
+        if binding.constant && access != .Read {
+            report_binding(mut r, token, .ConstWrite)
+        }
+    } else if target is .Forbidden(_) {
+        report_binding(mut r, token, .OuterCapture)
+    }
+    r.result.references.push(Reference { token, target, access, captured })
+}
+
+/// Records a use of the module name in a type such as `M.T`. Types do not run, so this captures
+/// nothing, and even a type function may name a local outside it.
+priv fn use_prefix(mut r: Resolver, token: u32) {
+    if !is_name(r.file, token) {
+        return
+    }
+    let state = name_state(r, token)
+    let value = first_bound(state.value, state.declared)
+    let target: Target = if value is .Some(id) { .Bound(id) } else { .Global }
+    r.result.references.push(Reference { token, target, access: .Read, captured: false })
+}
+
+priv fn name_state(r: Resolver, token: u32) -> NameState {
+    match r.names.index_of_slice_opt(name_text(r.file, token)) {
+        .Some(index) => r.names.values_view()[index],
+        .None => NO_NAME_STATE,
+    }
+}
+
+/// Records a use of a property by its name.
+priv fn member_use(mut r: Resolver, token: u32, access: Access) {
+    if is_name(r.file, token) {
+        r.result.references.push(Reference { token, target: .Member, access, captured: false })
+    }
+}
+
+priv fn is_name(file: ParsedFile, token: u32) -> bool {
+    file.tokens[token.to_u64()].kind == .Name
+}
+
+priv fn report_binding(mut r: Resolver, token: u32, kind: BindingErrorKind) {
+    if r.result.errors.len() < MAX_BINDING_ERRORS {
+        r.result.errors.push(BindingError { token, kind })
+    }
+}

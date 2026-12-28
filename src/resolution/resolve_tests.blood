@@ -1,0 +1,303 @@
+namespace luau_lsp
+
+/// Each reference that is more than a read, as `name:line` with the access and the target's kind.
+priv fn writes(source: str) -> Vec<str> fails { std.sys.IoError } {
+    let tokens = lex(source)
+    let result = resolve_source(source)?
+    let out: Vec<str> = []
+    for reference in result.references {
+        if reference.access != .Read {
+            let target = match reference.target {
+                .Bound(id) => "${result.bindings[id.raw.to_u64()].kind}",
+                target => "$target",
+            }
+            let line = "${name_and_line(source, tokens[reference.token.to_u64()])} ${reference.access} $target"
+            out.push(line.replace("Access.", "").replace("BindingKind.", "").replace("Target.", ""))
+        }
+    }
+    out
+}
+
+test "a variable is not visible to its own initializer or annotation" {
+    let source = "local x = 1
+local x, y: typeof(x) = function() return x end, y
+return x, y"
+    assert links(source, .Source)? == [
+        "x:2 -> Local:1",
+        "x:2 -> Local:1",
+        "y:2 -> Global",
+        "x:3 -> Local:2",
+        "y:3 -> Local:2",
+    ]
+}
+
+test "a local function is visible to its body but not to its signature" {
+    let source = "local f = nil
+local function f<T>(a: typeof(f), b: T): typeof(a)
+    return f, a :: T
+end
+type U = T
+return f"
+    assert links(source, .Source)? == [
+        "f:2 -> Local:1",
+        "T:2 -> Generic:2",
+        "a:2 -> Global",
+        "f:3 -> Function:2",
+        "a:3 -> Parameter:2",
+        "T:3 -> Generic:2",
+        "T:5 -> UnresolvedType",
+        "f:6 -> Function:2",
+    ]
+}
+
+test "a local in a condition is visible only where the condition holds" {
+    let source = "if local x = x then
+    use(x)
+elseif const y = x then
+    use(x, y)
+else
+    use(x, y)
+end
+while local x = x do
+    use(x)
+end
+return if local x = x then x elseif local y = x then y else y"
+    let found = links(source, .Source)?
+    let names = found.filter { link => !link.starts_with("use") }
+    assert names == [
+        "x:1 -> Global",
+        "x:2 -> Local:1",
+        "x:3 -> Global",
+        "x:4 -> Global",
+        "y:4 -> Local:3",
+        "x:6 -> Global",
+        "y:6 -> Global",
+        "x:8 -> Global",
+        "x:9 -> Local:8",
+        "x:11 -> Global",
+        "x:11 -> Local:11",
+        "x:11 -> Global",
+        "y:11 -> Local:11",
+        "y:11 -> Global",
+    ]
+}
+
+test "loop variables are visible only in the body" {
+    let source = "for i = i, i do
+    local i = i
+end
+for k, v in k, v do
+    return k, v, i
+end
+return k"
+    assert links(source, .Source)? == [
+        "i:1 -> Global",
+        "i:1 -> Global",
+        "i:2 -> Loop:1",
+        "k:4 -> Global",
+        "v:4 -> Global",
+        "k:5 -> Loop:4",
+        "v:5 -> Loop:4",
+        "i:5 -> Global",
+        "k:7 -> Global",
+    ]
+}
+
+test "the condition of a repeat sees the locals of its body" {
+    let source = "repeat
+    local done = f()
+    do local inner = 1 end
+until done or inner
+return done"
+    assert links(source, .Source)? == [
+        "f:2 -> Global",
+        "done:4 -> Local:2",
+        "inner:4 -> Global",
+        "done:5 -> Global",
+    ]
+}
+
+test "only a method written with a colon has an implicit self" {
+    let source = "local M = {}
+function M.a.b:c(x)
+    self.x = x
+    return function() return self end
+end
+function M.d() return self end
+function M:e(self) return self end"
+    assert links(source, .Source)? == [
+        "M:2 -> Local:1",
+        "a:2 -> Member",
+        "b:2 -> Member",
+        "c:2 -> Member",
+        "self:3 -> Receiver:2",
+        "x:3 -> Member",
+        "x:3 -> Parameter:2",
+        "self:4 -> Receiver:2",
+        "M:6 -> Local:1",
+        "d:6 -> Member",
+        "self:6 -> Global",
+        "M:7 -> Local:1",
+        "e:7 -> Member",
+        "self:7 -> Parameter:7",
+    ]
+    assert captures(source)? == ["self:4"]
+}
+
+test "only the last part of a target is written" {
+    let source = "local a, t = 1, {}
+a, g, t.x.y, t[a] = a
+a += t.x
+t.x ..= a
+function a() end
+function g() end
+function t.x:m() end"
+    assert writes(source)? == [
+        "a:2 Write Local",
+        "g:2 Write Global",
+        "y:2 Write Member",
+        "a:3 ReadWrite Local",
+        "x:4 ReadWrite Member",
+        "a:5 Write Local",
+        "g:6 Write Global",
+        "m:7 Write Member",
+    ]
+}
+
+test "constants cannot be written, whatever declares them" {
+    let source = "const a = 1
+const function b() b = 1 end
+export function c() end
+local d = 1
+if const e = d then e = 1 end
+@native
+const --[[ of ]] function f() end
+@native local function g() end
+a, d = 2
+function b() end
+c, f, g = nil"
+    assert binding_errors(source)? == [
+        "b:2 ConstWrite",
+        "e:5 ConstWrite",
+        "a:9 ConstWrite",
+        "b:10 ConstWrite",
+        "c:11 ConstWrite",
+        "f:11 ConstWrite",
+    ]
+}
+
+test "keys, method names and attributes are not variables" {
+    let source = "local x, y = 1, 2
+local t = { x = y, [x] = y, x, y = function() return x end }
+@[deprecated { use = \"x\" }]
+local function f() end
+return t.x, t:y(x), t[y], `{x}`"
+    assert links(source, .Source)? == [
+        "y:2 -> Local:1",
+        "x:2 -> Local:1",
+        "y:2 -> Local:1",
+        "x:2 -> Local:1",
+        "x:2 -> Local:1",
+        "t:5 -> Local:2",
+        "x:5 -> Member",
+        "t:5 -> Local:2",
+        "y:5 -> Member",
+        "x:5 -> Local:1",
+        "t:5 -> Local:2",
+        "y:5 -> Local:1",
+        "x:5 -> Local:1",
+    ]
+}
+
+test "neither the signature of a type function nor one inside it can use outer locals" {
+    let source = "local outer = 1
+type function f(a: typeof(outer)): typeof(outer)
+    local b = a
+    type function g() return b end
+    return b
+end
+return a"
+    assert binding_errors(source)? == ["outer:2 OuterCapture", "outer:2 OuterCapture", "b:4 OuterCapture"]
+    let found = links(source, .Source)?
+    assert found[found.len() - 1] == "a:7 -> Global"
+}
+
+test "broken code declares only the names it has" {
+    let source = "local a = (1 +
+local = a
+local function (a) end
+for in a do end
+if local = a then end
+a."
+    assert links(source, .Source)? == ["a:2 -> Local:1", "a:4 -> Local:1", "a:5 -> Local:1", "a:6 -> Local:1"]
+    let names: Vec<str> = []
+    let tokens = lex(source)
+    for binding in resolve_source(source)?.bindings {
+        names.push(name_and_line(source, tokens[binding.token.to_u64()]))
+    }
+    assert names == ["a:1", "a:3"]
+}
+
+test "a cursor in the empty parts of a function or a loop sees its variables" {
+    let source = "local function f(a) --[[ f ]] end
+function t:m() --[[ m ]] end
+for i = 1, 2 do --[[ i ]] end
+while local w = f() do --[[ w ]] end
+if local c = f() then --[[ c ]] else --[[ else ]] end
+repeat local r = 1 until --[[ r ]]
+--[[ after ]]"
+    assert seen_before(source, "--[[ f ]]", .Value, "a")? == "a:1"
+    assert seen_before(source, "--[[ f ]]", .Value, "f")? == "f:1"
+    assert seen_before(source, "--[[ m ]]", .Value, "self")? == "::2"
+    assert seen_before(source, "--[[ i ]]", .Value, "i")? == "i:3"
+    assert seen_before(source, "--[[ w ]]", .Value, "w")? == "w:4"
+    assert seen_before(source, "--[[ c ]]", .Value, "c")? == "c:5"
+    assert seen_before(source, "--[[ else ]]", .Value, "c")? == "nothing"
+    assert seen_before(source, "--[[ r ]]", .Value, "r")? == "r:6"
+    for name in ["a", "self", "i", "w", "c"] {
+        assert seen_before(source, "--[[ after ]]", .Value, name)? == "nothing"
+    }
+}
+
+test "a cursor in an unfinished function or loop sees its variables" {
+    assert seen_before("local function f(a)\n    ", "", .Value, "a")? == "a:1"
+    assert seen_before("repeat\n    local r = 1\n    ", "", .Value, "r")? == "r:2"
+    assert seen_before("repeat local r = 1 until r ", "", .Value, "r")? == "r:1"
+    assert seen_before("repeat local r = 1 until r\nf()", "\nf()", .Value, "r")? == "r:1"
+    assert seen_before("repeat local r = 1 until r\nf()", "f()", .Value, "r")? == "nothing"
+    assert seen_before("repeat local r = 1 until\n    ", "", .Value, "r")? == "r:1"
+    for line_break in ["\n", "\r", "\r\n"] {
+        assert seen_before("repeat local r = 1 until r$line_break", "", .Value, "r")? == "nothing"
+    }
+}
+
+test "a cursor in an unfinished declaration does not see its names" {
+    let unfinished = [
+        "local x =   ", "local x = x +  ", "local x = f(x,  ", "local x: ", "local function x(", "local function x",
+        "local function f(x, ", "local function x(): ", "if local x =  ", "if local x = y  ", "while local x = y  ",
+        "local y = if local x = y  ", "while local x = function() while y do  ", "for x = 1,  ", "for x in  ",
+    ]
+    for source in unfinished {
+        assert seen_before("local x = 1\n$source", "", .Value, "x")? == "x:1"
+    }
+    let finished = [
+        "local x = f(1, ) ", "local function f(x, ) ", "if local x = then ", "for x = 1, 2 do ", "local x =\nlocal y",
+        "local y = if local x = y then ",
+    ]
+    for source in finished {
+        assert seen_before("local x = 1\n$source", "", .Value, "x")? == "x:2"
+    }
+}
+
+test "code nested to the parser's limit resolves" {
+    let levels = [
+        "local function f(a) return ", "return function() ", "if x then ", "x = {", "x(", "x = `{", "x = if x then ",
+        "repeat ", "while local x = x do ",
+    ]
+    for level in levels {
+        let result = resolve_source(std.text.repeat(level, MAX_DEPTH + 8))?
+        assert result.scopes.len() <= 2 * MAX_DEPTH
+    }
+    let chain = "x = x${std.text.repeat(".x", MAX_DEPTH - 8)}"
+    assert resolve_source(chain)?.references.len() == MAX_DEPTH - 6
+}

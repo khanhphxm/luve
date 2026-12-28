@@ -1,0 +1,154 @@
+namespace luau_lsp
+
+/// Binds a whole block in the current scope.
+priv fn bind_block(mut r: Resolver, node: Node) {
+    predeclare_types(mut r, node)
+    bind_children(mut r, node)
+}
+
+priv fn bind_children(mut r: Resolver, node: Node) {
+    bind_children_from(mut r, node, 0)
+}
+
+/// Skips the first `skipped` children.
+priv fn bind_children_from(mut r: Resolver, node: Node, skipped: u32) {
+    for i in skipped..node.child_count {
+        let child = child_at(r.file, node, i)
+        bind_node(mut r, child)
+    }
+}
+
+priv fn child_at(file: ParsedFile, node: Node, i: u32) -> Node {
+    file.tree.nodes[children_of(file.tree, node)[i.to_u64()].to_u64()]
+}
+
+/// Where the inside of `block` starts, which is right after the token that opens it. The scope may
+/// start earlier, as that of a function does, whose parameters do not see the types of its body.
+priv fn block_start(r: Resolver, block: Node) -> u32 {
+    let at = block.first.to_u64()
+    while at > 0 {
+        at -= 1
+        let token = r.file.tokens[at]
+        if !(token.kind is .Comment | .BlockComment) {
+            return std.num.max(token.end, scope_start(r))
+        }
+    }
+    scope_start(r)
+}
+
+/// Takes any node, and a `Name` as the variable it reads. The parser's limit on nesting bounds the
+/// recursion.
+priv fn bind_node(mut r: Resolver, node: Node) {
+    match node.kind {
+        .Name | .Member | .Method => bind_place(mut r, node, .Read),
+        .Missing | .Number | .String | .Boolean | .Nil | .StringPart | .Break | .Continue => {}
+        // Attributes only take literals.
+        .AttributeList | .Attribute => {}
+        .Error | .Vararg | .Group | .Unary | .Binary | .Call | .Arguments | .Index | .Instantiate | .Cast
+            | .Interpolation | .Table | .FunctionExpr | .Bindings | .Parameters | .Values | .Return | .Do | .Else
+            | .CallStatement => bind_children(mut r, node),
+        // The names of variables are declared apart from this, once they are visible.
+        .Binding => bind_children_from(mut r, node, 1),
+        .Block => bind_inner_block(mut r, node),
+        .Field => {
+            // Without a bracket, the key before a value is a label.
+            let bracketed = r.file.tokens[node.first.to_u64()].kind == .LBracket
+            bind_children_from(mut r, node, if bracketed { 0 } else { node.child_count - 1 })
+        }
+        .FunctionBody => bind_function(mut r, node, .Expression),
+        .TypeFunction => {
+            let function = last_child(r.file.tree, node)
+            bind_function(mut r, function, .Type)
+        }
+        .Function => bind_function_statement(mut r, node),
+        .Local => bind_local(mut r, node, false),
+        .LocalFunction => bind_local_function(mut r, node, false),
+        .Export => bind_export(mut r, node),
+        .If | .ElseIf | .IfExpr => bind_branch(mut r, node, .Branch),
+        .While => bind_branch(mut r, node, .Loop),
+        .For | .ForIn => bind_for(mut r, node),
+        .Repeat => bind_repeat(mut r, node),
+        .Assign => bind_assignment(mut r, node),
+        .CompoundAssign => {
+            let target = child_at(r.file, node, 0)
+            bind_place(mut r, target, .ReadWrite)
+            bind_children_from(mut r, node, 1)
+        }
+        _ => bind_type(mut r, node),
+    }
+}
+
+/// Binds what `access` reaches. Whatever leads there, such as the `a.b` of `a.b.c`, is only read.
+priv fn bind_place(mut r: Resolver, node: Node, access: Access) {
+    match node.kind {
+        .Name => use_name(mut r, node.first, .Value, access),
+        .Member | .Method => {
+            let base = child_at(r.file, node, 0)
+            bind_node(mut r, base)
+            let key = last_child(r.file.tree, node)
+            if key.kind == .Name {
+                member_use(mut r, key.first, access)
+            }
+        }
+        _ => bind_node(mut r, node),
+    }
+}
+
+priv fn bind_assignment(mut r: Resolver, node: Node) {
+    let targets = child_at(r.file, node, 0)
+    for i in 0..targets.child_count {
+        let target = child_at(r.file, targets, i)
+        bind_place(mut r, target, .Write)
+    }
+    bind_children_from(mut r, node, 1)
+}
+
+priv fn bind_export(mut r: Resolver, node: Node) {
+    let statement = last_child(r.file.tree, node)
+    match statement.kind {
+        .Local => bind_local(mut r, statement, true),
+        .LocalFunction => bind_local_function(mut r, statement, true),
+        _ => bind_node(mut r, statement),
+    }
+}
+
+/// The initializers do not see the names, even when they are functions.
+priv fn bind_local(mut r: Resolver, node: Node, exported: bool) {
+    bind_children(mut r, node)
+    let unfinished = is_unfinished(r.file.tree, node, node.end)
+    let visible_from = if unfinished { next_start(r.file, node.end) } else { node_end(r.file, node) }
+    declare_locals(mut r, node, visible_from, exported)
+}
+
+priv fn declare_locals(mut r: Resolver, local: Node, visible_from: u32, exported: bool) {
+    if find_child(r.file.tree, local, .Bindings) is .Some(bindings) {
+        let constant = is_constant(r.file.tokens, bindings)
+        declare_bindings(mut r, bindings, .Local, visible_from, constant, exported)
+    }
+}
+
+/// Declares the name of a `Binding`, or those of a list of them.
+priv fn declare_bindings(
+    mut r: Resolver,
+    node: Node,
+    kind: BindingKind,
+    visible_from: u32,
+    constant: bool,
+    exported: bool,
+) {
+    match node.kind {
+        .Binding => {
+            let name = child_at(r.file, node, 0)
+            if name.kind == .Name {
+                declare_name(mut r, name.first, kind, .Value, visible_from, constant, exported)
+            }
+        }
+        .Bindings | .Parameters => {
+            for i in 0..node.child_count {
+                let binding = child_at(r.file, node, i)
+                declare_bindings(mut r, binding, kind, visible_from, constant, exported)
+            }
+        }
+        _ => {}
+    }
+}

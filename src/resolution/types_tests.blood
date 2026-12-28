@@ -1,0 +1,268 @@
+namespace luau_lsp
+
+/// One `name:line -> target` for each reference, where a binding is its kind and line.
+priv fn links(source: str, mode: ParseMode) -> Vec<str> fails { std.sys.IoError } {
+    provide { std.sys.Random.Fixed } {
+        let tokens = lex(source)
+        let tree = parse(source, tokens, mode)
+        let result = resolve(source, tokens, tree)?
+        let file = ParsedFile { source, tokens, tree }
+        let out: Vec<str> = []
+        for reference in result.references {
+            let target = match reference.target {
+                .Bound(id) => {
+                    let binding = result.bindings[id.raw.to_u64()]
+                    "${binding.kind}:${token_line(file, binding.token)}"
+                }
+                target => "$target",
+            }
+            let token = file.tokens[reference.token.to_u64()]
+            let text = std.text.from_utf8_lossy(file.source[token.start.to_u64()..token.end.to_u64()])
+            let short = target.replace("BindingKind.", "").replace("Target.", "")
+            out.push("$text:${token_line(file, reference.token)} -> $short")
+        }
+        out
+    }
+}
+
+priv fn token_line(file: ParsedFile, token: u32) -> u64 {
+    let line: u64 = 1
+    for i in 0..file.tokens[token.to_u64()].start.to_u64() {
+        if file.source[i] == '\n' {
+            line += 1
+        }
+    }
+    line
+}
+
+test "a block sees all of its own types before those around it" {
+    let source = "type A = B
+type B = A
+do
+    local x: A
+    type A = { next: A? }
+end
+local y: A"
+    assert links(source, .Source)? == [
+        "B:1 -> Alias:2",
+        "A:2 -> Alias:1",
+        "A:4 -> Alias:5",
+        "A:5 -> Alias:5",
+        "A:7 -> Alias:1",
+    ]
+}
+
+test "the signature of a function does not see the types of its body" {
+    let source = "type A = nil
+local function f(x: A): A
+    type A = true
+    return x :: A
+end"
+    assert links(source, .Source)? == [
+        "A:2 -> Alias:1",
+        "A:2 -> Alias:1",
+        "x:4 -> Parameter:2",
+        "A:4 -> Alias:3",
+    ]
+    provide { std.sys.Random.Fixed } {
+        let tokens = lex(source)
+        let tree = parse(source, tokens, .Source)
+        let result = resolve(source, tokens, tree)?
+        let file = ParsedFile { source, tokens, tree }
+        let cases: Vec<(str, u64)> = [("(x: ", 1), ("true\n", 3)]
+        for (before, line) in cases {
+            let at = source.find(before)? + before.len()
+            let found = lookup_at(file, result, at.to_u32(), .Type, "A")
+            assert found is .Some(id) && token_line(file, result.bindings[id.raw.to_u64()].token) == line
+        }
+    }
+}
+
+test "a type and a value of one name are apart" {
+    let source = "local M = nil
+type M = M.M<M>
+local x: typeof(M)
+type N = typeof(function(a: M) return a, M end)"
+    assert links(source, .Source)? == [
+        "M:2 -> Local:1",
+        "M:2 -> Member",
+        "M:2 -> Alias:2",
+        "M:3 -> Local:1",
+        "M:4 -> Alias:2",
+        "a:4 -> Parameter:4",
+        "M:4 -> Local:1",
+    ]
+}
+
+test "a type function can name the types of a module outside it" {
+    let source = "local M = nil
+type function f(x: M.T)
+    type T = M.T
+end"
+    let tokens = lex(source)
+    let tree = parse(source, tokens, .Source)
+    provide { std.sys.Random.Fixed } {
+        assert resolve(source, tokens, tree)?.errors.is_empty()
+    }
+    assert links(source, .Source)? == ["M:2 -> Local:1", "T:2 -> Member", "M:3 -> Local:1", "T:3 -> Member"]
+}
+
+test "typeof sees the variables that exist where it is written" {
+    let source = "type T = typeof(x)
+local x = nil
+type U = typeof(x)"
+    assert links(source, .Source)? == ["x:1 -> Global", "x:3 -> Local:2"]
+}
+
+test "a default sees the parameters before it, and only the alias sees them all" {
+    let source = "type T = nil
+type F<
+    T = T,
+    U = T,
+    P... = (T, U),
+    Q... = P...
+> = (T, P...) -> Q...
+type G = F<T, U, P...>"
+    assert links(source, .Source)? == [
+        "T:3 -> Alias:1",
+        "T:4 -> Generic:3",
+        "T:5 -> Generic:3",
+        "U:5 -> Generic:4",
+        "P:6 -> GenericPack:5",
+        "T:7 -> Generic:3",
+        "P:7 -> GenericPack:5",
+        "Q:7 -> GenericPack:6",
+        "F:8 -> Alias:2",
+        "T:8 -> Alias:1",
+        "U:8 -> UnresolvedType",
+        "P:8 -> UnresolvedPack",
+    ]
+}
+
+test "a generic function type shadows and restores the parameters around it" {
+    let source = "type F<T, P...> = {
+    a: <T, P...>(T, P...) -> T,
+    b: (T, P...) -> (),
+}"
+    assert links(source, .Source)? == [
+        "T:2 -> Generic:2",
+        "P:2 -> GenericPack:2",
+        "T:2 -> Generic:2",
+        "T:3 -> Generic:1",
+        "P:3 -> GenericPack:1",
+    ]
+}
+
+test "a type and a pack parameter of one name are apart" {
+    assert links("type F<T, T...> = (T, T...) -> ...T", .Source)? == [
+        "T:1 -> Generic:1",
+        "T:1 -> GenericPack:1",
+        "T:1 -> Generic:1",
+    ]
+}
+
+test "keys and labels are not references" {
+    let source = "type K = nil
+local k
+type T = { k: K, read K: K, ['k']: K, [K]: K }
+type F = (k: K, K: K) -> (k: K) -> ()"
+    let found = links(source, .Source)?
+    assert found.len() == 8
+    for link in found {
+        assert link.starts_with("K:") && link.ends_with(" -> Alias:1")
+    }
+}
+
+test "a definition file sees its types and values from anywhere" {
+    let source = "declare a: A
+declare function f<T, P...>(a: T, ...: P...): typeof(b)
+declare extern type A extends B with
+    a: A
+    [B]: A
+    function m(self, a: T): B
+end
+declare extern type B with end
+declare b: B"
+    assert links(source, .Definition)? == [
+        "A:1 -> Extern:3",
+        "T:2 -> Generic:2",
+        "P:2 -> GenericPack:2",
+        "b:2 -> Declared:9",
+        "B:3 -> Extern:8",
+        "A:4 -> Extern:3",
+        "B:5 -> Extern:8",
+        "A:5 -> Extern:3",
+        "T:6 -> UnresolvedType",
+        "B:6 -> Extern:8",
+        "B:9 -> Extern:8",
+    ]
+}
+
+test "broken types keep the references in their sound parts" {
+    let source = "type A = nil
+export type = A
+type B<T, = A> = T | A & T
+type C = M.<A>
+type D = { [A: A, b }
+type typeof = A"
+    assert links(source, .Source)? == [
+        "A:2 -> Alias:1",
+        "A:3 -> Alias:1",
+        "T:3 -> Generic:3",
+        "A:3 -> Alias:1",
+        "T:3 -> Generic:3",
+        "M:4 -> Global",
+        "A:4 -> Alias:1",
+        "A:5 -> Alias:1",
+        "A:5 -> Alias:1",
+        "A:6 -> Alias:1",
+    ]
+}
+
+test "parameters stay visible to the end of the line, or past it while the type is unfinished" {
+    provide { std.sys.Random.Fixed } {
+        for alias in ["type F<T> =", "type F<T> = { x: T,", "type F<T> = <U>(U) ->", "type F<T> = T", "type F<T> = { x }"] {
+            for next in ["", "local x"] {
+                let source = "$alias  \n$next"
+                let tokens = lex(source)
+                let tree = parse(source, tokens, .Source)
+                let result = resolve(source, tokens, tree)?
+                let file = ParsedFile { source, tokens, tree }
+                let end = alias.len().to_u32()
+                let unfinished = !(alias.ends_with("= T") || alias.ends_with("}"))
+                assert lookup_at(file, result, end, .Type, "T").is_some()
+                assert lookup_at(file, result, end + 2, .Type, "T").is_some()
+                assert lookup_at(file, result, end + 3, .Type, "T").is_some() == (unfinished && next.is_empty())
+            }
+        }
+    }
+}
+
+test "a declared global is visible in the whole file, but behind any local" {
+    let source = "print(x, y)
+local x = 1
+do
+    declare x: nil
+    declare y: nil
+    print(x, y)
+end
+print(x, y)"
+    assert links(source, .Definition)? == [
+        "print:1 -> Global",
+        "x:1 -> Declared:4",
+        "y:1 -> Declared:5",
+        "print:6 -> Global",
+        "x:6 -> Local:2",
+        "y:6 -> Declared:5",
+        "print:8 -> Global",
+        "x:8 -> Local:2",
+        "y:8 -> Declared:5",
+    ]
+}
+
+test "types nested to the parser's limit resolve" {
+    for level in ["{ a: A, b: ", "<T>(T) -> ", "A<(", "typeof(x :: "] {
+        let source = "type A = ${std.text.repeat(level, MAX_DEPTH + 8)}"
+        assert links(source, .Source)?.len() >= MAX_DEPTH / 4
+    }
+}

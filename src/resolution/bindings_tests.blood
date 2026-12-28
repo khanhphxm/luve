@@ -1,0 +1,244 @@
+namespace luau_lsp
+
+priv fn resolve_source(source: str) -> Resolution fails { std.sys.IoError } {
+    let tokens = lex(source)
+    let tree = parse(source, tokens, .Source)
+    provide { std.sys.Random.Fixed } { resolve(source, tokens, tree)? }
+}
+
+/// The declaration, as `name:line`, of what `name` means right before `needle`, or at the end of
+/// the source if `needle` is empty.
+priv fn seen_before(
+    source: str,
+    needle: str,
+    space: Space,
+    name: str,
+) -> str fails { std.sys.IoError, NotFound } {
+    let tokens = lex(source)
+    let tree = parse(source, tokens, .Source)
+    let file = ParsedFile { source, tokens, tree }
+    let result = resolve_source(source)?
+    let offset = if needle.is_empty() { source.len() } else { source.find(needle)? }
+    match lookup_at(file, result, offset.to_u32(), space, name) {
+        .Some(id) => name_and_line(source, tokens[result.bindings[id.raw.to_u64()].token.to_u64()]),
+        .None => "nothing",
+    }
+}
+
+priv fn captures(source: str) -> Vec<str> fails { std.sys.IoError } {
+    let tokens = lex(source)
+    let result = resolve_source(source)?
+    let names: Vec<str> = []
+    for reference in result.references {
+        if reference.captured {
+            names.push(name_and_line(source, tokens[reference.token.to_u64()]))
+        }
+    }
+    names
+}
+
+priv fn binding_errors(source: str) -> Vec<str> fails { std.sys.IoError } {
+    let tokens = lex(source)
+    let result = resolve_source(source)?
+    let errors: Vec<str> = []
+    for error in result.errors {
+        let kind = "${error.kind}".replace("BindingErrorKind.", "")
+        errors.push("${name_and_line(source, tokens[error.token.to_u64()])} $kind")
+    }
+    errors
+}
+
+priv fn name_and_line(source: str, token: Token) -> str {
+    let name: view str = source[token.start.to_u64()..token.end.to_u64()]
+    let line: u64 = 1
+    for i in 0..token.start.to_u64() {
+        if source.byte(i) == '\n' {
+            line += 1
+        }
+    }
+    "$name:$line"
+}
+
+test "lookup between tokens finds the innermost name declared so far" {
+    let source = "local x = 1
+do
+    -- before
+    local x = 2
+    -- inside
+end
+-- after
+"
+    assert seen_before(source, " = 1", .Value, "x")? == "nothing"
+    assert seen_before(source, "-- before", .Value, "x")? == "x:1"
+    assert seen_before(source, "-- inside", .Value, "x")? == "x:4"
+    assert seen_before(source, "-- after", .Value, "x")? == "x:1"
+    assert seen_before(source, "", .Value, "x")? == "x:1"
+    assert seen_before(source, "", .Type, "x")? == "nothing"
+}
+
+test "an unfinished block still holds the end of the file" {
+    assert seen_before("local x = 1\ndo\n    local x = 2\n    ", "", .Value, "x")? == "x:3"
+}
+
+test "lookup at a name agrees with what the name refers to" {
+    let source = "type A = number
+local x, x = 1, 2
+local x: A = x
+local function f<T, T>(x: T, g: () -> T): A
+    type A = T
+    local y: A = x
+    repeat local x = y until x == f
+    for x = x, 2 do y = x end
+    return x
+end
+function f.g:h(x) return self, x, A end
+type A = string
+type function F(x)
+    local A2, y = A, x
+    return F(function() return y, A2, B end)
+end
+if local x = f then print(x) else print(x) end
+"
+    let tokens = lex(source)
+    let tree = parse(source, tokens, .Source)
+    let file = ParsedFile { source, tokens, tree }
+    let result = resolve_source(source)?
+    let checked: u64 = 0
+    for reference in result.references {
+        let expected = bound_target(reference.target)
+        assert binding_at(result, reference.token) == expected
+        if reference.target == .Member {
+            continue
+        }
+        let start = tokens[reference.token.to_u64()].start
+        let name = name_text(file, reference.token)
+        let as_value = lookup_at(file, result, start, .Value, name)
+        // A type function reads the types around it as values.
+        assert as_value == expected || lookup_at(file, result, start, .Type, name) == expected
+        checked += 1
+    }
+    assert checked > 30
+}
+
+test "lookup finds a declared global only behind any local" {
+    let source = "local x = 1
+do
+    declare x: number
+    declare y: number
+    print(x, y)
+end
+print(x, y)
+"
+    let tokens = lex(source)
+    let tree = parse(source, tokens, .Definition)
+    let file = ParsedFile { source, tokens, tree }
+    let result = provide { std.sys.Random.Fixed } { resolve(source, tokens, tree)? }
+    for offset in [source.find("print")?, source.len()] {
+        let .Some(x) = lookup_at(file, result, offset.to_u32(), .Value, "x") else { assert false }
+        let .Some(y) = lookup_at(file, result, offset.to_u32(), .Value, "y") else { assert false }
+        assert result.bindings[x.raw.to_u64()].kind == .Local
+        assert result.bindings[y.raw.to_u64()].kind == .Declared
+    }
+}
+
+test "a use is captured only when a function around it owns the value" {
+    let source = "local a = 1
+local function f(b)
+    f(a, b)
+    do local c = b; a = c end
+    return function() return b, print end
+end
+f(a)
+"
+    assert captures(source)? == ["f:3", "a:3", "a:4", "b:5"]
+}
+
+test "a local function outlives the scope of its generics" {
+    let source = "type T = number
+local function f<T, T, U...>(x: T): T
+    return f(x)
+end
+local y: T = f
+"
+    assert seen_before(source, "(x: T)", .Value, "f")? == "nothing"
+    assert seen_before(source, "return", .Value, "f")? == "f:2"
+    assert seen_before(source, "return", .Type, "T")? == "T:2"
+    assert seen_before(source, "return", .Pack, "U")? == "U:2"
+    assert seen_before(source, "local y", .Value, "f")? == "f:2"
+    assert seen_before(source, "local y", .Type, "T")? == "T:1"
+    assert seen_before(source, "local y", .Pack, "U")? == "nothing"
+
+    let tokens = lex(source)
+    let result = resolve_source(source)?
+    let last = result.references[result.references.len() - 1]
+    let .Some(id) = binding_at(result, last.token) else { assert false }
+    assert name_and_line(source, tokens[result.bindings[id.raw.to_u64()].token.to_u64()]) == "f:2"
+}
+
+test "a method declares self without giving its colon a meaning" {
+    let source = "function M:f() return self end"
+    let tokens = lex(source)
+    let result = resolve_source(source)?
+    let used = result.references[result.references.len() - 1].token
+    let .Some(id) = binding_at(result, used) else { assert false }
+    let receiver = result.bindings[id.raw.to_u64()]
+    assert receiver.kind == .Receiver
+    assert tokens[receiver.token.to_u64()].kind == .Colon
+    assert binding_at(result, receiver.token) == .None
+}
+
+test "constants reject writes, and repeated types and exports keep the first" {
+    let source = "const a = 1
+a = 2
+a += 1
+do local a = 1; a = 2 end
+type A = number
+type A = string
+do type A = nil end
+type function A() end
+export local b = 1
+export const b = 2
+"
+    assert binding_errors(source)? == [
+        "A:6 DuplicateType",
+        "A:8 DuplicateType",
+        "a:2 ConstWrite",
+        "a:3 ConstWrite",
+        "b:10 DuplicateExport",
+    ]
+    assert seen_before(source, "", .Type, "A")? == "A:5"
+    assert seen_before(source, "", .Value, "b")? == "b:10"
+    let exported: u64 = 0
+    for binding in resolve_source(source)?.bindings {
+        if binding.exported {
+            exported += 1
+        }
+    }
+    assert exported == 1
+}
+
+test "a type function sees the types around it but none of the locals" {
+    let source = "local a = 1
+type B = number
+type function f(x)
+    a = a
+    local a = a
+    a = B
+    return function() return a, f, x, c end
+end
+type function g()
+    B = f
+end
+"
+    assert binding_errors(source)? == ["a:4 OuterCapture", "a:4 OuterCapture", "a:5 OuterCapture"]
+    assert captures(source)? == ["a:7", "x:7"]
+    assert seen_before(source, "a = a", .Value, "a")? == "nothing"
+    assert seen_before(source, "a = B", .Value, "a")? == "a:5"
+    assert seen_before(source, "a = B", .Value, "B")? == "B:2"
+    assert seen_before(source, "a = B", .Value, "f")? == "f:3"
+    assert seen_before(source, "local a = 1", .Value, "B")? == "nothing"
+
+    let writes = [reference.target for reference in resolve_source(source)?.references if reference.access == .Write]
+    assert writes.len() == 3
+    assert writes[2] == .Global
+}
