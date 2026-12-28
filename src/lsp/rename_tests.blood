@@ -1,0 +1,159 @@
+namespace luau_lsp
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RenameEdit {
+    range: Range,
+    new_text: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct VersionedEdits {
+    text_document: VersionedDocument,
+    edits: Vec<RenameEdit>,
+}
+
+@derive(std.Json)
+priv struct VersionedDocument {
+    uri: str,
+    version: i32,
+}
+
+/// `new_name` is JSON.
+priv fn rename_body(uri: str, position: str, new_name: str) -> str {
+    let params = "{\"textDocument\":{\"uri\":\"$uri\"},\"position\":$position,\"newName\":$new_name}"
+    "{\"jsonrpc\":\"2.0\",\"id\":\"rename-1\",\"method\":\"textDocument/rename\",\"params\":$params}"
+}
+
+priv fn ask_rename(
+    mut server: Server,
+    uri: str,
+    position: str,
+    new_name: str,
+) -> jsonrpc.Outcome fails { jsonrpc.Error } {
+    let out = std.bytes.Bytes.new()
+    assert lifecycle_send(rename_body(uri, position, new_name), mut server, mut out).is_none()
+    let response = jsonrpc.parse_response_bytes(out)?
+    assert response.id == .Str { value: "rename-1" }
+    response.outcome
+}
+
+test "prepare gives the name under the cursor and rename edits every use of its binding" {
+    let uri = "file:///c%3A/a%20b/é.luau"
+    let source = "--[[𝜋]] local value = 1\n--[[𝜋]] print(value, t.value, value)\ndo local value = 2 end"
+    for encoding in [Encoding.Utf16, .Utf8] {
+        let server = server_in(.Running)?
+        server.encoding = encoding
+        insert_document(mut server.documents, uri.clone(), 1, source.clone())
+        let shift: u32 = if encoding == .Utf8 { 2 } else { 0 }
+        let first = 15 + shift
+        let last = 31 + shift
+        let position = "{\"line\":1,\"character\":${last + 1}}"
+        let .Result { raw: prepared } = ask(mut server, "prepareRename", uri, position, "null")? else {
+            assert false
+        }
+        let range = std.json.decode<Range>(prepared)?
+        assert range.start == at(1, last) && range.end == at(1, last + 5)
+        let .Result { raw } = ask_rename(mut server, uri, position, "\"n\"")? else { assert false }
+        let result = std.json.Cursor.new(std.bytes.of_str(raw))
+        let edits = result.field("changes")?.field(uri)?.decode<Vec<RenameEdit>>()?
+        let want = [at(0, first), at(1, first), at(1, last)]
+        assert edits.len() == want.len()
+        for i in 0..want.len() {
+            assert edits[i].new_text == "n"
+            assert edits[i].range.start == want[i]
+            assert edits[i].range.end == at(want[i].line, want[i].character + 5)
+        }
+        assert text_is(server.documents, uri, source)
+    }
+}
+
+test "versioned edits carry the version of the text they were made for" {
+    let server = server_in(.Running)?
+    server.document_changes = true
+    insert_document(mut server.documents, DOC.clone(), 3, "local a = 1")
+    let insert_line = r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"text":"\n"}"#
+    change_as(mut server.documents, DOC, 7, insert_line)
+    change_as(mut server.documents, DOC, 6, insert_line)
+    let .Result { raw } = ask_rename(mut server, DOC, r#"{"line":1,"character":7}"#, "\"b\"")? else {
+        assert false
+    }
+    let result = std.json.Cursor.new(std.bytes.of_str(raw))
+    let changes = result.field("documentChanges")?.decode<Vec<VersionedEdits>>()?
+    assert changes.len() == 1
+    assert changes[0].text_document.uri == DOC && changes[0].text_document.version == 7
+    let edits = changes[0].edits
+    assert edits.len() == 1 && edits[0].new_text == "b"
+    assert edits[0].range.start == at(1, 6) && edits[0].range.end == at(1, 7)
+}
+
+test "a name that stays the same needs no edit" {
+    let server = server_in(.Running)?
+    insert_document(mut server.documents, DOC.clone(), 1, "local a = 1")
+    assert ask_rename(mut server, DOC, FIRST_LOCAL, "\"a\"")? == .Result { raw: "null" }
+}
+
+test "what prepare refuses, a direct rename refuses too" {
+    let cases: Vec<(str, u32)> = [
+        ("print()", 1),
+        ("local t = {} t.a = 1", 15),
+        ("local t = {} function t:f() return self end", 36),
+        ("export type T = number", 12),
+        ("local a = 1", 2),
+        ("local a = 1", 999),
+        ("local a = 1 local = 2", 6),
+    ]
+    for (source, character) in cases {
+        let server = server_in(.Running)?
+        insert_document(mut server.documents, DOC.clone(), 1, source.clone())
+        let position = "{\"line\":0,\"character\":$character}"
+        assert ask(mut server, "prepareRename", DOC, position, "null")? == .Result { raw: "null" }
+        let .Error { error } = ask_rename(mut server, DOC, position, "\"b\"")? else { assert false }
+        assert error.code == -32803
+    }
+}
+
+test "rename errors tell invalid params from requests that cannot be answered" {
+    let server = server_in(.Running)?
+    insert_document(mut server.documents, DOC.clone(), 1, "local a = '𝜋' local b = a")
+    insert_document(mut server.documents, "file:///lost.luau", 1, "local a = 1")
+    change_as(mut server.documents, "file:///lost.luau", 2, r#"{"range":null,"text":""}"#)
+    let cases: Vec<(str, str, str, i32)> = [
+        ("", FIRST_LOCAL, "\"c\"", -32602),
+        (DOC, "null", "\"c\"", -32602),
+        (DOC, r#"{"line":1,"character":0}"#, "\"c\"", -32602),
+        (DOC, r#"{"line":0,"character":12}"#, "\"c\"", -32602),
+        (DOC, FIRST_LOCAL, "null", -32602),
+        (DOC, FIRST_LOCAL, "1", -32602),
+        (DOC, FIRST_LOCAL, "\"\"", -32803),
+        (DOC, FIRST_LOCAL, "\"end\"", -32803),
+        (DOC, FIRST_LOCAL, "\"b\"", -32803),
+        ("file:///lost.luau", FIRST_LOCAL, "\"c\"", -32803),
+        ("file:///closed.luau", FIRST_LOCAL, "\"c\"", -32803),
+    ]
+    for (uri, position, new_name, code) in cases {
+        let .Error { error } = ask_rename(mut server, uri, position, new_name)? else { assert false }
+        assert error.code == code
+    }
+    let out = std.bytes.Bytes.new()
+    let params = "{\"textDocument\":{\"uri\":\"$DOC\"},\"position\":$FIRST_LOCAL}"
+    let unnamed = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/rename\",\"params\":$params}"
+    assert lifecycle_send(unnamed, mut server, mut out).is_none()
+    assert lifecycle_error_code(out)? == -32602
+}
+
+test "a rename response can fill the message limit but not pass it" {
+    for document_changes in [false, true] {
+        let server = server_in(.Running)?
+        server.document_changes = document_changes
+        insert_document(mut server.documents, DOC.clone(), 1, "local a = 1")
+        let out = std.bytes.Bytes.new()
+        assert lifecycle_send(rename_body(DOC, FIRST_LOCAL, "\"b\""), mut server, mut out).is_none()
+        let longest = std.text.repeat("b", jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES - out.len() + 1)
+        assert lifecycle_send(rename_body(DOC, FIRST_LOCAL, "\"$longest\""), mut server, mut out).is_none()
+        assert out.len() == jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES
+        assert lifecycle_send(rename_body(DOC, FIRST_LOCAL, "\"b$longest\""), mut server, mut out).is_none()
+        assert lifecycle_error_code(out)? == -32803
+    }
+}

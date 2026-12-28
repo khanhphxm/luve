@@ -1,0 +1,162 @@
+namespace luau_lsp
+
+/// Answers `textDocument/prepareRename` with the range of the name at the position, or `null` if it
+/// cannot be renamed, and `textDocument/rename` with a `WorkspaceEdit`, or `null` if the name would
+/// not change.
+priv fn respond_rename(
+    id: jsonrpc.Id,
+    mut documents: std.SecureMap<str, Document>,
+    encoding: Encoding,
+    kind: RenameRequest,
+    document_changes: bool,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } {
+    try {
+        match kind {
+            .Prepare => prepare_rename(id, mut documents, encoding, params, mut out)?,
+            .Rename => rename(id, mut documents, encoding, document_changes, params, mut out)?,
+        }
+    } catch {
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+priv fn prepare_rename(
+    id: jsonrpc.Id,
+    mut documents: std.SecureMap<str, Document>,
+    encoding: Encoding,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { jsonrpc.RpcError } {
+    let request = rename_params(params, .Prepare) catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid prepareRename params"),
+    }
+    let document = requested_document(mut documents, request.uri)?
+    let range = renamable_range(document, request.position, encoding)?
+    let w = begin_result(id, std.mem.take(mut out))
+    w.value(range)
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+priv fn renamable_range(
+    document: Document,
+    position: Position,
+    encoding: Encoding,
+) -> Option<Range> fails { jsonrpc.RpcError } {
+    let .Some(name) = requested_name(document, position, encoding)? else { return .None }
+    let .Some(binding) = binding_at(document.resolution, name) else { return .None }
+    if !can_rename(parsed_file(document), document.resolution, binding) {
+        return .None
+    }
+    let cursor = TEXT_START
+    .Some(name_range(document, encoding, name, mut cursor)?)
+}
+
+priv fn rename(
+    id: jsonrpc.Id,
+    mut documents: std.SecureMap<str, Document>,
+    encoding: Encoding,
+    document_changes: bool,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { jsonrpc.RpcError } {
+    let request = rename_params(params, .Rename) catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid rename params"),
+    }
+    let document = requested_document(mut documents, request.uri)?
+    let target: Option<BindingId> = if requested_name(document, request.position, encoding)? is .Some(name) {
+        binding_at(document.resolution, name)
+    } else {
+        .None
+    }
+    let .Some(binding) = target else {
+        fail jsonrpc.RpcError.new(REQUEST_FAILED, "nothing at this position can be renamed")
+    }
+    let names = rename_tokens(
+        parsed_file(document),
+        document.resolution,
+        binding,
+        request.new_name,
+        jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES,
+    ) catch {
+        RenameError { message } => fail jsonrpc.RpcError.new(REQUEST_FAILED, message),
+        std.sys.IoError { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "system random source failed"),
+    }
+    let w = begin_result(id, std.mem.take(mut out))
+    if names.is_empty() {
+        w.null()
+    } else {
+        write_workspace_edit(mut w, document, encoding, document_changes, request, names)?
+    }
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+/// `names` are in source order.
+priv fn write_workspace_edit(
+    mut w: std.json.Writer,
+    document: Document,
+    encoding: Encoding,
+    document_changes: bool,
+    request: RenameParams,
+    names: [u32],
+) fails { jsonrpc.RpcError } {
+    w.begin_object()
+    if document_changes {
+        w.key("documentChanges")
+        w.begin_array()
+        w.begin_object()
+        w.key("textDocument")
+        w.begin_object()
+        w.field_str("uri", request.uri)
+        w.field_i64("version", document.version.to_i64())
+        w.end_object()
+        w.key("edits")
+    } else {
+        w.key("changes")
+        w.begin_object()
+        w.key(request.uri)
+    }
+    // `]}]}}` or `]}}}`
+    let closing: u64 = if document_changes { 5 } else { 4 }
+    let cursor = TEXT_START
+    w.begin_array()
+    for name in names {
+        w.begin_object()
+        w.field("range", name_range(document, encoding, name, mut cursor)?)
+        w.field_str("newText", request.new_name)
+        w.end_object()
+        check_response_size(w, closing)?
+    }
+    w.end_array()
+    w.end_object()
+    if document_changes {
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn parsed_file(document: Document) -> ParsedFile from { document } {
+    ParsedFile { source: document.text, tokens: document.tokens, tree: document.tree }
+}
+
+priv struct RenameParams {
+    uri: str,
+    position: Position,
+    new_name: str,
+}
+
+/// `new_name` is empty for `Prepare`, which does not send one.
+priv fn rename_params(params: [u8], kind: RenameRequest) -> RenameParams fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(params)
+    RenameParams {
+        uri: document_uri(params)?,
+        position: cursor.field("position")?.decode<Position>()?,
+        new_name: match kind {
+            .Prepare => "",
+            .Rename => cursor.field("newName")?.as_str()?,
+        },
+    }
+}
