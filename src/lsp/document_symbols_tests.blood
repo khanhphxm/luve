@@ -1,0 +1,205 @@
+namespace luau_lsp
+
+// Both shapes refuse unknown fields, so a response that mixes them does not decode.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TreeSymbol {
+    name: str,
+    detail: Option<str> = .None,
+    kind: u64,
+    range: Range,
+    selectionRange: Range,
+    children: Vec<TreeSymbol> = [],
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ListSymbol {
+    name: str,
+    kind: u64,
+    location: ListLocation,
+    containerName: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ListLocation {
+    uri: str,
+    range: Range,
+}
+
+@derive(Copy)
+priv struct SymbolClient {
+    encoding: Encoding = .Utf16,
+    hierarchical: bool = true,
+    object_kind: bool = true,
+}
+
+priv fn request_symbols(
+    mut documents: std.SecureMap<str, Document>,
+    params: str,
+    client: SymbolClient,
+) -> jsonrpc.Response fails { jsonrpc.Error } {
+    let id = jsonrpc.Id.str("a\"é")
+    let out = std.bytes.Bytes.new()
+    respond_document_symbols(
+        id,
+        mut documents,
+        client.encoding,
+        client.hierarchical,
+        client.object_kind,
+        std.bytes.of_str(params),
+        mut out,
+    )
+    let response = jsonrpc.parse_response_bytes(out)?
+    assert response.id == id
+    response
+}
+
+priv fn symbols_of<T: std.Json>(
+    mut documents: std.SecureMap<str, Document>,
+    uri: str,
+    client: SymbolClient,
+) -> Vec<T> fails { jsonrpc.Error, std.json.Bad } {
+    let response = request_symbols(mut documents, "{\"textDocument\":{\"uri\":\"$uri\"}}", client)?
+    let .Result { raw } = response.outcome else { assert false }
+    std.json.decode<Vec<T>>(raw)?
+}
+
+priv fn at(line: u32, character: u32) -> Position {
+    Position { line, character }
+}
+
+priv const NESTED: str = r"--[[𝜋]] local function a(x)\n  local function b(y) end\nend"
+
+test "nested symbols carry both ranges in the session's encoding" {
+    let documents = no_documents()?
+    open_as(mut documents, DOC, 1, NESTED)
+    for encoding in [Encoding.Utf16, .Utf8] {
+        let shift: u32 = if encoding == .Utf8 { 2 } else { 0 }
+        let symbols = symbols_of<TreeSymbol>(mut documents, DOC, SymbolClient { encoding })?
+        assert symbols.len() == 1
+        let a = symbols[0]
+        assert a.name == "a" && a.kind == 12 && a.detail == .Some("(x)")
+        assert a.range.start == at(0, 9 + shift) && a.range.end == at(2, 3)
+        assert a.selectionRange.start == at(0, 24 + shift) && a.selectionRange.end == at(0, 25 + shift)
+        assert a.children.len() == 1
+        let b = a.children[0]
+        assert b.name == "b" && b.children.is_empty()
+        assert b.range.start == at(1, 2) && b.range.end == at(1, 25)
+        assert b.selectionRange.start == at(1, 17) && b.selectionRange.end == at(1, 18)
+    }
+}
+
+test "flat symbols locate the name in the requested document and name their container" {
+    let documents = no_documents()?
+    let uri = "file:///a%20b.luau?x=1#y"
+    open_as(mut documents, uri, 1, NESTED)
+    for encoding in [Encoding.Utf16, .Utf8] {
+        let shift: u32 = if encoding == .Utf8 { 2 } else { 0 }
+        let symbols = symbols_of<ListSymbol>(mut documents, uri, SymbolClient { encoding, hierarchical: false })?
+        assert symbols.len() == 2
+        let a = symbols[0]
+        assert a.name == "a" && a.kind == 12 && a.containerName.is_none() && a.location.uri == uri
+        assert a.location.range.start == at(0, 24 + shift) && a.location.range.end == at(0, 25 + shift)
+        let b = symbols[1]
+        assert b.name == "b" && b.containerName == .Some("a") && b.location.uri == uri
+        assert b.location.range.start == at(1, 17) && b.location.range.end == at(1, 18)
+    }
+}
+
+test "tables are variables to a client that does not know objects" {
+    let documents = no_documents()?
+    open_as(mut documents, DOC, 1, "local t = {}")
+    for object_kind in [true, false] {
+        let kind: u64 = if object_kind { 19 } else { 13 }
+        assert symbols_of<TreeSymbol>(mut documents, DOC, SymbolClient { object_kind })?[0].kind == kind
+        let flat = SymbolClient { object_kind, hierarchical: false }
+        assert symbols_of<ListSymbol>(mut documents, DOC, flat)?[0].kind == kind
+    }
+}
+
+/// Adds the name and level of every symbol, in source order.
+priv fn walk_symbols(symbols: [TreeSymbol], level: u64, mut names: Vec<str>, mut levels: Vec<u64>) {
+    for symbol in symbols {
+        names.push(symbol.name.clone())
+        levels.push(level)
+        walk_symbols(symbol.children, level + 1, mut names, mut levels)
+    }
+}
+
+test "symbols nested too deep for JSON readers become siblings" {
+    let documents = no_documents()?
+    let source = ""
+    let want_names: Vec<str> = []
+    let want_levels: Vec<u64> = []
+    for i in 0..100 {
+        source.push("local function f$i() ")
+        want_names.push("f$i")
+        want_levels.push(std.num.min(i, 60))
+    }
+    source.push(std.text.repeat("end ", 100))
+    source.push("local function last() end")
+    want_names.push("last")
+    want_levels.push(0)
+    open_as(mut documents, DOC, 1, source)
+    let names: Vec<str> = []
+    let levels: Vec<u64> = []
+    walk_symbols(symbols_of<TreeSymbol>(mut documents, DOC, SymbolClient {})?, 0, mut names, mut levels)
+    assert names == want_names
+    assert levels == want_levels
+}
+
+test "a declaration without a name does not hide the next one" {
+    let documents = no_documents()?
+    open_as(mut documents, DOC, 1, r"local function (x) end\nlocal function ok() end")
+    let tree = symbols_of<TreeSymbol>(mut documents, DOC, SymbolClient {})?
+    assert tree.len() == 1 && tree[0].name == "ok"
+    let list = symbols_of<ListSymbol>(mut documents, DOC, SymbolClient { hierarchical: false })?
+    assert list.len() == 1 && list[0].name == "ok"
+}
+
+test "only definition files are parsed as definitions" {
+    let documents = no_documents()?
+    for uri in ["file:///a.d.lua", "file:///a.d.luau", "file:///a.d.luau?v=1#x.lua"] {
+        open_as(mut documents, uri, 1, "declare a: number")
+        let symbols = symbols_of<TreeSymbol>(mut documents, uri, SymbolClient {})?
+        assert symbols.len() == 1 && symbols[0].name == "a"
+    }
+    for uri in ["file:///a.luau", "file:///a.luau?v=.d.luau", "file:///a.lua#.d.lua"] {
+        open_as(mut documents, uri, 1, "declare a: number")
+        assert symbols_of<TreeSymbol>(mut documents, uri, SymbolClient {})?.is_empty()
+    }
+}
+
+priv fn error_code(mut documents: std.SecureMap<str, Document>, params: str) -> Option<i32> fails { jsonrpc.Error } {
+    request_symbols(mut documents, params, SymbolClient {})?.error().map { move e => e.code }
+}
+
+test "a request without a usable uri has invalid params" {
+    let documents = no_documents()?
+    let bad = [
+        "",
+        "null",
+        "[]",
+        "{}",
+        r#"{"textDocument":{}}"#,
+        r#"{"textDocument":{"uri":1}}"#,
+        r#"{"textDocument":{"uri":""}}"#,
+    ]
+    for params in bad {
+        assert error_code(mut documents, params)? == .Some(jsonrpc.ERR_INVALID_PARAMS)
+    }
+}
+
+test "a document without current text fails the request" {
+    let documents = no_documents()?
+    let params = "{\"textDocument\":{\"uri\":\"$DOC\"}}"
+    assert error_code(mut documents, params)? == .Some(REQUEST_FAILED)
+    open_as(mut documents, DOC, 1, "")
+    assert error_code(mut documents, params)?.is_none()
+    change_as(mut documents, DOC, 2, r#"{"range":null,"text":""}"#)
+    assert error_code(mut documents, params)? == .Some(REQUEST_FAILED)
+    close_as(mut documents, DOC)
+    assert error_code(mut documents, params)? == .Some(REQUEST_FAILED)
+}

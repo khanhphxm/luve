@@ -1,0 +1,403 @@
+namespace luau_lsp
+
+@derive(Copy, Eq, Show)
+priv enum OutlineKind {
+    Function,
+    Method,
+    Variable,
+    Constant,
+    Object,
+    Field,
+    Interface,
+    Class,
+}
+
+/// `start..end` are byte offsets into the UTF-8 source.
+@derive(Copy, Eq, Show)
+priv struct ByteSpan {
+    start: u32,
+    end: u32,
+}
+
+/// `detail` is a function's parameter list, and empty for anything else. `range` spans the whole
+/// declaration, and contains `selection`, which is its name, and the ranges of its children.
+/// `parent` is the index of an earlier symbol.
+priv struct Symbol {
+    name: str,
+    detail: str,
+    kind: OutlineKind,
+    range: ByteSpan,
+    selection: ByteSpan,
+    parent: Option<u32>,
+}
+
+/// Where a node stands, for those that only declare something in some places.
+@derive(Copy, Eq)
+priv enum OutlineScope {
+    /// Any local is a symbol, and so are the fields of a returned table.
+    File,
+    /// The fields of a table are symbols.
+    Fields,
+    /// A local is only a symbol if it holds a function.
+    Inner,
+}
+
+@derive(Copy)
+priv struct OutlineVisit {
+    node: u32,
+    parent: Option<u32>,
+    scope: OutlineScope,
+}
+
+@derive(Copy)
+priv struct ParsedFile {
+    source: [u8],
+    tokens: [Token],
+    tree: view Tree,
+}
+
+/// `pending` is a stack, so the inside of a node comes before what follows the node.
+priv struct Outliner {
+    pending: Vec<OutlineVisit>,
+    symbols: Vec<Symbol>,
+}
+
+priv struct SymbolName {
+    text: str,
+    selection: ByteSpan,
+    method: bool,
+}
+
+/// The named declarations of a file in source order, each right before those inside it.
+priv fn outline(source: [u8], tokens: [Token], tree: Tree) -> Vec<Symbol> {
+    let file = ParsedFile { source, tokens, tree }
+    let o = Outliner { pending: [], symbols: [] }
+    push_children(mut o, file, tree.nodes[tree.root.to_u64()], .None, .File)
+    while o.pending.try_pop() is .Some(visit) {
+        visit_node(mut o, file, visit)
+    }
+    o.symbols
+}
+
+priv fn visit_node(mut o: Outliner, file: ParsedFile, visit: OutlineVisit) {
+    let whole = file.tree.nodes[visit.node.to_u64()]
+    let node = if whole.kind == .Export { last_child(file.tree, whole) } else { whole }
+    let parent = visit.parent
+    match node.kind {
+        .Local => visit_bindings(mut o, file, node, whole, parent, visit.scope),
+        .Assign => visit_bindings(mut o, file, node, whole, parent, .Inner),
+        .Function | .LocalFunction | .TypeFunction | .DeclareFunction | .DeclareMethod =>
+            visit_function(mut o, file, node, whole, parent),
+        .TypeAlias | .DeclareGlobal => visit_typed(mut o, file, node, whole, parent),
+        .DeclareExtern => {
+            if path_name(file, declared_name(file.tree, node)) is .Some(name) {
+                let symbol = push_symbol(mut o, file, move name, .Class, "", node, parent)
+                push_children(mut o, file, node, .Some(symbol), .Fields)
+            }
+        }
+        .TypeProperty if visit.scope == .Fields => {
+            if key_name(file, first_child(file.tree, node)) is .Some(name) {
+                let symbol = push_symbol(mut o, file, move name, .Field, "", node, parent)
+                push_type_fields(mut o, file, last_child(file.tree, node), symbol)
+            }
+        }
+        .Field if visit.scope == .Fields => visit_field(mut o, file, node, parent),
+        .Return if visit.scope == .File => push_children(mut o, file, node, parent, .Fields),
+        .Values | .Group | .Table | .TypeTable => push_children(mut o, file, node, parent, visit.scope),
+        // Not the type, whose fields are not those of the value.
+        .Cast => push_visit(mut o, file, children_of(file.tree, node)[0], parent, visit.scope),
+        .AttributeList | .Binding | .Parameters => {}
+        .TypeParameters | .TypeReturn | .TypeArguments | .TypeIndexer => {}
+        _ => push_children(mut o, file, node, parent, .Inner),
+    }
+}
+
+/// `node` is a `Local` or an `Assign`. If it has several targets, each one's range is the target
+/// itself, as the ranges of siblings must not overlap. Declarations in the values then lie outside
+/// those ranges and go to `parent`, without the fields of tables, which would be misplaced there.
+priv fn visit_bindings(
+    mut o: Outliner,
+    file: ParsedFile,
+    node: Node,
+    whole: Node,
+    parent: Option<u32>,
+    scope: OutlineScope,
+) {
+    let .Some(bindings) = find_child(file.tree, node, .Bindings) else { return }
+    let targets = children_of(file.tree, bindings)
+    let values: [u32] = match find_child(file.tree, node, .Values) {
+        .Some(list) => children_of(file.tree, list),
+        .None => [],
+    }
+    let single = targets.len() == 1
+    let owner = parent
+    let value_scope: OutlineScope = .Inner
+    for i in 0..targets.len() {
+        let target = file.tree.nodes[targets[i].to_u64()]
+        let value = if i < values.len() { bare_value(file.tree, values[i]) } else { target }
+        let kind: OutlineKind = if value.kind == .FunctionExpr {
+            .Function
+        } else if scope != .File {
+            continue
+        } else if value.kind == .Table {
+            .Object
+        } else if is_constant(file.tokens, bindings) {
+            .Constant
+        } else {
+            .Variable
+        }
+        let named = if target.kind == .Binding { first_child(file.tree, target) } else { target }
+        let .Some(name) = path_name(file, named) else { continue }
+        let detail = if kind == .Function { parameter_list(file, value) } else { "" }
+        let extent = if single { whole } else { target }
+        let symbol = push_symbol(mut o, file, move name, kind, move detail, extent, parent)
+        if single {
+            owner = .Some(symbol)
+            value_scope = .Fields
+        }
+    }
+    let at = values.len()
+    while at > 0 {
+        at -= 1
+        push_visit(mut o, file, values[at], owner, if at == 0 { value_scope } else { .Inner })
+    }
+    push_children(mut o, file, bindings, owner, .Inner)
+}
+
+priv fn visit_function(mut o: Outliner, file: ParsedFile, node: Node, whole: Node, parent: Option<u32>) {
+    let owner = parent
+    if path_name(file, declared_name(file.tree, node)) is .Some(name) {
+        let kind: OutlineKind = if name.method || node.kind == .DeclareMethod { .Method } else { .Function }
+        let detail = parameter_list(file, node)
+        owner = .Some(push_symbol(mut o, file, move name, kind, move detail, whole, parent))
+    }
+    if find_child(file.tree, node, .FunctionBody) is .Some(body) {
+        push_children(mut o, file, body, owner, .Inner)
+    }
+}
+
+/// `node` is a `TypeAlias` or a `DeclareGlobal`.
+priv fn visit_typed(mut o: Outliner, file: ParsedFile, node: Node, whole: Node, parent: Option<u32>) {
+    let .Some(name) = path_name(file, declared_name(file.tree, node)) else { return }
+    let annotation = last_child(file.tree, node)
+    let kind: OutlineKind = if node.kind == .TypeAlias {
+        .Interface
+    } else if bare_type(file.tree, annotation).kind == .TypeTable {
+        .Object
+    } else {
+        .Variable
+    }
+    let symbol = push_symbol(mut o, file, move name, kind, "", whole, parent)
+    push_type_fields(mut o, file, annotation, symbol)
+}
+
+priv fn visit_field(mut o: Outliner, file: ParsedFile, node: Node, parent: Option<u32>) {
+    let children = children_of(file.tree, node)
+    let key = file.tree.nodes[children[0].to_u64()]
+    // In `[key] = value`, the name is a variable.
+    let fixed = children.len() > 1 && (key.kind == .String || key.first == node.first)
+    let found: Option<SymbolName> = if fixed { key_name(file, key) } else { .None }
+    let .Some(name) = found else {
+        push_children(mut o, file, node, parent, .Inner)
+        return
+    }
+    let last = children[children.len() - 1]
+    let value = bare_value(file.tree, last)
+    let kind: OutlineKind = match value.kind {
+        .FunctionExpr => .Function,
+        .Table => .Object,
+        _ => .Field,
+    }
+    let detail = if kind == .Function { parameter_list(file, value) } else { "" }
+    let symbol = push_symbol(mut o, file, move name, kind, move detail, node, parent)
+    push_visit(mut o, file, last, .Some(symbol), .Fields)
+}
+
+priv fn push_symbol(
+    mut o: Outliner,
+    file: ParsedFile,
+    move name: SymbolName,
+    kind: OutlineKind,
+    move detail: str,
+    whole: Node,
+    parent: Option<u32>,
+) -> u32 {
+    let index = o.symbols.len().to_u32()
+    let range = ByteSpan {
+        start: file.tokens[whole.first.to_u64()].start,
+        end: file.tokens[whole.end.to_u64() - 1].end,
+    }
+    o.symbols.push(Symbol { name: name.text, detail, kind, range, selection: name.selection, parent })
+    index
+}
+
+priv fn push_children(mut o: Outliner, file: ParsedFile, node: Node, parent: Option<u32>, scope: OutlineScope) {
+    let children = children_of(file.tree, node)
+    let at = children.len()
+    while at > 0 {
+        at -= 1
+        push_visit(mut o, file, children[at], parent, scope)
+    }
+}
+
+priv fn push_visit(mut o: Outliner, file: ParsedFile, node: u32, parent: Option<u32>, scope: OutlineScope) {
+    // A node without children declares nothing.
+    if file.tree.nodes[node.to_u64()].child_count > 0 {
+        o.pending.push(OutlineVisit { node, parent, scope })
+    }
+}
+
+priv fn push_type_fields(mut o: Outliner, file: ParsedFile, annotation: Node, symbol: u32) {
+    let table = bare_type(file.tree, annotation)
+    if table.kind == .TypeTable {
+        push_children(mut o, file, table, .Some(symbol), .Fields)
+    }
+}
+
+priv fn first_child(tree: Tree, node: Node) -> Node {
+    tree.nodes[children_of(tree, node)[0].to_u64()]
+}
+
+priv fn last_child(tree: Tree, node: Node) -> Node {
+    let children = children_of(tree, node)
+    tree.nodes[children[children.len() - 1].to_u64()]
+}
+
+priv fn find_child(tree: Tree, node: Node, kind: NodeKind) -> Option<Node> {
+    for id in children_of(tree, node) {
+        let child = tree.nodes[id.to_u64()]
+        if child.kind == kind {
+            return .Some(child)
+        }
+    }
+    .None
+}
+
+/// The name of a declaration, which only attributes can precede.
+priv fn declared_name(tree: Tree, node: Node) -> Node {
+    let children = children_of(tree, node)
+    let first = tree.nodes[children[0].to_u64()]
+    if first.kind == .AttributeList { tree.nodes[children[1].to_u64()] } else { first }
+}
+
+priv fn bare_value(tree: Tree, id: u32) -> Node {
+    let node = tree.nodes[id.to_u64()]
+    while node.kind is .Group | .Cast {
+        node = first_child(tree, node)
+    }
+    node
+}
+
+priv fn bare_type(tree: Tree, annotation: Node) -> Node {
+    let node = annotation
+    while node.kind == .TypeGroup {
+        node = first_child(tree, node)
+    }
+    node
+}
+
+/// Whether the keyword before the bindings is `const`, which is a `Name` to the lexer.
+priv fn is_constant(tokens: [Token], bindings: Node) -> bool {
+    let at = bindings.first.to_u64() - 1
+    while tokens[at].kind is .Comment | .BlockComment {
+        at -= 1
+    }
+    tokens[at].kind == .Name
+}
+
+/// The name that a declaration or an assignment gives its target, such as `M.a:b` or `M["a"]`, or
+/// `.None` if a part of it is missing or computed.
+priv fn path_name(file: ParsedFile, node: Node) -> Option<SymbolName> {
+    if !(node.kind is .Name | .Member | .Method | .Index) {
+        return .None
+    }
+    let text = ""
+    let method = false
+    let selected = node.first.to_u64()
+    let previous: TokenKind = .Dot
+    for at in node.first.to_u64()..node.end.to_u64() {
+        let token = file.tokens[at]
+        let follows = match token.kind {
+            .Comment | .BlockComment => continue,
+            .Name => previous is .Dot | .Colon,
+            .QuotedString | .RawString => previous == .LBracket,
+            .RBracket => previous is .QuotedString | .RawString,
+            // Nothing can come after the name of a method.
+            .Dot | .Colon | .LBracket => !method && previous is .Name | .RBracket,
+            _ => false,
+        }
+        if !follows {
+            return .None
+        }
+        if token.kind is .Name | .QuotedString | .RawString {
+            selected = at
+        }
+        method = method || token.kind == .Colon
+        previous = token.kind
+        text.push(token_str(file, token))
+    }
+    if !(previous is .Name | .RBracket) {
+        return .None
+    }
+    let token = file.tokens[selected]
+    .Some(SymbolName { text, selection: ByteSpan { start: token.start, end: token.end }, method })
+}
+
+/// The name of a field from its `Name` or `String` key. A string keeps its quotes unless it could
+/// have been written without them.
+priv fn key_name(file: ParsedFile, key: Node) -> Option<SymbolName> {
+    if !(key.kind is .Name | .String) {
+        return .None
+    }
+    let token = file.tokens[key.first.to_u64()]
+    let selection = ByteSpan { start: token.start, end: token.end }
+    if token.kind == .QuotedString {
+        let inner = file.source[token.start.to_u64() + 1..token.end.to_u64() - 1]
+        if is_identifier(inner) {
+            return .Some(SymbolName { text: std.text.from_utf8_lossy(inner), selection, method: false })
+        }
+    }
+    .Some(SymbolName { text: token_str(file, token), selection, method: false })
+}
+
+priv fn is_identifier(text: [u8]) -> bool {
+    if text.is_empty() || !is_name_start(text[0]) {
+        return false
+    }
+    for byte in text {
+        if !is_name_continue(byte) {
+            return false
+        }
+    }
+    true
+}
+
+/// The names of a function's parameters, such as `(self, x, ...)`, or nothing if it has no list.
+priv fn parameter_list(file: ParsedFile, function: Node) -> str {
+    let holder = find_child(file.tree, function, .FunctionBody) ?? function
+    let .Some(parameters) = find_child(file.tree, holder, .Parameters) else { return "" }
+    if parameters.end == parameters.first {
+        return ""
+    }
+    let list = "("
+    for id in children_of(file.tree, parameters) {
+        let parameter = file.tree.nodes[id.to_u64()]
+        if !(parameter.kind is .Binding | .Vararg) || parameter.end == parameter.first {
+            continue
+        }
+        // The first token is the name or the `...`, or what stands where a name is missing.
+        let token = file.tokens[parameter.first.to_u64()]
+        if token.kind is .Name | .Dot3 {
+            if list.len() > 1 {
+                list.push(", ")
+            }
+            list.push(token_str(file, token))
+        }
+    }
+    list.push(")")
+    list
+}
+
+priv fn token_str(file: ParsedFile, token: Token) -> str {
+    std.text.from_utf8_lossy(file.source[token.start.to_u64()..token.end.to_u64()])
+}
