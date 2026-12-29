@@ -1,0 +1,300 @@
+namespace luau_lsp
+
+/// Source bytes inspected across the workspace, including open documents.
+priv const MAX_SEARCH_BYTES: u64 = 128 * 1024 * 1024
+
+/// A module itself, or a name in the module at the end of a forwarding chain.
+priv struct ReferenceTarget {
+    path: str,
+    member: Option<ExportName>,
+}
+
+/// Resolution can borrow another open document. Keep the positions, not a borrow of the importer.
+priv struct SiteRanges {
+    site: ImportSite,
+    ranges: Vec<Range>,
+}
+
+priv struct FileReferences {
+    direct: Vec<Range> = [],
+    imports: Vec<SiteRanges> = [],
+}
+
+priv struct WorkspaceSearch {
+    target: ReferenceTarget,
+    include_declaration: bool,
+    uris: Vec<str>,
+    next: u64 = 0,
+    seen_owner: bool = false,
+    remaining: u64 = MAX_SEARCH_BYTES,
+    /// A search must neither depend on prior F12 requests nor keep closed consumers alive afterwards.
+    graph: ModuleGraph,
+}
+
+priv fn start_workspace_search(
+    mut server: Server,
+    request: NavigationParams,
+    offset: u64,
+) -> Option<WorkspaceSearch> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let graph = empty_graph()
+    let .Some(target) = reference_target(mut server, mut graph, request.uri, offset)? else { return .None }
+    let uris = search_uris(server.roots, server.documents)?
+    .Some(WorkspaceSearch { target, include_declaration: request.include_declaration, uris, graph })
+}
+
+/// Writes one file's matches into the pending response. Nothing reaches the client until this
+/// returns true; a failure or cancellation discards even the matches already written.
+priv fn advance_search(mut search: WorkspaceSearch, mut server: Server, mut w: std.json.Writer) -> bool
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    if search.next == search.uris.len() {
+        if !search.seen_owner {
+            fail incomplete_search("the declaring file is no longer available")
+        }
+        return true
+    }
+    let uri = search.uris[search.next]
+    search.next += 1
+    while search.next < search.uris.len() && search.uris[search.next] == uri {
+        search.next += 1
+    }
+    let owner = target_file(search.target, uri)?
+    if owner {
+        if search.seen_owner {
+            fail incomplete_search("several workspace paths identify the declaration")
+        }
+        search.seen_owner = true
+    }
+    let found = scan_source(mut server, uri, search.target, owner, search.include_declaration, mut search.remaining)?
+    if owner && search.target.member.is_none() && search.include_declaration {
+        found.direct.push(Range { start: TEXT_START.position, end: TEXT_START.position })
+    }
+    for group in found.imports {
+        if destination(mut server, mut search.graph, uri, group.site, search.target.member)? is .Some(dest)
+            && target_file(search.target, dest)?
+        {
+            for range in group.ranges {
+                found.direct.push(range)
+            }
+        }
+    }
+    found.direct.sort()
+    for j in 0..found.direct.len() {
+        if j == 0 || found.direct[j - 1] != found.direct[j] {
+            write_location(mut w, uri, found.direct[j])
+            check_response_size(w, 2)?
+        }
+    }
+    false
+}
+
+priv fn incomplete_search(reason: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.new(REQUEST_FAILED, "Cannot complete the reference search: $reason")
+}
+
+priv fn reference_target(mut server: Server, mut graph: ModuleGraph, uri: str, offset: u64) -> Option<ReferenceTarget>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let .Some(path) = file_path(uri) else { return .None }
+    if workspace_path(server.roots, path).is_none() {
+        return .None
+    }
+    let .Some(document) = server.documents.get_view_str(uri) else { return .None }
+    if own_export_at(document, offset) is .Some(key) {
+        return .Some(ReferenceTarget { path, member: .Some(move key) })
+    }
+    let .Some(reference) = reference_import_at(document, offset) else { return .None }
+    let (site, member) = match move reference {
+        .Module(site) => (move site, Option<ExportName>.None),
+        .Member(query) => {
+            let MemberQuery { site, name, space } = move query
+            (move site, Option.Some(ExportName { name, space }))
+        },
+    }
+    let .Some(dest) = destination(mut server, mut graph, uri, site, member)? else { return .None }
+    let .Some(path) = file_path(dest) else { return .None }
+    .Some(ReferenceTarget { path, member })
+}
+
+priv fn destination(
+    mut server: Server,
+    mut graph: ModuleGraph,
+    importer: str,
+    site: ImportSite,
+    member: Option<ExportName>,
+) -> Option<str> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    reference_destination(mut graph, mut server.maps, server.roots, mut server.documents, importer, server.encoding, site, member) catch {
+        MapError.Limit | MapError.Invalid | MapError.Unavailable => fail incomplete_search("the Rojo sourcemap for $importer is invalid, stale or inaccessible"),
+        ModuleError.Limit => fail incomplete_search("a dependency of $importer exceeds the module or forwarding limit"),
+        ModuleError.Unavailable | ModuleError.InvalidText => fail incomplete_search("a dependency of $importer cannot be analyzed"),
+        std.sys.IoError { .. } => fail incomplete_search("system random source failed"),
+        error => fail incomplete_search(config_error_message(error)),
+    }
+}
+
+/// A closed file may be required under different casing from the directory entry. Inode alone
+/// would also merge separate hard links, whose relative imports can differ.
+priv fn target_file(target: ReferenceTarget, uri: str) -> bool needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let .Some(path) = file_path(uri) else { return false }
+    if target.path == path {
+        return true
+    }
+    let name = std.path.file_name_view(target.path) ?? ""
+    if !std.text.eq_fold(name, std.path.file_name_view(path) ?? "") {
+        return false
+    }
+    let parent: Option<ParentDirectory> = .None
+    try {
+        shares_parent(mut parent, target.path, path)? && same_entry(target.path, path)?
+    } catch {
+        _ => fail incomplete_search("the identity of $uri is ambiguous"),
+    }
+}
+
+priv fn search_uris(roots: [str], documents: std.SecureMap<str, Document>) -> Vec<str>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let uris = workspace_sources(roots) catch {
+        ConfigError.Limit => fail incomplete_search("workspace discovery exceeded its limit"),
+        _ => fail incomplete_search("a workspace directory cannot be read"),
+    }
+    for i in 0..uris.len() {
+        uris[i] = match file_overlay(documents, uris[i]) {
+            .Absent => file_uri(uris[i]),
+            .Open(uri) => uri,
+            .Unavailable => fail incomplete_search("${uris[i]} has conflicting or out-of-sync buffers"),
+        }
+    }
+    let open = documents.values_view()
+    for i in 0..open.len() {
+        let .Some(path) = open[i].path else { continue }
+        if !source_file_name(std.path.file_name_view(path) ?? "") {
+            continue
+        }
+        let .Some(logical) = workspace_path(roots, path) else { continue }
+        let .Some(index) = enclosing_root(roots, logical) else { continue }
+        let root = roots[index]
+        let below: u64 = if root == "/" { 0 } else { root.len() }
+        let allowed = reachable(root, logical, true) catch {
+            _ => fail incomplete_search("$logical is inaccessible"),
+        }
+        if logical[below..].contains("/.git/") || !allowed || disk_entry(logical) is .Other | .Directory {
+            continue
+        }
+        match file_overlay(documents, logical) {
+            .Open(uri) => uris.push(move uri),
+            _ => fail incomplete_search("$logical has conflicting or out-of-sync buffers"),
+        }
+    }
+    uris.sort()
+    uris
+}
+
+priv fn scan_source(
+    mut server: Server,
+    uri: str,
+    target: ReferenceTarget,
+    owner: bool,
+    include_declaration: bool,
+    mut remaining: u64,
+) -> FileReferences needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    if server.documents.index_of_str_opt(uri) is .Some(index) {
+        let open = server.documents.values_view_mut()
+        return scan_document(mut open[index], uri, server.encoding, target.member, owner, include_declaration, mut remaining)?
+    }
+    let .Some(path) = file_path(uri) else { fail incomplete_search("invalid file URI") }
+    let .Some(root) = enclosing_root(server.roots, path) else { fail incomplete_search("$uri is outside the workspace") }
+    let text = try {
+        let .Some(fd) = open_module(server.roots[root], path)? else { fail ModuleError.Unavailable }
+        defer std.sys.Fs.close_quiet(move fd)
+        let stat = module_stat(fd)?
+        if stat.kind != .File { fail ModuleError.Unavailable }
+        if stat.len > MAX_MODULE_BYTES { fail ModuleError.Limit }
+        read_module(fd, stat)?
+    } catch {
+        ModuleError.Limit => fail incomplete_search("$uri exceeds the file size limit"),
+        _ => fail incomplete_search("$uri cannot be read safely"),
+    }
+    let document = closed_document(move text)
+    scan_document(mut document, uri, server.encoding, target.member, owner, include_declaration, mut remaining)?
+}
+
+/// A static import needs a literal `require`, but an escaped key need not contain its decoded name.
+/// Long strings can also change line endings. The import path itself is never a safe filter.
+priv fn possible_consumer(text: [u8], member: Option<ExportName>) -> bool {
+    if std.bytes.find(text, 0, text.len(), "require") == text.len() {
+        return false
+    }
+    let .Some(key) = member else { return true }
+    key.name.is_empty() || std.bytes.find_any2(key.name, '\r', '\n').is_some()
+        || std.bytes.find(text, 0, text.len(), key.name) != text.len()
+        || std.bytes.find_byte_opt(text, '\\').is_some()
+}
+
+priv fn scan_document(
+    mut document: Document,
+    uri: str,
+    encoding: Encoding,
+    member: Option<ExportName>,
+    owner: bool,
+    include_declaration: bool,
+    mut remaining: u64,
+) -> FileReferences needs { std.sys.Random } fails { jsonrpc.RpcError } {
+    if document.text.len() > remaining {
+        fail incomplete_search("the workspace source size exceeds the search limit")
+    }
+    remaining -= document.text.len()
+    let possible = possible_consumer(document.text, member)
+    if !(owner && member.is_some()) && !possible {
+        return FileReferences {}
+    }
+    let temporary = document.tokens.is_empty()
+    defer {
+        if temporary { drop_syntax(mut document) }
+    }
+    let resolved = cached_resolution(mut document, parse_mode(uri), false) catch {
+        std.sys.IoError { .. } => fail incomplete_search("system random source failed"),
+    }
+    let .Some(source) = resolved else { fail incomplete_search("$uri is out of sync") }
+    if !source.tree.errors.is_empty() {
+        fail incomplete_search("$uri has syntax errors")
+    }
+    let found = FileReferences {}
+    let cursor = TEXT_START
+    if owner && member is .Some(key) {
+        for token in own_export_tokens(source, key, include_declaration) {
+            found.direct.push(name_range(source, encoding, token, mut cursor)?)
+        }
+    }
+    if possible {
+        let occurrences = import_occurrences(source, member) catch {
+            ModuleError.Limit => fail incomplete_search("the import paths in $uri exceed the search limit"),
+            _ => fail incomplete_search("cannot analyze the imports in $uri"),
+        }
+        // Groups follow their imports, not the order in which their uses occur on the line.
+        let offsets: Vec<u32> = []
+        for group in occurrences {
+            for (first, last) in group.spans {
+                offsets.push(source.tokens[first.to_u64()].start)
+                offsets.push(source.tokens[last.to_u64()].end)
+            }
+        }
+        let positions = positions_at(source.text, source.line_starts, offsets, encoding) catch {
+            std.Malformed { .. } => fail incomplete_search("a reference in $uri has no valid position"),
+        }
+        let at: u64 = 0
+        for group in move occurrences {
+            let ranges: Vec<Range> = Vec.with_capacity(group.spans.len())
+            for _ in 0..group.spans.len() {
+                ranges.push(Range { start: positions[at], end: positions[at + 1] })
+                at += 2
+            }
+            let ImportOccurrence { site, .. } = move group
+            found.imports.push(SiteRanges { site, ranges })
+        }
+    }
+    found
+}

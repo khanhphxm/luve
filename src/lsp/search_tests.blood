@@ -1,0 +1,324 @@
+namespace luau_lsp
+
+/// A server with the roots `/w` and `/v`. `files` are on disk, and those named in `open` are open
+/// with the same text.
+priv fn searched_server(
+    files: [(str, str)],
+    open: Vec<str>,
+) -> Server needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let server = server_in(.Running)?
+    server.roots = ["/w", "/v"]
+    for root in server.roots {
+        std.sys.Fs.make_dir_all(root)?
+    }
+    for (path, text) in files {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.write_text(path, text)?
+        if open.contains(path) {
+            insert_document(mut server.documents, "file://$path", 1, text.clone())
+        }
+    }
+    server
+}
+
+/// The references to what is at `position` in the file at `path`, each as `path line:start-end`.
+priv fn references_at(
+    mut server: Server,
+    path: str,
+    position: Position,
+    context: str,
+) -> Vec<str> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.Error, std.json.Bad } {
+    let place = "{\"line\":${position.line},\"character\":${position.character}}"
+    let .Result { raw } = ask_here(mut server, "references", "file://$path", place, context)? else { assert false }
+    assert server.warning.is_empty()
+    let lines: Vec<str> = []
+    for location in std.json.decode<Vec<ListLocation>>(raw)? {
+        let Range { start, end } = location.range
+        assert start.line == end.line
+        lines.push("${location.uri.replace("file://", "")} ${start.line}:${start.character}-${end.character}")
+    }
+    lines
+}
+
+/// The message of a search that fails, which the client must also be shown.
+priv fn refused_search(
+    mut server: Server,
+    path: str,
+    position: str,
+) -> str needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.Error, std.json.Bad } {
+    let .Error { error } = ask_here(mut server, "references", "file://$path", position, WITH_DECLARATION)? else {
+        assert false
+    }
+    assert error.code == -32803
+    let shown = std.json.Cursor.new(server.warning)
+    assert shown.field("method")?.as_str()? == "window/showMessage"
+    assert shown.get_field("id")?.is_none()
+    let params = shown.field("params")?
+    assert params.field("type")?.as_u64()? == 2
+    assert params.field("message")?.as_str()?.contains(error.message)
+    server.warning.clear()
+    error.message.clone()
+}
+
+test "an exported value is found across files from its declaration or any use" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/Module.luau", "local M = {}\nfunction M.go() end\nM.go()\nreturn M"),
+                ("/w/a/Use.luau", "local M = require(\"../Module\")\nM.go = M.other\nM:go()\nprint(M['go'])"),
+                ("/w/B.lua", "local M = require(\"./Module\")\nlocal go = M.go\ngo()"),
+                ("/w/Other.luau", "return { go = 1 }"),
+                ("/w/Decoy.luau", "local M = require(\"./Other\")\nM.go()"),
+                ("/w/Shadow.luau", "local M = require(\"./Module\")\ndo local M = {} M.go() end"),
+            ],
+            ["/w/Module.luau", "/w/a/Use.luau"],
+        )?
+        let uses = ["/w/B.lua 1:13-15", "/w/Module.luau 2:2-4", "/w/a/Use.luau 1:2-4", "/w/a/Use.luau 2:2-4", "/w/a/Use.luau 3:8-12"]
+        let all = ["/w/B.lua 1:13-15", "/w/Module.luau 1:11-13", "/w/Module.luau 2:2-4", "/w/a/Use.luau 1:2-4", "/w/a/Use.luau 2:2-4", "/w/a/Use.luau 3:8-12"]
+        for (path, position) in [("/w/Module.luau", at(1, 11)), ("/w/Module.luau", at(2, 3)), ("/w/a/Use.luau", at(2, 2))] {
+            assert references_at(mut server, path, position, WITHOUT_DECLARATION)? == uses
+            assert references_at(mut server, path, position, WITH_DECLARATION)? == all
+        }
+    }
+}
+
+test "an exported type and a value of the same name have separate references" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/Module.luau", "export type Point = number\nlocal M = {}\nfunction M.Point() end\nlocal p: Point = 1\nreturn M"),
+                ("/w/Use.luau", "local M = require(\"./Module\")\nlocal p: M.Point = M.Point()"),
+            ],
+            ["/w/Module.luau", "/w/Use.luau"],
+        )?
+        let types = ["/w/Module.luau 0:12-17", "/w/Module.luau 3:9-14", "/w/Use.luau 1:11-16"]
+        for (path, position) in [("/w/Module.luau", at(0, 12)), ("/w/Module.luau", at(3, 9)), ("/w/Use.luau", at(1, 11))] {
+            assert references_at(mut server, path, position, WITH_DECLARATION)? == types
+        }
+        assert references_at(mut server, "/w/Use.luau", at(1, 21), WITH_DECLARATION)?
+            == ["/w/Module.luau 2:11-16", "/w/Use.luau 1:21-26"]
+    }
+}
+
+test "a returned field is searched for, but the local that fills it keeps to its file" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/Module.luau", "local function go() end\nreturn { go = go }"),
+                ("/w/Use.luau", "local M = require(\"./Module\")\nM.go()"),
+            ],
+            ["/w/Module.luau"],
+        )?
+        assert references_at(mut server, "/w/Module.luau", at(1, 9), WITH_DECLARATION)?
+            == ["/w/Module.luau 1:9-11", "/w/Use.luau 1:2-4"]
+        assert references_at(mut server, "/w/Module.luau", at(1, 14), WITH_DECLARATION)?
+            == ["/w/Module.luau 0:15-17", "/w/Module.luau 1:14-16"]
+    }
+}
+
+test "references reach through aliases, forwarding modules and other workspace folders" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/.luaurc", r#"{"aliases":{"lib":"./lib"}}"#),
+                ("/v/.luaurc", r#"{"aliases":{"lib":"/w/lib"}}"#),
+                ("/x/.luaurc", r#"{"aliases":{"lib":"/w/lib"}}"#),
+                ("/w/lib/Leaf.luau", "return { go = 1 }"),
+                ("/w/lib/Index.luau", "local Leaf = require(\"./Leaf\")\nreturn Leaf"),
+                ("/w/Direct.luau", "local M = require(\"@lib/Leaf\")\nM.go()"),
+                ("/w/Through.luau", "local M = require(\"@lib/Index\")\nM.go()"),
+                ("/v/Use.luau", "local M = require(\"@lib/Leaf\")\nM.go()"),
+                ("/x/Outside.luau", "local M = require(\"@lib/Leaf\")\nM.go()"),
+            ],
+            ["/w/lib/Leaf.luau", "/w/Through.luau", "/x/Outside.luau"],
+        )?
+        // A folder inside another must not repeat what is in both.
+        server.roots.push("/w/lib")
+        let want = ["/v/Use.luau 1:2-4", "/w/Direct.luau 1:2-4", "/w/Through.luau 1:2-4", "/w/lib/Leaf.luau 0:9-11"]
+        assert references_at(mut server, "/w/lib/Leaf.luau", at(0, 9), WITH_DECLARATION)? == want
+        assert references_at(mut server, "/w/Through.luau", at(1, 2), WITH_DECLARATION)? == want
+
+        let outside = ask_here(mut server, "references", "file:///x/Outside.luau", r#"{"line":1,"character":2}"#, WITH_DECLARATION)?
+        assert outside == .Result { raw: "null" }
+        assert server.warning.is_empty()
+    }
+}
+
+test "an escaped key in an unopened file reaches the export through immutable aliases" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let relay = "local M0 = require('./Leaf')\n"
+        for i in 0..40 {
+            relay.push("local M${i + 1} = M$i\n")
+        }
+        relay.push("return M40")
+        let server = searched_server(
+            [
+                ("/w/Leaf.luau", "return { go = 1 }"),
+                ("/w/Relay.luau", move relay),
+                ("/w/Use.lua", "local M = require('./Relay')\nreturn M['\\103o']"),
+            ],
+            ["/w/Leaf.luau"],
+        )?
+        assert references_at(mut server, "/w/Leaf.luau", at(0, 9), WITHOUT_DECLARATION)? == ["/w/Use.lua 1:9-16"]
+    }
+}
+
+test "a required path lists every call that loads the same file, and the file itself on request" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let map = r#"{"name":"Lib","className":"Folder","children":[
+            {"name":"Main","className":"ModuleScript","filePaths":["Main.luau"]},
+            {"name":"Tree","className":"ModuleScript","filePaths":["Tree.luau"]},
+            {"name":"Module","className":"ModuleScript","filePaths":["Module.luau"]}
+        ]}"#
+        let server = searched_server(
+            [
+                ("/w/sourcemap.json", map),
+                ("/w/Module.luau", "return 1"),
+                ("/w/Other.luau", "return 1"),
+                ("/w/Main.luau", "local M = require(\"./Module\")\nlocal N = require(\"./Module\")\nrequire(\"./Other\")"),
+                ("/w/Tree.luau", "return require(script.Parent.Module)"),
+                ("/w/a/Use.luau", "return require(\"../Module\")"),
+            ],
+            ["/w/Main.luau", "/w/Tree.luau"],
+        )?
+        let uses = ["/w/Main.luau 0:18-28", "/w/Main.luau 1:18-28", "/w/Tree.luau 0:15-35", "/w/a/Use.luau 0:15-26"]
+        let all = ["/w/Main.luau 0:18-28", "/w/Main.luau 1:18-28", "/w/Module.luau 0:0-0", "/w/Tree.luau 0:15-35", "/w/a/Use.luau 0:15-26"]
+        for (path, position) in [("/w/Main.luau", at(0, 20)), ("/w/Tree.luau", at(0, 30))] {
+            assert references_at(mut server, path, position, WITHOUT_DECLARATION)? == uses
+            assert references_at(mut server, path, position, WITH_DECLARATION)? == all
+        }
+    }
+}
+
+test "a search sees the current text of every file, open or on disk" {
+    let out = std.bytes.Bytes.new()
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/Module.luau", "return { go = 1 }"),
+                ("/w/Use.luau", "local M = require(\"./Module\")\nM.go()"),
+            ],
+            ["/w/Module.luau"],
+        )?
+        let declaration = "/w/Module.luau 0:9-11"
+        assert references_at(mut server, "/w/Module.luau", at(0, 9), WITH_DECLARATION)? == [declaration.clone(), "/w/Use.luau 1:2-4"]
+
+        std.sys.write_text("/w/Use.luau", "local M = require(\"./Module\")\n\nM.go()")?
+        std.sys.write_text("/w/New.luau", "local M = require(\"./Module\")\nM.go()")?
+        assert references_at(mut server, "/w/Module.luau", at(0, 9), WITH_DECLARATION)?
+            == [declaration.clone(), "/w/New.luau 1:2-4", "/w/Use.luau 2:2-4"]
+
+        let uri = "file:///w/Use.luau"
+        let steps = [
+            (did_open(uri, 1, "local M = require('./Module')\\nreturn M.go"), "/w/Use.luau 1:9-11"),
+            (did_change(uri, 2, "local M = require('./Module')\\nreturn 1, M.go"), "/w/Use.luau 1:12-14"),
+            (did_close(uri), "/w/Use.luau 2:2-4"),
+        ]
+        for (notification, use) in steps {
+            assert lifecycle_send(notification, mut server, mut out).is_none()
+            assert references_at(mut server, "/w/Module.luau", at(0, 9), WITH_DECLARATION)?
+                == [declaration.clone(), "/w/New.luau 1:2-4", use.clone()]
+        }
+    }
+}
+
+test "a file that may hold a reference but cannot be followed fails the search until it is mended" {
+    let use = "local M = require(\"./Module\")\nM.go()"
+    let oversized = "$use${std.text.repeat(" ", MAX_MODULE_BYTES)}"
+    let not_text = std.bytes.of_str(use)
+    not_text.push(0xff)
+    let cases: Vec<(str, Vec<u8>, str, str)> = [
+        ("/w/.luaurc", std.bytes.of_str("{"), "{}", "local M = require(\"@lib/Module\")\nM.go()"),
+        ("/w/sourcemap.json", std.bytes.of_str("{"), r#"{"name":"Lib","className":"Folder"}"#, "local M = require(script.Parent.Module)\nM.go()"),
+        ("/w/Bad.luau", std.bytes.of_str(oversized), "return 1", "return 1"),
+        ("/w/Bad.luau", move not_text, "return 1", "return 1"),
+    ]
+    for (path, bytes, mended, consumer) in cases {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let server = searched_server(
+                [
+                    ("/w/Module.luau", "local a = 1\nreturn { go = a }"),
+                    ("/w/Good.luau", use.clone()),
+                    ("/w/Use.luau", consumer.clone()),
+                ],
+                ["/w/Module.luau"],
+            )?
+            std.sys.Fs.write(path, bytes)?
+            assert !refused_search(mut server, "/w/Module.luau", r#"{"line":1,"character":9}"#)?.is_empty()
+            assert references_at(mut server, "/w/Module.luau", at(0, 6), WITHOUT_DECLARATION)? == ["/w/Module.luau 1:14-15"]
+
+            std.sys.write_text(path, mended)?
+            assert references_at(mut server, "/w/Module.luau", at(1, 9), WITH_DECLARATION)?
+                == ["/w/Good.luau 1:2-4", "/w/Module.luau 1:9-11"]
+        }
+    }
+}
+
+test "a map that went bad no longer answers a search, though a definition still uses its last contents" {
+    let map = r#"{"name":"Lib","className":"Folder","children":[
+        {"name":"Use","className":"ModuleScript","filePaths":["Use.luau"]},
+        {"name":"Module","className":"ModuleScript","filePaths":["Module.luau"]}
+    ]}"#
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/sourcemap.json", map.clone()),
+                ("/w/Module.luau", "return { go = 1 }"),
+                ("/w/Use.luau", "local M = require(script.Parent.Module)\nM.go()"),
+            ],
+            ["/w/Use.luau"],
+        )?
+        let want = ["/w/Module.luau 0:9-11", "/w/Use.luau 1:2-4"]
+        let declared: Option<(str, Position)> = .Some(("file:///w/Module.luau", at(0, 9)))
+        assert definition_start(mut server, "file:///w/Use.luau", at(1, 2))? == declared
+        assert references_at(mut server, "/w/Use.luau", at(1, 2), WITH_DECLARATION)? == want
+
+        std.sys.write_text("/w/sourcemap.json", "{")?
+        assert refused_search(mut server, "/w/Use.luau", r#"{"line":1,"character":2}"#)?.contains("sourcemap")
+        assert definition_start(mut server, "file:///w/Use.luau", at(1, 2))? == declared
+
+        std.sys.write_text("/w/sourcemap.json", map)?
+        assert references_at(mut server, "/w/Use.luau", at(1, 2), WITH_DECLARATION)? == want
+    }
+}
+
+test "an exported name has no answer without a workspace folder" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server([("/w/Module.luau", "export type T = number\nreturn { go = 1 }")], ["/w/Module.luau"])?
+        server.roots.clear()
+        for position in [r#"{"line":0,"character":12}"#, r#"{"line":1,"character":9}"#] {
+            assert ask_here(mut server, "references", "file:///w/Module.luau", position, WITH_DECLARATION)?
+                == .Result { raw: "null" }
+        }
+        assert server.warning.is_empty()
+    }
+}
+
+test "a failed search sends the diagnostics due, then its warning, then the error" {
+    provide { std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/.luaurc", "{")?
+        std.sys.write_text("/w/Use.luau", "local M = require(\"@lib/Module\")\nM.go()")?
+        let uri = "file:///w/Module.luau"
+        let search = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"position\":{\"line\":0,\"character\":9},\"context\":$WITH_DECLARATION}}"
+        std.sys.Stdio.Capture.feed_text(framed([
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"workspaceFolders":[{"uri":"file:///w","name":"w"}],"capabilities":{}}}"#,
+            did_open(uri, 1, "return { go = 1 }"),
+            search,
+            request_for(3, "documentSymbol", uri),
+        ]))
+        let _ = serve_captured()
+        let r = frame_reader()
+        feed(mut r, std.sys.Stdio.Capture.stdout_bytes())
+        let sent: Vec<str> = []
+        for body in bodies(mut r)? {
+            let message = std.json.Cursor.new(std.bytes.of_str(body))
+            sent.push(if message.get_field("method")? is .Some(method) {
+                method.as_str()?
+            } else {
+                "reply ${message.field("id")?.as_u64()?}"
+            })
+        }
+        assert sent == ["reply 1", "textDocument/publishDiagnostics", "window/showMessage", "reply 2", "reply 3"]
+    }
+}

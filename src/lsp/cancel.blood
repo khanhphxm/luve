@@ -1,0 +1,132 @@
+namespace luau_lsp
+
+/// LSP `RequestCancelled`.
+priv const REQUEST_CANCELLED: i32 = -32800
+
+/// How much input a search may queue. A cancellation further behind goes unseen.
+priv const MAX_QUEUED_BYTES: u64 = 1_048_576
+
+priv const FILES_PER_LOOK: u64 = 8
+
+@derive(Copy, Eq)
+priv enum Outlook {
+    Cancelled,
+    /// A cancellation may still come.
+    Open,
+    /// Nothing later can cancel the request.
+    Closed,
+}
+
+/// Runs `search` and writes its reply to `out`. Input that arrives meanwhile is only looked at for
+/// a cancellation. All of it stays in `reader`, to be handled in order afterwards.
+priv fn run_search(
+    mut reader: FrameReader,
+    id: jsonrpc.Id,
+    mut search: WorkspaceSearch,
+    mut server: Server,
+    mut out: std.bytes.Bytes,
+    input_ready: () -> bool,
+) needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, ConfigFiles } fails { std.sys.IoError } {
+    // The queue starts the buffer from here on, so going back to it is going back to 0.
+    make_room(mut reader)
+    write_search(mut reader, id, mut search, mut server, mut out, input_ready) catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+    reader.start = 0
+    reader.scan = 0
+    reader.body = .None
+}
+
+/// Leaves `out` empty when it fails.
+priv fn write_search(
+    mut reader: FrameReader,
+    id: jsonrpc.Id,
+    mut search: WorkspaceSearch,
+    mut server: Server,
+    mut out: std.bytes.Bytes,
+    input_ready: () -> bool,
+) needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, ConfigFiles } fails { std.sys.IoError, jsonrpc.RpcError } {
+    let w = begin_result(id, std.mem.take(mut out))
+    w.begin_array()
+    let outlook = Outlook.Open
+    let files: u64 = 0
+    let done = false
+    while !done {
+        if outlook == .Open && files % FILES_PER_LOOK == 0 {
+            outlook = look_ahead(mut reader, id, input_ready)?
+            if outlook == .Cancelled {
+                fail jsonrpc.RpcError.new(REQUEST_CANCELLED, "request cancelled")
+            }
+        }
+        files += 1
+        done = advance_search(mut search, mut server, mut w) catch {
+            error => {
+                encode_search_warning(error.message, mut server.warning)
+                fail error
+            },
+        }
+    }
+    w.end_array()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+/// Goes on through the queue from where the last look ended, reading what input is ready.
+priv fn look_ahead(
+    mut reader: FrameReader,
+    id: jsonrpc.Id,
+    input_ready: () -> bool,
+) -> Outlook needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        // A malformed frame is reported when its turn comes.
+        let .Ok(frame) = try next_frame(mut reader) else { return .Closed }
+        if frame is .Some(body) {
+            let outlook = outlook_after(reader.buf.view_range(body.from, body.to), id)
+            if outlook != .Open {
+                return outlook
+            }
+            continue
+        }
+        if reader.buf.len() >= MAX_QUEUED_BYTES {
+            return .Closed
+        }
+        if !input_ready() {
+            return .Open
+        }
+        if std.sys.Stdio.read_in_max(mut reader.buf, MAX_QUEUED_BYTES - reader.buf.len())? == 0 {
+            return .Closed
+        }
+    }
+}
+
+/// What the queued message `body` means for the running request `running`.
+priv fn outlook_after(body: [u8], running: jsonrpc.Id) -> Outlook {
+    try {
+        let .Call { id, method, params_start, params_end } = read_envelope(body)? else { return .Open }
+        if id is .Some(queued) {
+            // From here on the id means the queued request.
+            return if queued == running { .Closed } else { .Open }
+        }
+        let params = body[params_start..params_end]
+        match method {
+            .Exit if void_params(params) => .Closed,
+            .CancelRequest => if cancelled_id(params)? is .Some(target) && target == running { .Cancelled } else { .Open },
+            _ => .Open,
+        }
+    } catch {
+        std.json.Bad { .. } => .Open,
+    }
+}
+
+priv fn cancelled_id(params: [u8]) -> Option<jsonrpc.Id> fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(params, .Reject)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "id") {
+            return read_id(mut p)?
+        }
+        p.skip_value()?
+    }
+    .None
+}
