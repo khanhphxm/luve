@@ -9,6 +9,8 @@ priv struct CallSolver {
     guards: Vec<Scalar> = [],
     arguments: Vec<TypePack> = [],
     applications: Vec<Vec<TypeArgument>> = [],
+    alternatives: Vec<ReturnEvidence> = [],
+    return_steps: u64 = 65_536,
     remaining_items: u64 = 65_536,
 }
 
@@ -150,7 +152,8 @@ priv fn pending_input(facts: Inference, work: CallWork) -> Option<u32> {
         .Forward { source, .. } => pending_pack(store, source),
         .Invoke { callee, arguments, .. } => {
             if blocked(store, callee) is .Some(task) { return .Some(task) }
-            let index = signature_of(store, unaliased(types, callee))?
+            let function = optional_function(types, callee) ?? callee
+            let index = signature_of(store, unaliased(types, function))?
             let signature: view Signature = store.functions[index]
             if !polymorphic(signature) { return pending_pack(store, signature.returns) }
             let vars = ResultVariables {}
@@ -194,8 +197,8 @@ priv fn pending_input(facts: Inference, work: CallWork) -> Option<u32> {
     }
 }
 
-/// Bodies have now supplied all the constraints. An unresolved cycle cannot release its own
-/// waiters. Leave it out of hover, without replaying the document or guessing a type.
+/// Settle the acyclic part first. Only a genuinely blocked component can use another return
+/// as evidence. A later return must never override an independent first result.
 priv fn solve_calls(mut facts: Inference, document: Document) {
     let count = facts.solver.tasks.len()
     for i in 0..count {
@@ -206,21 +209,26 @@ priv fn solve_calls(mut facts: Inference, document: Document) {
         }
         facts.solver.ready.push(i.to_u32())
     }
-    while facts.solver.ready.try_pop() is .Some(current) {
-        let index = current.to_u64()
-        let work = facts.solver.tasks[index].work
-        if pending_input(facts, work) is .Some(blocker) {
-            let at = blocker.to_u64()
-            facts.solver.tasks[index].next = facts.solver.tasks[at].waiting
-            facts.solver.tasks[at].waiting = current
-            continue
+    let pending = facts.solver.ready.len()
+    let fuel: u64 = 65_536
+    loop {
+        while facts.solver.ready.try_pop() is .Some(current) {
+            let index = current.to_u64()
+            let work = facts.solver.tasks[index].work
+            if pending_input(facts, work) is .Some(blocker) {
+                let at = blocker.to_u64()
+                facts.solver.tasks[index].next = facts.solver.tasks[at].waiting
+                facts.solver.tasks[at].waiting = current
+                continue
+            }
+            finish_call(mut facts, document, work)
+            wake_waiters(mut facts.solver, current)
+            pending -= 1
         }
-        finish_call(mut facts, document, work)
-        let next = facts.solver.tasks[index].waiting
-        while next != std.u32.MAX {
-            facts.solver.ready.push(next)
-            next = facts.solver.tasks[next.to_u64()].next
-        }
+        if pending == 0 { return }
+        let settled = settle_cycles(mut facts, document, mut fuel)
+        if settled == 0 { break }
+        pending -= settled
     }
     for i in 0..count {
         match facts.solver.tasks[i].work {
@@ -239,6 +247,16 @@ priv fn solve_calls(mut facts: Inference, document: Document) {
     }
 }
 
+priv fn wake_waiters(mut solver: CallSolver, producer: u32) {
+    let index = producer.to_u64()
+    let next = solver.tasks[index].waiting
+    solver.tasks[index].waiting = std.u32.MAX
+    while next != std.u32.MAX {
+        solver.ready.push(next)
+        next = solver.tasks[next.to_u64()].next
+    }
+}
+
 priv fn finish_call(mut facts: Inference, document: Document, work: CallWork) {
     match work {
         .Body(_) => {}
@@ -247,7 +265,8 @@ priv fn finish_call(mut facts: Inference, document: Document, work: CallWork) {
             append_pack(mut facts, target, source, move head)
         }
         .Invoke { target, callee, arguments, .. } => {
-            let function = callable_alias(mut facts, document, callee)
+            let ty = optional_function(facts.types, callee) ?? callee
+            let function = callable_alias(mut facts, document, ty)
             let .Some(index) = signature_of(facts.types.store, function) else {
                 facts.types.store.packs[target.raw.to_u64()].tail = .Unavailable
                 return

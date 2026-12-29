@@ -1,0 +1,272 @@
+namespace luau_lsp
+
+/// The operations that one cycle can need. A larger group is left unknown.
+priv const MAX_RECURSIVE_STEPS: u64 = 256
+priv const MAX_RECURSIVE_ROUNDS: u64 = 16
+
+/// Projections and packs only copy a value. A longer chain of them most likely has no end.
+priv const MAX_RECURSIVE_COPIES: u64 = 64
+
+/// Where an operation gets an operand: a settled scalar, or the step at an index.
+@derive(Copy, Eq)
+priv enum RecursiveInput {
+    Known(TypeId),
+    Step(u32),
+}
+
+/// A pending operation. `value` is what the paths followed so far give, or `.None` if there is no
+/// such path or its operands do not fit.
+@derive(Copy)
+priv struct RecursiveStep {
+    operation: ValueWork,
+    left: RecursiveInput,
+    right: RecursiveInput,
+    value: Option<TypeId> = .None,
+}
+
+priv struct RecursiveSteps {
+    list: Vec<RecursiveStep> = [],
+    /// By task, its index in `list`.
+    indexes: Map<u32, u32> = [],
+}
+
+/// The type of one value task in `cycle`, whose tasks each wait for the next. It is the smallest
+/// type that agrees with every operation that the cycle needs, also those that the first missing
+/// input of a task does not show. `.None` if any of them has no such type.
+priv fn recursive_value(
+    mut facts: Inference,
+    document: Document,
+    cycle: [u32],
+    bases: Map<u32, TypeId>,
+    mut fuel: u64,
+) -> Option<(u32, TypeId)> {
+    let steps = RecursiveSteps {}
+    for task in cycle {
+        let .Value { target, operation, .. } = facts.solver.tasks[task.to_u64()].work else { continue }
+        // Pure projections give no evidence. Start at an operation, which reaches every
+        // other operation in the cycle as well as any operands outside it.
+        if operation is .Item(_, _) { continue }
+        if steps.list.is_empty() {
+            let _ = recursive_input(mut facts, document, target, mut steps, mut fuel)?
+            if !collect_steps(mut facts, document, mut steps, mut fuel) { return .None }
+            if !settle_steps(mut facts, document, mut steps, cycle, bases, mut fuel) { return .None }
+        }
+        let index = steps.indexes.lookup(task)?
+        let ty = steps.list[index.to_u64()].value?
+        // A check can leave nothing of a value. Another task shows what it was taken from.
+        if facts.types.store.nodes[ty.raw.to_u64()] != TypeNode.Primitive(.Never) { return .Some((task, ty)) }
+    }
+    .None
+}
+
+/// Finds the operands of each step, which can add more steps.
+priv fn collect_steps(mut facts: Inference, document: Document, mut steps: RecursiveSteps, mut fuel: u64) -> bool {
+    let i: u64 = 0
+    while i < steps.list.len() {
+        let (a, b) = match steps.list[i].operation {
+            .Unary(_, ty) | .Narrow(ty, _) => (ty, ty),
+            .Binary(_, left, right) | .Join(left, right) => (left, right),
+            .Item(_, _) | .Apply(_, _) | .Iterator(_, _, _) => return false,
+        }
+        let .Some(left) = recursive_input(mut facts, document, a, mut steps, mut fuel) else { return false }
+        let right = left
+        if a != b {
+            let .Some(other) = recursive_input(mut facts, document, b, mut steps, mut fuel) else { return false }
+            right = other
+        }
+        steps.list[i].left = left
+        steps.list[i].right = right
+        i += 1
+    }
+    true
+}
+
+/// Follows projections from `ty` to what computes it. `.None` if that is not a scalar operation,
+/// or if they only lead back to each other.
+priv fn recursive_input(
+    mut facts: Inference,
+    document: Document,
+    ty: TypeId,
+    mut steps: RecursiveSteps,
+    mut fuel: u64,
+) -> Option<RecursiveInput> {
+    let at = ty
+    for _ in 0..MAX_RECURSIVE_COPIES {
+        if fuel == 0 { return .None }
+        fuel -= 1
+        let .Some(task) = blocked(facts.types.store, at) else {
+            let work = ScalarWork {}
+            let _ = bounded_scalar(facts.types, document, at, mut facts.budget, mut work)?
+            return .Some(.Known(at))
+        }
+        let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { return .None }
+        match operation {
+            .Item(pack, index) => at = recursive_slot(mut facts, pack, index, mut fuel)?,
+            .Unary(_, _) | .Binary(_, _, _) | .Join(_, _) | .Narrow(_, _) => {
+                if steps.indexes.lookup(task) is .Some(known) { return .Some(.Step(known)) }
+                if steps.list.len() == MAX_RECURSIVE_STEPS { return .None }
+                let index = steps.list.len().to_u32()
+                let unread = RecursiveInput.Step(index)
+                steps.indexes.insert(task, index)
+                steps.list.push(RecursiveStep { operation, left: unread, right: unread })
+                return .Some(unread)
+            }
+            .Apply(_, _) | .Iterator(_, _, _) => return .None,
+        }
+    }
+    .None
+}
+
+/// What `pack` has at `index`, through the calls and returns that pass it on. All of its packs have
+/// to be finite: one that adds to itself has no end. The arguments of a call do not matter, because
+/// only a result without type parameters is a scalar.
+priv fn recursive_slot(mut facts: Inference, pack: PackId, index: u64, mut fuel: u64) -> Option<TypeId> {
+    let at = pack
+    let slot = index
+    let found: Option<TypeId> = .None
+    let called = false
+    for _ in 0..MAX_RECURSIVE_COPIES {
+        if fuel == 0 { return .None }
+        fuel -= 1
+        let .Some(task) = pending_pack(facts.types.store, at) else {
+            if found.is_some() { return found }
+            if expected_item(facts.types.store, at, slot).is_none()
+                && called && facts.types.store.packs[at.raw.to_u64()].tail is .Generic(_)
+            {
+                // The arguments decide what the pack stands for.
+                return .None
+            }
+            return returned_type(mut facts.types.store, at, slot)
+        }
+        match facts.solver.tasks[task.to_u64()].work {
+            .Invoke { callee, .. } => {
+                if blocked(facts.types.store, callee).is_some() { return .None }
+                let ty = optional_function(facts.types, callee) ?? callee
+                let function = signature_of(facts.types.store, unaliased(facts.types, ty))?
+                at = facts.types.store.functions[function].returns
+                called = true
+            }
+            .Forward { source, prefix, .. } => {
+                if found.is_none() {
+                    let count = facts.solver.prefixes[prefix.to_u64()].len()
+                    if slot < count {
+                        found = .Some(facts.solver.prefixes[prefix.to_u64()][slot].ty)
+                    } else {
+                        slot -= count
+                    }
+                }
+                at = source
+            }
+            .Body(_) | .Value { .. } => return .None,
+        }
+    }
+    .None
+}
+
+/// Start with any independent base cases. A candidate must survive a complete pass through
+/// its own operators. An unresolved operand or a conflicting result invalidates it.
+priv fn settle_steps(
+    mut facts: Inference,
+    document: Document,
+    mut steps: RecursiveSteps,
+    cycle: [u32],
+    bases: Map<u32, TypeId>,
+    mut fuel: u64,
+) -> bool {
+    let seeds: Vec<(u64, TypeId)> = []
+    for task in cycle {
+        let .Some(ty) = bases.lookup(task) else { continue }
+        let .Some(index) = steps.indexes.lookup(task) else { continue }
+        let work = ScalarWork {}
+        if bounded_scalar(facts.types, document, ty, mut facts.budget, mut work).is_none() { return false }
+        steps.list[index.to_u64()].value = .Some(ty)
+        seeds.push((index.to_u64(), ty))
+    }
+    for _ in 0..MAX_RECURSIVE_ROUNDS {
+        let changed = false
+        let complete = true
+        // Operands mostly come after the step that found them.
+        let i = steps.list.len()
+        while i > 0 {
+            i -= 1
+            if fuel == 0 { return false }
+            fuel -= 1
+            let next = step_value(mut facts, document, steps.list, i, mut fuel)
+            complete = complete && next.is_some()
+            if !same_values(mut facts, document, steps.list[i].value, next) {
+                steps.list[i].value = next
+                changed = true
+            }
+        }
+        if !changed {
+            if !complete { return false }
+            for (index, ty) in seeds {
+                if !same_values(mut facts, document, steps.list[index].value, .Some(ty)) { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn input_value(steps: [RecursiveStep], input: RecursiveInput) -> Option<TypeId> {
+    match input {
+        .Known(ty) => .Some(ty),
+        .Step(i) => steps[i.to_u64()].value,
+    }
+}
+
+priv fn step_value(
+    mut facts: Inference,
+    document: Document,
+    steps: [RecursiveStep],
+    index: u64,
+    mut fuel: u64,
+) -> Option<TypeId> {
+    let step = steps[index]
+    let left = input_value(steps, step.left)
+    let right = input_value(steps, step.right)
+    match step.operation {
+        .Unary(op, _) => unary_type(mut facts, document, op, left?),
+        .Narrow(_, guard) => {
+            let ty = left?
+            let at = guard.to_u64()
+            // The task itself still needs the guard.
+            fuel -= std.num.min(fuel, facts.solver.guards[at].strings.len())
+            let values = facts.solver.guards[at].clone()
+            narrowed_type(mut facts, document, ty, move values)
+        }
+        .Binary(op, _, _) if !(op is .ReservedAnd | .ReservedOr) => binary_type(mut facts, document, op, left?, right?),
+        .Binary(_, _, _) | .Join(_, _) => {
+            // Like Luau, `x or f()` in `f` itself gives all of x, not only what is truthy.
+            let own = RecursiveInput.Step(index.to_u32())
+            if step.left == own { return right }
+            if step.right == own { return left }
+            if left.is_none() && right.is_none() { return .None }
+            let never = primitive_type(mut facts.types.store, .Never)
+            let a = left ?? never
+            let b = right ?? never
+            let ty = if step.operation is .Binary(op, _, _) {
+                binary_type(mut facts, document, op, a, b)?
+            } else {
+                flow_union(mut facts, document, .Some(a), .Some(b))?
+            }
+            // Nothing so far is not the same as nothing at all.
+            let partial = left.is_none() || right.is_none()
+            if partial && facts.types.store.nodes[ty.raw.to_u64()] == TypeNode.Primitive(.Never) { return .None }
+            .Some(ty)
+        }
+        .Item(_, _) | .Apply(_, _) | .Iterator(_, _, _) => .None,
+    }
+}
+
+/// Whether two results have the same values, however they are spelled.
+priv fn same_values(mut facts: Inference, document: Document, a: Option<TypeId>, b: Option<TypeId>) -> bool {
+    if a == b { return true }
+    let .Some(first) = a else { return false }
+    let .Some(second) = b else { return false }
+    let work = ScalarWork {}
+    let .Some(left) = bounded_scalar(facts.types, document, first, mut facts.budget, mut work) else { return false }
+    let .Some(right) = bounded_scalar(facts.types, document, second, mut facts.budget, mut work) else { return false }
+    covers(left, right) && covers(right, left)
+}
