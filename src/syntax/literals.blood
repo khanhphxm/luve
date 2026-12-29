@@ -88,6 +88,69 @@ priv fn skip_digits(text: [u8], mut at: u64, radix: u8) -> bool {
     found
 }
 
+/// The value of a string token without holes, or `.None` if the token is another kind, is
+/// malformed, or has a value that holds a NUL or is not UTF-8.
+priv fn string_value(source: [u8], token: Token) -> Option<str> {
+    let text = source[token.start.to_u64()..token.end.to_u64()]
+    match token.kind {
+        .QuotedString | .InterpStringSimple => quoted_value(text[1..text.len() - 1]),
+        .RawString => raw_value(text),
+        _ => .None,
+    }
+}
+
+priv fn quoted_value(text: [u8]) -> Option<str> {
+    let value = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    loop {
+        let start = at
+        at = std.bytes.find_byte(text, at, text.len(), '\\')
+        value.push_bytes(text[start..at])
+        if at == text.len() {
+            return (try std.bytes.Bytes.into_str(move value)).ok()
+        }
+        let .Some(escape) = take_escape(text, mut at) else { return .None }
+        match escape {
+            .Byte(0) | .Scalar(0) => return .None,
+            .Byte(byte) => value.push_byte(byte),
+            .Scalar(code) => {
+                // Luau encodes surrogates, but the result is not UTF-8.
+                if code >= 0xD800 && code <= 0xDFFF {
+                    return .None
+                }
+                let _ = value.push_scalar(code)
+            }
+            .Nothing => {}
+        }
+    }
+}
+
+/// Drops a line break right after the opening bracket, and turns every `\r\n` into `\n`.
+priv fn raw_value(text: [u8]) -> Option<str> {
+    let at: u64 = 0
+    let _ = skip_long_separator(text, mut at)
+    at += 1
+    let end = text.len() - at
+    if text[at] == '\r' && text[at + 1] == '\n' {
+        at += 2
+    } else if text[at] == '\n' {
+        at += 1
+    }
+    let value = std.bytes.Bytes.with_capacity(end - at)
+    while at < end {
+        let start = at
+        at = std.bytes.find_byte(text, at, end, '\r')
+        value.push_bytes(text[start..at])
+        if at < end {
+            if text[at + 1] != '\n' {
+                value.push_byte('\r')
+            }
+            at += 1
+        }
+    }
+    (try std.bytes.Bytes.into_str(move value)).ok()
+}
+
 /// Whether every escape in `text`, a string without its delimiters, has a value, and one other
 /// than NUL unless `allow_nul`. A token never holds a literal NUL.
 priv fn has_valid_escapes(text: [u8], allow_nul: bool) -> bool {
@@ -97,43 +160,74 @@ priv fn has_valid_escapes(text: [u8], allow_nul: bool) -> bool {
         if at == text.len() {
             return true
         }
-        let escape = text[at + 1]
-        at += 2
-        let code = match escape {
-            'x' => skip_hex_escape(text, mut at),
-            'u' => skip_unicode_escape(text, mut at),
-            _ => if std.text.is_ascii_digit(escape) {
-                skip_decimal_escape(text, mut at)
-            } else {
-                continue
-            },
-        }
-        let .Some(value) = code else { return false }
-        if value == 0 && !allow_nul {
+        let .Some(escape) = take_escape(text, mut at) else { return false }
+        if !allow_nul && escape is .Byte(0) | .Scalar(0) {
             return false
         }
     }
 }
 
-priv fn skip_hex_escape(text: [u8], mut at: u64) -> Option<u64> {
+/// What an escape stands for. `Nothing` is `\z`, which only skips whitespace.
+@derive(Copy)
+priv enum Escape {
+    Byte(u8),
+    Scalar(u32),
+    Nothing,
+}
+
+/// Enters on the `\` and leaves `at` past the escape, unless it has no value.
+priv fn take_escape(text: [u8], mut at: u64) -> Option<Escape> {
+    let escape = text[at + 1]
+    at += 2
+    let byte: u8 = match escape {
+        'x' => return take_hex_escape(text, mut at),
+        'u' => return take_unicode_escape(text, mut at),
+        'z' => {
+            while std.bytes.is_space(byte_at(text, at)) {
+                at += 1
+            }
+            return .Some(.Nothing)
+        }
+        '\r' => {
+            if byte_at(text, at) == '\n' {
+                at += 1
+            }
+            '\n'
+        }
+        'a' => 0x07,
+        'b' => 0x08,
+        'f' => 0x0C,
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'v' => 0x0B,
+        _ => if std.text.is_ascii_digit(escape) {
+            return take_decimal_escape(text, mut at)
+        } else {
+            escape
+        },
+    }
+    .Some(.Byte(byte))
+}
+
+priv fn take_hex_escape(text: [u8], mut at: u64) -> Option<Escape> {
     let .Some(high) = std.enc.hex_nibble(byte_at(text, at)) else { return .None }
     let .Some(low) = std.enc.hex_nibble(byte_at(text, at + 1)) else { return .None }
     at += 2
-    .Some(high.to_u64() * 16 + low.to_u64())
+    .Some(.Byte(high * 16 + low))
 }
 
-/// Enters on the second digit, if there is one.
-priv fn skip_decimal_escape(text: [u8], mut at: u64) -> Option<u64> {
+priv fn take_decimal_escape(text: [u8], mut at: u64) -> Option<Escape> {
     let code = std.num.digit_value(text[at - 1]).to_u64()
     let limit = at + 2
     while at < limit && std.text.is_ascii_digit(byte_at(text, at)) {
         code = code * 10 + std.num.digit_value(text[at]).to_u64()
         at += 1
     }
-    if code <= 255 { .Some(code) } else { .None }
+    if code <= 255 { .Some(.Byte(code.to_u8())) } else { .None }
 }
 
-priv fn skip_unicode_escape(text: [u8], mut at: u64) -> Option<u64> {
+priv fn take_unicode_escape(text: [u8], mut at: u64) -> Option<Escape> {
     if byte_at(text, at) != '{' {
         return .None
     }
@@ -153,5 +247,5 @@ priv fn skip_unicode_escape(text: [u8], mut at: u64) -> Option<u64> {
     at += 1
     // Luau reads up to 16 digits but keeps only the low 32 bits. Surrogates are allowed.
     code = code & 0xFFFF_FFFF
-    if code <= 0x10_FFFF { .Some(code) } else { .None }
+    if code <= 0x10_FFFF { .Some(.Scalar(code.to_u32())) } else { .None }
 }

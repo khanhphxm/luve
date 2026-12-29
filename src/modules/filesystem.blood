@@ -1,0 +1,197 @@
+namespace luau_lsp
+
+/// The longest specifier to resolve. Each of its components costs several metadata lookups.
+priv const MAX_SPECIFIER_BYTES: u64 = 4096
+
+/// What a module path without its suffix stands for.
+priv struct Module {
+    uri: Option<str>,
+    is_directory: bool,
+}
+
+@derive(Copy)
+priv enum Entry {
+    Absent,
+    File,
+    Directory,
+    /// A symbolic link, which Luau does not follow, or a special file.
+    Other,
+    /// The lookup failed, so what is there is unknown.
+    Unknown,
+}
+
+/// The URI of the file that `require(specifier)` loads. Never leaves the workspace root that holds
+/// `importer`. That root may be a symbolic link, but links below it are not followed.
+priv fn resolve_file(
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    importer: str,
+    specifier: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if specifier.len() > MAX_SPECIFIER_BYTES || std.bytes.find_byte_opt(specifier, 0).is_some() {
+        return .None
+    }
+    let path = specifier.replace("\\", "/")
+    let from_self = path.len() >= 5 && std.bytes.eq_ignore_ascii_case(path, 0, 5, "@self") &&
+        (path.len() == 5 || path.byte(5) == '/')
+    if !from_self && !path.starts_with("./") && !path.starts_with("../") {
+        return .None
+    }
+    let importer_path = file_path(importer)?
+    let root = roots[enclosing_root(roots, importer_path)?]
+    // A client can name a file as a root. Its module path would then lie outside that root.
+    if importer_path == root {
+        return .None
+    }
+    let module = module_path(importer_path)?
+    if !reachable(root, module) {
+        return .None
+    }
+    // The runtime refuses an ambiguous importer. If the importer is a link, another file may have
+    // been found in its place.
+    let located = locate(documents, root, module)
+    if file_path(located?.uri?) != .Some(importer_path) {
+        return .None
+    }
+    if !from_self {
+        module = parent_module(root, module)?
+        located = .None
+    }
+    let names = std.text.split_views(path, "/")
+    let first: u64 = if from_self { 1 } else { 0 }
+    for i in first..names.len() {
+        let name = names[i]
+        if name == "" || name == "." {
+            continue
+        }
+        if name == ".." {
+            // The directory above a module that was found exists and is not a link, and passing
+            // through it is allowed even if it is ambiguous. It is looked up if the path ends there.
+            module = parent_module(root, module)?
+            located = .None
+            continue
+        }
+        if name == ".config" {
+            return .None
+        }
+        if located is .Some(here) && !here.is_directory {
+            return .None
+        }
+        module = "$module/$name"
+        located = locate(documents, root, module)
+        if located.is_none() {
+            return .None
+        }
+    }
+    if located.is_none() {
+        located = locate(documents, root, module)
+    }
+    located?.uri
+}
+
+/// `path` without the suffix that makes it a module. An `init` file stands for its directory.
+priv fn module_path(path: str) -> Option<str> {
+    for suffix in ["/init.luau", "/init.lua", ".luau", ".lua"] {
+        if path.ends_with(suffix) {
+            let module = path[0..path.len() - suffix.len()]
+            return if module == "" || module.ends_with("/") { .None } else { .Some(module.clone()) }
+        }
+    }
+    .None
+}
+
+/// The module above `module`, unless that leaves `root`. As in Luau, `/` is not a module.
+priv fn parent_module(root: str, module: str) -> Option<str> {
+    if module == root {
+        return .None
+    }
+    let slash = std.bytes.rfind_byte(module, '/')?
+    if slash == 0 { .None } else { .Some(module[0..slash].clone()) }
+}
+
+/// Whether every directory between `root` and `module` is a real one, or is not on disk yet.
+priv fn reachable(root: str, module: str) -> bool needs { std.sys.Fs } {
+    for i in root.len()..module.len() {
+        if i == root.len() || module.byte(i) != '/' {
+            continue
+        }
+        match disk_entry(module[0..i]) {
+            .Directory => {},
+            .Absent => return true,
+            .File | .Other | .Unknown => return false,
+        }
+    }
+    true
+}
+
+/// `.None` if `module` is missing, ambiguous or unknown. The directory above it must be reachable.
+priv fn locate(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    module: str,
+) -> Option<Module> needs { std.sys.Fs } {
+    let found: Option<str> = .None
+    // The files beside a root are outside it. `init` files are only reached through their directory.
+    if module != root && !module.ends_with("/init") {
+        for suffix in [".luau", ".lua"] {
+            if !add_candidate(documents, "$module$suffix", mut found) {
+                return .None
+            }
+        }
+    }
+    let is_directory = module == root || match disk_entry(module) {
+        .Directory => true,
+        .Absent => overlay_directory(documents, module),
+        .File | .Other => false,
+        .Unknown => return .None,
+    }
+    if is_directory {
+        if found.is_some() {
+            return .None
+        }
+        for suffix in ["/init.luau", "/init.lua"] {
+            if !add_candidate(documents, "$module$suffix", mut found) {
+                return .None
+            }
+        }
+    }
+    if found.is_none() && !is_directory {
+        return .None
+    }
+    .Some(Module { uri: found, is_directory })
+}
+
+/// False if the file at `path` cannot be used or is the second one found.
+priv fn add_candidate(
+    documents: std.SecureMap<str, Document>,
+    path: str,
+    mut found: Option<str>,
+) -> bool needs { std.sys.Fs } {
+    let on_disk = match disk_entry(path) {
+        .File => true,
+        .Absent => false,
+        .Directory | .Other => return true,
+        .Unknown => return false,
+    }
+    let uri = match overlay_for(documents, path) {
+        .Open(uri) => uri,
+        .Unavailable => return false,
+        .Absent => if on_disk { file_uri(path) } else { return true },
+    }
+    if found.is_some() {
+        return false
+    }
+    found = .Some(uri)
+    true
+}
+
+priv fn disk_entry(path: str) -> Entry needs { std.sys.Fs } {
+    let kind = try { std.sys.Fs.stat(path)?.kind } catch {
+        e => return if e.kind == .NotFound || e.kind == .NotDir { .Absent } else { .Unknown },
+    }
+    match kind {
+        .File => .File,
+        .Dir => .Directory,
+        .Symlink | .Other => .Other,
+    }
+}
