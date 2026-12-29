@@ -1,0 +1,164 @@
+namespace luau_lsp
+
+/// A source whose `^` was taken out, with the environment that it is read in.
+priv struct SymbolCase {
+    document: Document,
+    types: LocalTypes,
+    offset: u32,
+}
+
+priv struct SymbolSetup {
+    definitions: str = "",
+    disabled: Vec<str> = [],
+    roblox: bool = false,
+    map: str = "",
+}
+
+priv fn symbol_case(setup: SymbolSetup, marked: str) -> SymbolCase fails { std.sys.IoError, NotFound, MapError } {
+    let offset = marked.find("^")?
+    let source = "${marked[..offset]}${marked[offset + 1..]}"
+    provide { std.sys.Random.Fixed } {
+        let store = EnvironmentStore {}
+        prepare_standard(mut store)
+        let .Some(standard) = store.standard else { assert false }
+        let level: Option<SecurityLevel> = if setup.roblox { .Some(.PluginSecurity) } else { .None }
+        let input = DefinitionSource { path: "/w/api.d.luau", text: std.bytes.Bytes.from_vec(std.bytes.of_str(setup.definitions)) }
+        let custom = profile_definitions([move input], level)
+        assert custom.issue.is_none()
+        let document = resolved_text(source)?
+        let types = local_arena(document)
+        types.store.roblox = level
+        install_environment(mut types, document, standard, custom, setup.disabled)
+        if level is .Some(allowed) { install_engine(mut types, document, allowed) }
+        if !setup.map.is_empty() { install_instances(mut types, document, map_of(setup.map)?, "Main.luau") }
+        types = infer_types(document, move types, false)
+        SymbolCase { document, types, offset: offset.to_u32() }
+    }
+}
+
+/// The key of the name after the `^`, or `-`.
+priv fn hovered(setup: SymbolSetup, marked: str) -> str fails { std.sys.IoError, NotFound, MapError } {
+    let found = symbol_case(setup, marked)?
+    let token = std.slice.partition_point(found.document.tokens, { token => token.start < found.offset })
+    hover_symbol(found.types, found.document, token.to_u32()) ?? "-"
+}
+
+/// The key of the suggestion `label` at the `^`, `-` if it has none, or `absent`.
+priv fn offered(setup: SymbolSetup, marked: str, label: str) -> str fails { std.sys.IoError, NotFound, MapError } {
+    let found = symbol_case(setup, marked)?
+    let document: view Document = found.document
+    let types: view LocalTypes = found.types
+    let site = completion_site(document, found.offset)
+    let list = match site.context {
+        .Member(separator) => if types.receivers.lookup(separator) is .Some(owner) {
+            member_suggestions(document, types, separator, owner, label)
+        } else { Suggestions {} },
+        .Qualified(module) => imported_type_suggestions(document, types, module, label),
+        .Value | .Type | .Silent => lexical_suggestions(document, site, label),
+    }
+    suggest_ambient(document, types, site, label, mut list)
+    for item in list.entries {
+        if item.name == label { return completion_symbol(types, document, site, item) ?? "-" }
+    }
+    "absent"
+}
+
+priv const DOCUMENTED: str = "declare extern type Animal with
+    name: string
+    function speak(self): string
+end
+declare extern type Dog extends Animal with
+    breed: string
+end
+export type Options = { depth: number }
+declare dog: Dog
+declare pet: Dog?
+declare kennel: { open: (count: number) -> Dog, size: number }
+declare spare: Options
+"
+
+test "a standard library name has a key only while the library declares it" {
+    let plain = SymbolSetup {}
+    assert hovered(plain, "^print(1)")? == "global/print"
+    assert hovered(plain, "math.^floor(1)")? == "global/math.floor"
+    assert hovered(plain, "local m = math\nm.^floor(1)")? == "global/math.floor"
+    assert hovered(plain, "math.^missing(1)")? == "-"
+    assert hovered(plain, "^missing(1)")? == "-"
+    let cut = SymbolSetup { disabled: ["print", "math.floor"] }
+    assert hovered(cut, "^print(1)")? == "-"
+    assert hovered(cut, "math.^floor(1)")? == "-"
+    assert hovered(cut, "math.^ceil(1)")? == "global/math.ceil"
+}
+
+test "a local name or a table that looks like a library has no key" {
+    let plain = SymbolSetup {}
+    assert hovered(plain, "local function print(x) end\n^print(1)")? == "-"
+    assert hovered(plain, "local math = { floor = function(n: number) return n end }\nmath.^floor(1)")? == "-"
+    assert hovered(plain, "local other = { floor = math.floor }\nother.^floor(1)")? == "-"
+    let custom = SymbolSetup { definitions: DOCUMENTED }
+    assert hovered(custom, "type Dog = { breed: string }\nlocal d: Dog = nil :: any\nprint(d.^breed)")? == "-"
+    assert hovered(custom, "type Dog = { breed: string }\nlocal d: ^Dog = nil :: any")? == "-"
+    assert hovered(custom, "local o: Options = { depth = 1 }\nprint(o.^depth)")? == "-"
+}
+
+test "a string method has the key of the string library" {
+    let plain = SymbolSetup {}
+    assert hovered(plain, "local s = tostring(1)\ns:^upper()")? == "global/string.upper"
+    assert hovered(plain, "('x'):^upper()")? == "global/string.upper"
+    assert hovered(plain, "local function f(s: 'a' | 'b') return s:^upper() end")? == "global/string.upper"
+    assert hovered(SymbolSetup { disabled: ["string.upper"] }, "('x'):^upper()")? == "-"
+    assert offered(plain, "local s: string = ''\ns:^", "upper")? == "global/string.upper"
+}
+
+test "a class member has the key of the class that declares it" {
+    let custom = SymbolSetup { definitions: DOCUMENTED }
+    assert hovered(custom, "print(dog.^breed)")? == "globaltype/Dog.breed"
+    assert hovered(custom, "dog:^speak()")? == "globaltype/Animal.speak"
+    assert hovered(custom, "print(pet.^name)")? == "globaltype/Animal.name"
+    assert hovered(custom, "kennel.^open(1):speak()")? == "global/kennel.open"
+    assert hovered(custom, "kennel.open(1):^speak()")? == "globaltype/Animal.speak"
+    assert hovered(custom, "local d: ^Dog = dog")? == "globaltype/Dog"
+    assert hovered(custom, "local o: ^Options = spare")? == "globaltype/Options"
+    assert offered(custom, "dog:^", "speak")? == "globaltype/Animal.speak"
+    assert offered(custom, "local d: ^", "Dog")? == "globaltype/Dog"
+}
+
+test "Studio members, constructors and enums have separate keys" {
+    let studio = SymbolSetup { roblox: true }
+    assert hovered(studio, "Instance.^new('Part')")? == "global/Instance.new"
+    assert hovered(studio, "print(Instance.new('Part').^Name)")? == "globaltype/Instance.Name"
+    assert hovered(studio, "print(Vector3.^new(1, 2, 3).Magnitude)")? == "global/Vector3.new"
+    assert hovered(studio, "print(Vector3.new(1, 2, 3).^Magnitude)")? == "globaltype/Vector3.Magnitude"
+    assert hovered(studio, "local p: ^BasePart")? == "globaltype/BasePart"
+    assert hovered(studio, "print(Enum.^Material.Grass)")? == "enum/Material"
+    assert hovered(studio, "print(Enum.Material.^Grass)")? == "enum/Material.Grass"
+    assert hovered(studio, "print(Enum.Material.Grass.^Value)")? == "globaltype/EnumItem.Value"
+    assert hovered(studio, "Enum.Material:^GetEnumItems()")? == "globaltype/Enum.GetEnumItems"
+    assert hovered(studio, "local m: Enum.^Material")? == "enum/Material"
+    assert hovered(studio, "local m: ^Enum.Material")? == "global/Enum"
+    assert hovered(studio, "local Enum = { Material = { Grass = 1 } }\nprint(Enum.Material.^Grass)")? == "-"
+    assert offered(studio, "local x = Enum.Material.^", "Grass")? == "enum/Material.Grass"
+    assert offered(studio, "local m: Enum.^", "Material")? == "enum/Material"
+    assert offered(studio, "local p: ^", "BasePart")? == "globaltype/BasePart"
+}
+
+test "a child in the project map does not get the key of a class member" {
+    let studio = SymbolSetup {
+        roblox: true,
+        map: r#"{"name":"Game","className":"DataModel","children":[
+            {"name":"Workspace","className":"Workspace","children":[{"name":"Base","className":"Part"}]}
+        ]}"#,
+    }
+    assert hovered(studio, "print(workspace.^Base)")? == "-"
+    assert hovered(studio, "print(workspace.Base.^Parent)")? == "globaltype/Instance.Parent"
+    assert hovered(studio, "print(workspace.^Gravity)")? == "globaltype/Workspace.Gravity"
+}
+
+test "completion gives a key to a global but not to the local that hides it" {
+    let plain = SymbolSetup {}
+    assert offered(plain, "local x = ^", "print")? == "global/print"
+    assert offered(plain, "local x = math.^", "floor")? == "global/math.floor"
+    assert offered(plain, "local print = 1\nlocal x = ^", "print")? == "-"
+    assert offered(plain, "local math = { floor = 1 }\nlocal x = math.^", "floor")? == "-"
+    assert offered(SymbolSetup { disabled: ["print"] }, "local x = ^", "print")? == "absent"
+}

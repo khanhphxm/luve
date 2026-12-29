@@ -1,0 +1,123 @@
+namespace luau_lsp
+
+/// Makes `body` the cached copy of `url` in `root`, complete or not at all. Refuses links below
+/// `root`. Whatever stands at the name of the copy is replaced, never written through.
+priv fn write_remote(root: str, url: str, body: [u8])
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc }
+    fails { RemoteError }
+{
+    // What `read_remote` would refuse must not replace a copy it accepts.
+    if body.len() > MAX_MODULE_BYTES {
+        fail .TooLarge
+    }
+    std.bytes.validate_utf8(body) catch {
+        std.Malformed { .. } => fail .InvalidData,
+    }
+    let name = std.path.file_name(remote_path(root, url)) catch {
+        std.NotFound {} => fail .Cache,
+    }
+    let directory = open_cache(root)?
+    defer std.os.DirFd.close_quiet(move directory)
+    publish_copy(directory, name, body)?
+}
+
+/// The cached copy of `url` in `root`. Its text is as untrusted as what was downloaded.
+priv fn read_remote(root: str, url: str) -> std.bytes.Bytes
+    needs { std.sys.Fs, ConfigFiles }
+    fails { SettingsError }
+{
+    let opened = open_module(root, remote_path(root, url)) catch {
+        _ => fail unusable_copy("cannot be read safely"),
+    }
+    let .Some(fd) = opened else {
+        fail .Invalid { message: "a remote file is not cached; run `luau-lsp fetch` with its URL" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    read_copy(fd) catch {
+        ModuleError.Unavailable => fail unusable_copy("cannot be read safely"),
+        ModuleError.Limit => fail unusable_copy("is too large"),
+        ModuleError.InvalidText => fail unusable_copy("is not valid UTF-8"),
+    }
+}
+
+priv fn read_copy(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { ModuleError } {
+    let file = module_stat(fd)?
+    if file.kind != .File {
+        fail .Unavailable
+    }
+    if file.len > MAX_MODULE_BYTES {
+        fail .Limit
+    }
+    read_module(fd, file)?
+}
+
+/// Does not name the URL, which may hold anything.
+priv fn unusable_copy(reason: str) -> SettingsError {
+    .Invalid {
+        message: "the cached copy of a remote file $reason; remove `.luau-lsp/cache` and run `luau-lsp fetch` with its URL",
+    }
+}
+
+/// Opens the directory that `remote_path` names, creating what is missing of it below `root`.
+priv fn open_cache(root: str) -> std.os.DirFd needs { std.sys.Fs, std.os.Libc } fails { RemoteError } {
+    let opened = std.sys.Fs.open(root, .ReadNonBlock) catch {
+        std.sys.IoError { .. } => fail .Cache,
+    }
+    defer std.sys.Fs.close_quiet(move opened)
+    if !std.sys.Fs.allow_native_child_mutations(opened) {
+        fail .Cache
+    }
+    // Only lent: `into_raw` gives the descriptor up without closing it.
+    let lent = std.os.DirFd.from_raw(opened.borrow().raw_fd())
+    let entered = try enter_directory(lent, ".luau-lsp")
+    let _ = std.os.DirFd.into_raw(move lent)
+    let parent = move entered?
+    defer std.os.DirFd.close_quiet(move parent)
+    enter_directory(parent, "cache")?
+}
+
+/// Opens `name` in `parent`, creating it if nothing is there. Fails if it is a link.
+priv fn enter_directory(parent: std.os.DirFd, name: str) -> std.os.DirFd
+    needs { std.os.Libc }
+    fails { RemoteError }
+{
+    parent.mkdir_at_bytes(name, 493) catch { // 0o755, before the umask
+        std.os.Errno { code } => if code != std.os.EEXIST { fail .Cache },
+    }
+    parent.open_dir_at_nofollow(name) catch {
+        std.os.Errno { .. } => fail .Cache,
+    }
+}
+
+/// Renaming within the open `directory` neither follows a link nor shows a reader half a file.
+priv fn publish_copy(directory: std.os.DirFd, name: str, body: [u8])
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc }
+    fails { RemoteError }
+{
+    let nonce = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => fail .Cache,
+    }
+    let staged = "$name.${std.enc.hex_str(nonce)}.tmp"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let fd = directory.open_at_bytes(staged, flags, 420) catch { // 0o644, before the umask
+        std.os.Errno { .. } => fail .Cache,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer discard_staged(directory, staged)
+    try {
+        std.sys.Fs.write_all(fd, body)?
+        // Or a power loss could leave an empty copy, which reads as one that defines nothing.
+        std.sys.Fs.sync(fd, .Ordered)?
+        directory.rename_at_bytes(staged, directory, name)?
+    } catch {
+        _ => fail .Cache,
+    }
+}
+
+priv fn discard_staged(directory: std.os.DirFd, staged: str) needs { std.os.Libc } {
+    directory.unlink_at(staged, 0) catch {
+        // The caller already reports a failed cache publication. The staging suffix is
+        // never accepted on the read path.
+        std.os.Errno { .. } => return,
+    }
+}

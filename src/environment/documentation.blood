@@ -1,0 +1,228 @@
+namespace luau_lsp
+
+/// How many symbols, keys, overloads, parameters and returns documentation files may hold together.
+priv const MAX_DOCUMENTATION_ITEMS: u64 = 262_144
+/// How much text they may hold together, with what overloads and keys copy.
+priv const MAX_DOCUMENTATION_BYTES: u64 = 8_388_608
+
+/// Untrusted text from a documentation file. A renderer must escape `summary` and `sample`.
+@derive(Eq, Show)
+priv struct Documentation {
+    summary: str,
+    /// An `https://` URL that cannot end a Markdown link early.
+    link: Option<str> = .None,
+    sample: Option<str> = .None,
+}
+
+priv struct DocIndex {
+    /// By symbol without its package, such as `global/math.floor` for `@luau/global/math.floor`.
+    entries: std.BTreeMap<str, Documentation> = std.BTreeMap.new(),
+    /// Why the first file that was left out was left out.
+    issue: Option<str> = .None,
+}
+
+@derive(Copy)
+priv struct DocLimit {}
+
+@derive(Copy)
+priv struct DocUsage {
+    items: u64 = 0,
+    bytes: u64 = 0,
+}
+
+/// `symbol` has the documentation of `target` if it has no summary of its own.
+priv struct DocReference {
+    symbol: str,
+    target: str,
+}
+
+priv struct DocFile {
+    entries: std.BTreeMap<str, Documentation> = std.BTreeMap.new(),
+    overloads: Vec<DocReference> = [],
+    keys: Vec<DocReference> = [],
+}
+
+/// The documentation in `files`, which hold the JSON that luau-lsp reads: an object from symbols to
+/// entries. The last file that documents a symbol wins, and a file with an error documents nothing.
+priv fn documentation(files: [DefinitionSource]) -> DocIndex {
+    let index = DocIndex {}
+    let usage = DocUsage {}
+    for file in files {
+        let text = json_text(file.text)
+        let after = usage
+        let problem: Option<str> = try {
+            let entries = read_documentation(text, mut after)?
+            usage = after
+            while entries.pop_first() is .Some(entry) {
+                let (symbol, found) = move entry
+                if names_symbol(symbol) { index.entries.insert(move symbol, move found) }
+            }
+            .None
+        } catch {
+            std.json.Bad { at, expected, .. } => .Some(documentation_error(file.path, text, at, expected)),
+            DocLimit {} => .Some(documentation_over_limit(file.path)),
+        }
+        if index.issue.is_none() { index.issue = move problem }
+    }
+    index
+}
+
+/// `text` without the byte order mark that some editors write.
+priv fn json_text(text: [u8]) -> [u8] {
+    if text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { text[3..text.len()] } else { text }
+}
+
+priv fn documentation_error(path: str, text: [u8], at: u64, expected: str) -> str {
+    let place = std.json.Bad { at, expected: "", found: .Other }.location(text)
+    let what = if expected == "str" { "a valid string" } else { expected }
+    "$path:${place.line}:${place.column}: expected $what"
+}
+
+priv fn documentation_over_limit(path: str) -> str {
+    let size = MAX_DOCUMENTATION_BYTES / 1_048_576
+    "$path: documentation files may hold $size MiB and $MAX_DOCUMENTATION_ITEMS items together"
+}
+
+/// Every entry of one file by symbol without its package, also those that only other entries name.
+priv fn read_documentation(text: [u8], mut usage: DocUsage) -> std.BTreeMap<str, Documentation>
+    fails { std.json.Bad, DocLimit }
+{
+    use_bytes(mut usage, text.len())?
+    let file = DocFile {}
+    let p = std.json.Pull.with_surrogates(text, .Reject)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        use_item(mut usage)?
+        read_entry(mut p, mut file, std.json.key_str(key)?, mut usage)?
+    }
+    if !p.at_end() { fail std.json.Bad { at: p.offset(), expected: "the end of the file", found: .Other } }
+    // A key can name a function that has only overloads.
+    copy_references(mut file.entries, file.overloads, mut usage)?
+    copy_references(mut file.entries, file.keys, mut usage)?
+    file.entries
+}
+
+priv fn read_entry(mut p: std.json.Pull, mut file: DocFile, symbol: str, mut usage: DocUsage)
+    fails { std.json.Bad, DocLimit }
+{
+    let path = without_package(symbol)
+    let entry = Documentation { summary: "" }
+    let first_overload: Option<str> = .None
+    p.enter_object()?
+    while p.next_field_key()? is .Some(field) {
+        if std.json.key_eq(field, "documentation") {
+            entry.summary = written(p.read_str()?) ?? ""
+        } else if std.json.key_eq(field, "learn_more_link") {
+            let link = p.read_str()?
+            entry.link = if safe_link(link) { .Some(link) } else { .None }
+        } else if std.json.key_eq(field, "code_sample") {
+            entry.sample = written(p.read_str()?)
+        } else if std.json.key_eq(field, "keys") {
+            p.enter_object()?
+            while p.next_field_key()? is .Some(raw) {
+                use_item(mut usage)?
+                let key = std.json.key_str(raw)?
+                let target = p.read_str()?
+                if is_member(without_package(target), path, key) { continue }
+                use_bytes(mut usage, path.len() + key.len() + 1)?
+                file.keys.push(DocReference { symbol: "$path.$key", target: without_package(target).to_owned() })
+            }
+        } else if std.json.key_eq(field, "overloads") {
+            p.enter_object()?
+            while p.next_field_key()?.is_some() {
+                use_item(mut usage)?
+                let target = p.read_str()?
+                if first_overload.is_none() { first_overload = .Some(without_package(target).to_owned()) }
+            }
+        } else if std.json.key_eq(field, "params") {
+            p.enter_array()?
+            while p.next_elem_kind()?.is_some() {
+                use_item(mut usage)?
+                check_parameter(mut p)?
+            }
+        } else if std.json.key_eq(field, "returns") {
+            p.enter_array()?
+            while p.next_elem_kind()?.is_some() {
+                use_item(mut usage)?
+                let _ = p.read_str_raw()?
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if first_overload is .Some(target) { file.overloads.push(DocReference { symbol: path.to_owned(), target }) }
+    if !entry.summary.is_empty() || entry.link.is_some() || entry.sample.is_some() {
+        file.entries.insert(path.to_owned(), move entry)
+    }
+}
+
+/// A parameter names itself and the symbol that documents it, both optional.
+priv fn check_parameter(mut p: std.json.Pull) fails { std.json.Bad } {
+    p.enter_object()?
+    while p.next_field_key()? is .Some(field) {
+        if std.json.key_eq(field, "name") || std.json.key_eq(field, "documentation") {
+            let _ = p.read_str_raw()?
+        } else {
+            p.skip_value()?
+        }
+    }
+}
+
+/// Copies one step only, so references that name each other end.
+priv fn copy_references(
+    mut entries: std.BTreeMap<str, Documentation>,
+    references: [DocReference],
+    mut usage: DocUsage,
+) fails { DocLimit } {
+    for reference in references {
+        if entries.get_view(reference.symbol) is .Some(own) && !own.summary.is_empty() { continue }
+        let .Some(target) = entries.get_view(reference.target) else { continue }
+        // Many symbols can name one long entry.
+        use_bytes(mut usage, target.summary.len() + (target.link ?? "").len() + (target.sample ?? "").len())?
+        let copy = target.to_owned()
+        entries.insert(reference.symbol.clone(), move copy)
+    }
+}
+
+priv fn use_item(mut usage: DocUsage) fails { DocLimit } {
+    if usage.items == MAX_DOCUMENTATION_ITEMS { fail DocLimit {} }
+    usage.items += 1
+}
+
+priv fn use_bytes(mut usage: DocUsage, count: u64) fails { DocLimit } {
+    if count > MAX_DOCUMENTATION_BYTES - usage.bytes { fail DocLimit {} }
+    usage.bytes += count
+}
+
+/// `global/math.floor` for `@luau/global/math.floor`.
+priv fn without_package(symbol: str) -> view str {
+    if !symbol.starts_with("@") { return symbol }
+    let slash = symbol.find("/") catch { NotFound { .. } => return symbol }
+    symbol[slash + 1..symbol.len()]
+}
+
+/// Whether `path` is a global, a type, an enum or a member, and not a part of one such as
+/// `global/print/param/0`.
+priv fn names_symbol(path: str) -> bool {
+    let slash = path.find("/") catch { NotFound { .. } => return false }
+    path[0..slash] is "global" | "globaltype" | "enum" && !path[slash + 1..path.len()].contains("/")
+}
+
+/// Whether `path` is `$owner.$key`.
+priv fn is_member(path: str, owner: str, key: str) -> bool {
+    path.len() == owner.len() + 1 + key.len()
+        && path.starts_with(owner)
+        && path.byte(owner.len()) == '.'
+        && path.ends_with(key)
+}
+
+priv fn written(move text: str) -> Option<str> { if text.trim().is_empty() { .None } else { .Some(text) } }
+
+priv fn safe_link(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() == 8 { return false }
+    for i in 0..url.len() {
+        let byte = url.byte(i)
+        if byte <= ' ' || byte >= 0x7F || byte is '<' | '>' | '(' | ')' | '\\' { return false }
+    }
+    true
+}

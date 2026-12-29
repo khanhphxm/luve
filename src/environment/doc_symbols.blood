@@ -1,0 +1,166 @@
+namespace luau_lsp
+
+/// The documentation key of the name at `token`, such as `global/math.floor`,
+/// `globaltype/Instance.Parent` or `enum/Material.Grass`. `.None` for any name that the
+/// environment does not declare, including one that the file declares itself.
+priv fn hover_symbol(types: LocalTypes, document: Document, token: u32) -> Option<str> {
+    let name = token_str(parsed_file(document), document.tokens[token.to_u64()])
+    if types.store.enum_names.contains(token) { return .Some("enum/$name") }
+    match target_at(document, token)? {
+        .Global => {
+            let _ = ambient_value(types, document, token)?
+            .Some("global/$name")
+        }
+        .UnresolvedType => {
+            if !types.store.ambient_types.contains(name) && !engine_names_type(types, name) { return .None }
+            .Some("globaltype/$name")
+        }
+        .Member => member_symbol(types, document, prior_completion_token(document.tokens, token)?, name),
+        _ => .None,
+    }
+}
+
+/// The same for `item`, which completion offers at `site`.
+priv fn completion_symbol(types: LocalTypes, document: Document, site: CompletionSite, item: Suggestion) -> Option<str> {
+    match site.context {
+        .Member(separator) => member_symbol(types, document, separator, item.name),
+        .Qualified(module) => {
+            // Only the enums are offered without a type. An import has a binding for each of its own.
+            let listed = item.kind == .Type && item.ty == .Unknown
+            if !listed || name_text(parsed_file(document), module) != b"Enum" { return .None }
+            .Some("enum/${item.name}")
+        }
+        .Value | .Type | .Silent => {
+            if item.ty is .Binding(id) {
+                if types.store.ambient_types.lookup(item.name) != .Some(id) { return .None }
+                return .Some("globaltype/${item.name}")
+            }
+            // Class names are also offered in strings, as for `Instance.new`.
+            if item.kind == .Type { return if engine_names_type(types, item.name) { .Some("globaltype/${item.name}") } else { .None } }
+            let .Value(ty) = item.ty else { return .None }
+            if types.environment.values.lookup(item.name) != .Some(ty) { return .None }
+            .Some("global/${item.name}")
+        }
+    }
+}
+
+priv fn engine_names_type(types: LocalTypes, name: str) -> bool {
+    types.store.roblox.is_some() && (engine_row(CLASS_ROWS, name).is_some() || engine_datatype(name))
+}
+
+/// The key of the member `name` of the value before the `.` or `:` at token `separator`.
+priv fn member_symbol(types: LocalTypes, document: Document, separator: u32, name: str) -> Option<str> {
+    let owner = types.receivers.lookup(separator)?
+    // The receiver of a string method has the type of the library.
+    if types.environment.string_lib == .Some(owner) {
+        return library_symbol(types, document, "string", owner, name)
+    }
+    let before = prior_completion_token(document.tokens, separator)?
+    if target_at(document, before) == .Some(Target.Global) && ambient_value(types, document, before) is .Some(value) {
+        let global = token_str(parsed_file(document), document.tokens[before.to_u64()])
+        if library_symbol(types, document, global, value, name) is .Some(symbol) { return .Some(move symbol) }
+    }
+    if types.store.nodes[owner.raw.to_u64()] is .Table(_) {
+        return library_symbol(types, document, global_of(types, owner)?, owner, name)
+    }
+    let left = MAX_SHARED_OWNERS
+    owner_symbol(types, document, owner, name, mut left)
+}
+
+/// The only global whose declaration gave `ty`, as for `local m = math`. Tables that are merely
+/// alike have different ids.
+priv fn global_of(types: LocalTypes, ty: TypeId) -> Option<view str> from { types } {
+    let values = types.environment.values.values_view()
+    let found: Option<u64> = .None
+    for i in 0..values.len() {
+        if values[i] != ty { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    let names = types.environment.values.keys_view()
+    .Some(names[found?])
+}
+
+/// The key of a field of the global table `global`, if its type `ty` still has the field.
+priv fn library_symbol(types: LocalTypes, document: Document, global: str, ty: TypeId, name: str) -> Option<str> {
+    let .Table(table) = types.store.nodes[unaliased(types, meta_base(types, ty)).raw.to_u64()] else { return .None }
+    let _ = declared_field(types, document, table, name)?
+    .Some("global/$global.$name")
+}
+
+/// The most parts of a union that one lookup looks at.
+priv const MAX_SHARED_OWNERS: u64 = 64
+
+/// The key of a member of a class or string. In a union, all parts must have the same one.
+priv fn owner_symbol(types: LocalTypes, document: Document, owner: TypeId, name: str, mut left: u64) -> Option<str> {
+    if left == 0 { return .None }
+    left -= 1
+    let part = present_part(types, owner)
+    match types.store.nodes[part.raw.to_u64()] {
+        .Extern(class) => class_symbol(types, document, class, name),
+        .StringLiteral(_) | .Primitive(.String) => {
+            library_symbol(types, document, "string", types.environment.string_lib?, name)
+        }
+        .Union(index) => {
+            let shared: Option<str> = .None
+            for member in types.store.joins[index.to_u64()] {
+                if types.store.nodes[unaliased(types, member).raw.to_u64()] is .Primitive(.Nil | .Never) { continue }
+                let symbol = owner_symbol(types, document, member, name, mut left)?
+                if shared is .Some(known) && known != symbol { return .None }
+                shared = .Some(move symbol)
+            }
+            shared
+        }
+        _ => .None,
+    }
+}
+
+/// The key of a member under the nearest class that declares it.
+priv fn class_symbol(types: LocalTypes, document: Document, class: u32, name: str) -> Option<str> {
+    let at = class
+    for _ in 0..MAX_TYPE_DEPTH {
+        let entry: view ExternClass = types.store.classes[at.to_u64()]
+        // The own fields of a mapped instance are its parent and children in the project.
+        let mapped = entry.origin == STUDIO_BUILD && entry.profile == MAPPED_CLASS
+        if !mapped && declared_field(types, document, class_table(types.store, at)?, name) is .Some(field) {
+            if entry.origin != STUDIO_BUILD { return .Some("globaltype/${entry.name}.$name") }
+            let method = types.store.nodes[unaliased(types, field.value).raw.to_u64()] is .Function(_)
+            return engine_member_symbol(entry.name, name, method)
+        }
+        at = class_ancestor(types, at)?
+    }
+    .None
+}
+
+/// Roblox documents the global `Enum` as the class `Enums`, `Enum.Material` as an `Enum` and
+/// `Enum.Material.Grass` as an `EnumItem`.
+priv fn engine_member_symbol(class: str, name: str, method: bool) -> Option<str> {
+    if class == "Enum" { return .Some(if method { "globaltype/Enums.$name" } else { "enum/$name" }) }
+    if class.starts_with("Enum.") {
+        if !class.ends_with(".Items") { return .Some("globaltype/EnumItem.$name") }
+        if method { return .Some("globaltype/Enum.$name") }
+        return .Some("enum/${class[5..class.len() - 6]}.$name")
+    }
+    // `game` also has a field for each service, which is not a member in the API.
+    if class == "DataModel" && !engine_declares(class, name) { return .None }
+    .Some("globaltype/$class.$name")
+}
+
+/// The last field with a name wins, as for a read.
+priv fn declared_field(types: LocalTypes, document: Document, table: u32, name: str) -> Option<TypeField> {
+    let file = parsed_file(document)
+    let wanted: [u8] = name
+    let fields: view Vec<TypeField> = types.store.tables[table.to_u64()]
+    let i = fields.len()
+    while i > 0 {
+        i -= 1
+        let field = fields[i]
+        let .Name(token) = field.key else { continue }
+        if type_word_kind(types.store, file, token) == .Name {
+            if type_word(types.store, file, token) == wanted { return .Some(field) }
+        } else if type_field_name(types.store, document, token) is .Some(text) && text.view_of() == wanted {
+            return .Some(field)
+        }
+    }
+    .None
+}
