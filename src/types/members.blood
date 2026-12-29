@@ -12,9 +12,15 @@ priv struct Members {
     joined: Map<(u32, Vec<u8>), MemberRead> = [],
 }
 
+@derive(Copy)
+priv struct MemberSlot {
+    token: u32,
+    value: TypeId,
+}
+
 priv struct TableMembers {
     /// Without fields that are only written.
-    names: Map<Vec<u8>, TypeId>,
+    names: Map<Vec<u8>, MemberSlot>,
     /// Like Luau, keeps only the first one.
     indexer: Option<MemberIndexer>,
 }
@@ -30,11 +36,16 @@ priv struct MemberIndexer {
 priv enum MemberRead {
     Found(TypeId),
     Waiting(TypeId),
+    WaitingPack(PackId),
     /// The type is known, and does not declare the name.
     Absent,
     /// The type has no value that a read could succeed on, such as nil.
     Nothing,
     Unknown,
+}
+
+priv fn waiting_pack(mut facts: Inference, pack: PackId) -> MemberRead {
+    if pending_pack(facts.types.store, pack).is_some() { .WaitingPack(pack) } else { .Unknown }
 }
 
 /// The parts of a union or intersection of field types.
@@ -57,10 +68,23 @@ priv struct MemberParts {
 /// Like Luau 0.751, reads an optional table as if it were there. Unlike Luau, a union needs the
 /// name in all of its tables.
 priv fn annotated_member(mut facts: Inference, document: Document, owner: TypeId, token: u32) -> Option<TypeId> {
-    let name = field_name(document, token)?
-    match read_member(mut facts, document, owner, name, 0) {
+    let result = named_read(mut facts, document, owner, token)
+    project_member(mut facts, result, .Member(owner, token))
+}
+
+priv fn named_read(mut facts: Inference, document: Document, owner: TypeId, token: u32) -> MemberRead {
+    let .Some(name) = field_name(document, token) else { return .Unknown }
+    if !facts.added_names.is_empty() && meta_parts(facts.types, owner) is .Some(parts) {
+        return meta_member_at(mut facts, document, parts, name, 0, token)
+    }
+    read_member(mut facts, document, owner, name, 0)
+}
+
+priv fn project_member(mut facts: Inference, result: MemberRead, operation: ValueWork) -> Option<TypeId> {
+    match result {
         .Found(ty) => .Some(ty),
-        .Waiting(ty) => .Some(if facts.parameters_settled { ty } else { pending_value(mut facts, .Member(owner, token)) }),
+        .Waiting(_) | .WaitingPack(_) if !facts.parameters_settled => .Some(pending_value(mut facts, operation)),
+        .Waiting(ty) => .Some(ty),
         _ => .None,
     }
 }
@@ -82,9 +106,16 @@ priv fn opened_member(mut facts: Inference, document: Document, ty: TypeId) -> O
 
 priv fn read_member(mut facts: Inference, document: Document, owner: TypeId, name: Vec<u8>, depth: u64) -> MemberRead {
     if depth == MAX_TYPE_DEPTH { return .Unknown }
-    let .Some(open) = opened_member(mut facts, document, owner) else { return .Unknown }
+    let .Some(open) = opened_member(mut facts, document, owner) else {
+        let source = unaliased(facts.types, owner)
+        return if blocked(facts.types.store, source).is_some() { .Waiting(source) } else { .Unknown }
+    }
     match facts.types.store.nodes[open.raw.to_u64()] {
         .Table(i) => table_member(mut facts, document, i, name),
+        .Metatable(i) => {
+            let parts = facts.types.store.metatables[i.to_u64()]
+            meta_member(mut facts, document, parts, name, depth)
+        }
         .Optional(inner) => read_member(mut facts, document, inner, name, depth + 1),
         .Union(i) => joined_member(mut facts, document, open, i.to_u64(), .Union, name, depth),
         .Intersection(i) => joined_member(mut facts, document, open, i.to_u64(), .Intersection, name, depth),
@@ -97,7 +128,7 @@ priv fn read_member(mut facts: Inference, document: Document, owner: TypeId, nam
 priv fn table_member(mut facts: Inference, document: Document, table: u32, name: Vec<u8>) -> MemberRead {
     if !index_members(mut facts, document, table) { return .Unknown }
     let .Some(known) = facts.members.tables.get_view(table) else { return .Unknown }
-    if known.names.lookup(name) is .Some(ty) { return .Found(ty) }
+    if known.names.lookup(name) is .Some(slot) { return .Found(slot.value) }
     let .Some(indexer) = known.indexer else { return .Absent }
     if indexer.pending is .Some(ty) { return .Waiting(ty) }
     let .Some(keys) = indexer.keys else { return .Unknown }
@@ -114,12 +145,14 @@ priv fn index_members(mut facts: Inference, document: Document, table: u32) -> b
     }
     let count = facts.types.store.tables[table.to_u64()].len()
     if !spend_members(mut facts, count + 1) { return false }
-    let names: Map<Vec<u8>, TypeId> = Map.new()
+    let names: Map<Vec<u8>, MemberSlot> = Map.new()
     let indexer: Option<MemberIndexer> = .None
     for i in 0..count {
         let field = facts.types.store.tables[table.to_u64()][i]
         if field.key is .Name(token) {
-            if field.access != .Write && field_name(document, token) is .Some(name) { names.insert(move name, field.value) }
+            if field.access != .Write && field_name(document, token) is .Some(name) {
+                names.insert(move name, MemberSlot { token, value: field.value })
+            }
             continue
         }
         if field.access == .Write || indexer.is_some() { continue }
@@ -155,7 +188,7 @@ priv fn joined_member(
     if facts.members.joined.lookup(key) is .Some(known) { return known }
     facts.members.joined.insert((ty.raw, name.clone()), .Unknown)
     let result = read_members(mut facts, document, join, op, name, depth)
-    if result is .Waiting(_) {
+    if result is .Waiting(_) | .WaitingPack(_) {
         let _ = facts.members.joined.remove(key)
     } else {
         facts.members.joined.insert(move key, result)
@@ -173,6 +206,7 @@ priv fn read_members(mut facts: Inference, document: Document, join: u64, op: Sc
         match read_member(mut facts, document, member, name, depth + 1) {
             .Found(ty) => found.push(ty),
             .Waiting(ty) => return .Waiting(ty),
+            .WaitingPack(pack) => return .WaitingPack(pack),
             .Absent => absent = true,
             .Nothing if op == .Union => {}
             .Nothing | .Unknown => return .Unknown,

@@ -1,0 +1,253 @@
+namespace luau_lsp
+
+/// A `typeof` in an annotation. Annotations are read before the walk, but the values that a `typeof`
+/// names are only known once the walk is there. Until then `ty` is a placeholder.
+@derive(Copy)
+priv struct StaticType {
+    token: u32,
+    source: Node,
+    ty: TypeId,
+    /// What gives `ty` its type, if anything still has to.
+    task: u32 = std.u32.MAX,
+}
+
+/// The placeholder for the `Typeof` at `node`, or `.None` if only running its expression could tell
+/// the type. Nothing in the expression is called, except for `setmetatable`, whose result is known.
+priv fn typeof_placeholder(mut store: TypeStore, document: Document, node: Node) -> Option<TypeId> {
+    if node.child_count != 1 { return .None }
+    let source = first_child(document.tree, node)
+    if !has_static_type(document, source) { return .None }
+    let ty = add_type(mut store, .Unavailable)
+    store.typeofs.push(StaticType { token: node.first, source, ty })
+    .Some(ty)
+}
+
+priv fn has_static_type(document: Document, source: Node) -> bool {
+    let tree = document.tree
+    let node = source
+    loop {
+        node = match node.kind {
+            .Nil | .Boolean | .Number | .String | .Interpolation | .Table | .Cast => return true,
+            .Name => {
+                let .Some(.Bound(id)) = target_at(document, node.first) else { return false }
+                return document.resolution.bindings[id.raw.to_u64()].space == .Value
+            }
+            .Group if node.child_count == 1 => first_child(tree, node),
+            .Member | .Index => first_child(tree, node),
+            .Call if attaches_metatable(document, node) => first_child(tree, last_child(tree, node)),
+            _ => return false,
+        }
+    }
+}
+
+/// Whether `node`, a `Call`, is `setmetatable(t, m)` with the function that Luau provides.
+priv fn attaches_metatable(document: Document, node: Node) -> bool {
+    metatable_call(document, node) && last_child(document.tree, node).child_count == 2
+}
+
+/// Lets the walk use a placeholder before it gets to the `typeof`, as with an alias that is declared
+/// further down. Call this once, between reading the declarations and the walk.
+priv fn open_typeofs(mut facts: Inference) {
+    if facts.types.store.typeofs.is_empty() { return }
+    std.slice.sort_by_key(mut facts.types.store.typeofs, { site => site.token })
+    let unknown = unavailable_type(mut facts.types.store)
+    for i in 0..facts.types.store.typeofs.len() {
+        let site = facts.types.store.typeofs[i]
+        facts.types.store.typeofs[i].task = forward_type(mut facts, site.ty, unknown)
+    }
+}
+
+/// Makes `target` wait for the solver to copy `source`.
+priv fn forward_type(mut facts: Inference, target: TypeId, source: TypeId) -> u32 {
+    let task = facts.solver.tasks.len().to_u32()
+    facts.solver.tasks.push(CallTask { work: .Value { target, operation: .Copy(source) } })
+    facts.types.store.nodes[target.raw.to_u64()] = .Pending(task)
+    task
+}
+
+/// Gives each `typeof` in the declared annotations at the tokens `first..end` the type that its
+/// expression has at this point of the walk. Later calls for the same tokens change nothing.
+priv fn resolve_typeofs(mut facts: Inference, document: Document, first: u32, end: u32) {
+    resolve_range(mut facts, document, first, end, false)
+}
+
+/// The same for the `TypeAlias` at `node`.
+priv fn resolve_alias(mut facts: Inference, document: Document, node: Node) {
+    resolve_range(mut facts, document, node.first, node.end, true)
+    let .Some(id) = name_binding(facts, declared_name(document.tree, node)) else { return }
+    let .Alias(index) = facts.types.bindings[id.raw.to_u64()] else { return }
+    let body = facts.types.store.aliases[index.to_u64()].body
+    // Like any other alias without a known type, it is not shown.
+    if available_type(facts.types.store, body).is_none() { facts.types.bindings[id.raw.to_u64()] = .Unavailable }
+}
+
+/// Whether a field that `owner` does not have yet can still be added to it. Unlike in
+/// `awaiting_write`, `owner` can also be an alias, whose `typeof` names the table.
+priv fn awaiting_field(facts: Inference, owner: TypeId) -> bool {
+    if awaiting_write(facts, owner) { return true }
+    if !facts.growing { return false }
+    let .Table(index) = facts.types.store.nodes[unaliased(facts.types, owner).raw.to_u64()] else { return false }
+    facts.shapes.contains(index)
+}
+
+priv fn resolve_range(mut facts: Inference, document: Document, first: u32, end: u32, aliased: bool) {
+    if facts.types.store.typeofs.is_empty() { return }
+    let at = std.slice.partition_point(facts.types.store.typeofs, { site => site.token < first })
+    while at < facts.types.store.typeofs.len() && facts.types.store.typeofs[at].token < end {
+        let site = facts.types.store.typeofs[at]
+        if site.task != std.u32.MAX {
+            facts.types.store.typeofs[at].task = std.u32.MAX
+            settle_typeof(mut facts, document, site, aliased)
+        }
+        at += 1
+    }
+}
+
+/// `annotation_type` for an annotation that the walk has just come to, such as that of a cast.
+priv fn flow_annotation(mut facts: Inference, document: Document, node: Node) -> Option<TypeId> {
+    let start = facts.types.store.typeofs.len()
+    let ty = annotation_type(mut facts.types.store, document, node)
+    settle_new(mut facts, document, start)
+    available_type(facts.types.store, ty?)
+}
+
+/// `read_application` for an application that the walk has just come to.
+priv fn flow_type_arguments(mut facts: Inference, document: Document, node: Node) -> Option<Vec<TypeArgument>> {
+    let start = facts.types.store.typeofs.len()
+    let arguments = read_application(mut facts.types.store, document, node)
+    settle_new(mut facts, document, start)
+    arguments
+}
+
+/// Settles and forgets the placeholders from index `start` on. One of them can add more, but those
+/// are gone again before the next.
+priv fn settle_new(mut facts: Inference, document: Document, start: u64) {
+    for i in start..facts.types.store.typeofs.len() {
+        let site = facts.types.store.typeofs[i]
+        settle_typeof(mut facts, document, site, false)
+    }
+    facts.types.store.typeofs.truncate(start)
+}
+
+priv fn settle_typeof(mut facts: Inference, document: Document, site: StaticType, aliased: bool) {
+    let source = unavailable_type(mut facts.types.store)
+    if static_type(mut facts, document, site.source) is .Some(ty) {
+        // `local t: T` before `type T = typeof(t)` leads back here.
+        if unaliased(facts.types, ty) != site.ty && !(aliased && holds_parameter(facts, document, ty)) {
+            source = ty
+        }
+    }
+    if site.task != std.u32.MAX {
+        facts.solver.tasks[site.task.to_u64()].work = .Value { target: site.ty, operation: .Copy(source) }
+    } else if blocked(facts.types.store, source).is_some() {
+        let _ = forward_type(mut facts, site.ty, source)
+    }
+    // A copy of a table still shares its fields, also those that are added later.
+    if blocked(facts.types.store, source).is_none() {
+        facts.types.store.nodes[site.ty.raw.to_u64()] = facts.types.store.nodes[source.raw.to_u64()]
+    }
+}
+
+/// Whether `ty` depends on an inferred parameter of a function around this point. A call replaces
+/// those parameters in the results of the function, but does not look for them behind an alias.
+priv fn holds_parameter(facts: Inference, document: Document, ty: TypeId) -> bool {
+    let body = facts.returns.body
+    let count = facts.parameters.variables.len()
+    if body == std.u32.MAX || count == 0 { return false }
+    let vars = ResultVariables { seen: Vec.filled<u32>(count, 0), signature: 1 }
+    inspect_type(facts.types.store, ty, mut vars, 0)
+    if vars.remaining == 0 { return true }
+    for i in 0..count {
+        if vars.seen[i] == 1 && inside(document, facts.parameters.variables[i].body, body) { return true }
+    }
+    false
+}
+
+/// The type that the expression `node` has at this point of the walk. Unlike `flow_expression`, this
+/// puts no demands on parameters or tables, since a `typeof` in an annotation never runs. As in Luau,
+/// it does count as a use of a captured variable.
+priv fn static_type(mut facts: Inference, document: Document, node: Node) -> Option<TypeId> {
+    let kind: Primitive = match node.kind {
+        .Nil => .Nil,
+        .Boolean => .Boolean,
+        .Number => .Number,
+        .String | .Interpolation => .String,
+        .Name => return flow_read(mut facts, document, node.first),
+        .Group if node.child_count == 1 => return static_type(mut facts, document, first_child(document.tree, node)),
+        .Cast => return flow_annotation(mut facts, document, last_child(document.tree, node)),
+        .Member | .Index => return static_member(mut facts, document, node),
+        .Table => return static_table(mut facts, document, node),
+        .Call if attaches_metatable(document, node) => {
+            let arguments = last_child(document.tree, node)
+            let base = static_type(mut facts, document, first_child(document.tree, arguments))
+            let meta = static_type(mut facts, document, last_child(document.tree, arguments))
+            let known = available_type(facts.types.store, base?)?
+            let table = meta ?? unavailable_type(mut facts.types.store)
+            return .Some(attach_meta(mut facts.types.store, known, table))
+        }
+        _ => return .None,
+    }
+    .Some(primitive_type(mut facts.types.store, kind))
+}
+
+/// The type of a field with a fixed name.
+priv fn static_member(mut facts: Inference, document: Document, node: Node) -> Option<TypeId> {
+    let owner = static_type(mut facts, document, first_child(document.tree, node))?
+    let key = last_child(document.tree, node)
+    if key.kind != (if node.kind == .Member { NodeKind.Name } else { NodeKind.String }) { return .None }
+    // Only the walk can ask a parameter for a field.
+    if record_owner(facts, owner).is_some() { return .None }
+    let waits = blocked(facts.types.store, owner).is_some() || waiting_metatable(facts, owner)
+    let known: Option<TypeId> = if waits { .None } else { annotated_member(mut facts, document, owner, key.first) }
+    let member = if known.is_none() && (waits || awaiting_field(facts, owner)) {
+        pending_value(mut facts, .Member(owner, key.first))
+    } else {
+        known?
+    }
+    if key.kind == .Name { record_member(mut facts.types, key.first, member) }
+    .Some(member)
+}
+
+/// `flow_table` for a table that is never created.
+priv fn static_table(mut facts: Inference, document: Document, node: Node) -> Option<TypeId> {
+    let file = parsed_file(document)
+    let named: Vec<NamedField> = []
+    let index = ConstructorIndex {}
+    for child in children_of(file.tree, node) {
+        let field = file.tree.nodes[child.to_u64()]
+        if field.kind != .Field { return .None }
+        let ty = static_type(mut facts, document, last_child(file.tree, field))
+        if field.child_count == 1 {
+            let number = primitive_type(mut facts.types.store, .Number)
+            include_element(mut facts, document, mut index, .Some(number), ty)
+            continue
+        }
+        let key = first_child(file.tree, field)
+        let label = key.kind == .Name && file.tokens[field.first.to_u64()].kind != .LBracket
+        if !label && key.kind != .String {
+            let input = static_type(mut facts, document, key)
+            include_element(mut facts, document, mut index, input, ty)
+            continue
+        }
+        if label && ty is .Some(known) { record_member(mut facts.types, key.first, known) }
+        let value = ty ?? unavailable_type(mut facts.types.store)
+        named.push(NamedField { name: field_name(document, key.first)?, token: key.first, value })
+    }
+    .Some(finish_table(mut facts, move named, index))
+}
+
+/// The shape of a table constructor with the entries `named` and `index`. Like Luau, puts the indexer
+/// first and then sorts the fields by name. The last entry with a name wins.
+priv fn finish_table(mut facts: Inference, move named: Vec<NamedField>, index: ConstructorIndex) -> TypeId {
+    named.sort_by({ a, b =>
+        let order = std.bytes.cmp(a.name, b.name)
+        if order == .Equal { a.token.cmp(b.token) } else { order }
+    })
+    let fields: Vec<TypeField> = Vec.with_capacity(named.len() + 1)
+    if constructor_index(mut facts, index, !named.is_empty()) is .Some(indexer) { fields.push(indexer) }
+    for i in 0..named.len() {
+        if i + 1 < named.len() && named[i].name == named[i + 1].name { continue }
+        fields.push(TypeField { key: .Name(named[i].token), access: .Both, value: named[i].value })
+    }
+    new_shape(mut facts, move fields)
+}

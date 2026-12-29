@@ -1,0 +1,119 @@
+namespace luau_lsp
+
+/// Whether `node` calls the global `setmetatable` with two arguments or `getmetatable` with one.
+/// Like Luau, does not recognize a callee in parentheses.
+priv fn metatable_call(document: Document, node: Node) -> bool {
+    if node.kind != .Call { return false }
+    let callee = first_child(document.tree, node)
+    match last_child(document.tree, node).child_count {
+        1 => names_global(document, callee, b"getmetatable"),
+        2 => names_global(document, callee, b"setmetatable"),
+        _ => false,
+    }
+}
+
+/// The result of `node`, for which `metatable_call` holds.
+priv fn metatable_builtin(mut facts: Inference, document: Document, node: Node, arguments: Node) -> Option<PackId> {
+    let first = first_child(document.tree, arguments)
+    let input = listed_value(mut facts, document, first)
+    let ty = if arguments.child_count == 1 {
+        // `__metatable` can still be added to an open table, so this waits for the final shapes.
+        pending_value(mut facts, .Metatable(input?))
+    } else {
+        let meta = listed_value(mut facts, document, last_child(document.tree, arguments))
+        let base = input?
+        // Luau replaces the metatable that a nested call has just set, but wraps any other value.
+        let inner = ungrouped(document.tree, first)
+        if inner.kind == .Call && last_child(document.tree, inner).child_count == 2 && metatable_call(document, inner)
+            && meta_parts(facts.types, base) is .Some(parts)
+        {
+            base = parts.base
+        }
+        let known = meta ?? unavailable_type(mut facts.types.store)
+        let result = attach_meta(mut facts.types.store, base, known)
+        if first.kind == .Name && reference_at(document.resolution, first.first) is .Some(reference)
+            && reference.target is .Bound(id)
+        {
+            flow_rebind(mut facts.flow, id, .Some(result))
+            // Luau also gives the declaration this type. Not if the variable has held other values,
+            // or if an annotation or a closure's own view of it says otherwise.
+            let at = id.raw.to_u64()
+            if !facts.annotated[at] && document.resolution.bindings[at].kind == .Local && !reference.captured
+                && facts.types.bindings[at] == BindingType.Value(input?)
+            {
+                facts.types.bindings[at] = .Value(result)
+            }
+        }
+        result
+    }
+    .Some(add_pack(mut facts.types.store, TypePack { head: [PackItem { label: .None, ty }], tail: .Closed }))
+}
+
+/// Gives the value that a variable already holds another type. Its definition stays, so closures
+/// created earlier keep the old type. Only this changes `assigned` without a new definition.
+priv fn flow_rebind(mut flow: Flow, id: BindingId, ty: Option<TypeId>) {
+    log_slot(mut flow, id)
+    let at = id.raw.to_u64()
+    flow.slots[at].assigned = ty
+    flow.slots[at].current = ty
+}
+
+/// What `getmetatable` returns for a value of type `ty`, or the pending type it has to wait for.
+/// Only the solver can call this, once the shapes are closed.
+priv fn metatable_value(mut facts: Inference, document: Document, ty: TypeId) -> Option<TypeId> {
+    called_metatable(mut facts, document, ty, 0)
+}
+
+priv fn called_metatable(mut facts: Inference, document: Document, ty: TypeId, depth: u64) -> Option<TypeId> {
+    if depth == MAX_TYPE_DEPTH || !spend_meta(mut facts, 1) { return .None }
+    let source = unaliased(facts.types, ty)
+    if blocked(facts.types.store, source).is_some() { return .Some(source) }
+    let open = opened_member(mut facts, document, source)?
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Primitive(.Any) => .Some(open),
+        .Metatable(index) => {
+            let meta = facts.types.store.metatables[index.to_u64()].meta
+            protected_metatable(mut facts, document, meta)
+        }
+        .Table(_) | .BooleanLiteral(_) | .Primitive(.Nil | .Boolean | .Number | .Thread | .Buffer) => {
+            .Some(primitive_type(mut facts.types.store, .Nil))
+        }
+        .Optional(inner) => {
+            let found = called_metatable(mut facts, document, inner, depth + 1)?
+            if blocked(facts.types.store, found).is_some() { return .Some(found) }
+            let empty = primitive_type(mut facts.types.store, .Nil)
+            join_members(mut facts, document, [found, empty], .Union)
+        }
+        .Union(index) => {
+            let count = facts.types.store.joins[index.to_u64()].len()
+            let found: Vec<TypeId> = []
+            for i in 0..count {
+                let member = facts.types.store.joins[index.to_u64()][i]
+                let part = called_metatable(mut facts, document, member, depth + 1)?
+                if blocked(facts.types.store, part).is_some() { return .Some(part) }
+                found.push(part)
+            }
+            join_members(mut facts, document, found, .Union)
+        }
+        // The metatable of a string is a library type, and that of a generic depends on the caller.
+        _ => .None,
+    }
+}
+
+/// `meta`, or the value of its `__metatable` field, which Lua returns in its place.
+priv fn protected_metatable(mut facts: Inference, document: Document, meta: TypeId) -> Option<TypeId> {
+    match meta_field(mut facts, document, meta, b"__metatable") {
+        .Found(ty) => available_type(facts.types.store, ty),
+        .Waiting(ty) => .Some(ty),
+        .Absent => .Some(meta),
+        _ => {
+            let open = opened_member(mut facts, document, meta)?
+            match facts.types.store.nodes[open.raw.to_u64()] {
+                .Primitive(_) | .Optional(_) | .Union(_) => .Some(meta),
+                // A table is only unknown here if it is too large. A caller can give a generic
+                // the field.
+                _ => .None,
+            }
+        }
+    }
+}

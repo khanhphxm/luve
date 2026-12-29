@@ -14,6 +14,15 @@ priv struct ShapeTargets {
     limited: Set<u32> = [],
     /// By return pack, the first of its entries in `solver.alternatives`.
     later: Map<u32, u64> = [],
+    owners: WriteOwners = WriteOwners {},
+}
+
+/// The types that some write gives a field. Built at the first read that a metatable could answer.
+priv struct WriteOwners {
+    ready: bool = false,
+    named: Map<Vec<u8>, Vec<TypeId>> = [],
+    /// By a computed key, which could be any name.
+    indexed: Vec<TypeId> = [],
 }
 
 /// The uses of parameters while `ShapeTargets.limited` is built.
@@ -75,19 +84,31 @@ priv struct ShapeTrace {
 /// not known, if there could be several, or if an annotation closes it.
 ///
 /// Follows calls without solving them, so it leaves no trace in the solver. Call it for a pending
-/// type only once every body has been walked.
-priv fn shape_target(mut facts: Inference, document: Document, owner: TypeId) -> Option<u32> {
+/// type only once every body has been walked. A write to a table with a metatable is one to its base.
+priv fn shape_target(mut facts: Inference, document: Document, value: TypeId) -> Option<u32> {
+    let owner = direct_base(facts.types.store, value)
     let node = facts.types.store.nodes[owner.raw.to_u64()]
     if node is .Table(index) { return if facts.shapes.contains(index) { .Some(index) } else { .None } }
     if facts.growing || !(node is .Pending(_) | .Applied(_)) { return .None }
     if facts.shape_targets.found.lookup(owner.raw) is .Some(index) { return .Some(index) }
     if !facts.shape_targets.ready { find_limits(mut facts, document) }
     let trace = ShapeTrace {}
-    let place = known_place(mut facts, document, mut trace, ShapePlace { ty: owner, frame: NO_FRAME }, 0)?
+    let whole = known_place(mut facts, document, mut trace, ShapePlace { ty: owner, frame: NO_FRAME }, 0)?
+    let place = base_place(mut facts, document, mut trace, whole, 0)?
     let .Table(index) = facts.types.store.nodes[place.ty.raw.to_u64()] else { return .None }
     if !facts.shapes.contains(index) { return .None }
     facts.shape_targets.found.insert(owner.raw, index)
     .Some(index)
+}
+
+/// The type without the metatables around it, but not through a name or a pending type.
+priv fn direct_base(store: TypeStore, ty: TypeId) -> TypeId {
+    let at = ty
+    for _ in 0..MAX_TARGET_DEPTH {
+        let .Metatable(i) = store.nodes[at.raw.to_u64()] else { return at }
+        at = store.metatables[i.to_u64()].base
+    }
+    at
 }
 
 /// Reads the demands on parameters before they are settled. Each demand and each type inside one
@@ -180,6 +201,11 @@ priv fn spread_limits(facts: Inference, mut search: LimitSearch) {
             .Table(i) => {
                 for field in facts.types.store.tables[i.to_u64()] { search.rest.push(field.value) }
             }
+            .Metatable(i) => {
+                let pair = facts.types.store.metatables[i.to_u64()]
+                search.rest.push(pair.base)
+                search.rest.push(pair.meta)
+            }
             .Pending(task) => {
                 let source = traced_type(facts, ty)
                 if source.formal { continue }
@@ -189,7 +215,7 @@ priv fn spread_limits(facts: Inference, mut search: LimitSearch) {
                 }
                 let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { continue }
                 match operation {
-                    .Narrow(input, _) | .Property(input, _) => search.rest.push(input),
+                    .Copy(input) | .Narrow(input, _) | .Property(input, _) => search.rest.push(input),
                     .Join(a, b) | .Binary(.ReservedOr | .ReservedAnd, a, b) => {
                         search.rest.push(a)
                         search.rest.push(b)
@@ -240,11 +266,21 @@ priv fn follow_place(
                 at = match operation {
                     .Member(owner, token) => {
                         let table = container_place(mut facts, document, mut trace, ShapePlace { ty: owner, frame: at.frame }, depth)?
-                        named_place(mut facts, document, table, token)?
+                        let name = field_name(document, token)?
+                        named_place(mut facts, document, mut trace, table, name, true, depth)?
                     }
                     .Index(owner, _) | .Iterator(owner, .Value | .Table | .Array, 1) => {
                         let table = container_place(mut facts, document, mut trace, ShapePlace { ty: owner, frame: at.frame }, depth)?
-                        element_place(mut facts, document, table)?
+                        // Without `pairs`, a loop could call `__iter` instead.
+                        if operation is .Iterator(_, .Value, _) && facts.types.store.nodes[table.ty.raw.to_u64()] is .Metatable(_) {
+                            return .None
+                        }
+                        element_place(mut facts, document, mut trace, table, depth)?
+                    }
+                    .Copy(ty) => ShapePlace { ty, frame: at.frame },
+                    .Metatable(ty) => {
+                        let object = container_place(mut facts, document, mut trace, ShapePlace { ty, frame: at.frame }, depth)?
+                        meta_place(mut facts, document, mut trace, object, depth)?
                     }
                     // Like Luau, a join or a check gives a new type, even if it holds just one table.
                     _ => return .None,
@@ -271,16 +307,115 @@ priv fn container_place(mut facts: Inference, document: Document, mut trace: Sha
     known_place(mut facts, document, mut trace, ShapePlace { ty: inner, frame: place.frame }, depth + 1)
 }
 
-priv fn named_place(mut facts: Inference, document: Document, table: ShapePlace, token: u32) -> Option<ShapePlace> {
+/// The table behind all the metatables around `start`.
+priv fn base_place(mut facts: Inference, document: Document, mut trace: ShapeTrace, start: ShapePlace, depth: u64) -> Option<ShapePlace> {
+    let at = start
+    while facts.types.store.nodes[at.ty.raw.to_u64()] is .Metatable(i) {
+        if !spend_step(mut facts, mut trace) { return .None }
+        let base = facts.types.store.metatables[i.to_u64()].base
+        at = known_place(mut facts, document, mut trace, ShapePlace { ty: base, frame: at.frame }, depth + 1)?
+    }
+    .Some(at)
+}
+
+/// What `getmetatable` returns for `object`, which is the `__metatable` field if there is one.
+priv fn meta_place(mut facts: Inference, document: Document, mut trace: ShapeTrace, object: ShapePlace, depth: u64) -> Option<ShapePlace> {
+    let .Metatable(i) = facts.types.store.nodes[object.ty.raw.to_u64()] else { return .None }
+    let ty = facts.types.store.metatables[i.to_u64()].meta
+    let meta = known_place(mut facts, document, mut trace, ShapePlace { ty, frame: object.frame }, depth + 1)?
+    let table = base_place(mut facts, document, mut trace, meta, depth)?
     let .Table(index) = facts.types.store.nodes[table.ty.raw.to_u64()] else { return .None }
-    let name = field_name(document, token)?
     if !index_shape(mut facts, document, index) { return .None }
-    let .Found(ty) = table_member(mut facts, document, index, name) else { return .None }
-    .Some(ShapePlace { ty, frame: table.frame })
+    let name = std.bytes.of_str("__metatable")
+    match table_member(mut facts, document, index, name) {
+        .Found(value) => .Some(ShapePlace { ty: value, frame: table.frame }),
+        .Absent => if may_gain(mut facts, document, index, name) { .None } else { .Some(meta) },
+        _ => .None,
+    }
+}
+
+/// With `inherits`, also looks behind `__index` for a name that the table does not have. A match with
+/// a parameter never does.
+priv fn named_place(
+    mut facts: Inference,
+    document: Document,
+    mut trace: ShapeTrace,
+    owner: ShapePlace,
+    name: Vec<u8>,
+    inherits: bool,
+    depth: u64,
+) -> Option<ShapePlace> {
+    let table = base_place(mut facts, document, mut trace, owner, depth)?
+    let .Table(index) = facts.types.store.nodes[table.ty.raw.to_u64()] else { return .None }
+    if !index_shape(mut facts, document, index) { return .None }
+    match table_member(mut facts, document, index, name) {
+        .Found(ty) => .Some(ShapePlace { ty, frame: table.frame }),
+        .Absent if inherits => inherited_place(mut facts, document, mut trace, owner, index, name, depth),
+        _ => .None,
+    }
+}
+
+/// The field `name` of the table in `__index`, if the one at `index` never gets its own. What a
+/// function in `__index` returns is not followed.
+priv fn inherited_place(
+    mut facts: Inference,
+    document: Document,
+    mut trace: ShapeTrace,
+    owner: ShapePlace,
+    index: u32,
+    name: Vec<u8>,
+    depth: u64,
+) -> Option<ShapePlace> {
+    let .Metatable(i) = facts.types.store.nodes[owner.ty.raw.to_u64()] else { return .None }
+    let pair = facts.types.store.metatables[i.to_u64()]
+    let base = known_place(mut facts, document, mut trace, ShapePlace { ty: pair.base, frame: owner.frame }, depth + 1)?
+    // Another metatable in between would come first.
+    if !(facts.types.store.nodes[base.ty.raw.to_u64()] is .Table(_)) { return .None }
+    if may_gain(mut facts, document, index, name) { return .None }
+    let meta = known_place(mut facts, document, mut trace, ShapePlace { ty: pair.meta, frame: owner.frame }, depth + 1)?
+    let entry = named_place(mut facts, document, mut trace, meta, std.bytes.of_str("__index"), false, depth + 1)?
+    let source = known_place(mut facts, document, mut trace, entry, depth + 1)?
+    named_place(mut facts, document, mut trace, source, name, true, depth + 1)
+}
+
+/// Whether some write in the file could give `name` to the open table at `index`. In Luau such a
+/// field takes the place of an inherited one even for the reads before it.
+priv fn may_gain(mut facts: Inference, document: Document, index: u32, name: Vec<u8>) -> bool {
+    if !facts.shapes.contains(index) { return false }
+    if !facts.shape_targets.owners.ready {
+        let total = facts.writes.len()
+        if !spend_shape(mut facts, total) { return true }
+        let owners = WriteOwners { ready: true }
+        for write in facts.writes {
+            if write.key is .Name(token) && field_name(document, token) is .Some(key) {
+                owners.named.push_entry(move key, write.owner)
+            } else {
+                owners.indexed.push(write.owner)
+            }
+        }
+        facts.shape_targets.owners = move owners
+    }
+    let count = facts.shape_targets.owners.indexed.len()
+    if facts.shape_targets.owners.named.get_view(name) is .Some(list) { count += list.len() }
+    if !spend_shape(mut facts, count) { return true }
+    if facts.shape_targets.owners.indexed.any({ owner => could_be(facts, owner, index) }) { return true }
+    let .Some(list) = facts.shape_targets.owners.named.get_view(name) else { return false }
+    list.any({ owner => could_be(facts, owner, index) })
+}
+
+/// Whether a write to `owner` can reach the table at `index`. One that is still pending could.
+priv fn could_be(facts: Inference, owner: TypeId, index: u32) -> bool {
+    let base = direct_base(facts.types.store, owner)
+    match facts.types.store.nodes[base.raw.to_u64()] {
+        .Table(other) => other == index,
+        .Pending(_) | .Applied(_) => if facts.shape_targets.found.lookup(base.raw) is .Some(other) { other == index } else { true },
+        _ => false,
+    }
 }
 
 /// As for any read of a single table, the indexer decides whatever the key is.
-priv fn element_place(mut facts: Inference, document: Document, table: ShapePlace) -> Option<ShapePlace> {
+priv fn element_place(mut facts: Inference, document: Document, mut trace: ShapeTrace, owner: ShapePlace, depth: u64) -> Option<ShapePlace> {
+    let table = base_place(mut facts, document, mut trace, owner, depth)?
     let .Table(index) = facts.types.store.nodes[table.ty.raw.to_u64()] else { return .None }
     if !index_shape(mut facts, document, index) { return .None }
     let .Found(ty) = table_index(mut facts, document, index, IndexRead {}) else { return .None }
@@ -580,11 +715,25 @@ priv fn matched_place(
                 let field = part?
                 let table = container_place(mut facts, document, mut trace, place, depth)?
                 place = if field.key is .Name(token) {
-                    named_place(mut facts, document, table, token)?
+                    let name = field_name(document, token)?
+                    named_place(mut facts, document, mut trace, table, name, false, depth)?
                 } else {
-                    element_place(mut facts, document, table)?
+                    element_place(mut facts, document, mut trace, table, depth)?
                 }
                 expected = field.value
+            }
+            .Metatable(i) => {
+                let want = facts.types.store.metatables[i.to_u64()]
+                let in_base = mentions_generic(mut facts, mut trace, want.base, id, 0)
+                if mentions_generic(mut facts, mut trace, want.meta, id, 0) == in_base { return .None }
+                place = container_place(mut facts, document, mut trace, place, depth)?
+                if facts.types.store.nodes[place.ty.raw.to_u64()] is .Metatable(k) {
+                    let got = facts.types.store.metatables[k.to_u64()]
+                    place = ShapePlace { ty: if in_base { got.base } else { got.meta }, frame: place.frame }
+                } else if !in_base {
+                    return .None
+                }
+                expected = if in_base { want.base } else { want.meta }
             }
             .Function(i) => {
                 if only_holder(mut facts, mut trace, i.to_u64(), id).is_some() { return .None }
@@ -634,6 +783,11 @@ priv fn mentions_generic(mut facts: Inference, mut trace: ShapeTrace, ty: TypeId
                 if mentions_generic(mut facts, mut trace, field.value, id, depth + 1) { return true }
             }
             false
+        }
+        .Metatable(i) => {
+            let pair = facts.types.store.metatables[i.to_u64()]
+            mentions_generic(mut facts, mut trace, pair.base, id, depth + 1)
+                || mentions_generic(mut facts, mut trace, pair.meta, id, depth + 1)
         }
         .Function(i) => {
             let parameters = facts.types.store.functions[i.to_u64()].parameters

@@ -1,0 +1,146 @@
+namespace luau_lsp
+
+/// Where a name or key goes that the base of a metatable type does not have.
+@derive(Copy)
+priv enum IndexTarget {
+    /// The read ends here.
+    Settled(MemberRead),
+    /// `__index` is a table that has a metatable itself.
+    Chained(Metatable),
+    /// Any other `__index` that can have fields.
+    Owner(TypeId),
+}
+
+/// A walk along `__index` that ends if it comes back to where it was.
+@derive(Copy)
+priv struct IndexChain {
+    at: Metatable,
+    mark: Metatable,
+    span: u64 = 1,
+    left: u64 = 1,
+}
+
+/// Reads `name` from a table with a metatable. Its own fields and indexer hide those of `__index`.
+///
+/// Like Luau 0.751, a function in `__index` gives its first result for every name. Unlike Luau,
+/// there is no result if that depends on the arguments.
+priv fn meta_member(mut facts: Inference, document: Document, parts: Metatable, name: Vec<u8>, depth: u64) -> MemberRead {
+    meta_member_at(mut facts, document, parts, name, depth, std.u32.MAX)
+}
+
+priv fn meta_member_at(mut facts: Inference, document: Document, parts: Metatable, name: Vec<u8>, depth: u64, token: u32) -> MemberRead {
+    let chain = IndexChain { at: parts, mark: parts }
+    let first = depth + 1
+    for hop in first..MAX_TYPE_DEPTH {
+        if unresolved(facts, chain.at.base) { return .Waiting(chain.at.base) }
+        let own = read_member(mut facts, document, chain.at.base, name, hop)
+        if own != .Absent { return own }
+        match index_target(mut facts, document, chain.at) {
+            .Settled(result) => return result,
+            .Owner(ty) => {
+                let result = read_member(mut facts, document, ty, name, hop)
+                // Unlike a direct read, a lookup through a prototype sees the members
+                // installed when the receiver was used.
+                if token != std.u32.MAX && facts.types.store.nodes[ty.raw.to_u64()] is .Table(table)
+                    && facts.members.tables.get_view(table) is .Some(found)
+                    && found.names.lookup(name) is .Some(slot) && slot.token > token && facts.added_names.contains(slot.token)
+                {
+                    return .Unknown
+                }
+                return result
+            }
+            .Chained(next) => if !follow_index(mut chain, next) { return .Absent },
+        }
+    }
+    .Unknown
+}
+
+/// The same for a key that is not a fixed name. Unlike Luau 0.751, which only looks at the table
+/// itself and reports an error if that has no indexer, this follows `__index` as the runtime does.
+priv fn meta_index(mut facts: Inference, document: Document, parts: Metatable, mut work: IndexRead, depth: u64) -> MemberRead {
+    let chain = IndexChain { at: parts, mark: parts }
+    let first = depth + 1
+    for hop in first..MAX_TYPE_DEPTH {
+        if unresolved(facts, chain.at.base) { return .Waiting(chain.at.base) }
+        let own = read_index(mut facts, document, chain.at.base, mut work, hop)
+        if own != .Absent { return own }
+        match index_target(mut facts, document, chain.at) {
+            .Settled(result) => return result,
+            .Owner(ty) => return read_index(mut facts, document, ty, mut work, hop),
+            .Chained(next) => if !follow_index(mut chain, next) { return .Absent },
+        }
+    }
+    .Unknown
+}
+
+/// Returns false if `next` was already read.
+priv fn follow_index(mut chain: IndexChain, next: Metatable) -> bool {
+    if next == chain.mark { return false }
+    chain.at = next
+    chain.left -= 1
+    if chain.left == 0 {
+        chain.mark = next
+        chain.span *= 2
+        chain.left = chain.span
+    }
+    true
+}
+
+priv fn index_target(mut facts: Inference, document: Document, parts: Metatable) -> IndexTarget {
+    // A later write can still add the field to the table itself, or replace `__index`. `Absent`
+    // would not do, since a union remembers it.
+    if awaiting_write(facts, parts.base) { return .Settled(.Waiting(parts.base)) }
+    if awaiting_write(facts, parts.meta) || unresolved(facts, parts.meta) { return .Settled(.Waiting(parts.meta)) }
+    let read = meta_field(mut facts, document, parts.meta, b"__index")
+    let .Found(value) = read else { return .Settled(read) }
+    let open = opened_context(mut facts, document, value)
+    if unresolved(facts, open) { return .Settled(.Waiting(open)) }
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Metatable(i) => .Chained(facts.types.store.metatables[i.to_u64()]),
+        .Function(i) => .Settled(index_result(mut facts, i.to_u64())),
+        .Table(_) | .Optional(_) | .Union(_) | .Intersection(_) => .Owner(open),
+        .Primitive(.Nil) => .Settled(.Absent),
+        _ => .Settled(.Unknown),
+    }
+}
+
+/// What the function at index `function` gives as `__index`.
+priv fn index_result(mut facts: Inference, function: u64) -> MemberRead {
+    let returns = facts.types.store.functions[function].returns
+    let .Some(ty) = expected_item(facts.types.store, returns, 0) else {
+        return match facts.types.store.packs[returns.raw.to_u64()].tail {
+            .Pending(_) => waiting_pack(mut facts, returns),
+            .Closed => .Found(primitive_type(mut facts.types.store, .Nil)),
+            _ => .Unknown,
+        }
+    }
+    if available_type(facts.types.store, ty).is_none() { return .Unknown }
+    if unresolved(facts, ty) { return .Waiting(ty) }
+    if facts.types.store.nodes[ty.raw.to_u64()] is .Primitive(_) | .StringLiteral(_) | .BooleanLiteral(_) { return .Found(ty) }
+    // Until parameters settle, a body does not list the variables that it binds.
+    if !facts.parameters_settled && facts.types.store.functions[function].has_body { return .Waiting(ty) }
+    if depends_on_arguments(mut facts, function, ty) { .Unknown } else { .Found(ty) }
+}
+
+/// Whether `ty` has a name that the function at index `function` binds, or could have one.
+priv fn depends_on_arguments(mut facts: Inference, function: u64, ty: TypeId) -> bool {
+    if !polymorphic(facts.types.store.functions[function]) { return false }
+    // A walk does not list inferred packs.
+    if !facts.types.store.functions[function].packs.is_empty() { return true }
+    let walk = new_walk([.Type(ty)])
+    walk_types(mut facts, mut walk)
+    if !walk.complete { return true }
+    let signature: view Signature = facts.types.store.functions[function]
+    for parameter in signature.generics {
+        if walk.generics.contains(parameter.binding) { return true }
+    }
+    for found in walk.found {
+        if signature.inferred.any({ variable => variable.raw == found.0 }) { return true }
+    }
+    false
+}
+
+/// Whether solving can still replace `ty`.
+priv fn unresolved(facts: Inference, ty: TypeId) -> bool {
+    blocked(facts.types.store, ty).is_some() || !facts.parameters_settled && symbolic(facts.types.store, ty)
+}
