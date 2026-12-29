@@ -1,0 +1,182 @@
+namespace luau_lsp
+
+@derive(std.Json)
+priv struct HoverContents {
+    kind: str,
+    value: str,
+}
+
+@derive(std.Json)
+priv struct HoverResult {
+    contents: HoverContents,
+    range: Range,
+}
+
+priv const ALIAS: str = "type UserId = number local id: UserId = 1"
+priv const GREET: str = "local function greet(user: string): string return user end greet('Ada')"
+
+/// `.None` if the answer is `null`.
+priv fn hover_at(
+    mut server: Server,
+    position: Position,
+) -> Option<HoverResult> fails { jsonrpc.Error, std.json.Bad } {
+    let Position { line, character } = position
+    let place = "{\"line\":$line,\"character\":$character}"
+    let .Result { raw } = ask(mut server, "hover", DOC, place, "null")? else { assert false }
+    if raw == "null" {
+        return .None
+    }
+    .Some(std.json.decode<HoverResult>(raw)?)
+}
+
+test "hover shows the type of the name under the cursor" {
+    let cases: Vec<(str, u32, u32, u32, str)> = [
+        ("local enabled = true print(enabled)", 30, 27, 34, "enabled: boolean"),
+        ("local name = 'Ada'", 6, 6, 10, "name: string"),
+        (ALIAS, 28, 27, 29, "id: UserId"),
+        (ALIAS, 7, 5, 11, "type UserId = number"),
+        (ALIAS, 33, 31, 37, "type UserId = number"),
+        (GREET, 60, 59, 64, "greet: (user: string) -> string"),
+        (GREET, 22, 21, 25, "user: string"),
+        ("type Box<T> = { value: T }", 23, 23, 24, "T"),
+    ]
+    for (source, character, start, end, want) in cases {
+        let server = server_in(.Running)?
+        insert_document(mut server.documents, DOC.clone(), 1, source.clone())
+        let .Some(got) = hover_at(mut server, at(0, character))? else { assert false }
+        assert got.contents.kind == "plaintext" && got.contents.value == want
+        assert got.range.start == at(0, start) && got.range.end == at(0, end)
+    }
+}
+
+test "hover is null where no type is known" {
+    let cases: Vec<(str, u32)> = [
+        ("local value = unknown()", 6),
+        ("local value = unknown()", 14),
+        ("local value = 1", 2),
+        ("local value = 1", 14),
+        ("local t = {} t.a = 1", 15),
+        ("-- value", 4),
+    ]
+    for (source, character) in cases {
+        let server = server_in(.Running)?
+        insert_document(mut server.documents, DOC.clone(), 1, source.clone())
+        assert hover_at(mut server, at(0, character))?.is_none()
+    }
+}
+
+test "hover follows alias dependencies but does not expand recursive tables" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("local x: A\ntype A = B\ntype B = number", .Some("x: A")),
+        ("local x: A\ntype A = B\ntype B = { next: A? }", .Some("x: A")),
+        ("local x: A\ntype A = B\ntype B = A?", .None),
+        ("local x: A\ntype A = { f: (B) -> () }\ntype B = Missing", .None),
+        ("local x: A\ntype A<T> = {T}", .None),
+        ("local x: A\ntype A<T = number> = {T}", .Some("x: A")),
+        ("local x: A<number, string>\ntype A<T> = {T}", .None),
+        ("local x: A<number, string>\ntype A<T...> = (T...) -> ()", .Some("x: A<number, string>")),
+        ("local x: A<>\ntype A<T...> = (T...) -> ()", .Some("x: A<>")),
+        ("local x: A<(number, string)>\ntype A<T> = {T}", .None),
+        ("local x: A<(number)>\ntype A<T> = {T}", .Some("x: A<(number)>")),
+    ]
+    for (source, expected) in cases {
+        let server = server_in(.Running)?
+        insert_document(mut server.documents, DOC.clone(), 1, source.clone())
+        let got = hover_at(mut server, at(0, 6))?
+        if got is .Some(answer) {
+            assert expected == .Some(answer.contents.value.clone())
+        } else {
+            assert expected.is_none()
+        }
+    }
+}
+
+test "hover uses the binding visible here and survives unrelated syntax errors" {
+    let server = server_in(.Running)?
+    let source = "local x = 1\ndo local x = 'a' print(x) end\nprint(x)\nlocal unfinished:"
+    insert_document(mut server.documents, DOC.clone(), 1, source)
+    let .Some(inner) = hover_at(mut server, at(1, 23))? else { assert false }
+    let .Some(outer) = hover_at(mut server, at(2, 6))? else { assert false }
+    assert inner.contents.value == "x: string"
+    assert outer.contents.value == "x: number"
+    assert hover_at(mut server, at(3, 8))?.is_none()
+}
+
+test "hover counts positions in the session's encoding" {
+    for encoding in [Encoding.Utf16, .Utf8] {
+        let server = server_in(.Running)?
+        server.encoding = encoding
+        insert_document(mut server.documents, DOC.clone(), 1, "--[[𝜋]] local id = 1")
+        let start: u32 = if encoding == .Utf8 { 17 } else { 15 }
+        let .Some(got) = hover_at(mut server, at(0, start + 1))? else { assert false }
+        assert got.contents.value == "id: number"
+        assert got.range.start == at(0, start) && got.range.end == at(0, start + 2)
+    }
+}
+
+test "hover follows edits, closing and reopening" {
+    let server = server_in(.Running)?
+    let out = std.bytes.Bytes.new()
+    assert lifecycle_send(did_open(DOC, 1, "local value = 1"), mut server, mut out).is_none()
+    let .Some(before) = hover_at(mut server, at(0, 6))? else { assert false }
+    assert before.contents.value == "value: number"
+    assert lifecycle_send(did_change(DOC, 2, "\\nlocal value = 'a'"), mut server, mut out).is_none()
+    let .Some(after) = hover_at(mut server, at(1, 6))? else { assert false }
+    assert after.contents.value == "value: string"
+    assert after.range.start == at(1, 6) && after.range.end == at(1, 11)
+    assert lifecycle_send(did_close(DOC), mut server, mut out).is_none()
+    let .Error { error } = ask(mut server, "hover", DOC, FIRST_LOCAL, "null")? else { assert false }
+    assert error.code == -32803
+    assert lifecycle_send(did_open(DOC, 2, "local value = true"), mut server, mut out).is_none()
+    let .Some(reopened) = hover_at(mut server, at(0, 6))? else { assert false }
+    assert reopened.contents.value == "value: boolean"
+}
+
+test "hover errors tell invalid params from documents that cannot be read" {
+    let server = server_in(.Running)?
+    insert_document(mut server.documents, DOC.clone(), 1, "local a = '𝜋'")
+    insert_document(mut server.documents, "file:///lost.luau", 1, "local a = 1")
+    change_as(mut server.documents, "file:///lost.luau", 2, r#"{"range":null,"text":""}"#)
+    let cases: Vec<(str, str, i32)> = [
+        ("", FIRST_LOCAL, -32602),
+        (DOC, "null", -32602),
+        (DOC, r#"{"line":1,"character":0}"#, -32602),
+        (DOC, r#"{"line":0,"character":12}"#, -32602),
+        ("file:///lost.luau", FIRST_LOCAL, -32803),
+        ("file:///closed.luau", FIRST_LOCAL, -32803),
+    ]
+    for (uri, position, code) in cases {
+        let .Error { error } = ask(mut server, "hover", uri, position, "null")? else { assert false }
+        assert error.code == code
+    }
+}
+
+test "hover uses the first format the client lists that the server supports" {
+    let cases = [
+        ("null", false),
+        ("{}", false),
+        (r#"{"contentFormat":[]}"#, false),
+        (r#"{"contentFormat":"markdown"}"#, false),
+        (r#"{"contentFormat":["plaintext","markdown"]}"#, false),
+        (r#"{"contentFormat":["markdown","plaintext"]}"#, true),
+        (r#"{"contentFormat":["html","markdown"]}"#, true),
+    ]
+    let out = std.bytes.Bytes.new()
+    for (support, markdown) in cases {
+        let server = server_in(.Fresh)?
+        let init = initialize_with("{\"textDocument\":{\"hover\":$support}}")
+        assert lifecycle_send(init, mut server, mut out).is_none()
+        assert lifecycle_send(did_open(DOC, 1, "local a = 1"), mut server, mut out).is_none()
+        let .Some(got) = hover_at(mut server, at(0, 6))? else { assert false }
+        assert got.contents.kind == (if markdown { "markdown" } else { "plaintext" })
+        assert got.contents.value == (if markdown { "```luau\na: number\n```" } else { "a: number" })
+    }
+}
+
+test "backticks in a type cannot close the markdown fence" {
+    let server = server_in(.Running)?
+    server.hover_format = .Markdown
+    insert_document(mut server.documents, DOC.clone(), 1, "type Fence = \"```\"")
+    let .Some(got) = hover_at(mut server, at(0, 5))? else { assert false }
+    assert got.contents.value == "````luau\ntype Fence = \"```\"\n````"
+}
