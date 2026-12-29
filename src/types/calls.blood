@@ -7,6 +7,7 @@ priv struct CallSolver {
     ready: Vec<u32> = [],
     prefixes: Vec<Vec<PackItem>> = [],
     guards: Vec<Scalar> = [],
+    arguments: Vec<TypePack> = [],
     remaining_items: u64 = 65_536,
 }
 
@@ -21,7 +22,7 @@ priv struct CallTask {
 priv enum CallWork {
     Body(PackId),
     Forward { target: PackId, source: PackId, prefix: u32 },
-    Invoke { target: PackId, callee: TypeId },
+    Invoke { target: PackId, callee: TypeId, arguments: u32 },
     Value { target: TypeId, operation: ValueWork },
 }
 
@@ -88,14 +89,21 @@ priv fn project_type(mut facts: Inference, pack: PackId, index: u64) -> Option<T
     returned_type(mut facts.types.store, pack, index)
 }
 
-priv fn call_result(mut facts: Inference, callee: TypeId) -> Option<PackId> {
-    if facts.types.store.nodes[callee.raw.to_u64()] is .Pending(_) {
-        let task = facts.solver.tasks.len()
-        let target = provisional_pack(mut facts)
-        facts.solver.tasks[task].work = .Invoke { target, callee }
-        return .Some(target)
+priv fn needs_call_edge(facts: Inference, results: PackId) -> bool {
+    if !facts.parameters.local_results.contains(results.raw) { return false }
+    for item in facts.types.store.packs[results.raw.to_u64()].head {
+        if facts.types.store.nodes[item.ty.raw.to_u64()] is .Inferred(_) | .Pending(_) { return true }
     }
-    signature_result(facts.types, callee)
+    false
+}
+
+priv fn pending_invocation(mut facts: Inference, callee: TypeId, move args: TypePack) -> PackId {
+    let arguments = facts.solver.arguments.len().to_u32()
+    facts.solver.arguments.push(move args)
+    let task = facts.solver.tasks.len()
+    let target = provisional_pack(mut facts)
+    facts.solver.tasks[task].work = .Invoke { target, callee, arguments }
+    target
 }
 
 priv fn signature_result(types: LocalTypes, callee: TypeId) -> Option<PackId> {
@@ -111,14 +119,28 @@ priv fn pending_pack(store: TypeStore, pack: PackId) -> Option<u32> {
     if store.packs[pack.raw.to_u64()].tail is .Pending(task) { .Some(task) } else { .None }
 }
 
-priv fn pending_input(types: LocalTypes, work: CallWork) -> Option<u32> {
+priv fn pending_input(facts: Inference, work: CallWork) -> Option<u32> {
+    let types: view LocalTypes = facts.types
     let store: view TypeStore = types.store
     match work {
         .Body(id) => pending_pack(store, id),
         .Forward { source, .. } => pending_pack(store, source),
-        .Invoke { callee, .. } => {
+        .Invoke { callee, arguments, .. } => {
             if blocked(store, callee) is .Some(task) { return .Some(task) }
-            pending_pack(store, signature_result(types, callee)?)
+            let index = plain_signature(store, unaliased(types, callee))?
+            let signature: view Signature = store.functions[index]
+            if signature.inferred.is_empty() { return pending_pack(store, signature.returns) }
+            let vars = ResultVariables {}
+            inspect_results(store, signature.returns, mut vars, 0)
+            if vars.blocked.is_some() { return vars.blocked }
+            let args: view TypePack = facts.solver.arguments[arguments.to_u64()]
+            for item in args.head {
+                if blocked(store, item.ty) is .Some(task) { return .Some(task) }
+            }
+            if args.tail is .Pending(task) {
+                inspect_results(store, produced_pack(facts.solver, task), mut vars, 0)
+            }
+            vars.blocked
         }
         .Value { operation, .. } => match operation {
             .Item(pack, index) => {
@@ -148,7 +170,7 @@ priv fn solve_calls(mut facts: Inference, document: Document) {
     while facts.solver.ready.try_pop() is .Some(current) {
         let index = current.to_u64()
         let work = facts.solver.tasks[index].work
-        if pending_input(facts.types, work) is .Some(blocker) {
+        if pending_input(facts, work) is .Some(blocker) {
             let at = blocker.to_u64()
             facts.solver.tasks[index].next = facts.solver.tasks[at].waiting
             facts.solver.tasks[at].waiting = current
@@ -185,11 +207,23 @@ priv fn finish_call(mut facts: Inference, document: Document, work: CallWork) {
             let head = std.mem.take(mut facts.solver.prefixes[prefix.to_u64()])
             append_pack(mut facts, target, source, move head)
         }
-        .Invoke { target, callee } => {
-            if signature_result(facts.types, callee) is .Some(source) {
+        .Invoke { target, callee, arguments } => {
+            let .Some(index) = plain_signature(facts.types.store, unaliased(facts.types, callee)) else {
+                facts.types.store.packs[target.raw.to_u64()].tail = .Unavailable
+                return
+            }
+            if facts.types.store.functions[index].inferred.is_empty() {
+                let source = facts.types.store.functions[index].returns
                 append_pack(mut facts, target, source, [])
             } else {
-                facts.types.store.packs[target.raw.to_u64()].tail = .Unavailable
+                let empty = TypePack { head: [], tail: .Closed }
+                let args = std.mem.replace(mut facts.solver.arguments[arguments.to_u64()], move empty)
+                if args.tail is .Pending(task) {
+                    let pack = produced_pack(facts.solver, task)
+                    extend_list(mut facts, mut args, pack)
+                }
+                let result = instantiate_returns(mut facts, document, index, args)
+                facts.types.store.packs[target.raw.to_u64()] = move result
             }
         }
         .Value { target, operation } => {

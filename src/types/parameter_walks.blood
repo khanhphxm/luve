@@ -1,0 +1,243 @@
+namespace luau_lsp
+
+/// Whether a type is one that a function gives or one that it takes. Each flips inside a
+/// parameter. What an operator takes counts as given, but only for other parameters.
+priv const SIGN_GIVEN: u32 = 1
+priv const SIGN_TAKEN: u32 = 2
+priv const SIGN_OPERAND: u32 = 4
+
+@derive(Copy)
+priv enum WalkItem {
+    Type(TypeId),
+    Pack(PackId),
+}
+
+/// Every type inside some types, each once for each sign.
+priv struct TypeWalk {
+    rest: Vec<(WalkItem, u32)>,
+    seen_types: Set<(u32, u32)> = [],
+    seen_packs: Set<(u32, u32)> = [],
+    /// Each variable with its sign, in the order in which Luau finds them.
+    found: Vec<(u32, u32)> = [],
+    seen_variables: Set<(u32, u32)> = [],
+    /// When deciding a signature, an already assigned parameter can settle before a local
+    /// closure's result escapes. The closure still retains its own captured variable.
+    before: u32 = 0,
+    latest_result: u32 = 0,
+    /// The parameters of the functions found, which mean nothing outside them.
+    owned: Set<u32> = [],
+    generics: Vec<BindingId> = [],
+    /// The pending calls found, whose results can contain their arguments.
+    calls: Vec<u32> = [],
+    /// Whether nothing inside is unknown or was too much to follow.
+    complete: bool = true,
+    fuel: u64 = 4096,
+}
+
+priv fn new_walk(items: [WalkItem]) -> TypeWalk {
+    let walk = TypeWalk { rest: Vec.with_capacity(items.len()) }
+    for item in items { walk.rest.push((item, SIGN_GIVEN)) }
+    walk
+}
+
+priv fn walk_types(mut facts: Inference, mut walk: TypeWalk) {
+    while true {
+        if walk.fuel == 0 || !spend(mut facts.parameters) {
+            walk.fuel = 0
+            walk.complete = false
+            return
+        }
+        walk.fuel -= 1
+        if walk.rest.try_pop() is .Some((item, sign)) {
+            match item {
+                .Type(ty) => if walk.seen_types.insert((ty.raw, sign)) { walk_type(facts, mut walk, ty, sign) },
+                .Pack(pack) => if walk.seen_packs.insert((pack.raw, sign)) { walk_pack(facts, mut walk, pack, sign) },
+            }
+        } else if !walk_arguments(facts, mut walk) {
+            return
+        }
+    }
+}
+
+priv fn operand_sign(sign: u32) -> u32 {
+    if sign == SIGN_GIVEN { SIGN_OPERAND } else { sign }
+}
+
+priv fn walk_type(facts: Inference, mut walk: TypeWalk, ty: TypeId, sign: u32) {
+    match facts.types.store.nodes[ty.raw.to_u64()] {
+        .Inferred(id) => {
+            if walk.seen_variables.insert((id.raw, sign)) { walk.found.push((id.raw, sign)) }
+        }
+        .Operation(i) => {
+            let operation = facts.types.store.operations[i.to_u64()]
+            walk.rest.push((.Type(operation.left), operand_sign(sign)))
+            if operation.right is .Some(right) { walk.rest.push((.Type(right), operand_sign(sign))) }
+        }
+        .Pending(task) => {
+            let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { return }
+            match operation {
+                .Item(pack, _) => {
+                    if !visible_result(facts.parameters, mut walk, pack) { return }
+                    if pending_pack(facts.types.store, pack) is .Some(i)
+                        && facts.solver.tasks[i.to_u64()].work is .Invoke { callee, .. }
+                        && signature_result(facts.types, callee) is .Some(result)
+                        && !visible_result(facts.parameters, mut walk, result)
+                    {
+                        return
+                    }
+                    let source = traced_type(facts, ty)
+                    if source.ty == ty { walk.rest.push((.Pack(pack), sign)) } else { walk.rest.push((.Type(source.ty), sign)) }
+                }
+                .Iterator(input, _, _) | .Narrow(input, _) => walk.rest.push((.Type(input), sign)),
+                .Unary(_, input) => walk.rest.push((.Type(input), operand_sign(sign))),
+                .Binary(.ReservedOr | .ReservedAnd, a, b) | .Join(a, b) => {
+                    walk.rest.push((.Type(a), sign))
+                    walk.rest.push((.Type(b), sign))
+                }
+                .Binary(_, a, b) => {
+                    walk.rest.push((.Type(a), operand_sign(sign)))
+                    walk.rest.push((.Type(b), operand_sign(sign)))
+                }
+            }
+        }
+        .Optional(inner) | .Negation(inner) | .Suppressed(inner) => walk.rest.push((.Type(inner), sign)),
+        .Union(i) | .Intersection(i) => {
+            for member in facts.types.store.joins[i.to_u64()] { walk.rest.push((.Type(member), sign)) }
+        }
+        .Table(i) => {
+            for field in facts.types.store.tables[i.to_u64()] {
+                walk.rest.push((.Type(field.value), sign))
+                if field.key is .Index(key) { walk.rest.push((.Type(key), sign)) }
+            }
+        }
+        .Function(i) => {
+            let signature: view Signature = facts.types.store.functions[i.to_u64()]
+            for id in signature.inferred {
+                let _ = walk.owned.insert(id.raw)
+            }
+            walk.rest.push((.Pack(signature.parameters), if sign == SIGN_TAKEN { SIGN_GIVEN } else { SIGN_TAKEN }))
+            walk.rest.push((.Pack(signature.returns), sign))
+        }
+        .Named(id) => walk.generics.push(id),
+        .Applied(i) => {
+            for argument in facts.types.store.applications[i.to_u64()].arguments {
+                match argument {
+                    .Type(inner) => walk.rest.push((.Type(inner), sign)),
+                    .Pack(pack) => walk.rest.push((.Pack(pack), sign)),
+                }
+            }
+        }
+        .Unavailable => walk.complete = false,
+        .Primitive(.String | .Boolean) => {
+            if facts.parameters.literal_bounds.lookup(ty.raw) is .Some(id) && sign != SIGN_TAKEN {
+                walk.rest.push((.Type(facts.parameters.variables[id.raw.to_u64()].ty), SIGN_GIVEN))
+            }
+        }
+        .Primitive(_) | .StringLiteral(_) | .BooleanLiteral(_) => {}
+    }
+}
+
+priv fn visible_result(parameters: Parameters, mut walk: TypeWalk, pack: PackId) -> bool {
+    if parameters.local_results.lookup(pack.raw) is .Some(start) {
+        if walk.before != 0 && start > walk.before { return false }
+        walk.latest_result = std.num.max(walk.latest_result, start)
+    }
+    true
+}
+
+priv fn walk_pack(facts: Inference, mut walk: TypeWalk, pack: PackId, sign: u32) {
+    if !visible_result(facts.parameters, mut walk, pack) { return }
+    let head = facts.types.store.packs[pack.raw.to_u64()].head.view_of()
+    let i = head.len()
+    while i > 0 {
+        i -= 1
+        walk.rest.push((.Type(head[i].ty), sign))
+    }
+    match facts.types.store.packs[pack.raw.to_u64()].tail {
+        .Closed => {}
+        .Variadic(ty) => walk.rest.push((.Type(ty), sign)),
+        .Generic(id) => walk.generics.push(id),
+        .Unavailable => walk.complete = false,
+        .Pending(task) => match facts.solver.tasks[task.to_u64()].work {
+            .Forward { source, prefix, .. } => {
+                for item in facts.solver.prefixes[prefix.to_u64()] { walk.rest.push((.Type(item.ty), sign)) }
+                walk.rest.push((.Pack(source), sign))
+            }
+            .Invoke { callee, .. } => {
+                let function = traced_type(facts, callee)
+                if plain_signature(facts.types.store, unaliased(facts.types, function.ty)) is .Some(i) {
+                    walk.rest.push((.Pack(facts.types.store.functions[i].returns), sign))
+                    walk.calls.push(task)
+                } else {
+                    walk.complete = false
+                }
+            }
+            _ => walk.complete = false,
+        }
+    }
+}
+
+/// Continues with the arguments that the results of a call contain, and returns whether there
+/// are more of them.
+priv fn walk_arguments(facts: Inference, mut walk: TypeWalk) -> bool {
+    for task in walk.calls {
+        let .Invoke { callee, arguments, .. } = facts.solver.tasks[task.to_u64()].work else { continue }
+        let function = traced_type(facts, callee)
+        let .Some(i) = plain_signature(facts.types.store, unaliased(facts.types, function.ty)) else { continue }
+        let formals: view TypePack = facts.types.store.packs[facts.types.store.functions[i].parameters.raw.to_u64()]
+        let actual: view Vec<PackItem> = facts.solver.arguments[arguments.to_u64()].head
+        for at in 0..std.num.min(formals.head.len(), actual.len()) {
+            if walk.fuel == 0 { return true }
+            walk.fuel -= 1
+            let .Inferred(id) = facts.types.store.nodes[formals.head[at].ty.raw.to_u64()] else { continue }
+            let ty = actual[at].ty
+            for sign in [SIGN_GIVEN, SIGN_TAKEN, SIGN_OPERAND] {
+                if walk.seen_variables.contains((id.raw, sign)) && !walk.seen_types.contains((ty.raw, sign)) {
+                    walk.rest.push((.Type(ty), sign))
+                }
+            }
+        }
+    }
+    !walk.rest.is_empty()
+}
+
+priv fn free_variables(walk: TypeWalk) -> Vec<u32> {
+    let free: Vec<u32> = []
+    for found in walk.found {
+        if !walk.owned.contains(found.0) { free.push(found.0) }
+    }
+    free
+}
+
+priv fn mentions(mut facts: Inference, ty: TypeId, id: VariableId) -> bool {
+    let walk = new_walk([.Type(ty)])
+    walk_types(mut facts, mut walk)
+    for found in walk.found {
+        if found.0 == id.raw { return true }
+    }
+    false
+}
+
+/// Rejects the parameters that a function type takes from around it.
+priv fn reject_contents(mut facts: Inference, document: Document, ty: TypeId, body: u32) {
+    if !can_hold_parameter(facts.types.store, ty) { return }
+    let walk = new_walk([.Type(ty)])
+    walk_types(mut facts, mut walk)
+    if walk.fuel == 0 { skip_body(mut facts, document, body) }
+    for raw in free_variables(walk) { reject_parameter(mut facts, VariableId { raw }, body) }
+}
+
+/// Whether `ty` can stand in for the parameter. It must not contain a parameter, which could be
+/// this one, or a generic of a function inside the one that takes it.
+priv fn is_closed(mut facts: Inference, document: Document, ty: TypeId, parameter: ParameterVariable) -> bool {
+    let walk = new_walk([.Type(ty)])
+    walk_types(mut facts, mut walk)
+    if !walk.complete || !free_variables(walk).is_empty() { return false }
+    let first = document.resolution.bindings[parameter.binding.raw.to_u64()].token
+    let end = document.tree.nodes[parameter.body.to_u64()].end
+    for id in walk.generics {
+        let token = document.resolution.bindings[id.raw.to_u64()].token
+        if token > first && token < end { return false }
+    }
+    true
+}

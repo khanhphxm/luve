@@ -1,0 +1,234 @@
+namespace luau_lsp
+
+/// What the uses of parameters without an annotation ask of them. The walk only collects uses,
+/// because a later statement can still decide the type of an earlier one.
+priv struct Parameters {
+    /// The variables of one function are next to each other, after those of the functions in it.
+    variables: Vec<ParameterVariable> = [],
+    /// Each `FunctionBody` whose parameters get no type from where it is, in increasing order.
+    open: Vec<u32> = [],
+    /// Inline functions share generalization with their enclosing return. Local functions
+    /// instead publish their return packs after their own bodies have been checked.
+    inline_bodies: Set<u32> = [],
+    local_results: Map<u32, u32> = [],
+    literal_bounds: Map<u32, VariableId> = [],
+    demands: Vec<ParameterDemand> = [],
+    flows: Vec<ParameterFlow> = [],
+    uses: Vec<ParameterUse> = [],
+    /// Where the functions start in which some use was too much to follow.
+    skipped: Vec<u32> = [],
+    remaining: u64 = 1_048_576,
+}
+
+@derive(Copy)
+priv struct ParameterVariable {
+    binding: BindingId,
+    /// The node that every read of the parameter shares.
+    ty: TypeId,
+    /// The `FunctionBody` that the parameter belongs to.
+    body: u32 = std.u32.MAX,
+    /// Something limits the type or adds to it.
+    bounded: bool = false,
+    last_write: u32 = 0,
+    rejected: bool = false,
+}
+
+/// `actual` has to fit `expected` somewhere in the function `body`.
+@derive(Copy)
+priv struct ParameterDemand {
+    actual: TypeId,
+    expected: TypeId,
+    body: u32,
+    /// `actual` is only a part of the value.
+    partial: bool = false,
+}
+
+/// Every value of `below` is also one of `above`, because of a statement in the function `body`.
+@derive(Copy)
+priv struct ParameterFlow {
+    below: FlowEnd,
+    above: FlowEnd,
+    body: u32,
+    /// Luau adds a part of a value to what `above` holds, but does not limit the part by it.
+    partial: bool = false,
+}
+
+@derive(Copy)
+priv enum FlowEnd {
+    Variable(VariableId),
+    /// A type without variables.
+    Known(TypeId),
+    /// A type that is not known.
+    Gap,
+}
+
+/// `actual` has to fit what `formal` turns out to be, but has no effect on it. That is how a call
+/// relates its arguments to the parameters of another function.
+@derive(Copy)
+priv struct ParameterUse {
+    actual: TypeId,
+    formal: VariableId,
+    body: u32,
+}
+
+/// Records that `actual` has to fit `expected`, which can itself be a parameter.
+priv fn expect_parameter(mut facts: Inference, document: Document, actual: TypeId, expected: TypeId) {
+    let body = facts.returns.body
+    if facts.parameters.variables.is_empty() || body == std.u32.MAX || actual == expected { return }
+    let store: view TypeStore = facts.types.store
+    let expects = store.nodes[expected.raw.to_u64()]
+    if expects == TypeNode.Primitive(.Unknown) { return }
+    if !can_hold_parameter(store, actual) {
+        if !can_hold_parameter(store, expected) { return }
+        if expects is .Inferred(id) && !inside(document, facts.parameters.variables[id.raw.to_u64()].body, body) {
+            return
+        }
+    }
+    facts.parameters.demands.push(ParameterDemand { actual, expected, body })
+}
+
+/// Records a use of `ty` that nothing here can describe. If it is a parameter, it gets no type.
+priv fn unsupported_parameter(mut facts: Inference, ty: TypeId) {
+    let body = facts.returns.body
+    if facts.parameters.variables.is_empty() || body == std.u32.MAX { return }
+    if !can_hold_parameter(facts.types.store, ty) { return }
+    let expected = unavailable_type(mut facts.types.store)
+    facts.parameters.demands.push(ParameterDemand { actual: ty, expected, body })
+}
+
+/// The same for the parameters in the table that `value` is, or that it can be. Any other value does
+/// nothing.
+priv fn unsupported_items(mut facts: Inference, document: Document, value: Node) {
+    if facts.parameters.variables.is_empty() || facts.returns.body == std.u32.MAX { return }
+    let tree = document.tree
+    let root = ungrouped(tree, value)
+    if root.kind is .Name | .FunctionExpr { return }
+    let rest: Vec<Node> = [root]
+    while rest.try_pop() is .Some(node) {
+        let first: u64 = match node.kind {
+            .Table | .Field | .Group | .Else => 0,
+            .IfExpr | .ElseIf => 1,
+            .Binary if operator_kind(document, node) is .ReservedAnd | .ReservedOr => 0,
+            .Name => {
+                if target_at(document, node.first) is .Some(.Bound(id)) && flow_value(facts.flow, id) is .Some(ty) {
+                    unsupported_parameter(mut facts, ty)
+                }
+                continue
+            }
+            .FunctionExpr => {
+                if body_signature(facts, document, node) is .Some(ty) { unsupported_parameter(mut facts, ty) }
+                continue
+            }
+            _ => continue,
+        }
+        let children = children_of(tree, node)
+        for i in first..children.len() { rest.push(tree.nodes[children[i].to_u64()]) }
+    }
+}
+
+priv fn can_hold_parameter(store: TypeStore, ty: TypeId) -> bool {
+    store.nodes[ty.raw.to_u64()] is .Inferred(_) | .Pending(_) | .Function(_) | .Operation(_)
+}
+
+/// Whether the function `outer` is `inner` or is around it.
+priv fn inside(document: Document, outer: u32, inner: u32) -> bool {
+    if outer == std.u32.MAX || inner == std.u32.MAX { return false }
+    let around = document.tree.nodes[outer.to_u64()]
+    let node = document.tree.nodes[inner.to_u64()]
+    around.first <= node.first && node.end <= around.end
+}
+
+/// Gives each parameter the type that its uses ask for. The rest stay variables, of which equal
+/// ones become the same. Call this once, after the walk of every body.
+priv fn settle_parameters(mut facts: Inference, document: Document) {
+    if facts.parameters.variables.is_empty() { return }
+    // These could be about any function, so they come first in case there is a use too many.
+    let demands = std.mem.take(mut facts.parameters.demands)
+    demand_tasks(mut facts)
+    relate_demands(mut facts, document)
+    facts.parameters.demands = move demands
+    relate_demands(mut facts, document)
+    std.slice.sort_by_key(mut facts.parameters.uses, { use => use.formal.raw })
+    generalize_parameters(mut facts, document)
+    facts.parameters.flows = []
+    facts.parameters.uses = []
+}
+
+priv fn spend(mut parameters: Parameters) -> bool {
+    if parameters.remaining == 0 { return false }
+    parameters.remaining -= 1
+    true
+}
+
+/// A call through a value that was still pending could not say what it expects.
+priv fn demand_tasks(mut facts: Inference) {
+    let unknown = unavailable_type(mut facts.types.store)
+    let body = std.u32.MAX
+    for i in 0..facts.solver.tasks.len() {
+        match facts.solver.tasks[i].work {
+            .Invoke { callee, arguments, .. } => {
+                if blocked(facts.types.store, callee).is_none() { continue }
+                let source = traced_type(facts, callee)
+                let index = plain_signature(facts.types.store, unaliased(facts.types, source.ty))
+                if index.is_none() {
+                    facts.parameters.demands.push(ParameterDemand { actual: source.ty, expected: unknown, body })
+                }
+                for at in 0..facts.solver.arguments[arguments.to_u64()].head.len() {
+                    let actual = facts.solver.arguments[arguments.to_u64()].head[at].ty
+                    if !can_hold_parameter(facts.types.store, actual) { continue }
+                    let expected = unknown
+                    if index is .Some(known) {
+                        let formals = facts.types.store.functions[known].parameters
+                        expected = expected_item(facts.types.store, formals, at) ?? continue
+                    }
+                    facts.parameters.demands.push(ParameterDemand { actual, expected, body })
+                }
+            }
+            .Value { operation: .Iterator(source, _, _), .. } => {
+                facts.parameters.demands.push(ParameterDemand { actual: source, expected: unknown, body })
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Gives up on a use, and rejects the parameters that it mentions. If even those are too many to
+/// find, that is each one of the functions around it.
+priv fn skip_demand(mut facts: Inference, document: Document, demand: ParameterDemand) {
+    let walk = new_walk([.Type(demand.actual), .Type(demand.expected)])
+    walk_types(mut facts, mut walk)
+    for found in walk.found { reject_parameter(mut facts, VariableId { raw: found.0 }, demand.body) }
+    if walk.fuel == 0 { skip_body(mut facts, document, demand.body) }
+}
+
+priv fn skip_body(mut facts: Inference, document: Document, body: u32) {
+    let at: u32 = if body == std.u32.MAX { 0 } else { document.tree.nodes[body.to_u64()].first }
+    facts.parameters.skipped.push(at)
+}
+
+priv fn reject_parameter(mut facts: Inference, id: VariableId, body: u32) {
+    add_flow(mut facts, ParameterFlow { below: .Variable(id), above: .Gap, body })
+}
+
+priv fn add_flow(mut facts: Inference, flow: ParameterFlow) {
+    if !(flow.above is .Variable(_)) && flow.below is .Variable(id) {
+        facts.parameters.variables[id.raw.to_u64()].bounded = true
+    }
+    if !(flow.below is .Variable(_)) && flow.above is .Variable(id) {
+        facts.parameters.variables[id.raw.to_u64()].bounded = true
+    }
+    facts.parameters.flows.push(flow)
+}
+
+/// Marks the parameters that a skipped use could have been about. The rest keep their types.
+priv fn reject_skipped(mut facts: Inference, document: Document) {
+    if facts.parameters.skipped.is_empty() { return }
+    facts.parameters.skipped.sort()
+    for i in 0..facts.parameters.variables.len() {
+        let owner = document.tree.nodes[facts.parameters.variables[i].body.to_u64()]
+        let at = std.slice.partition_point(facts.parameters.skipped, { start => start < owner.first })
+        let around = at < facts.parameters.skipped.len() && facts.parameters.skipped[at] < owner.end
+        // A use whose function is not known could be in any of them.
+        if around || facts.parameters.skipped[0] == 0 { facts.parameters.variables[i].rejected = true }
+    }
+}

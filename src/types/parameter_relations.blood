@@ -1,0 +1,242 @@
+namespace luau_lsp
+
+/// Splits each demand until only bounds of single parameters are left.
+priv fn relate_demands(mut facts: Inference, document: Document) {
+    let i: u64 = 0
+    while i < facts.parameters.demands.len() {
+        let demand = facts.parameters.demands[i]
+        i += 1
+        let rest: Vec<ParameterDemand> = [demand]
+        // A value joined many times over has more paths to it than types.
+        let seen: Set<(u32, u32)> = []
+        let fuel: u64 = 1024
+        while rest.try_pop() is .Some(part) {
+            if !seen.insert((part.actual.raw, part.expected.raw)) { continue }
+            if fuel == 0 || !spend(mut facts.parameters) {
+                skip_demand(mut facts, document, demand)
+                break
+            }
+            fuel -= 1
+            relate_types(mut facts, document, part, mut rest)
+        }
+    }
+    facts.parameters.demands.clear()
+}
+
+priv fn relate_types(mut facts: Inference, document: Document, demand: ParameterDemand, mut rest: Vec<ParameterDemand>) {
+    let body = demand.body
+    let left = traced_type(facts, demand.actual)
+    let right = traced_type(facts, demand.expected)
+    // A union that also holds the parameter itself still counts as several types below it.
+    if left.ty == right.ty && !demand.partial { return }
+    let actual = parameter_shape(facts, left.ty)
+    match parameter_shape(facts, right.ty) {
+        .Missing => relate_unknown(mut facts, document, left, actual, right.ty, body, mut rest),
+        .Plain => relate_bound(mut facts, document, left, actual, right.ty, body, mut rest),
+        .Variable(id) => {
+            let owner = facts.parameters.variables[id.raw.to_u64()].body
+            if right.formal || !inside(document, owner, body) {
+                if !left.formal && can_hold_parameter(facts.types.store, left.ty) {
+                    facts.parameters.uses.push(ParameterUse { actual: left.ty, formal: id, body })
+                }
+            } else {
+                relate_variable(mut facts, document, left, actual, id, demand, mut rest)
+            }
+        }
+        // A union with a part that already takes the value asks nothing of its other parts.
+        .Either(a, b) => relate_choice(mut facts, document, left, actual, a, b, body, mut rest),
+        .Default(a, b) => {
+            if is_parameter(facts, a) && is_parameter(facts, b) {
+                relate_choice(mut facts, document, left, actual, a, b, body, mut rest)
+            } else if actual is .Variable(id) && !mentions(mut facts, right.ty, id) {
+                reject_parameter(mut facts, id, body)
+            }
+        }
+        .Guarded(input, guard) => {
+            if traced_type(facts, input).ty == left.ty { return }
+            if actual is .Plain && passes_guard(mut facts, document, left.ty, guard) {
+                rest.push(ParameterDemand { actual: left.ty, expected: input, body })
+            } else {
+                let unknown = unavailable_type(mut facts.types.store)
+                rest.push(ParameterDemand { actual: input, expected: unknown, body })
+                if !(actual is .Plain) { rest.push(ParameterDemand { actual: left.ty, expected: unknown, body }) }
+            }
+        }
+        .Computed => {
+            if actual is .Variable(id) && !left.formal && !mentions(mut facts, right.ty, id) {
+                reject_parameter(mut facts, id, body)
+            }
+        }
+    }
+}
+
+/// `expected` is a type that is not known, so any parameter that has to fit it gets none.
+priv fn relate_unknown(
+    mut facts: Inference,
+    document: Document,
+    left: TracedType,
+    actual: ParameterShape,
+    expected: TypeId,
+    body: u32,
+    mut rest: Vec<ParameterDemand>,
+) {
+    match actual {
+        .Variable(id) => if !left.formal { reject_parameter(mut facts, id, body) },
+        .Either(a, b) | .Default(a, b) => {
+            rest.push(ParameterDemand { actual: a, expected, body })
+            rest.push(ParameterDemand { actual: b, expected, body })
+        }
+        .Guarded(input, _) => rest.push(ParameterDemand { actual: input, expected, body }),
+        .Plain => reject_contents(mut facts, document, left.ty, body),
+        .Missing | .Computed => {}
+    }
+}
+
+/// `expected` is a type without variables, or a function.
+priv fn relate_bound(
+    mut facts: Inference,
+    document: Document,
+    left: TracedType,
+    actual: ParameterShape,
+    expected: TypeId,
+    body: u32,
+    mut rest: Vec<ParameterDemand>,
+) {
+    match actual {
+        .Variable(id) => if !left.formal { limit_parameter(mut facts, document, id, expected, body) },
+        .Either(a, b) => {
+            rest.push(ParameterDemand { actual: a, expected, body })
+            rest.push(ParameterDemand { actual: b, expected, body })
+        }
+        .Default(a, b) => {
+            relate_guarded(mut facts, document, a, .None, expected, body, mut rest)
+            rest.push(ParameterDemand { actual: b, expected, body })
+        }
+        .Guarded(input, index) => relate_guarded(mut facts, document, input, .Some(index), expected, body, mut rest),
+        .Plain => {
+            if !(facts.types.store.nodes[left.ty.raw.to_u64()] is .Function(_)) {
+                // Nothing in a scalar can depend on a parameter.
+                return
+            }
+            let work = ScalarWork {}
+            let set = bounded_scalar(facts.types, document, expected, mut facts.budget, mut work)
+            if set is .Some(known) && !known.suppress { return }
+            reject_contents(mut facts, document, left.ty, body)
+            reject_contents(mut facts, document, expected, body)
+        }
+        .Missing | .Computed => {}
+    }
+}
+
+/// `input` passed the check at `index`, or a plain one for truth, before it had to fit `expected`.
+/// The check only helps if it is enough by itself.
+priv fn relate_guarded(
+    mut facts: Inference,
+    document: Document,
+    input: TypeId,
+    index: Option<u32>,
+    expected: TypeId,
+    body: u32,
+    mut rest: Vec<ParameterDemand>,
+) {
+    let work = ScalarWork {}
+    let .Some(set) = bounded_scalar(facts.types, document, expected, mut facts.budget, mut work) else {
+        rest.push(ParameterDemand { actual: input, expected, body })
+        return
+    }
+    let split = false
+    let enough = if index is .Some(i) {
+        let guard: view Scalar = facts.solver.guards[i.to_u64()]
+        split = !guard.excluded && guard.strings.is_empty() && guard.mask == SCALAR_NIL | SCALAR_FALSE
+        scalar_subset(guard, set)
+    } else {
+        scalar_subset(truthiness(true), set)
+    }
+    // Being any is not only about the values.
+    if !enough || set.suppress {
+        rest.push(ParameterDemand { actual: input, expected, body })
+    } else if split && !is_everything(set) {
+        // Luau splits a check for nil or false in two, and then has no value that fits both.
+        let unknown = unavailable_type(mut facts.types.store)
+        rest.push(ParameterDemand { actual: input, expected: unknown, body })
+    }
+}
+
+/// The parameter `id`, which is what `demand` expects, also holds `left`.
+priv fn relate_variable(
+    mut facts: Inference,
+    document: Document,
+    left: TracedType,
+    actual: ParameterShape,
+    id: VariableId,
+    demand: ParameterDemand,
+    mut rest: Vec<ParameterDemand>,
+) {
+    let ParameterDemand { expected, body, partial, .. } = demand
+    let above: FlowEnd = .Variable(id)
+    match actual {
+        .Variable(other) if !left.formal => {
+            if other != id || partial { add_flow(mut facts, ParameterFlow { below: .Variable(other), above, body, partial }) }
+        }
+        .Either(a, b) => {
+            rest.push(ParameterDemand { actual: a, expected, body, partial: true })
+            rest.push(ParameterDemand { actual: b, expected, body, partial: true })
+        }
+        .Plain => raise_parameter(mut facts, document, id, left.ty, body),
+        .Default(a, b) => {
+            // What a check leaves of a parameter has no type here, but still counts as a use of it.
+            rest.push(ParameterDemand { actual: a, expected, body, partial: true })
+            rest.push(ParameterDemand { actual: b, expected, body, partial: true })
+            add_flow(mut facts, ParameterFlow { below: .Gap, above, body })
+        }
+        .Guarded(input, _) => {
+            rest.push(ParameterDemand { actual: input, expected, body, partial: true })
+            add_flow(mut facts, ParameterFlow { below: .Gap, above, body })
+        }
+        .Variable(_) | .Missing | .Computed => add_flow(mut facts, ParameterFlow { below: .Gap, above, body }),
+    }
+}
+
+priv fn relate_choice(
+    mut facts: Inference,
+    document: Document,
+    left: TracedType,
+    actual: ParameterShape,
+    a: TypeId,
+    b: TypeId,
+    body: u32,
+    mut rest: Vec<ParameterDemand>,
+) {
+    if actual is .Plain {
+        for part in [a, b] {
+            let known = traced_type(facts, part).ty
+            if parameter_shape(facts, known) is .Plain
+                && subtype(facts.types, document, left.ty, known, mut facts.budget).relation == .Yes
+            {
+                return
+            }
+        }
+    }
+    for part in [a, b] {
+        let known = traced_type(facts, part).ty
+        if known == left.ty { return }
+        if !(parameter_shape(facts, known) is .Plain) {
+            rest.push(ParameterDemand { actual: left.ty, expected: part, body })
+        } else if actual is .Variable(id) && !left.formal {
+            reject_parameter(mut facts, id, body)
+        }
+    }
+}
+
+/// Luau adds a value to the parameter in a union or under a check of it, even if the check
+/// `x` or `x == nil` does not let the value through. It does not for a check of `type(x)`.
+priv fn passes_guard(mut facts: Inference, document: Document, value: TypeId, index: u32) -> bool {
+    let work = ScalarWork {}
+    let .Some(set) = bounded_scalar(facts.types, document, value, mut facts.budget, mut work) else { return false }
+    let guard: view Scalar = facts.solver.guards[index.to_u64()]
+    // A guard splits up the values that `SCALAR_OTHER` stands for.
+    let mask = guard.mask & (SCALAR_ALL ^ SCALAR_OTHER)
+    let truth = guard.excluded && mask == SCALAR_ALL ^ (SCALAR_OTHER | SCALAR_NIL | SCALAR_FALSE)
+    let unset = !guard.excluded && guard.mask == SCALAR_NIL
+    guard.strings.is_empty() && (truth || unset) || scalar_subset(set, guard)
+}

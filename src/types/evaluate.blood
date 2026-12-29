@@ -14,7 +14,13 @@ priv fn flow_expression(mut facts: Inference, document: Document, node: Node) ->
                 return facts.settled[i].ty
             }
             let wide = if node.kind == .Boolean { Primitive.Boolean } else { Primitive.String }
-            .Some(primitive_type(mut facts.types.store, wide))
+            // An inline closure can return a literal before it is generalized. A write of that
+            // same value constrains its parameter; a different literal of the same type does not.
+            if facts.returns.inline && !facts.parameters.variables.is_empty() {
+                .Some(add_type(mut facts.types.store, .Primitive(wide)))
+            } else {
+                .Some(primitive_type(mut facts.types.store, wide))
+            }
         }
         .Number => .Some(primitive_type(mut facts.types.store, .Number)),
         .Interpolation => {
@@ -37,15 +43,20 @@ priv fn flow_expression(mut facts: Inference, document: Document, node: Node) ->
             flow_function(mut facts, document, last_child_index(tree, node))
             body_signature(facts, document, node)
         }
-        .Member | .Method | .Instantiate => {
-            let _ = flow_expression(mut facts, document, first_child(tree, node))
+        .Member | .Method | .Index | .Instantiate => {
+            if flow_expression(mut facts, document, first_child(tree, node)) is .Some(owner) {
+                unsupported_parameter(mut facts, owner)
+            }
+            if node.kind == .Index {
+                let _ = flow_expression(mut facts, document, last_child(tree, node))
+            }
             .None
         }
         .Block => {
             let _ = flow_block(mut facts, document, node)
             .None
         }
-        .Table | .Field | .Values | .Arguments | .Index | .Group | .Error => {
+        .Table | .Field | .Values | .Arguments | .Group | .Error => {
             visit_values(mut facts, document, node)
             .None
         }
@@ -96,10 +107,58 @@ priv fn flow_call(mut facts: Inference, document: Document, node: Node) -> Optio
         let pack = TypePack { head: [PackItem { label: .None, ty }], tail: .Closed }
         return .Some(add_pack(mut facts.types.store, move pack))
     }
-    // Ordinary calls use only the signature's return pack. Evaluate their arguments for
-    // reads and effects without expanding a potentially large unused tail.
-    visit_values(mut facts, document, arguments)
-    call_result(mut facts, callee?)
+    let .Some(fn_type) = callee else {
+        let function = ungrouped(document.tree, first_child(document.tree, node))
+        if facts.parameters.variables.is_empty() || names_global(document, function, b"print")
+            || names_global(document, function, b"type") || names_global(document, function, b"typeof")
+        {
+            visit_values(mut facts, document, arguments)
+        } else {
+            // An unresolved API may impose a bound. Do not misrepresent its argument as a
+            // universally quantified parameter just because the signature is not loaded yet.
+            for child in children_of(document.tree, arguments) {
+                let arg = document.tree.nodes[child.to_u64()]
+                if flow_expression(mut facts, document, arg) is .Some(ty) {
+                    if facts.types.store.nodes[ty.raw.to_u64()] is .Pending(_) | .Inferred(_) {
+                        unsupported_parameter(mut facts, ty)
+                    }
+                } else {
+                    unsupported_items(mut facts, document, arg)
+                }
+            }
+        }
+        return .None
+    }
+    let store = facts.types.store
+    let fn_id = unaliased(facts.types, fn_type)
+    if blocked(store, fn_id).is_some() {
+        let args = expression_list(mut facts, document, arguments)
+        return .Some(pending_invocation(mut facts, fn_id, move args))
+    }
+    let .Some(index) = plain_signature(store, fn_id) else {
+        unsupported_parameter(mut facts, fn_id)
+        visit_values(mut facts, document, arguments)
+        return .None
+    }
+    let params = store.functions[index].parameters
+    let returns = store.functions[index].returns
+    let inferred = !store.functions[index].inferred.is_empty()
+    if !inferred && facts.parameters.variables.is_empty() {
+        visit_values(mut facts, document, arguments)
+        return .Some(returns)
+    }
+    let args = expression_list(mut facts, document, arguments)
+    for i in 0..args.head.len() {
+        if expected_item(facts.types.store, params, i) is .Some(expected) {
+            expect_parameter(mut facts, document, args.head[i].ty, expected)
+        }
+    }
+    // A sibling body can have run already, but its captures still belong to the sibling's
+    // generalization scope. Keep the call edge when forwarding an unresolved capture.
+    if inferred || needs_call_edge(facts, returns) {
+        return .Some(pending_invocation(mut facts, fn_id, move args))
+    }
+    .Some(returns)
 }
 
 priv fn flow_statement(mut facts: Inference, document: Document, node: Node) -> FlowExit {

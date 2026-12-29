@@ -1,0 +1,115 @@
+namespace luau_lsp
+
+/// The type that a pending one comes from. A result of a generic call is that of its argument.
+@derive(Copy)
+priv struct TracedType {
+    ty: TypeId,
+    /// The type is a parameter of the called function, not of one around the call.
+    formal: bool = false,
+}
+
+@derive(Copy)
+priv enum ParameterShape {
+    /// The type is not known, or not yet.
+    Missing,
+    Plain,
+    Variable(VariableId),
+    Either(TypeId, TypeId),
+    /// The operands of an `or`.
+    Default(TypeId, TypeId),
+    Guarded(TypeId, u32),
+    /// The result of an operator, which asks nothing of its operands.
+    Computed,
+}
+
+/// Follows a pending type to the one it will be, if that needs no operation.
+priv fn traced_type(facts: Inference, ty: TypeId) -> TracedType {
+    let fuel: u64 = 64
+    follow_type(facts, ty, mut fuel)
+}
+
+/// `fuel` limits the steps and with them how deep they nest.
+priv fn follow_type(facts: Inference, ty: TypeId, mut fuel: u64) -> TracedType {
+    let known = TracedType { ty }
+    let .Pending(task) = facts.types.store.nodes[ty.raw.to_u64()] else { return known }
+    let .Value { operation: .Item(pack, index), .. } = facts.solver.tasks[task.to_u64()].work else { return known }
+    follow_item(facts, pack, index, mut fuel) ?? known
+}
+
+priv fn follow_item(facts: Inference, pack: PackId, index: u64, mut fuel: u64) -> Option<TracedType> {
+    let source = pack
+    let i = index
+    while fuel > 0 {
+        fuel -= 1
+        let .Pending(task) = facts.types.store.packs[source.raw.to_u64()].tail else {
+            let ty = expected_item(facts.types.store, source, i)?
+            return .Some(follow_type(facts, ty, mut fuel))
+        }
+        match facts.solver.tasks[task.to_u64()].work {
+            .Forward { source: next, prefix, .. } => {
+                let head: view Vec<PackItem> = facts.solver.prefixes[prefix.to_u64()]
+                if i < head.len() { return .Some(follow_type(facts, head[i].ty, mut fuel)) }
+                i -= head.len()
+                source = next
+            }
+            .Invoke { callee, arguments, .. } => return follow_result(facts, callee, arguments, i, mut fuel),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// What the result at `index` of a call is, where that is plain to see.
+priv fn follow_result(facts: Inference, callee: TypeId, arguments: u32, index: u64, mut fuel: u64) -> Option<TracedType> {
+    let function = follow_type(facts, callee, mut fuel)
+    let signature = plain_signature(facts.types.store, unaliased(facts.types, function.ty))?
+    let result = follow_item(facts, facts.types.store.functions[signature].returns, index, mut fuel)?
+    match facts.types.store.nodes[result.ty.raw.to_u64()] {
+        .Inferred(id) => {
+            let formals = facts.types.store.functions[signature].parameters
+            let head: view Vec<PackItem> = facts.types.store.packs[formals.raw.to_u64()].head
+            for i in 0..head.len() {
+                if head[i].ty != result.ty { continue }
+                let variable = facts.parameters.variables[id.raw.to_u64()]
+                if variable.bounded {
+                    return .Some(TracedType { ty: result.ty, formal: true })
+                }
+                let actual: view Vec<PackItem> = facts.solver.arguments[arguments.to_u64()].head
+                if i >= actual.len() { return .None }
+                return .Some(follow_type(facts, actual[i].ty, mut fuel))
+            }
+            .Some(result)
+        }
+        .Pending(_) | .Unavailable | .Function(_) | .Operation(_) => .None,
+        _ => .Some(result),
+    }
+}
+
+priv fn parameter_shape(facts: Inference, ty: TypeId) -> ParameterShape {
+    match facts.types.store.nodes[ty.raw.to_u64()] {
+        .Inferred(id) => .Variable(id),
+        .Unavailable => .Missing,
+        .Operation(_) => .Computed,
+        .Pending(task) => match facts.solver.tasks[task.to_u64()].work {
+            .Value { operation, .. } => match operation {
+                .Join(a, b) => .Either(a, b),
+                .Binary(.ReservedOr, a, b) => .Default(a, b),
+                .Binary(_, _, _) | .Unary(_, _) => .Computed,
+                .Narrow(input, guard) => .Guarded(input, guard),
+                .Item(_, _) | .Iterator(_, _, _) => .Missing,
+            },
+            _ => .Missing,
+        },
+        _ => .Plain,
+    }
+}
+
+/// Also takes a checked parameter.
+priv fn is_parameter(facts: Inference, ty: TypeId) -> bool {
+    let known = traced_type(facts, ty).ty
+    let shape = parameter_shape(facts, known)
+    if shape is .Guarded(input, _) {
+        known = traced_type(facts, input).ty
+    }
+    facts.types.store.nodes[known.raw.to_u64()] is .Inferred(_)
+}

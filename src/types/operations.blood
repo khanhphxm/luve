@@ -1,0 +1,411 @@
+namespace luau_lsp
+
+/// A union of more terms, or a term of more types, is left unknown.
+priv const MAX_SYMBOLIC_TERMS: u64 = 16
+priv const MAX_SYMBOLIC_ATOMS: u64 = 8
+priv const MAX_SYMBOLIC_NODES: u64 = 256
+
+/// A type that depends on inferred parameters, as a union of terms. No term lies within another.
+priv struct SymbolicForm {
+    terms: Vec<SymbolicTerm> = [],
+    suppress: bool = false,
+}
+
+/// The values that are in `values` and in each of `atoms`, which are variables and operations.
+priv struct SymbolicTerm {
+    atoms: Vec<TypeId>,
+    values: Scalar,
+}
+
+/// The name of Luau's type function for an operation that a type can still hold.
+priv fn operation_name(operation: TypeOperation) -> str {
+    match operation.op {
+        .Plus => "add",
+        .Minus => if operation.right.is_none() { "unm" } else { "sub" },
+        .Star => "mul",
+        .Slash => "div",
+        .FloorDiv => "idiv",
+        .Percent => "mod",
+        .Caret => "pow",
+        .Dot2 => "concat",
+        .Hash => "len",
+        .ReservedNot => "not",
+        _ => assert false,
+    }
+}
+
+/// Whether the values of `ty` depend on an inferred parameter. A table or function that only
+/// mentions one is still a table or function. A type too large to search counts as not symbolic,
+/// which leaves it unknown.
+priv fn symbolic(store: TypeStore, ty: TypeId) -> bool {
+    let fuel = MAX_SYMBOLIC_NODES
+    holds_symbol(store, ty, mut fuel)
+}
+
+priv fn holds_symbol(store: TypeStore, ty: TypeId, mut fuel: u64) -> bool {
+    match store.nodes[ty.raw.to_u64()] {
+        .Inferred(_) | .Operation(_) => true,
+        .Optional(inner) | .Negation(inner) | .Suppressed(inner) => {
+            if fuel == 0 { return false }
+            fuel -= 1
+            holds_symbol(store, inner, mut fuel)
+        }
+        .Union(i) | .Intersection(i) => {
+            if fuel == 0 { return false }
+            fuel -= 1
+            for member in store.joins[i.to_u64()] {
+                if holds_symbol(store, member, mut fuel) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// The type of an operation whose inputs are settled. It stays an operation while an input depends
+/// on a parameter, since a metatable can give even `x + 1` any type.
+priv fn apply_operation(mut facts: Inference, document: Document, operation: TypeOperation) -> Option<TypeId> {
+    let TypeOperation { op, left, right } = operation
+    if op is .Equal | .NotEqual {
+        return .Some(primitive_type(mut facts.types.store, .Boolean))
+    }
+    if right is .Some(other) {
+        if !symbolic(facts.types.store, left) && !symbolic(facts.types.store, other) {
+            return binary_type(mut facts, document, op, left, other)
+        }
+        if op is .ReservedAnd | .ReservedOr {
+            let kept = short_circuit(mut facts, document, left, op == .ReservedOr)?
+            return symbolic_join(mut facts, document, kept, other)
+        }
+        if op is .Less | .Greater | .LessEqual | .GreaterEqual {
+            return .Some(primitive_type(mut facts.types.store, .Boolean))
+        }
+        let _ = available_type(facts.types.store, other)?
+    } else if !symbolic(facts.types.store, left) {
+        if op == .ReservedNot {
+            return .Some(primitive_type(mut facts.types.store, .Boolean))
+        }
+        return unary_type(mut facts, document, op, left)
+    }
+    let _ = available_type(facts.types.store, left)?
+    let index = facts.types.store.operations.len().to_u32()
+    facts.types.store.operations.push(operation)
+    .Some(add_type(mut facts.types.store, .Operation(index)))
+}
+
+/// What the left operand of `or`, or of `and` if not `truthy`, gives when the right one is skipped.
+priv fn short_circuit(mut facts: Inference, document: Document, ty: TypeId, truthy: bool) -> Option<TypeId> {
+    if opaque_shape(facts.types, ty) != 0 {
+        return .Some(if truthy { ty } else { primitive_type(mut facts.types.store, .Never) })
+    }
+    narrowed_type(mut facts, document, ty, truthiness(truthy))
+}
+
+/// The union of two settled types, or `.None` if it needs more than scalars and symbols. Keeps
+/// the id, and so the spelling, of a side that already holds the other.
+priv fn symbolic_join(mut facts: Inference, document: Document, a: TypeId, b: TypeId) -> Option<TypeId> {
+    let never = TypeNode.Primitive(.Never)
+    if a == b || facts.types.store.nodes[b.raw.to_u64()] == never {
+        return available_type(facts.types.store, a)
+    }
+    if facts.types.store.nodes[a.raw.to_u64()] == never {
+        return available_type(facts.types.store, b)
+    }
+    if !symbolic(facts.types.store, a) && !symbolic(facts.types.store, b) {
+        return scalar_join(mut facts, document, a, b)
+    }
+    let left = symbolic_form(mut facts, document, a)?
+    let right = symbolic_form(mut facts, document, b)?
+    if form_within(facts.types.store, right, left) && (left.suppress || !right.suppress) {
+        return .Some(a)
+    }
+    if form_within(facts.types.store, left, right) && (right.suppress || !left.suppress) {
+        return .Some(b)
+    }
+    left.suppress = left.suppress || right.suppress
+    let SymbolicForm { terms, .. } = move right
+    for term in move terms {
+        if !add_term(facts.types.store, mut left, move term) { return .None }
+    }
+    .Some(form_type(mut facts.types.store, move left))
+}
+
+/// The values in both of two settled types. A table or function is only compared with a scalar.
+priv fn symbolic_intersection(mut facts: Inference, document: Document, a: TypeId, b: TypeId) -> Option<TypeId> {
+    if a == b { return available_type(facts.types.store, a) }
+    if opaque_shape(facts.types, a) != 0 { return shape_within(mut facts, document, a, b) }
+    if opaque_shape(facts.types, b) != 0 { return shape_within(mut facts, document, b, a) }
+    let left = symbolic_form(mut facts, document, a)?
+    let right = symbolic_form(mut facts, document, b)?
+    if form_within(facts.types.store, left, right) && (left.suppress || !right.suppress) {
+        return .Some(a)
+    }
+    if form_within(facts.types.store, right, left) && (right.suppress || !left.suppress) {
+        return .Some(b)
+    }
+    let both = meet_forms(facts.types.store, left, right)?
+    .Some(form_type(mut facts.types.store, move both))
+}
+
+/// A scalar set has either all tables and functions or none of them.
+priv fn shape_within(mut facts: Inference, document: Document, shape: TypeId, other: TypeId) -> Option<TypeId> {
+    let work = ScalarWork {}
+    let values = bounded_scalar(facts.types, document, other, mut facts.budget, mut work)?
+    if values.suppress { return .None }
+    .Some(if values.mask & SCALAR_OTHER != 0 { shape } else { primitive_type(mut facts.types.store, .Never) })
+}
+
+/// `narrowed_type` for a symbolic type. `values` still has the bits of a guard.
+priv fn narrowed_symbol(mut facts: Inference, document: Document, ty: TypeId, move values: Scalar) -> Option<TypeId> {
+    let form = symbolic_form(mut facts, document, ty)?
+    let held: u32 = 0
+    for term in form.terms { held |= term.values.mask }
+    let guard = guarded_values(move values, held)?
+    let limit = SymbolicForm { terms: [SymbolicTerm { atoms: [], values: guard }] }
+    if form_within(facts.types.store, form, limit) { return .Some(ty) }
+    let both = meet_forms(facts.types.store, form, limit)?
+    .Some(form_type(mut facts.types.store, move both))
+}
+
+priv fn symbolic_form(mut facts: Inference, document: Document, ty: TypeId) -> Option<SymbolicForm> {
+    let form = SymbolicForm {}
+    let work = ScalarWork {}
+    if read_form(mut facts, document, ty, mut form, mut work, 0) { .Some(form) } else { .None }
+}
+
+/// Adds the values of `ty` to `form`, or returns false if they are not known.
+priv fn read_form(
+    mut facts: Inference,
+    document: Document,
+    ty: TypeId,
+    mut form: SymbolicForm,
+    mut work: ScalarWork,
+    depth: u64,
+) -> bool {
+    if depth >= MAX_TYPE_DEPTH || work.remaining == 0 { return false }
+    work.remaining -= 1
+    if !symbolic(facts.types.store, ty) {
+        let .Some(values) = bounded_scalar(facts.types, document, ty, mut facts.budget, mut work) else { return false }
+        form.suppress = form.suppress || values.suppress
+        values.suppress = false
+        return add_term(facts.types.store, mut form, SymbolicTerm { atoms: [], values })
+    }
+    match facts.types.store.nodes[ty.raw.to_u64()] {
+        .Inferred(_) | .Operation(_) => {
+            add_term(facts.types.store, mut form, SymbolicTerm { atoms: [ty], values: primitive_scalar(.Unknown) })
+        }
+        .Optional(inner) => {
+            read_form(mut facts, document, inner, mut form, mut work, depth + 1)
+                && add_term(facts.types.store, mut form, SymbolicTerm { atoms: [], values: primitive_scalar(.Nil) })
+        }
+        .Suppressed(inner) => {
+            form.suppress = true
+            read_form(mut facts, document, inner, mut form, mut work, depth + 1)
+        }
+        .Union(i) => {
+            for j in 0..facts.types.store.joins[i.to_u64()].len() {
+                let member = facts.types.store.joins[i.to_u64()][j]
+                if !read_form(mut facts, document, member, mut form, mut work, depth + 1) { return false }
+            }
+            true
+        }
+        .Intersection(i) => {
+            let both = SymbolicForm { terms: [SymbolicTerm { atoms: [], values: primitive_scalar(.Unknown) }] }
+            for j in 0..facts.types.store.joins[i.to_u64()].len() {
+                let member = facts.types.store.joins[i.to_u64()][j]
+                let part = SymbolicForm {}
+                if !read_form(mut facts, document, member, mut part, mut work, depth + 1) { return false }
+                let .Some(met) = meet_forms(facts.types.store, both, part) else { return false }
+                both = met
+            }
+            form.suppress = form.suppress || both.suppress
+            let SymbolicForm { terms, .. } = move both
+            for term in move terms {
+                if !add_term(facts.types.store, mut form, move term) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Returns false if the union gets too large.
+priv fn add_term(store: TypeStore, mut form: SymbolicForm, move term: SymbolicTerm) -> bool {
+    if term.values.mask == 0 && !term.values.excluded && term.values.strings.is_empty() { return true }
+    for i in 0..form.terms.len() {
+        if term_within(store, term, form.terms[i]) { return true }
+    }
+    for i in 0..form.terms.len() {
+        if atoms_within(store, form.terms[i].atoms, term.atoms) && atoms_within(store, term.atoms, form.terms[i].atoms) {
+            let known = std.mem.replace(mut form.terms[i].values, Scalar {})
+            let added = std.mem.replace(mut term.values, Scalar {})
+            term.values = combine_scalars(move known, move added, .Union)
+            break
+        }
+    }
+    // This also drops the term whose values were just taken.
+    let i = form.terms.len()
+    while i > 0 {
+        i -= 1
+        if term_within(store, form.terms[i], term) { let _ = form.terms.try_remove(i) }
+    }
+    if form.terms.len() == MAX_SYMBOLIC_TERMS { return false }
+    form.terms.push(move term)
+    true
+}
+
+priv fn meet_forms(store: TypeStore, left: SymbolicForm, right: SymbolicForm) -> Option<SymbolicForm> {
+    let both = SymbolicForm { suppress: left.suppress || right.suppress }
+    for a in left.terms {
+        for b in right.terms {
+            let atoms = a.atoms.clone()
+            for atom in b.atoms {
+                if !has_atom(store, atoms, atom) { atoms.push(atom) }
+            }
+            if atoms.len() > MAX_SYMBOLIC_ATOMS { return .None }
+            let values = combine_scalars(a.values.clone(), b.values.clone(), .Intersection)
+            if !add_term(store, mut both, SymbolicTerm { atoms, values }) { return .None }
+        }
+    }
+    .Some(both)
+}
+
+/// Whether each term of `part` lies within one of `set`, leaving `suppress` aside.
+priv fn form_within(store: TypeStore, part: SymbolicForm, set: SymbolicForm) -> bool {
+    for term in part.terms {
+        let found = for other in set.terms {
+            if term_within(store, term, other) { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn term_within(store: TypeStore, part: SymbolicTerm, set: SymbolicTerm) -> bool {
+    scalar_subset(part.values, set.values) && atoms_within(store, set.atoms, part.atoms)
+}
+
+priv fn atoms_within(store: TypeStore, atoms: [TypeId], others: [TypeId]) -> bool {
+    for atom in atoms {
+        if !has_atom(store, others, atom) { return false }
+    }
+    true
+}
+
+priv fn has_atom(store: TypeStore, atoms: [TypeId], ty: TypeId) -> bool {
+    for atom in atoms {
+        let fuel = MAX_SYMBOLIC_NODES
+        if same_type(store, atom, ty, mut fuel) { return true }
+    }
+    false
+}
+
+/// Whether two types are built alike. Reading `x + 1` twice makes two operations. A pair too large
+/// to compare counts as different, which only leaves a duplicate.
+priv fn same_type(store: TypeStore, a: TypeId, b: TypeId, mut fuel: u64) -> bool {
+    let left = store.nodes[a.raw.to_u64()]
+    let right = store.nodes[b.raw.to_u64()]
+    if a == b || left == right { return true }
+    if fuel == 0 { return false }
+    fuel -= 1
+    match left {
+        .Operation(i) => {
+            let .Operation(j) = right else { return false }
+            let first = store.operations[i.to_u64()]
+            let second = store.operations[j.to_u64()]
+            if first.op != second.op || !same_type(store, first.left, second.left, mut fuel) { return false }
+            if first.right is .Some(x) && second.right is .Some(y) { return same_type(store, x, y, mut fuel) }
+            first.right == second.right
+        }
+        .Optional(x) => if right is .Optional(y) { same_type(store, x, y, mut fuel) } else { false },
+        .Negation(x) => if right is .Negation(y) { same_type(store, x, y, mut fuel) } else { false },
+        .Suppressed(x) => if right is .Suppressed(y) { same_type(store, x, y, mut fuel) } else { false },
+        .Union(i) => if right is .Union(j) { same_members(store, i, j, mut fuel) } else { false },
+        .Intersection(i) => if right is .Intersection(j) { same_members(store, i, j, mut fuel) } else { false },
+        _ => false,
+    }
+}
+
+priv fn same_members(store: TypeStore, a: u32, b: u32, mut fuel: u64) -> bool {
+    let left = store.joins[a.to_u64()].view_of()
+    let right = store.joins[b.to_u64()].view_of()
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if !same_type(store, left[i], right[i], mut fuel) { return false }
+    }
+    true
+}
+
+priv fn form_type(mut store: TypeStore, move form: SymbolicForm) -> TypeId {
+    let SymbolicForm { terms, suppress } = move form
+    if terms.is_empty() { return scalar_type(mut store, Scalar { suppress }) }
+    // Terms without atoms merge, so a form has at most one of them.
+    if terms.len() == 1 && terms[0].atoms.is_empty() {
+        let values = std.mem.replace(mut terms[0].values, Scalar {})
+        values.suppress = suppress
+        return scalar_type(mut store, move values)
+    }
+    let members: Vec<TypeId> = Vec.with_capacity(terms.len())
+    let optional = false
+    for term in move terms {
+        let SymbolicTerm { atoms, values } = move term
+        if !atoms.is_empty() {
+            members.push(term_type(mut store, move atoms, move values))
+            continue
+        }
+        // Like `scalar_type`, spell a union with nil with `?`.
+        if values.mask & (SCALAR_NIL | SCALAR_OTHER) == SCALAR_NIL {
+            optional = true
+            values.mask ^= SCALAR_NIL
+            if values.mask == 0 && !values.excluded && values.strings.is_empty() { continue }
+        }
+        let ty = scalar_type(mut store, move values)
+        if store.nodes[ty.raw.to_u64()] is .Union(i) {
+            for j in 0..store.joins[i.to_u64()].len() { members.push(store.joins[i.to_u64()][j]) }
+        } else {
+            members.push(ty)
+        }
+    }
+    order_members(store, mut members)
+    let ty = union_of(mut store, move members)
+    if suppress { ty = add_type(mut store, .Suppressed(ty)) }
+    if optional { add_type(mut store, .Optional(ty)) } else { ty }
+}
+
+priv fn term_type(mut store: TypeStore, move atoms: Vec<TypeId>, move values: Scalar) -> TypeId {
+    if values.mask != SCALAR_ALL || !values.excluded || !values.strings.is_empty() {
+        let ty = scalar_type(mut store, move values)
+        if store.nodes[ty.raw.to_u64()] is .Intersection(i) {
+            for j in 0..store.joins[i.to_u64()].len() { atoms.push(store.joins[i.to_u64()][j]) }
+        } else {
+            atoms.push(ty)
+        }
+    }
+    if atoms.len() == 1 { return atoms[0] }
+    order_members(store, mut atoms)
+    let index = add_join(mut store, move atoms)
+    add_type(mut store, .Intersection(index))
+}
+
+/// Luau sorts the members of a union or intersection by how they are spelled.
+priv fn order_members(store: TypeStore, mut members: Vec<TypeId>) {
+    members.sort_by { (a: TypeId, b: TypeId) -> Ordering =>
+        let (first, first_text) = member_order(store, a)
+        let (second, second_text) = member_order(store, b)
+        if first != second { return first.cmp(second) }
+        std.bytes.cmp(first_text, second_text)
+    }
+}
+
+/// The names of variables are only chosen when a type is shown, in the order of their ids.
+priv fn member_order(store: TypeStore, ty: TypeId) -> (u64, str) {
+    match store.nodes[ty.raw.to_u64()] {
+        .StringLiteral(_) => (0, ""),
+        .Union(_) | .Intersection(_) | .Optional(_) | .Function(_) => (1, ""),
+        .Inferred(variable) => (2 + variable.raw.to_u64(), ""),
+        .Primitive(kind) => (std.u64.MAX - 1, primitive_text(kind)),
+        .BooleanLiteral(value) => (std.u64.MAX - 1, if value { "true" } else { "false" }),
+        .Operation(i) => (std.u64.MAX - 1, operation_name(store.operations[i.to_u64()])),
+        _ => (std.u64.MAX, ""),
+    }
+}

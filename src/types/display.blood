@@ -8,6 +8,25 @@ priv const MAX_DISPLAY_BYTES: u64 = 4096
 @derive(Copy)
 priv struct DisplayLimit {}
 
+/// Text with a gap for each inferred variable. A variable has no name in the source, and a declared
+/// name that it must not repeat can come later in the text.
+priv struct TypeText {
+    text: std.bytes.Bytes = std.bytes.Bytes.new(),
+    gaps: Vec<VariableGap> = [],
+    /// Every type name in the text.
+    declared: Set<str> = Set.new(),
+    /// How many of `declared` are generics.
+    generics: u64 = 0,
+}
+
+@derive(Copy)
+priv struct VariableGap {
+    at: u64,
+    variable: VariableId,
+    /// The generics declared before the gap.
+    generics: u64,
+}
+
 /// What type ids, token indices and binding ids refer to.
 @derive(Copy)
 priv struct TypeNames {
@@ -24,16 +43,52 @@ priv fn describe_type(document: Document, types: LocalTypes, id: BindingId, fact
         bindings: document.resolution.bindings,
         store: types.store,
     }
-    let out = std.bytes.Bytes.new()
+    let out = TypeText {}
     let known = write_binding(mut out, names, id, fact) catch {
         DisplayLimit { .. } => false,
     }
-    if known { (try std.bytes.Bytes.into_str(move out)).ok() } else { .None }
+    if !known { return .None }
+    let text = name_variables(move out)
+    if text.len() > MAX_DISPLAY_BYTES { return .None }
+    (try std.bytes.Bytes.into_str(move text)).ok()
+}
+
+/// Fills the gaps with `T`, `U`, `V` and so on, in the order of the text. As in Luau 0.751
+/// `StringifierState::getName`, each name counts on from the generics before it. Luau can repeat a
+/// generic that is declared later, which would read as the same type, so this skips those.
+priv fn name_variables(move out: TypeText) -> std.bytes.Bytes {
+    if out.gaps.is_empty() { return move out.text }
+    let text = std.bytes.Bytes.with_capacity(out.text.len() + 2 * out.gaps.len())
+    let chosen: Map<u32, str> = Map.new()
+    let next: u64 = 0
+    let from: u64 = 0
+    for gap in out.gaps {
+        text.push_bytes(out.text.view_of()[from..gap.at])
+        from = gap.at
+        if !chosen.contains(gap.variable.raw) {
+            next = std.num.max(next, gap.generics + chosen.len())
+            while out.declared.contains(variable_name(next)) { next += 1 }
+            chosen.insert(gap.variable.raw, variable_name(next))
+            next += 1
+        }
+        if chosen.get_view(gap.variable.raw) is .Some(name) { text.push_str(name) }
+    }
+    text.push_bytes(out.text.view_of()[from..out.text.len()])
+    text
+}
+
+/// See Luau 0.751 `generateName`.
+priv fn variable_name(index: u64) -> str {
+    let letters = "TUVWXYZABCDEFGHIJKLMNOPQRS"
+    let at = index % 26
+    let name: str = letters[at..at + 1].clone()
+    if index >= 26 { std.text.push_u64(mut name, index / 26) }
+    name
 }
 
 /// Returns false if nothing is known about the binding.
 priv fn write_binding(
-    mut out: std.bytes.Bytes,
+    mut out: TypeText,
     names: TypeNames,
     id: BindingId,
     known: BindingType,
@@ -53,7 +108,7 @@ priv fn write_binding(
             let alias: view AliasType = names.store.aliases[index.to_u64()]
             write_text(mut out, "type ")?
             write_binding_name(mut out, names, id)?
-            write_generics(mut out, names, alias.generics, 0)?
+            write_generics(mut out, names, alias.generics, [], 0)?
             write_text(mut out, " = ")?
             write_type(mut out, names, alias.body, 0)?
         }
@@ -62,7 +117,7 @@ priv fn write_binding(
 }
 
 /// `depth` counts the types around this one. Its limit also stops a type that holds itself.
-priv fn write_type(mut out: std.bytes.Bytes, names: TypeNames, id: TypeId, depth: u64) fails { DisplayLimit } {
+priv fn write_type(mut out: TypeText, names: TypeNames, id: TypeId, depth: u64) fails { DisplayLimit } {
     if depth == MAX_TYPE_DEPTH {
         fail DisplayLimit {}
     }
@@ -73,6 +128,18 @@ priv fn write_type(mut out: std.bytes.Bytes, names: TypeNames, id: TypeId, depth
         .StringLiteral(token) => write_literal(mut out, names, token)?,
         .BooleanLiteral(value) => write_text(mut out, if value { "true" } else { "false" })?,
         .Named(binding) => write_binding_name(mut out, names, binding)?,
+        .Inferred(variable) => write_variable(mut out, variable)?,
+        .Operation(index) => {
+            let operation = names.store.operations[index.to_u64()]
+            write_text(mut out, operation_name(operation))?
+            write_text(mut out, "<")?
+            write_type(mut out, names, operation.left, inner)?
+            if operation.right is .Some(right) {
+                write_text(mut out, ", ")?
+                write_type(mut out, names, right, inner)?
+            }
+            write_text(mut out, ">")?
+        }
         .Applied(index) => {
             let applied: view AppliedType = names.store.applications[index.to_u64()]
             write_binding_name(mut out, names, applied.alias)?
@@ -104,7 +171,7 @@ priv fn write_type(mut out: std.bytes.Bytes, names: TypeNames, id: TypeId, depth
         .Table(index) => write_table(mut out, names, names.store.tables[index.to_u64()], inner)?,
         .Function(index) => {
             let signature: view Signature = names.store.functions[index.to_u64()]
-            write_generics(mut out, names, signature.generics, inner)?
+            write_generics(mut out, names, signature.generics, signature.inferred, inner)?
             write_pack(mut out, names, names.store.packs[signature.parameters.raw.to_u64()], inner)?
             write_text(mut out, " -> ")?
             write_returns(mut out, names, names.store.packs[signature.returns.raw.to_u64()], inner)?
@@ -139,7 +206,7 @@ priv fn lone_suppressed(names: TypeNames, ty: TypeId) -> Option<str> {
 /// Writes a type that `?`, `|`, `&` or `~` applies to. A function's return type would take in an
 /// operator after it, and `&` does not mix with `|` or `?`. `~` groups the same types as `&`.
 priv fn write_operand(
-    mut out: std.bytes.Bytes,
+    mut out: TypeText,
     names: TypeNames,
     id: TypeId,
     in_intersection: bool,
@@ -161,7 +228,7 @@ priv fn write_operand(
 }
 
 priv fn write_table(
-    mut out: std.bytes.Bytes,
+    mut out: TypeText,
     names: TypeNames,
     fields: [TypeField],
     depth: u64,
@@ -177,7 +244,7 @@ priv fn write_table(
 }
 
 priv fn write_field(
-    mut out: std.bytes.Bytes,
+    mut out: TypeText,
     names: TypeNames,
     field: TypeField,
     depth: u64,
@@ -208,30 +275,50 @@ priv fn write_field(
     write_type(mut out, names, field.value, depth)?
 }
 
-/// Writes `<T, U...>` with any defaults, or nothing if there are no parameters.
+/// Writes `<T, U...>` with any defaults, or nothing if there are no parameters. Luau declares every
+/// type before the first pack, so inferred types go between them.
 priv fn write_generics(
-    mut out: std.bytes.Bytes,
+    mut out: TypeText,
     names: TypeNames,
     generics: [TypeParameter],
+    inferred: [VariableId],
     depth: u64,
 ) fails { DisplayLimit } {
-    if generics.is_empty() {
+    if generics.is_empty() && inferred.is_empty() {
         return
     }
+    let packs = std.slice.partition_point(generics, { p => names.bindings[p.binding.raw.to_u64()].kind == .Generic })
     write_text(mut out, "<")?
-    for i in 0..generics.len() {
+    for i in 0..packs {
         separate(mut out, i, ", ")?
-        write_binding_name(mut out, names, generics[i].binding)?
-        if generics[i].default is .Some(default) {
-            write_text(mut out, " = ")?
-            write_argument(mut out, names, default, depth)?
-        }
+        write_generic(mut out, names, generics[i], depth)?
+    }
+    for i in 0..inferred.len() {
+        separate(mut out, packs + i, ", ")?
+        write_variable(mut out, inferred[i])?
+    }
+    for i in packs..generics.len() {
+        separate(mut out, inferred.len() + i, ", ")?
+        write_generic(mut out, names, generics[i], depth)?
     }
     write_text(mut out, ">")?
 }
 
+priv fn write_generic(
+    mut out: TypeText,
+    names: TypeNames,
+    generic: TypeParameter,
+    depth: u64,
+) fails { DisplayLimit } {
+    write_binding_name(mut out, names, generic.binding)?
+    if generic.default is .Some(default) {
+        write_text(mut out, " = ")?
+        write_argument(mut out, names, default, depth)?
+    }
+}
+
 priv fn write_argument(
-    mut out: std.bytes.Bytes,
+    mut out: TypeText,
     names: TypeNames,
     argument: TypeArgument,
     depth: u64,
@@ -244,7 +331,7 @@ priv fn write_argument(
 
 /// Unlike a type argument, a lone type is the same with and without parentheses.
 priv fn write_returns(
-    mut out: std.bytes.Bytes,
+    mut out: TypeText,
     names: TypeNames,
     pack: TypePack,
     depth: u64,
@@ -258,7 +345,7 @@ priv fn write_returns(
 
 /// Leaves out the parentheses around a lone `...T` or `T...`.
 priv fn write_bare_pack(
-    mut out: std.bytes.Bytes,
+    mut out: TypeText,
     names: TypeNames,
     pack: TypePack,
     depth: u64,
@@ -272,7 +359,7 @@ priv fn write_bare_pack(
 
 /// Always writes the parentheses, which tell the pack `(T)` from the type `T`.
 priv fn write_pack(
-    mut out: std.bytes.Bytes,
+    mut out: TypeText,
     names: TypeNames,
     pack: TypePack,
     depth: u64,
@@ -294,7 +381,7 @@ priv fn write_pack(
 }
 
 priv fn write_tail(
-    mut out: std.bytes.Bytes,
+    mut out: TypeText,
     names: TypeNames,
     tail: PackTail,
     depth: u64,
@@ -311,17 +398,28 @@ priv fn write_tail(
 }
 
 /// Writes a generic pack as `T...`, as it is everywhere it is declared or used.
-priv fn write_binding_name(mut out: std.bytes.Bytes, names: TypeNames, id: BindingId) fails { DisplayLimit } {
+priv fn write_binding_name(mut out: TypeText, names: TypeNames, id: BindingId) fails { DisplayLimit } {
     let binding = names.bindings[id.raw.to_u64()]
-    write_text(mut out, binding_name(names.file, binding))?
+    let name = binding_name(names.file, binding)
+    write_text(mut out, name)?
     if binding.kind == .GenericPack {
         write_text(mut out, "...")?
     }
+    if binding.space != .Value && (try std.text.from_utf8_slice(name)).ok() is .Some(declared) {
+        let added = out.declared.insert(declared)
+        if added && binding.kind is .Generic | .GenericPack { out.generics += 1 }
+    }
+}
+
+/// `name_variables` writes the name, which takes at least one byte.
+priv fn write_variable(mut out: TypeText, variable: VariableId) fails { DisplayLimit } {
+    if out.text.len() + out.gaps.len() == MAX_DISPLAY_BYTES { fail DisplayLimit {} }
+    out.gaps.push(VariableGap { at: out.text.len(), variable, generics: out.generics })
 }
 
 /// Interpolated strings are values but cannot be written as Luau types. Quote their decoded
 /// bytes instead, including escapes that are not valid UTF-8.
-priv fn write_literal(mut out: std.bytes.Bytes, names: TypeNames, token: u32) fails { DisplayLimit } {
+priv fn write_literal(mut out: TypeText, names: TypeNames, token: u32) fails { DisplayLimit } {
     let text = name_text(names.file, token)
     if names.file.tokens[token.to_u64()].kind == .InterpStringSimple {
         if text.len() > MAX_DISPLAY_BYTES { fail DisplayLimit {} }
@@ -329,35 +427,35 @@ priv fn write_literal(mut out: std.bytes.Bytes, names: TypeNames, token: u32) fa
         write_text(mut out, "\"")?
         for byte in value.view_of() {
             if byte < 32 || byte >= 127 {
-                if out.len() + 4 > MAX_DISPLAY_BYTES { fail DisplayLimit {} }
-                out.push_str("\\x")
-                out.push_hex(byte.to_u64(), 2, .Upper)
+                if out.text.len() + 4 > MAX_DISPLAY_BYTES { fail DisplayLimit {} }
+                out.text.push_str("\\x")
+                out.text.push_hex(byte.to_u64(), 2, .Upper)
             } else {
                 if byte == '\\' || byte == '"' { write_text(mut out, "\\")? }
-                if out.len() == MAX_DISPLAY_BYTES { fail DisplayLimit {} }
-                out.push_byte(byte)
+                if out.text.len() == MAX_DISPLAY_BYTES { fail DisplayLimit {} }
+                out.text.push_byte(byte)
             }
         }
         write_text(mut out, "\"")?
         return
     }
     // The key `[[[a]]]` would be a long string that starts with `[`, so it has to be `[ [[a]]]`.
-    if text[0] == '[' && byte_at(out, out.len() - 1) == '[' {
+    if text[0] == '[' && byte_at(out.text, out.text.len() - 1) == '[' {
         write_text(mut out, " ")?
     }
     write_text(mut out, text)?
 }
 
-priv fn separate(mut out: std.bytes.Bytes, index: u64, separator: str) fails { DisplayLimit } {
+priv fn separate(mut out: TypeText, index: u64, separator: str) fails { DisplayLimit } {
     if index > 0 {
         write_text(mut out, separator)?
     }
 }
 
 /// Checks the length before it copies, so a huge literal costs nothing.
-priv fn write_text(mut out: std.bytes.Bytes, text: [u8]) fails { DisplayLimit } {
-    if out.len() + text.len() > MAX_DISPLAY_BYTES {
+priv fn write_text(mut out: TypeText, text: [u8]) fails { DisplayLimit } {
+    if out.text.len() + out.gaps.len() + text.len() > MAX_DISPLAY_BYTES {
         fail DisplayLimit {}
     }
-    out.push_bytes(text)
+    out.text.push_bytes(text)
 }

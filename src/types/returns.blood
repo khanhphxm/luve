@@ -4,20 +4,25 @@ namespace luau_lsp
 @derive(Copy)
 priv struct BodyReturns {
     body: u32 = std.u32.MAX,
+    inline: bool = false,
     /// The pack to infer, until something decides it. An annotated function never has one.
     target: Option<PackId> = .None,
+    /// The pack that any further `return` has to fit: the annotation, or the first one.
+    expected: Option<PackId> = .None,
     /// The value of `...`, if the function takes any.
     varargs: Option<PackTail> = .None,
 }
 
 /// Takes the index of a `FunctionBody`.
 priv fn begin_returns(mut facts: Inference, document: Document, body: u32) {
-    let returns = BodyReturns { body }
+    let returns = BodyReturns { body, inline: facts.parameters.inline_bodies.contains(body) }
     let store = facts.types.store
     if type_of_body(facts.signatures, body) is .Some(ty) && signature_of(store, ty) is .Some(i) {
         let pack = store.functions[i].returns
         if store.packs[pack.raw.to_u64()].tail is .Pending(_) {
             returns.target = .Some(pack)
+        } else {
+            returns.expected = .Some(pack)
         }
         let rest = store.packs[store.functions[i].parameters.raw.to_u64()].tail
         if rest != .Closed {
@@ -37,13 +42,18 @@ priv fn body_varargs(facts: Inference) -> Option<PackTail> {
 }
 
 /// Takes a `Return`. As in Luau, the first one in source order decides what the function returns,
-/// even if its own values are not known.
+/// even if its own values are not known. The others only limit parameters.
 priv fn observe_return(mut facts: Inference, document: Document, node: Node) {
     let .Some(target) = facts.returns.target else {
-        visit_values(mut facts, document, node)
+        if facts.returns.expected is .Some(expected) && node.child_count > 0 && !facts.parameters.variables.is_empty() {
+            constrain_return(mut facts, document, first_child(document.tree, node), expected)
+        } else {
+            visit_values(mut facts, document, node)
+        }
         return
     }
     facts.returns.target = .None
+    facts.returns.expected = .Some(target)
     if node.child_count == 0 {
         // In a function without its `end`, the values may still be to come.
         if body_closed(document, facts.returns.body) {
@@ -57,6 +67,53 @@ priv fn observe_return(mut facts: Inference, document: Document, node: Node) {
         pack.tail = .Unavailable
     }
     finish_pack(mut facts, target, move pack)
+}
+
+/// `values` is the `Values` of a `Return` that has to fit `expected`.
+priv fn constrain_return(mut facts: Inference, document: Document, values: Node, expected: PackId) {
+    let pack = expression_list(mut facts, document, values)
+    let file = parsed_file(document)
+    let count = pack.head.len()
+    for i in 0..count {
+        let .Some(ty) = wanted_return(mut facts, expected, i) else { break }
+        let actual = pack.head[i].ty
+        expect_parameter(mut facts, document, actual, ty)
+        if i < values.child_count.to_u64() && available_type(facts.types.store, actual).is_none() {
+            unsupported_items(mut facts, document, child_at(file, values, i.to_u32()))
+        }
+    }
+    if pack.tail == .Closed { return }
+    for i in count..known_returns(facts, expected) {
+        let .Some(ty) = wanted_return(mut facts, expected, i) else { break }
+        let actual = tail_item(mut facts, pack.tail, i - count) ?? unavailable_type(mut facts.types.store)
+        expect_parameter(mut facts, document, actual, ty)
+    }
+}
+
+/// How many types are in the head of a pack that might still wait for its tail.
+priv fn known_returns(facts: Inference, pack: PackId) -> u64 {
+    let known: view TypePack = facts.types.store.packs[pack.raw.to_u64()]
+    if known.tail is .Pending(task) && facts.solver.tasks[task.to_u64()].work is .Forward { prefix, .. } {
+        return facts.solver.prefixes[prefix.to_u64()].len()
+    }
+    known.head.len()
+}
+
+/// What `pack` expects at `i`, or `.None` past its end.
+priv fn wanted_return(mut facts: Inference, pack: PackId, i: u64) -> Option<TypeId> {
+    if expected_item(facts.types.store, pack, i) is .Some(ty) { return .Some(ty) }
+    match facts.types.store.packs[pack.raw.to_u64()].tail {
+        .Closed => .None,
+        .Pending(task) => {
+            let .Forward { source, prefix, .. } = facts.solver.tasks[task.to_u64()].work else {
+                return .Some(unavailable_type(mut facts.types.store))
+            }
+            let count = facts.solver.prefixes[prefix.to_u64()].len()
+            if i < count { return .Some(facts.solver.prefixes[prefix.to_u64()][i].ty) }
+            .Some(project_type(mut facts, source, i - count) ?? unavailable_type(mut facts.types.store))
+        }
+        _ => .Some(unavailable_type(mut facts.types.store)),
+    }
 }
 
 /// Ends what `begin_returns` started. `exit` is that of the function's block.

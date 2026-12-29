@@ -1,0 +1,115 @@
+namespace luau_lsp
+
+/// The same walk determines when a result is ready to instantiate and which parameters survive
+/// in it. T3.2 only creates anonymous variables in function bodies, never in written annotations.
+priv struct ResultVariables {
+    seen: Vec<u32> = [],
+    visited: Set<u32> = Set.new(),
+    signature: u32 = 0,
+    remaining: u64 = 4096,
+    blocked: Option<u32> = .None,
+}
+
+priv fn inspect_results(store: TypeStore, pack: PackId, mut vars: ResultVariables, depth: u64) {
+    if vars.blocked.is_some() || vars.remaining == 0 { return }
+    let results: view TypePack = store.packs[pack.raw.to_u64()]
+    if results.tail is .Pending(index) {
+        vars.blocked = .Some(index)
+        return
+    }
+    for item in results.head {
+        inspect_type(store, item.ty, mut vars, depth)
+        if vars.blocked.is_some() || vars.remaining == 0 { return }
+    }
+    if results.tail is .Variadic(ty) { inspect_type(store, ty, mut vars, depth) }
+}
+
+priv fn inspect_type(store: TypeStore, ty: TypeId, mut vars: ResultVariables, depth: u64) {
+    if vars.blocked.is_some() || vars.remaining == 0 { return }
+    if depth == MAX_TYPE_DEPTH {
+        vars.remaining = 0
+        return
+    }
+    vars.remaining -= 1
+    let node = store.nodes[ty.raw.to_u64()]
+    if node is .Function(_) | .Operation(_) | .Union(_) | .Intersection(_) && !vars.visited.insert(ty.raw) {
+        return
+    }
+    let next = depth + 1
+    match node {
+        .Inferred(id) => {
+            if !vars.seen.is_empty() { vars.seen[id.raw.to_u64()] = vars.signature }
+        }
+        .Pending(task) => vars.blocked = .Some(task),
+        .Operation(index) => {
+            let op = store.operations[index.to_u64()]
+            inspect_type(store, op.left, mut vars, next)
+            if op.right is .Some(rhs) { inspect_type(store, rhs, mut vars, next) }
+        }
+        .Optional(inner) | .Suppressed(inner) | .Negation(inner) => inspect_type(store, inner, mut vars, next),
+        .Union(index) | .Intersection(index) => {
+            for member in store.joins[index.to_u64()] {
+                inspect_type(store, member, mut vars, next)
+                if vars.blocked.is_some() || vars.remaining == 0 { return }
+            }
+        }
+        .Function(index) => {
+            let fn_type: view Signature = store.functions[index.to_u64()]
+            inspect_results(store, fn_type.parameters, mut vars, next)
+            inspect_results(store, fn_type.returns, mut vars, next)
+        }
+        _ => {}
+    }
+}
+
+/// A function quantifies only its own variables. An outer variable used in a returned closure
+/// belongs to the outer signature, even if the inner function is also polymorphic.
+priv fn generalize_functions(mut facts: Inference) {
+    let count = facts.parameters.variables.len()
+    if count == 0 { return }
+    let vars = ResultVariables { seen: Vec.filled<u32>(count, 0) }
+    let keep = Vec.filled(count, false)
+    for index in 0..facts.types.store.functions.len() {
+        if facts.types.store.functions[index].inferred.is_empty() { continue }
+        vars.signature = index.to_u32() + 1
+        vars.visited.clear()
+        vars.remaining = 4096
+        let results = facts.types.store.functions[index].returns
+        inspect_results(facts.types.store, results, mut vars, 0)
+        for variable in facts.types.store.functions[index].inferred {
+            let i = variable.raw.to_u64()
+            let param = facts.parameters.variables[i].ty.raw.to_u64()
+            if facts.types.store.nodes[param] is .Inferred(_) {
+                if vars.remaining == 0 {
+                    facts.types.store.nodes[param] = .Unavailable
+                } else {
+                    keep[i] = keep[i] || vars.seen[i] == vars.signature
+                }
+            }
+        }
+    }
+    // Dropping an input-only variable can change a joined declaration, e.g. `local z=x; z=y`.
+    // Collapse just those joins, not unions the user explicitly wrote with `unknown`.
+    for i in 0..facts.types.store.nodes.len() {
+        let .Union(index) = facts.types.store.nodes[i] else { continue }
+        let unknown = false
+        for member in facts.types.store.joins[index.to_u64()] {
+            match facts.types.store.nodes[member.raw.to_u64()] {
+                .Inferred(id) if !keep[id.raw.to_u64()] => unknown = true,
+                .Suppressed(_) | .Primitive(.Any) | .Unavailable => {
+                    unknown = false
+                    break
+                }
+                _ => {}
+            }
+        }
+        if unknown { facts.types.store.nodes[i] = .Primitive(.Unknown) }
+    }
+    // A projection or copy can contain the same variable as the original parameter.
+    for node in mut facts.types.store.nodes {
+        if node is .Inferred(id) && !keep[id.raw.to_u64()] { node = .Primitive(.Unknown) }
+    }
+    for signature in mut facts.types.store.functions {
+        signature.inferred.retain { id => keep[id.raw.to_u64()] }
+    }
+}

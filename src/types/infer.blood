@@ -17,6 +17,8 @@ priv struct Inference {
     deferred: DeferredBodies,
     returns: BodyReturns = BodyReturns {},
     solver: CallSolver = CallSolver {},
+    parameters: Parameters = Parameters {},
+    parameters_settled: bool = false,
 }
 
 /// A type that belongs to the `FunctionBody` at index `body`.
@@ -52,6 +54,7 @@ priv fn infer_local_types(document: Document) -> LocalTypes {
         captures: new_captures(document),
         deferred: deferred_bodies(document),
     }
+    open_parameters(mut facts, document)
     let nodes = document.tree.nodes.view_of()
     for i in 0..nodes.len() {
         record_types(mut facts, document, nodes[i], i.to_u32())
@@ -66,11 +69,21 @@ priv fn infer_local_types(document: Document) -> LocalTypes {
     }
     let _ = flow_block(mut facts, document, nodes[document.tree.root.to_u64()])
     resolve_bodies(mut facts, document)
+    settle_parameters(mut facts, document)
+    facts.parameters_settled = true
     solve_calls(mut facts, document)
+    generalize_functions(mut facts)
     std.slice.sort_by_key(mut facts.types.reads, { read => read.token })
     facts.types.store.declarations = []
     facts.types.store.primitives = []
     facts.types
+}
+
+priv fn fresh_parameter(mut facts: Inference, binding: BindingId) -> TypeId {
+    let variable = VariableId { raw: facts.parameters.variables.len().to_u32() }
+    let ty = add_type(mut facts.types.store, .Inferred(variable))
+    facts.parameters.variables.push(ParameterVariable { binding, ty })
+    ty
 }
 
 /// Records the types that the node at index `id` declares, whatever is assigned later.
@@ -183,15 +196,23 @@ priv fn unary_result(mut facts: Inference, document: Document, node: Node) -> Op
     let first = first_child(document.tree, node)
     let op = document.tokens[node.first.to_u64()].kind
     let input = flow_expression(mut facts, document, first)
-    if op == .ReservedNot && !(first.kind is .Missing | .Error) {
+    if first.kind is .Missing | .Error { return .None }
+    if op == .ReservedNot && input.is_none() {
         return .Some(primitive_type(mut facts.types.store, .Boolean))
     }
     unary_type(mut facts, document, op, input?)
 }
 
 priv fn unary_type(mut facts: Inference, document: Document, op: TokenKind, ty: TypeId) -> Option<TypeId> {
-    if blocked(facts.types.store, ty).is_some() { return .Some(pending_value(mut facts, .Unary(op, ty))) }
+    if blocked(facts.types.store, ty).is_some() || carries_literal_bound(facts, ty) {
+        return .Some(pending_value(mut facts, .Unary(op, ty)))
+    }
+    if symbolic(facts.types.store, ty) {
+        if !facts.parameters_settled { return .Some(pending_value(mut facts, .Unary(op, ty))) }
+        return apply_operation(mut facts, document, TypeOperation { op, left: ty, right: .None })
+    }
     let expected = match op {
+        .ReservedNot => return .Some(primitive_type(mut facts.types.store, .Boolean)),
         .Minus => primitive_type(mut facts.types.store, .Number),
         .Hash => primitive_type(mut facts.types.store, .String),
         _ => return .None,
@@ -216,12 +237,42 @@ priv fn binary_result(mut facts: Inference, document: Document, node: Node) -> O
     if op is .Equal | .NotEqual {
         return .Some(primitive_type(mut facts.types.store, .Boolean))
     }
+    if op is .Less | .Greater | .LessEqual | .GreaterEqual && !facts.parameters.variables.is_empty() {
+        expect_ordered_operand(mut facts, document, left, right)
+        expect_ordered_operand(mut facts, document, right, left)
+    }
     binary_type(mut facts, document, op, left?, right?)
 }
 
+/// Ordering against a known number or string constrains the other operand. Arithmetic instead
+/// retains its type function until the operands are known at a call site.
+priv fn expect_ordered_operand(mut facts: Inference, document: Document, operand: Option<TypeId>, peer: Option<TypeId>) {
+    let .Some(value) = operand else { return }
+    if !(facts.types.store.nodes[value.raw.to_u64()] is .Inferred(_) | .Pending(_)) { return }
+    let .Some(other) = peer else {
+        unsupported_parameter(mut facts, value)
+        return
+    }
+    if operand_kind(mut facts, document, other) is .Some(kind) && kind is .Number | .String {
+        let expected = primitive_type(mut facts.types.store, kind)
+        expect_parameter(mut facts, document, value, expected)
+    }
+}
+
+priv fn carries_literal_bound(facts: Inference, ty: TypeId) -> bool {
+    !facts.parameters_settled && facts.returns.inline && facts.parameters.literal_bounds.contains(ty.raw)
+}
+
 priv fn binary_type(mut facts: Inference, document: Document, op: TokenKind, left: TypeId, right: TypeId) -> Option<TypeId> {
-    if blocked(facts.types.store, left).is_some() || blocked(facts.types.store, right).is_some() {
+    let order = op is .Less | .Greater | .LessEqual | .GreaterEqual
+    if blocked(facts.types.store, left).is_some() || blocked(facts.types.store, right).is_some()
+        || !order && (carries_literal_bound(facts, left) || carries_literal_bound(facts, right))
+    {
         return .Some(pending_value(mut facts, .Binary(op, left, right)))
+    }
+    if symbolic(facts.types.store, left) || symbolic(facts.types.store, right) {
+        if !facts.parameters_settled { return .Some(pending_value(mut facts, .Binary(op, left, right))) }
+        return apply_operation(mut facts, document, TypeOperation { op, left, right: .Some(right) })
     }
     if op is .ReservedAnd | .ReservedOr {
         return logical_result(mut facts, document, left, right, op)

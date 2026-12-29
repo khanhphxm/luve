@@ -1,0 +1,374 @@
+namespace luau_lsp
+
+/// The parameters of one function.
+@derive(Copy)
+priv struct ParameterGroup {
+    body: u32,
+    start: u64,
+    end: u64,
+}
+
+/// Decides every parameter. Like Luau, this goes from inner functions to outer ones, because what
+/// an inner function makes of a parameter that it shares is settled for the functions around it.
+priv fn generalize_parameters(mut facts: Inference, document: Document) {
+    let count = facts.parameters.variables.len()
+    let graph = new_flow_graph(count)
+    // A function sees the statements of those around it, but not of those after it.
+    let order: Vec<(u32, u32)> = Vec.with_capacity(facts.parameters.flows.len())
+    for i in 0..facts.parameters.flows.len() {
+        order.push((flow_start(document, facts.parameters.flows[i].body), i.to_u32()))
+    }
+    order.sort()
+    let next: u64 = 0
+    let flowing = Vec.filled(count, false)
+    // The function that makes a parameter generic, which can be one around its own.
+    let quantified = Vec.filled(count, std.u32.MAX)
+    // Functions whose parameters might still be open when the function around them is done.
+    let inner: Vec<ParameterGroup> = []
+    let start: u64 = 0
+    while start < count {
+        let body = facts.parameters.variables[start].body
+        let end = start + 1
+        while end < count && facts.parameters.variables[end].body == body { end += 1 }
+        let group = ParameterGroup { body, start, end }
+        start = end
+        allow_steps(mut graph, 262_144)
+        let last = document.tree.nodes[body.to_u64()].end
+        while next < order.len() && order[next].0 < last {
+            apply_flow(mut graph, mut flowing, facts.parameters.flows[order[next].1.to_u64()])
+            next += 1
+        }
+        let any = false
+        for i in group.start..group.end { any = any || flowing[i] }
+        if any {
+            generalize_group(mut facts, document, mut graph, group, mut quantified)
+        } else {
+            for i in group.start..group.end {
+                graph.nodes[i] = .Generic
+                quantified[i] = body
+            }
+        }
+        while inner.len() > 0 && inside(document, body, inner[inner.len() - 1].body) {
+            close_group(mut graph, flowing, inner[inner.len() - 1])
+            inner.truncate(inner.len() - 1)
+        }
+        if any {
+            inner.push(group)
+            relate_uses(mut facts, document, mut graph, mut flowing, group)
+        }
+        if graph.remaining == 0 { abandon_group(mut facts, document, group) }
+    }
+    for group in inner { close_group(mut graph, flowing, group) }
+    reject_skipped(mut facts, document)
+    replace_parameters(mut facts, document, mut graph, flowing, quantified)
+}
+
+/// Rejects the parameters of a function that took too many steps, and of those around and in it.
+priv fn abandon_group(mut facts: Inference, document: Document, group: ParameterGroup) {
+    skip_body(mut facts, document, group.body)
+    let i = group.end
+    while i > 0 && inside(document, group.body, facts.parameters.variables[i - 1].body) {
+        i -= 1
+        facts.parameters.variables[i].rejected = true
+    }
+}
+
+priv fn flow_start(document: Document, body: u32) -> u32 {
+    if body == std.u32.MAX { 0 } else { document.tree.nodes[body.to_u64()].first }
+}
+
+priv fn apply_flow(mut graph: FlowGraph, mut flowing: Vec<bool>, flow: ParameterFlow) {
+    let below = flow_end(mut graph, mut flowing, flow.below)
+    let above = flow_end(mut graph, mut flowing, flow.above)
+    if below == above && !flow.partial { return }
+    if free_bounds(graph, above) is .Some((lower, upper)) {
+        let joined = join_nodes(mut graph, lower, below, false)
+        graph.nodes[above.to_u64()] = .Free { lower: joined, upper }
+    }
+    if flow.partial { return }
+    if free_bounds(graph, below) is .Some((lower, upper)) {
+        let joined = join_nodes(mut graph, upper, above, true)
+        graph.nodes[below.to_u64()] = .Free { lower, upper: joined }
+    }
+}
+
+priv fn flow_end(mut graph: FlowGraph, mut flowing: Vec<bool>, end: FlowEnd) -> u32 {
+    match end {
+        .Variable(id) => {
+            flowing[id.raw.to_u64()] = true
+            flow_target(graph, id.raw)
+        }
+        .Known(ty) => add_node(mut graph, .Known(ty)),
+        .Gap => graph.gap,
+    }
+}
+
+/// How a function uses the parameters in its type and in their bounds, in the order in which Luau
+/// finds them.
+priv fn parameter_signs(mut graph: FlowGraph, facts: Inference, document: Document, walk: TypeWalk, body: u32) -> Map<u32, u32> {
+    let signs: Map<u32, u32> = Map.new()
+    let seen: Set<(u32, u32)> = []
+    let rest: Vec<(u32, u32)> = []
+    let at = walk.found.len()
+    while at > 0 {
+        at -= 1
+        rest.push(walk.found[at])
+    }
+    let count = facts.parameters.variables.len()
+    while rest.try_pop() is .Some((raw, sign)) {
+        let node = flow_target(graph, raw)
+        if !step_flow(mut graph, 1) { return signs }
+        if !seen.insert((node, sign)) { continue }
+        if node.to_u64() < count && inside(document, body, facts.parameters.variables[node.to_u64()].body) {
+            signs.insert(node, (signs.lookup(node) ?? 0) | sign)
+        }
+        match graph.nodes[node.to_u64()] {
+            .Free { lower, upper } => {
+                rest.push((lower, sign))
+                rest.push((upper, sign))
+            }
+            .Union(i) | .Intersection(i) => {
+                let members = graph.lists[i.to_u64()].view_of()
+                let i = members.len()
+                while i > 0 {
+                    i -= 1
+                    rest.push((members[i], sign))
+                }
+            }
+            _ => {}
+        }
+    }
+    signs
+}
+
+priv fn generalize_group(
+    mut facts: Inference,
+    document: Document,
+    mut graph: FlowGraph,
+    group: ParameterGroup,
+    mut quantified: Vec<u32>,
+) {
+    let .Some(index) = signature_index(facts, group.body) else { return }
+    let signature: view Signature = facts.types.store.functions[index]
+    let walk = TypeWalk { rest: [(.Pack(signature.parameters), SIGN_TAKEN), (.Pack(signature.returns), SIGN_GIVEN)] }
+    walk_types(mut facts, mut walk)
+    let signs = parameter_signs(mut graph, facts, document, walk, group.body)
+    let first = document.tree.nodes[group.body.to_u64()].first
+    for i in group.start..group.end {
+        let cutoff = std.num.max(facts.parameters.variables[i].last_write, first)
+        if walk.latest_result <= cutoff { continue }
+        let .Some((lower, _)) = free_bounds(graph, i.to_u32()) else { continue }
+        let bound = flow_target(graph, lower)
+        if bound == graph.never || bound == graph.gap { continue }
+        let probe = new_walk([.Pack(facts.types.store.functions[index].returns)])
+        probe.before = cutoff
+        walk_types(mut facts, mut probe)
+        if probe.complete && !probe.seen_variables.contains((i.to_u32(), SIGN_GIVEN)) {
+            signs.insert(i.to_u32(), SIGN_TAKEN)
+        }
+    }
+    if !walk.complete {
+        // The results could still contain a parameter that something flows into.
+        for i in group.start..group.end {
+            let raw = i.to_u32()
+            if (signs.lookup(raw) ?? 0) & (SIGN_GIVEN | SIGN_OPERAND) != 0 { continue }
+            if free_bounds(graph, raw) is .Some((lower, _)) && flow_target(graph, lower) != graph.never {
+                graph.nodes[i] = .Gap
+            }
+        }
+    }
+    // A returned pack discharges its own parameters before indirect lower bounds. For example,
+    // after `x=y; x=z`, returning both y and z closes both contributors before their union in x.
+    let nodes: Vec<u32> = Vec.with_capacity(signs.len())
+    let direct: Set<u32> = []
+    for (raw, sign) in walk.found {
+        if sign != SIGN_GIVEN { continue }
+        let node = flow_target(graph, raw)
+        if signs.contains(node) && direct.insert(node) { nodes.push(node) }
+    }
+    for node in signs.keys_view() {
+        if !direct.contains(node) { nodes.push(node) }
+    }
+    for node in nodes { collapse_cycle(mut graph, node) }
+    let generic: Vec<(u32, u32)> = []
+    for node in nodes {
+        let sign = signs.lookup(node) ?? 0
+        if generalize_node(mut graph, node, sign, false) { generic.push((flow_target(graph, node), sign)) }
+    }
+    // The function also lists its own parameters that became generic in a function inside it.
+    if walk.complete {
+        for i in group.start..group.end {
+            let node = flow_target(graph, i.to_u32())
+            let sign = signs.lookup(node) ?? 0
+            let listed = graph.nodes[node.to_u64()] is .Generic && quantified[node.to_u64()] != std.u32.MAX
+            if listed && sign == SIGN_TAKEN { graph.nodes[node.to_u64()] = .Same(graph.unknown) }
+        }
+    }
+    // A generic type has to connect what the function takes with what it gives.
+    for (node, sign) in generic {
+        if sign & SIGN_TAKEN == 0 {
+            graph.nodes[node.to_u64()] = .Same(graph.never)
+        } else if sign == SIGN_TAKEN {
+            graph.nodes[node.to_u64()] = .Same(graph.unknown)
+        } else {
+            quantified[node.to_u64()] = group.body
+        }
+    }
+}
+
+/// Decides what is left of the parameters of a function once the function around it is done.
+priv fn close_group(mut graph: FlowGraph, flowing: Vec<bool>, group: ParameterGroup) {
+    for i in group.start..group.end {
+        if flowing[i] { let _ = generalize_node(mut graph, i.to_u32(), SIGN_TAKEN, true) }
+    }
+}
+
+/// Now that the parameters of a function are known, what calls pass to them has to fit.
+priv fn relate_uses(
+    mut facts: Inference,
+    document: Document,
+    mut graph: FlowGraph,
+    mut flowing: Vec<bool>,
+    group: ParameterGroup,
+) {
+    let first = facts.parameters.flows.len()
+    let i = std.slice.partition_point(facts.parameters.uses, { use => use.formal.raw.to_u64() < group.start })
+    while i < facts.parameters.uses.len() && facts.parameters.uses[i].formal.raw.to_u64() < group.end {
+        let use = facts.parameters.uses[i]
+        i += 1
+        let expected = match node_type(mut facts, document, mut graph, use.formal.raw, 0) {
+            .Known(ty) => ty,
+            .Gap => unavailable_type(mut facts.types.store),
+            .Variable(_) => continue,
+        }
+        facts.parameters.demands.push(ParameterDemand { actual: use.actual, expected, body: use.body })
+    }
+    relate_demands(mut facts, document)
+    for at in first..facts.parameters.flows.len() {
+        let flow = facts.parameters.flows[at]
+        // The function with the call can already be done, if it comes before the one it calls.
+        if flow.below is .Variable(id) && free_bounds(graph, flow_target(graph, id.raw)).is_none()
+            && !(node_type(mut facts, document, mut graph, id.raw, 0) is .Known(_))
+        {
+            facts.parameters.variables[id.raw.to_u64()].rejected = true
+        }
+        apply_flow(mut graph, mut flowing, flow)
+    }
+}
+
+/// What a node came to. A parameter that is still open counts as a variable.
+priv fn node_type(mut facts: Inference, document: Document, mut graph: FlowGraph, node: u32, depth: u64) -> FlowEnd {
+    let at = flow_target(graph, node)
+    let both = false
+    let index: u64 = match graph.nodes[at.to_u64()] {
+        .Never => return .Known(primitive_type(mut facts.types.store, .Never)),
+        .Unknown => return .Known(primitive_type(mut facts.types.store, .Unknown)),
+        .Gap | .Same(_) => return .Gap,
+        .Known(ty) => return .Known(ty),
+        .Generic | .Free { .. } => return .Variable(VariableId { raw: at }),
+        .Union(i) => i.to_u64(),
+        .Intersection(i) => {
+            both = true
+            i.to_u64()
+        }
+    }
+    let nothing = primitive_type(mut facts.types.store, if both { Primitive.Unknown } else { Primitive.Never })
+    let everything = primitive_type(mut facts.types.store, if both { Primitive.Never } else { Primitive.Unknown })
+    let result: FlowEnd = .Known(nothing)
+    for i in 0..graph.lists[index].len() {
+        if depth == MAX_TYPE_DEPTH || !step_flow(mut graph, 1) { return .Gap }
+        let member = graph.lists[index][i]
+        let next = node_type(mut facts, document, mut graph, member, depth + 1)
+        if next is .Known(ty) && ty == nothing { continue }
+        if result is .Known(ty) && ty == nothing {
+            result = next
+            continue
+        }
+        if next is .Known(ty) && ty == everything { return next }
+        if result is .Known(ty) && ty == everything { return result }
+        if result is .Variable(a) && next is .Variable(b) && a == b { continue }
+        let .Known(a) = result else { return .Gap }
+        let .Known(b) = next else { return .Gap }
+        let joined = if both {
+            meet_types(mut facts, document, a, b)
+        } else {
+            flow_union(mut facts, document, .Some(a), .Some(b))
+        }
+        result = if joined is .Some(ty) { .Known(ty) } else { return .Gap }
+    }
+    result
+}
+
+/// Writes what was found over the shared node of each parameter.
+priv fn replace_parameters(
+    mut facts: Inference,
+    document: Document,
+    mut graph: FlowGraph,
+    flowing: Vec<bool>,
+    quantified: Vec<u32>,
+) {
+    let count = facts.parameters.variables.len()
+    let ends: Vec<FlowEnd> = Vec.with_capacity(count)
+    for i in 0..count {
+        let own = VariableId { raw: i.to_u32() }
+        allow_steps(mut graph, 4096)
+        let end: FlowEnd = if flowing[i] { node_type(mut facts, document, mut graph, own.raw, 0) } else { .Variable(own) }
+        // An equal parameter can be the rejected one.
+        if end is .Variable(id) && facts.parameters.variables[i].rejected {
+            facts.parameters.variables[id.raw.to_u64()].rejected = true
+        }
+        // Without a type for this one, nothing shows how the parameters in it connect to the results.
+        if end is .Gap { reject_members(mut facts, graph, own.raw) }
+        ends.push(end)
+    }
+    for i in 0..count {
+        let variable = facts.parameters.variables[i]
+        let own = VariableId { raw: i.to_u32() }
+        let node: TypeNode = match ends[i] {
+            .Known(ty) => facts.types.store.nodes[ty.raw.to_u64()],
+            .Variable(id) if !facts.parameters.variables[id.raw.to_u64()].rejected => .Inferred(id),
+            _ => .Unavailable,
+        }
+        if variable.rejected { node = .Unavailable }
+        facts.types.store.nodes[variable.ty.raw.to_u64()] = node
+        let .Inferred(id) = node else { continue }
+        let quantifier = quantified[id.raw.to_u64()]
+        if quantifier == std.u32.MAX { quantifier = variable.body }
+        // Luau lists a shared variable in each function that takes it, unless that is inside the one
+        // that made it generic. List them again even if they are the same, which keeps them in the
+        // order of the parameters.
+        unlist_variable(mut facts, variable.body, own)
+        if quantifier != variable.body {
+            list_variable(mut facts, quantifier, id)
+            if inside(document, quantifier, variable.body) { continue }
+        }
+        list_variable(mut facts, variable.body, id)
+    }
+}
+
+priv fn reject_members(mut facts: Inference, graph: FlowGraph, node: u32) {
+    let index = match graph.nodes[flow_target(graph, node).to_u64()] {
+        .Union(i) | .Intersection(i) => i,
+        _ => return,
+    }
+    for member in graph.lists[index.to_u64()] {
+        let at = flow_target(graph, member).to_u64()
+        if graph.nodes[at] is .Generic { facts.parameters.variables[at].rejected = true }
+    }
+}
+
+priv fn signature_index(facts: Inference, body: u32) -> Option<u64> {
+    signature_of(facts.types.store, type_of_body(facts.signatures, body)?)
+}
+
+priv fn list_variable(mut facts: Inference, body: u32, id: VariableId) {
+    let .Some(index) = signature_index(facts, body) else { return }
+    if !facts.types.store.functions[index].inferred.contains(id) {
+        facts.types.store.functions[index].inferred.push(id)
+    }
+}
+
+priv fn unlist_variable(mut facts: Inference, body: u32, id: VariableId) {
+    let .Some(index) = signature_index(facts, body) else { return }
+    facts.types.store.functions[index].inferred.retain { other => other != id }
+}

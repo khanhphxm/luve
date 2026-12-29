@@ -1,0 +1,236 @@
+namespace luau_lsp
+
+/// The bounds of every parameter while functions are generalized one by one. The first nodes are
+/// the parameters. A bound that names other parameters changes with them.
+priv struct FlowGraph {
+    nodes: Vec<FlowNode>,
+    lists: Vec<Vec<u32>> = [],
+    /// The nodes for no value, every value and a type that is not known.
+    never: u32,
+    unknown: u32,
+    gap: u32,
+    /// Steps left for the current function, and for all of them.
+    remaining: u64 = 0,
+    reserve: u64 = 4_194_304,
+}
+
+@derive(Copy)
+priv enum FlowNode {
+    Never,
+    Unknown,
+    Gap,
+    Known(TypeId),
+    /// A parameter that a function takes any type for.
+    Generic,
+    /// A parameter that no function has generalized yet.
+    Free { lower: u32, upper: u32 },
+    Same(u32),
+    /// Indexes in `lists`.
+    Union(u32),
+    Intersection(u32),
+}
+
+priv fn new_flow_graph(variables: u64) -> FlowGraph {
+    let never = variables.to_u32()
+    let unknown = never + 1
+    let nodes: Vec<FlowNode> = Vec.filled(variables, FlowNode.Free { lower: never, upper: unknown })
+    nodes.push(.Never)
+    nodes.push(.Unknown)
+    nodes.push(.Gap)
+    FlowGraph { nodes, never, unknown, gap: unknown + 1 }
+}
+
+priv fn add_node(mut graph: FlowGraph, node: FlowNode) -> u32 {
+    let at = graph.nodes.len().to_u32()
+    graph.nodes.push(node)
+    at
+}
+
+/// Allows up to `steps` more, so that one function cannot use up what the others need.
+priv fn allow_steps(mut graph: FlowGraph, steps: u64) {
+    graph.reserve += graph.remaining
+    graph.remaining = std.num.min(graph.reserve, steps)
+    graph.reserve -= graph.remaining
+}
+
+/// Counts `steps`, and returns false once there were too many.
+priv fn step_flow(mut graph: FlowGraph, steps: u64) -> bool {
+    graph.remaining -= std.num.min(graph.remaining, steps)
+    graph.remaining > 0
+}
+
+priv fn flow_target(graph: FlowGraph, node: u32) -> u32 {
+    let at = node
+    while graph.nodes[at.to_u64()] is .Same(next) { at = next }
+    at
+}
+
+/// Makes `node` stand for `target`, unless that is `node` itself.
+priv fn bind_flow(mut graph: FlowGraph, node: u32, target: u32) {
+    let known = flow_target(graph, target)
+    if known != node { graph.nodes[node.to_u64()] = .Same(known) }
+}
+
+priv fn free_bounds(graph: FlowGraph, node: u32) -> Option<(u32, u32)> {
+    if graph.nodes[node.to_u64()] is .Free { lower, upper } { .Some((lower, upper)) } else { .None }
+}
+
+/// The union of two bounds, or with `both` their intersection.
+priv fn join_nodes(mut graph: FlowGraph, a: u32, b: u32, both: bool) -> u32 {
+    let nothing = if both { graph.unknown } else { graph.never }
+    let everything = if both { graph.never } else { graph.unknown }
+    let members: Vec<u32> = []
+    for side in [flow_target(graph, a), flow_target(graph, b)] {
+        if side == everything { return everything }
+        let list: Option<u32> = match graph.nodes[side.to_u64()] {
+            .Union(i) if !both => .Some(i),
+            .Intersection(i) if both => .Some(i),
+            _ => .None,
+        }
+        if list is .Some(i) {
+            for at in 0..graph.lists[i.to_u64()].len() {
+                let member = graph.lists[i.to_u64()][at]
+                add_member(mut graph, mut members, member, nothing)
+            }
+        } else {
+            add_member(mut graph, mut members, side, nothing)
+        }
+    }
+    if members.is_empty() { return nothing }
+    if members.len() == 1 { return members[0] }
+    let index = graph.lists.len().to_u32()
+    graph.lists.push(members)
+    add_node(mut graph, if both { .Intersection(index) } else { .Union(index) })
+}
+
+priv fn add_member(mut graph: FlowGraph, mut members: Vec<u32>, member: u32, nothing: u32) {
+    let node = flow_target(graph, member)
+    if node == nothing || !step_flow(mut graph, members.len() + 1) { return }
+    for other in members {
+        if other == node { return }
+        if graph.nodes[other.to_u64()] is .Known(a) && graph.nodes[node.to_u64()] is .Known(b) && a == b { return }
+    }
+    members.push(node)
+}
+
+/// Takes `needle` out of a bound, so that a parameter is not limited by itself. The bound keeps its
+/// node, which others can share.
+priv fn remove_node(mut graph: FlowGraph, bound: u32, needle: u32) {
+    let seen: Set<u32> = []
+    remove_from(mut graph, bound, needle, mut seen, 0)
+}
+
+priv fn remove_from(mut graph: FlowGraph, bound: u32, needle: u32, mut seen: Set<u32>, depth: u64) {
+    let node = flow_target(graph, bound)
+    let nothing = graph.never
+    let index: u64 = match graph.nodes[node.to_u64()] {
+        .Union(i) => i.to_u64(),
+        .Intersection(i) => {
+            nothing = graph.unknown
+            i.to_u64()
+        }
+        _ => return,
+    }
+    if !seen.insert(node) { return }
+    if depth == MAX_TYPE_DEPTH {
+        graph.remaining = 0
+        return
+    }
+    let count = graph.lists[index].len()
+    let kept: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let member = graph.lists[index][i]
+        remove_from(mut graph, member, needle, mut seen, depth + 1)
+        let known = flow_target(graph, member)
+        if known != needle && known != node { add_member(mut graph, mut kept, known, nothing) }
+    }
+    if kept.is_empty() {
+        graph.nodes[node.to_u64()] = .Same(nothing)
+    } else if kept.len() == 1 {
+        bind_flow(mut graph, node, kept[0])
+    } else {
+        graph.lists[index] = move kept
+    }
+}
+
+/// Makes the parameters equal that are bounds of each other in a circle through `start`. As in
+/// Luau, only a bound that is one parameter leads on, not one that joins several.
+priv fn collapse_cycle(mut graph: FlowGraph, start: u32) {
+    let path: Vec<u32> = []
+    let current = flow_target(graph, start)
+    while free_bounds(graph, current) is .Some((lower, upper)) {
+        if !step_flow(mut graph, path.len() + 1) { return }
+        for i in 0..path.len() {
+            if path[i] == current {
+                merge_cycle(mut graph, path[i..])
+                return
+            }
+        }
+        path.push(current)
+        let next = flow_target(graph, upper)
+        if next == current || free_bounds(graph, next).is_none() { next = flow_target(graph, lower) }
+        if next == current { return }
+        current = next
+    }
+}
+
+/// The first of `members` takes on the bounds of all, other than each other.
+priv fn merge_cycle(mut graph: FlowGraph, members: [u32]) {
+    let lowest = graph.never
+    let highest = graph.unknown
+    let cycle = members.to_vec()
+    for member in members {
+        let .Some((lower, upper)) = free_bounds(graph, member) else { continue }
+        for other in members {
+            remove_node(mut graph, lower, other)
+            remove_node(mut graph, upper, other)
+        }
+        if !cycle.contains(flow_target(graph, lower)) { lowest = join_nodes(mut graph, lowest, lower, false) }
+        if !cycle.contains(flow_target(graph, upper)) { highest = join_nodes(mut graph, highest, upper, true) }
+    }
+    graph.nodes[members[0].to_u64()] = .Free { lower: lowest, upper: highest }
+    for i in 1..members.len() { graph.nodes[members[i].to_u64()] = .Same(members[0]) }
+}
+
+/// Decides one parameter as Luau does. `signs` tells how the function uses it, and with `outside`
+/// that is not at all. Returns whether it is generic.
+priv fn generalize_node(mut graph: FlowGraph, node: u32, signs: u32, outside: bool) -> bool {
+    collapse_cycle(mut graph, node)
+    let at = flow_target(graph, node)
+    let .Some((lower, upper)) = free_bounds(graph, at) else { return false }
+    let limited = flow_target(graph, upper) != graph.unknown
+    let raised = flow_target(graph, lower) != graph.never
+    let given = signs & SIGN_GIVEN != 0 || signs & SIGN_OPERAND != 0 && !holds_known(graph, lower)
+    if limited || raised {
+        let bound = if given && !limited { lower } else { upper }
+        remove_node(mut graph, bound, at)
+        if flow_target(graph, bound) != at {
+            bind_flow(mut graph, at, bound)
+            return false
+        }
+    }
+    if outside {
+        // Only a parameter that is its own upper bound can still have a lower one.
+        remove_node(mut graph, lower, at)
+        let rest = flow_target(graph, lower)
+        bind_flow(mut graph, at, if limited && rest != at { rest } else { graph.unknown })
+        return false
+    }
+    graph.nodes[at.to_u64()] = .Generic
+    true
+}
+
+/// Whether a lower bound has a part that is not a parameter.
+priv fn holds_known(graph: FlowGraph, bound: u32) -> bool {
+    let node = flow_target(graph, bound)
+    match graph.nodes[node.to_u64()] {
+        .Known(_) | .Gap => true,
+        .Union(i) => {
+            for member in graph.lists[i.to_u64()] {
+                if graph.nodes[flow_target(graph, member).to_u64()] is .Known(_) | .Gap { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
