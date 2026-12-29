@@ -1,0 +1,119 @@
+namespace luau_lsp
+
+@derive(Copy)
+priv struct SettingsRefresh {
+    register: bool = false,
+    refresh: bool = false,
+    changed: bool = false,
+    serial: u64 = 0,
+}
+
+priv fn workspace_supports(capabilities: std.json.Cursor, feature: str, flag: str) -> bool {
+    try {
+        let workspace = capabilities.field("workspace")?
+        workspace.field(feature)?.bool_or(flag, false)?
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// The client may watch inherited project settings under arbitrary JSON filenames. A
+/// notification is only a hint: it never authorizes a path or supplies file contents.
+priv fn project_event(roots: [str], params: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        let changes = std.json.Cursor.new(params).field("changes")?
+        while changes.next_elem()? is .Some(event) {
+            let kind = event.field("type")?.as_u64()?
+            if kind >= 1 && kind <= 3 && file_path(event.field("uri")?.as_str()?) is .Some(path)
+                && possible_settings(roots, path)
+            {
+                return true
+            }
+        }
+        false
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn possible_settings(roots: [str], path: str) -> bool needs { std.sys.Fs } {
+    if roots.is_empty() { return false }
+    if !path.ends_with(".json") && !path.ends_with(".jsonc") { return false }
+    workspace_path(roots, path).is_some()
+}
+
+priv fn project_changed(mut server: Server) {
+    server.settings.changed = true
+    server.hover_cache = .None
+}
+
+/// Registration happens once, after `initialized`, and only if the client asked for dynamic
+/// registration. The server still validates files on demand without a watcher.
+priv fn register_settings(mut server: Server) {
+    if !server.settings.register { return }
+    server.settings.register = false
+    let w = begin_notification("client/registerCapability", std.mem.take(mut server.warning))
+    w.begin_object()
+    w.key("registrations")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("id", "luau-lsp:project-settings")
+    w.field_str("method", "workspace/didChangeWatchedFiles")
+    w.key("registerOptions")
+    w.begin_object()
+    w.key("watchers")
+    w.begin_array()
+    for pattern in ["**/*.jsonc", "**/*.json"] {
+        w.begin_object()
+        w.field_str("globPattern", pattern)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.field_str("id", "luau-lsp:register-settings")
+    w.end_object()
+    server.warning = std.json.Writer.finish_bytes(move w)
+}
+
+/// Runs at the boundary of an edit batch. In push mode each frame is written immediately,
+/// not buffered alongside the reports for every other open file.
+priv fn refresh_settings(mut server: Server, mut header: std.bytes.Bytes)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, ConfigFiles }
+    fails { std.sys.IoError }
+{
+    if !server.settings.changed || server.pending.is_some() || server.phase != .Running { return }
+    server.settings.changed = false
+    if server.pull_diagnostics {
+        if server.settings.refresh {
+            server.settings.serial += 1
+            let message = begin_notification("workspace/diagnostic/refresh", std.mem.take(mut server.publication))
+            message.null()
+            message.field_str("id", "luau-lsp:diagnostics:${server.settings.serial}")
+            message.end_object()
+            server.publication = std.json.Writer.finish_bytes(move message)
+            write_frame(mut header, mut server.publication)?
+        }
+        return
+    }
+    let failures: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..server.documents.len() {
+        let .Some(path) = server.documents.values_view()[i].path else { continue }
+        let .Some(name) = std.path.file_name_view(path) else { continue }
+        if !source_file_name(name) && !project_file_name(name) { continue }
+        let uri = server.documents.keys_view()[i].clone()
+        publish_diagnostics(
+            mut server.documents, server.roots, server.encoding, server.related_information,
+            server.versioned_diagnostics, uri, true, mut server.publication,
+        ) catch {
+            error => {
+                if failures.contains(error.message) { continue }
+                encode_log(error.message, mut server.publication)
+                let _ = failures.insert(error.message)
+            }
+        }
+        write_frame(mut header, mut server.publication)?
+    }
+}
