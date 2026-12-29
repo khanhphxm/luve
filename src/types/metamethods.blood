@@ -1,0 +1,102 @@
+namespace luau_lsp
+
+priv fn maybe_meta(types: LocalTypes, ty: TypeId) -> bool {
+    if types.store.metatables.is_empty() { return false }
+    let at = unaliased(types, ty)
+    for _ in 0..MAX_TYPE_DEPTH {
+        let .Applied(i) = types.store.nodes[at.raw.to_u64()] else { return types.store.nodes[at.raw.to_u64()] is .Metatable(_) }
+        let binding = types.store.applications[i.to_u64()].alias
+        let .Alias(index) = types.bindings[binding.raw.to_u64()] else { return false }
+        at = unaliased(types, types.store.aliases[index.to_u64()].body)
+    }
+    false
+}
+
+priv fn deferred_read(mut facts: Inference, document: Document, target: TypeId, operation: ValueWork) -> MemberRead {
+    match operation {
+        .Member(owner, token) => named_read(mut facts, document, owner, token),
+        .Index(owner, key) => indexed_read(mut facts, document, owner, key),
+        .Iterator(source, kind, i) => {
+            let token = facts.solver.loop_sites.lookup(target.raw) ?? std.u32.MAX
+            let result = meta_iteration(mut facts, document, source, i.to_u64(), token)
+            if result != .Absent { return result }
+            if iterator_item(mut facts, document, source, kind, i) is .Some(ty) { .Found(ty) } else { .Absent }
+        }
+        .Unary(op, input) => {
+            let result = meta_operator(mut facts, document, op, input, .None)
+            if result != .Absent { return result }
+            if unary_primitive(mut facts, document, op, input) is .Some(ty) { .Found(ty) } else { .Absent }
+        }
+        .Binary(op, a, b) => meta_operator(mut facts, document, op, a, .Some(b)),
+        _ => .Unknown,
+    }
+}
+
+/// Unlike an ordinary field, a metamethod belongs to the metatable itself. Its result can
+/// depend on a deferred function or on any of the fields read by its receiver contract.
+priv fn method_blocker(facts: Inference, document: Document, function: TypeId, receiver: TypeId) -> Option<u32> {
+    let store: view TypeStore = facts.types.store
+    if blocked(store, function) is .Some(task) { return .Some(task) }
+    let vars = ResultVariables {}
+    if signature_of(store, function) is .Some(i) {
+        let sig: view Signature = store.functions[i]
+        if !polymorphic(sig) { return pending_pack(store, sig.returns) }
+        inspect_results(store, sig.returns, mut vars, 0)
+        if vars.blocked.is_none() && pack_type(store, sig.parameters, 0) is .Some(formal) && is_contract(facts, formal) {
+            inspect_fields(facts, document, receiver, formal, mut vars, 0)
+        }
+    } else if store.nodes[function.raw.to_u64()] is .Intersection(_) {
+        inspect_type(store, function, mut vars, 0)
+    }
+    vars.blocked
+}
+
+priv fn metamethod_result(
+    mut facts: Inference,
+    document: Document,
+    function: TypeId,
+    receiver: TypeId,
+    other: Option<TypeId>,
+) -> MemberRead {
+    if !spend_meta(mut facts, 1) { return .Unknown }
+    let ty = invoked_type(mut facts, document, function)
+    if method_blocker(facts, document, ty, receiver) is .Some(task) { return task_read(facts.solver, task) }
+    if signature_of(facts.types.store, ty) is .Some(index) && !polymorphic(facts.types.store.functions[index]) {
+        return first_meta_result(facts.types.store, index)
+    }
+    let args = TypePack { head: [PackItem { label: .None, ty: receiver }], tail: .Closed }
+    if other is .Some(rhs) { args.head.push(PackItem { label: .None, ty: rhs }) }
+    if facts.types.store.nodes[ty.raw.to_u64()] is .Intersection(_) {
+        // Both operands are already evaluated. There is no argument syntax to reinterpret.
+        let root = document.tree.nodes[document.tree.root.to_u64()]
+        let .Unique(selected) = choose_overload(mut facts, document, ty, args, root, args.head.len()) else { return .Unknown }
+        let .Some(index) = signature_of(facts.types.store, selected) else { return .Unknown }
+        return first_meta_result(facts.types.store, index)
+    }
+    let .Some(index) = signature_of(facts.types.store, ty) else { return .Unknown }
+    // Reducing `add<T, number>` can ask for the very metamethod being specialized.
+    if facts.active_hooks.contains(index) || facts.active_hooks.len() == MAX_TYPE_DEPTH { return .Unknown }
+    facts.active_hooks.push(index)
+    let results = instantiate_returns(mut facts, document, index, args)
+    let _ = facts.active_hooks.try_pop()
+    if !results.head.is_empty() { return .Found(results.head[0].ty) }
+    if results.tail is .Variadic(item) { return .Found(item) }
+    .Unknown
+}
+
+priv fn first_meta_result(store: TypeStore, index: u64) -> MemberRead {
+    let pack = store.functions[index].returns
+    if expected_item(store, pack, 0) is .Some(value) { .Found(value) } else { .Unknown }
+}
+
+/// Insert the callable table before the written arguments, including any `:` receiver.
+priv fn prepend_receiver(mut args: TypePack, object: TypeId) {
+    let i = args.head.len()
+    let entry = PackItem { ty: object, label: .None }
+    args.head.push(entry)
+    while i > 0 {
+        args.head[i] = args.head[i - 1]
+        i -= 1
+    }
+    args.head[0] = entry
+}

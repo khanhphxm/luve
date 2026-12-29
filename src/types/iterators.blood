@@ -33,6 +33,9 @@ priv fn flow_iterators(mut facts: Inference, document: Document, node: Node) {
             }
         } else if source is .Some(known) {
             ty = header_item(mut facts, document, known, i)
+            if known.kind == .Value && ty is .Some(id) && blocked(facts.types.store, id).is_some() {
+                facts.solver.loop_sites.insert(id.raw, node.first)
+            }
         }
         start_variable(mut facts, name, ty)
     }
@@ -91,7 +94,8 @@ priv fn iterator_source(mut facts: Inference, document: Document, node: Node) ->
 priv fn header_item(mut facts: Inference, document: Document, source: IteratorSource, index: u32) -> Option<TypeId> {
     let ty = callable_alias(mut facts, document, source.ty)
     unsupported_parameter(mut facts, ty)
-    if blocked(facts.types.store, ty).is_some() {
+    // An assignment can still add `__iter`, so a metatable waits for the final shapes.
+    if blocked(facts.types.store, ty).is_some() || source.kind == .Value && maybe_meta(facts.types, ty) {
         return .Some(pending_item(mut facts, ty, source.kind, index))
     }
     let item = iterator_item(mut facts, document, ty, source.kind, index)
@@ -155,6 +159,70 @@ priv fn direct_item(mut facts: Inference, document: Document, ty: TypeId, index:
         0 => .Some(item.key),
         1 => without_nil(mut facts, document, item.value, 0),
         _ => .None,
+    }
+}
+
+/// What `__iter` gives the variable at `index` of a loop over `ty`. `.Absent` if no metatable has
+/// it, so that the loop reads the table itself. Like Luau, a metatable without `__iter` leaves the
+/// choice to the metatable of the table that it wraps.
+priv fn meta_iteration(mut facts: Inference, document: Document, ty: TypeId, index: u64, token: u32) -> MemberRead {
+    let at = opened_context(mut facts, document, ty)
+    for _ in 0..MAX_TYPE_DEPTH {
+        let .Some(parts) = meta_parts(facts.types, at) else { return .Absent }
+        // `setmetatable(t, nil)` leaves `t` without a metatable.
+        let cleared = facts.types.store.nodes[unaliased(facts.types, parts.meta).raw.to_u64()] == TypeNode.Primitive(.Nil)
+        match if cleared { MemberRead.Absent } else { meta_field_at(mut facts, document, parts.meta, b"__iter", token) } {
+            .Absent => {}
+            .Found(method) => {
+                let result = metamethod_result(mut facts, document, method, at, .None)
+                let .Found(next) = result else { return result }
+                return next_item(mut facts, document, next, index)
+            }
+            other => return other,
+        }
+        at = parts.base
+    }
+    .Unknown
+}
+
+/// What the function that `__iter` returned gives the variable at `index`. The solver calls this,
+/// so it names what it waits for and adds no task.
+priv fn next_item(mut facts: Inference, document: Document, next: TypeId, index: u64) -> MemberRead {
+    let ty = opened_context(mut facts, document, next)
+    if blocked(facts.types.store, ty).is_some() { return .Waiting(ty) }
+    let .Some(function) = signature_of(facts.types.store, ty) else { return .Unknown }
+    let returns = facts.types.store.functions[function].returns
+    if pending_pack(facts.types.store, returns).is_some() { return .WaitingPack(returns) }
+    let item: Option<TypeId> = if polymorphic(facts.types.store.functions[function]) {
+        let vars = ResultVariables {}
+        inspect_results(facts.types.store, returns, mut vars, 0)
+        if vars.blocked is .Some(task) { return task_read(facts.solver, task) }
+        // The loop chooses the arguments, so a result that depends on them is not known.
+        let unknown = TypePack { head: [], tail: .Unavailable }
+        let results = instantiate_returns(mut facts, document, function, unknown)
+        if index < results.head.len() {
+            available_type(facts.types.store, results.head[index].ty)
+        } else {
+            match results.tail {
+                .Variadic(rest) | .HiddenAny(rest) => available_type(facts.types.store, rest),
+                .Closed | .Generic(_) => Option.Some(primitive_type(mut facts.types.store, .Nil)),
+                _ => .None,
+            }
+        }
+    } else {
+        returned_type(mut facts.types.store, returns, index)
+    }
+    let .Some(value) = item else { return .Unknown }
+    if blocked(facts.types.store, value).is_some() { return .Waiting(value) }
+    if index != 0 { return .Found(value) }
+    if without_nil(mut facts, document, value, 0) is .Some(key) { .Found(key) } else { .Unknown }
+}
+
+/// The read that waits for `task`.
+priv fn task_read(solver: CallSolver, task: u32) -> MemberRead {
+    match solver.tasks[task.to_u64()].work {
+        .Value { target, .. } => .Waiting(target),
+        _ => .WaitingPack(produced_pack(solver, task)),
     }
 }
 
