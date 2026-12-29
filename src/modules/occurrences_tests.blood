@@ -1,0 +1,151 @@
+namespace luau_lsp
+
+/// Whether the occurrences in `marked` without its `|`s start exactly where those are, and are
+/// exactly what a cursor inside their tokens refers to.
+priv fn occurs(marked: str, member: Option<ExportName>) -> bool fails { std.sys.IoError, ModuleError } {
+    let expected: Vec<u32> = []
+    for i in 0..marked.len() {
+        if marked.byte(i) == '|' {
+            expected.push((i - expected.len()).to_u32())
+        }
+    }
+    let documents = no_documents()?
+    insert_document(mut documents, DOC.clone(), 1, marked.replace("|", ""))
+    let document = provide { std.sys.Random.Fixed } { resolved_document(mut documents, DOC, .Source)? }
+    let .Some(resolved) = document else { assert false }
+    let starts: Vec<u32> = []
+    let reached: Set<u32> = Set.new()
+    let occurrences = import_occurrences(resolved, member)?
+    for occurrence in occurrences {
+        for span in occurrence.spans {
+            starts.push(resolved.tokens[span.0.to_u64()].start)
+        }
+    }
+    for i in 0..resolved.tokens.len() {
+        let at = resolved.tokens[i]
+        // At the start of a token, the cursor could also be on the one before it.
+        if at.end - at.start < 2 {
+            continue
+        }
+        let .Some(site) = cursor_site(resolved, at.start.to_u64() + 1, member) else { continue }
+        let .Some(first) = span_of(occurrences, i.to_u32(), site) else { return false }
+        reached.insert(first)
+    }
+    starts.sort()
+    starts == expected && reached.len() == starts.len()
+}
+
+/// The module that a cursor at `offset` refers to, or whose `member` it refers to.
+priv fn cursor_site(document: Document, offset: u64, member: Option<ExportName>) -> Option<ImportSite> {
+    match reference_import_at(document, offset)? {
+        .Module(site) => if member.is_none() { .Some(site) } else { .None },
+        .Member(query) => {
+            let .Some(wanted) = member else { return .None }
+            if query.name == wanted.name && query.space == wanted.space { .Some(query.site) } else { .None }
+        }
+    }
+}
+
+/// The first token of the span that holds `token` and leads to `site`.
+priv fn span_of(occurrences: [ImportOccurrence], token: u32, site: ImportSite) -> Option<u32> {
+    for occurrence in occurrences {
+        for span in occurrence.spans {
+            if span.0 <= token && token <= span.1 && occurrence.site == site {
+                return .Some(span.0)
+            }
+        }
+    }
+    .None
+}
+
+test "every read and write of an exported value is found" {
+    let foo: Option<ExportName> = .Some(ExportName { name: "foo", space: .Value })
+    for source in [
+        "local M = require('./a')\nM.|foo()\nM:|foo()\nM[|'foo'] = M[(|'\\x66oo')]\nM.|foo += 1",
+        "local M = require('./a')\nfunction M.|foo() end\nfunction M:|foo() end\nfunction M.|foo.bar() end",
+        "local M = require('./a')\nx, M.|foo = M.|foo, 1\nt[M.|foo] = t.foo\nM.bar.foo = { foo = M.foobar }",
+        "local x, A = 1, (require('./a') :: any)\nlocal B = (A)\nlocal function f() return B.|foo end\nB.|foo.bar = 1",
+        "return require('./a').|foo, (require './a').|foo, require(script.A).|foo, require(name).foo",
+        "local M = require('./a')\nrequire(M.|foo)\ntype T = typeof(M.|foo)\nlocal x: M.foo = `{M.|foo}`",
+        "local M = require('./a')\ndo local M = {} M.foo() end\nlocal function f(M) M.foo() end\nM.|foo()",
+        "local M = M.foo\nif const M = require('./a') then M.|foo() end\nM.foo()",
+        "local M = require('./a')\nlocal N = M\nM = f()\nM.foo()\nN.foo()", "local M\nM = require('./a')\nM.foo()",
+        "local M = require('./a') or {}\nM.foo()", "local M, N = require('./a')\nM.|foo()\nN.foo()",
+        "local M = require('./a')\nM.|foo()\nM.\nlocal y = M.|foo", "local M = require('./a')\nreturn M[foo], M[`foo{x}`]",
+        "local M = require('./a')\nM.foo()\nrequire = f", "local require = f\nrequire('./a').foo()",
+        "M = require('./a')\nM.foo()",
+    ] {
+        assert occurs(source, foo)?
+    }
+    let keyword: Option<ExportName> = .Some(ExportName { name: "end", space: .Value })
+    assert occurs("local M = require('./a')\nM[|'end'] = 1\nlocal x = M.end", keyword)?
+}
+
+test "a use is found through any number of locals" {
+    let source = "local M0 = require('./a')\n"
+    for i in 0..MAX_INSTANCE_LOCALS + 8 {
+        source.push("local M${i + 1} = M$i\n")
+    }
+    source.push("M${MAX_INSTANCE_LOCALS + 8}.|foo()\nM0.|foo = 1")
+    assert occurs(source, .Some(ExportName { name: "foo", space: .Value }))?
+}
+
+test "a type is found through a local set directly to the call" {
+    let foo: Option<ExportName> = .Some(ExportName { name: "foo", space: .Type })
+    for source in [
+        "local M = require('./a')\nlocal x: M.|foo<M.|foo, M.bar<M.|foo>> = M.foo\ntype foo = foo",
+        "local M = require('./a')\nlocal N = M\nlocal x: N.foo", "local M = (require('./a'))\nlocal x: M.foo",
+        "local M = require('./a')\nlocal x: M.foo\nM = f()", "type M = {}\nlocal M = require('./a')\ntype X = M.|foo",
+    ] {
+        assert occurs(source, foo)?
+    }
+}
+
+test "every argument that says which module to load is found whole" {
+    for source in [
+        "require(|'./a')\nrequire((|'./b' :: any), 1)\nlocal t = { x = require |[[./a]] }",
+        "local S = script.Parent\nrequire(|S.Util)\nrequire(|script:WaitForChild('Util', 5))\nrequire(S[name])",
+        "require(require(|script.Util).x)\nrequire(name)\nrequire()\nf('./a')", "require(|'./a')\nrequire(",
+        "require('./a')\nrequire = f", "local require = f\nrequire('./a')",
+    ] {
+        assert occurs(source, .None)?
+    }
+}
+
+test "uses of one call are together and in source order" {
+    let documents = no_documents()?
+    let source = "local A, B = require('./a'), require('./b')\nlocal x: B.T<A.T, B.T>\nlocal y: A.T"
+    insert_document(mut documents, DOC.clone(), 1, source.clone())
+    let document = provide { std.sys.Random.Fixed } { resolved_document(mut documents, DOC, .Source)? }
+    let .Some(resolved) = document else { assert false }
+    let found = import_occurrences(resolved, .Some(ExportName { name: "T", space: .Type }))?
+    assert found.len() == 2
+    assert found[0].site.import == .Path("./a")
+    assert found[1].site.import == .Path("./b")
+    for occurrence in found {
+        assert occurrence.spans.len() == 2
+        assert occurrence.spans[0].0 < occurrence.spans[1].0
+    }
+}
+
+/// The number of calls to `require` with occurrences, or `.None` if their sites are too large.
+priv fn calls_found(source: str, member: Option<ExportName>) -> Option<u64> fails { std.sys.IoError } {
+    let documents = no_documents()?
+    insert_document(mut documents, DOC.clone(), 1, source.clone())
+    let document = provide { std.sys.Random.Fixed } { resolved_document(mut documents, DOC, .Source)? }
+    let .Some(resolved) = document else { assert false }
+    let .Some(found) = (try import_occurrences(resolved, member)).ok() else { return .None }
+    .Some(found.len())
+}
+
+test "the path of a shared local counts once for each call with occurrences" {
+    let shared = "local S = script.${std.text.repeat("x", MAX_CACHED_BYTES / 8)}\n"
+    assert calls_found("$shared${std.text.repeat("require(S.a)\n", 7)}", .None)? == .Some(7)
+    assert calls_found("$shared${std.text.repeat("require(S.a)\n", 8)}", .None)?.is_none()
+
+    let foo: Option<ExportName> = .Some(ExportName { name: "foo", space: .Value })
+    let uses = std.text.repeat("M.foo()\n", 20)
+    let unused = std.text.repeat("require(S.a)\n", 8)
+    assert calls_found("${shared}local M = require(S.a)\n$uses$unused", foo)? == .Some(1)
+    assert calls_found("$shared${std.text.repeat("require(S.a).foo()\n", 8)}", foo)?.is_none()
+}

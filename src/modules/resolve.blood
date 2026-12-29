@@ -23,11 +23,57 @@ priv fn resolve_member(
     needs { std.sys.Fs, ConfigFiles, std.sys.Random }
     fails { ConfigError, MapError, ModuleError, std.sys.IoError }
 {
+    find_member(mut graph, mut maps, roots, mut documents, importer, encoding, move query, false)?
+}
+
+/// The URI of the module that `site` names in the document `importer` or, given a `member`, of the
+/// one that declares it. `.None` only if that is certain not to exist or cannot be known without
+/// running code. Whatever else prevents an answer is an error, even where a definition would do
+/// with less. `graph` only gets summaries, so it does not grow with the importers.
+priv fn reference_destination(
+    mut graph: ModuleGraph,
+    mut maps: MapCache,
+    roots: [str],
+    mut documents: std.SecureMap<str, Document>,
+    importer: str,
+    encoding: Encoding,
+    site: ImportSite,
+    member: Option<ExportName>,
+) -> Option<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { ConfigError, MapError, ModuleError, std.sys.IoError }
+{
+    let .Some(wanted) = member else {
+        return resolve_import(mut maps, roots, documents, importer, site.import, true)?
+    }
+    let query = MemberQuery { site: site.clone(), name: wanted.name.clone(), space: wanted.space }
+    let found = find_member(mut graph, mut maps, roots, mut documents, importer, encoding, move query, true)?
+    .Some(found?.uri)
+}
+
+/// `resolve_member`, or with `strict` the search behind `reference_destination`.
+priv fn find_member(
+    mut graph: ModuleGraph,
+    mut maps: MapCache,
+    roots: [str],
+    mut documents: std.SecureMap<str, Document>,
+    importer: str,
+    encoding: Encoding,
+    move query: MemberQuery,
+    strict: bool,
+) -> Option<Location>
+    needs { std.sys.Fs, ConfigFiles, std.sys.Random }
+    fails { ConfigError, MapError, ModuleError, std.sys.IoError }
+{
     let MemberQuery { site, name, space } = move query
     let uri = importer.clone()
     let visited: Vec<str> = []
     loop {
-        let target = resolve_site(mut graph, mut maps, roots, documents, uri, site)?
+        let target = if strict {
+            resolve_import(mut maps, roots, documents, uri, site.import, true)?
+        } else {
+            resolve_site(mut graph, mut maps, roots, documents, uri, site)?
+        }
         uri = target?
         let path = file_path(uri)?
         if visited.contains(path) {
@@ -36,7 +82,7 @@ priv fn resolve_member(
         if visited.len() == MAX_MODULE_HOPS {
             fail ModuleError.Limit
         }
-        match lookup_export(mut graph, roots, mut documents, uri, encoding, space, name)? {
+        match lookup_export(mut graph, roots, mut documents, uri, encoding, space, name, strict)? {
             .Found(start, end) => return .Some(Location { uri, range: Range { start, end } }),
             .Forward(next) => site = next,
             .Missing => return .None,
@@ -56,7 +102,7 @@ priv fn resolve_site(
     site: ImportSite,
 ) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError, MapError } {
     let path = file_path(importer)?
-    let resolved = resolve_import(mut maps, roots, documents, importer, site.import) catch {
+    let resolved = resolve_import(mut maps, roots, documents, importer, site.import, false) catch {
         error => {
             record_import(mut graph, path, site.token, .None)
             fail error
@@ -69,28 +115,33 @@ priv fn resolve_site(
 
 /// The URI of the module that `import` names in the document `importer`. Once the `sourcemap.json`
 /// of the workspace root that holds the importer has a place for it, only instances count: what the
-/// map cannot answer is never guessed from the files beside the importer.
+/// map cannot answer is never guessed from the files beside the importer. With `strict`, a stale map
+/// or a file whose state is in doubt is an error rather than used or taken as missing.
 priv fn resolve_import(
     mut maps: MapCache,
     roots: [str],
     documents: std.SecureMap<str, Document>,
     importer: str,
     import: Import,
+    strict: bool,
 ) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError, MapError } {
+    if strict && import is .Path(specifier) && specifier.len() > MAX_SPECIFIER_BYTES {
+        fail ConfigError.Limit
+    }
     let path = workspace_path(roots, file_path(importer)?)?
     let root = roots[enclosing_root(roots, path)?]
     // A client can name a file as a root, which then holds nothing.
     if path == root {
         return .None
     }
-    if current_map(mut maps, root)? is .Some(map) {
+    if current_map(mut maps, root, strict)? is .Some(map) {
         let below: u64 = if root == "/" { 1 } else { root.len() + 1 }
         if mapped_script(map, path[below..].clone())? is .Some(script) {
-            return mapped_module(map, documents, root, script, import)?
+            return mapped_module(map, documents, root, script, import, strict)?
         }
     }
     match import {
-        .Path(specifier) => resolve_file(roots, documents, importer, specifier)?,
+        .Path(specifier) => resolve_file(roots, documents, importer, specifier, strict)?,
         .InstancePath(_) => .None,
     }
 }
@@ -101,8 +152,9 @@ priv fn mapped_module(
     root: str,
     script: u32,
     import: Import,
-) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
-    if instance_uri(map, documents, root, script).is_none() {
+    strict: bool,
+) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError, MapError } {
+    if instance_uri(map, documents, root, script, strict)?.is_none() {
         return .None
     }
     let found = match import {
@@ -113,7 +165,10 @@ priv fn mapped_module(
     if map.nodes[target.to_u64()].class_name != "ModuleScript" {
         return .None
     }
-    instance_uri(map, documents, root, target)
+    if strict && map.nodes[target.to_u64()].has_several_files {
+        fail MapError.Invalid
+    }
+    instance_uri(map, documents, root, target, strict)?
 }
 
 /// The URI of the file behind an instance, if the map is right that there is one. As for any other
@@ -123,11 +178,12 @@ priv fn instance_uri(
     documents: std.SecureMap<str, Document>,
     root: str,
     instance: u32,
-) -> Option<str> needs { std.sys.Fs } {
+    strict: bool,
+) -> Option<str> needs { std.sys.Fs } fails { ConfigError } {
     let .Some(source) = map.nodes[instance.to_u64()].source else { return .None }
     let path = std.path.join(root, source)
     let found: Option<str> = .None
-    if !reachable(root, path) || !add_candidate(documents, path, mut found) {
+    if !reachable(root, path, strict)? || !add_candidate(documents, path, mut found, strict)? {
         return .None
     }
     found

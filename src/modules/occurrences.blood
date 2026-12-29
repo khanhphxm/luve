@@ -1,0 +1,163 @@
+namespace luau_lsp
+
+/// The uses of what one call to `require` loads. Each of `spans` is the first and the last token of
+/// a use, and they are in source order.
+priv struct ImportOccurrence {
+    site: ImportSite,
+    spans: Vec<(u32, u32)>,
+}
+
+/// A direct call to the global `require`, whose name is at `token`.
+@derive(Copy, Eq, Show)
+priv struct RequireCall {
+    token: u32,
+    argument: Node,
+}
+
+/// A value that is the result of `call`. A local only has the module's types if it is `typed`.
+@derive(Copy, Eq, Show)
+priv struct ModuleValue {
+    call: RequireCall,
+    typed: bool,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ImportUse {
+    call: RequireCall,
+    first: u32,
+    last: u32,
+}
+
+/// What a position names in a required module, for finding its references. Unlike
+/// `module_reference`, this includes a property that the file assigns to. The document must be
+/// resolved.
+priv fn reference_import_at(document: Document, offset: u64) -> Option<ModuleReference> {
+    if require_at(document, offset) is .Some(site) {
+        return .Some(.Module(site))
+    }
+    let query = find_key(document.tokens, offset) { token => member_named(document, token, .References) }
+    .Some(.Member(query?))
+}
+
+/// Every use of `member` from the modules that the file loads, or without a `member`, every
+/// argument that says which module to load. There is one item for each call to `require` that has
+/// any, in source order. Fails if the sites together take more than `MAX_CACHED_BYTES`, because
+/// every call through the same local repeats the local's path. The document must be resolved.
+priv fn import_occurrences(
+    document: Document,
+    member: Option<ExportName>,
+) -> Vec<ImportOccurrence> fails { ModuleError } {
+    let file = parsed_file(document)
+    let .Some(written) = written_bindings(document) else { return [] }
+    // By the token that declares the local. The parser adds a statement after all of its parts and
+    // before the next statement, so this has every local by the time something uses it.
+    let locals: std.BTreeMap<u32, ModuleValue> = std.BTreeMap.new()
+    let uses: Vec<ImportUse> = []
+    for node in file.tree.nodes {
+        if member is .Some(wanted) {
+            if node.kind == .Local {
+                declare_modules(mut locals, document, written, node)
+            } else if key_of(file, node, wanted) is .Some(token)
+                && module_value(document, locals, written, first_child(file.tree, node)) is .Some(module)
+                && (module.typed || wanted.space != .Type)
+            {
+                uses.push(ImportUse { call: module.call, first: token, last: token })
+            }
+        } else if module_argument(document, node) is .Some(argument) {
+            let call = RequireCall { token: node.first, argument }
+            uses.push(ImportUse { call, first: argument.first, last: argument.end - 1 })
+        }
+    }
+    std.slice.sort_by_key(mut uses, { found => (found.call.token, found.first) })
+
+    let occurrences: Vec<ImportOccurrence> = []
+    let bytes: u64 = 0
+    let at: u64 = 0
+    while at < uses.len() {
+        let call = uses[at].call
+        let spans: Vec<(u32, u32)> = []
+        while at < uses.len() && uses[at].call.token == call.token {
+            spans.push((uses[at].first, uses[at].last))
+            at += 1
+        }
+        if import_site(document, call.token, call.argument) is .Some(site) {
+            bytes += import_bytes(site)
+            if bytes > MAX_CACHED_BYTES {
+                fail ModuleError.Limit
+            }
+            occurrences.push(ImportOccurrence { site: move site, spans: move spans })
+        }
+    }
+    occurrences
+}
+
+/// Whether the file assigns to each binding after declaring it, or `.None` if it assigns to the
+/// global `require`, after which no call to it is certain to load a module.
+priv fn written_bindings(document: Document) -> Option<Vec<bool>> {
+    let file = parsed_file(document)
+    let written = Vec.filled<bool>(document.resolution.bindings.len(), false)
+    for reference in document.resolution.references {
+        if reference.access == .Read {
+            continue
+        }
+        if reference.target is .Bound(id) {
+            written[id.raw.to_u64()] = true
+        } else if reference.target == .Global && name_text(file, reference.token) == b"require" {
+            return .None
+        }
+    }
+    .Some(written)
+}
+
+/// Adds the locals that `statement` sets to a module.
+priv fn declare_modules(
+    mut locals: std.BTreeMap<u32, ModuleValue>,
+    document: Document,
+    written: [bool],
+    statement: Node,
+) {
+    let file = parsed_file(document)
+    let .Some(bindings) = find_child(file.tree, statement, .Bindings) else { return }
+    let .Some(values) = find_child(file.tree, statement, .Values) else { return }
+    for i in 0..std.num.min(bindings.child_count, values.child_count) {
+        let value = child_at(file, values, i)
+        if module_value(document, locals, written, value) is .Some(module) {
+            let local = ModuleValue { call: module.call, typed: value.kind == .Call }
+            locals.insert(child_at(file, bindings, i).first, local)
+        }
+    }
+}
+
+/// `reference_site` for a file whose earlier `locals` and `written` bindings are known.
+priv fn module_value(
+    document: Document,
+    locals: std.BTreeMap<u32, ModuleValue>,
+    written: [bool],
+    expression: Node,
+) -> Option<ModuleValue> {
+    let node = bare_value(document.tree, expression)
+    if node.kind == .Name {
+        let id = bound_target(target_at(document, node.first)?)?
+        if written[id.raw.to_u64()] {
+            return .None
+        }
+        return locals.get_cloned(document.resolution.bindings[id.raw.to_u64()].token)
+    }
+    let argument = module_argument(document, node)?
+    .Some(ModuleValue { call: RequireCall { token: node.first, argument }, typed: false })
+}
+
+/// The token that names `wanted` if that is what `node` looks up in its first child.
+priv fn key_of(file: ParsedFile, node: Node, wanted: ExportName) -> Option<u32> {
+    let key = property_key(file, node)?
+    if (node.kind == .TypeName) != (wanted.space == .Type) {
+        return .None
+    }
+    let same = if node.kind == .Index {
+        static_string(file, key)? == wanted.name
+    } else {
+        let name: [u8] = wanted.name
+        key.kind == .Name && is_name(file, key.first) && name_text(file, key.first) == name
+    }
+    if same { .Some(key.first) } else { .None }
+}
