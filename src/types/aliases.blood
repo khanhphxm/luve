@@ -1,0 +1,136 @@
+namespace luau_lsp
+
+/// A name can refer to an alias declared later, even one whose body could not be resolved.
+/// Check the links only for the requested type. A shared subgraph can have many paths to it.
+priv struct AliasWalk {
+    bindings: [Binding],
+    path: Vec<BindingId> = [],
+    remaining: u64 = 4096,
+}
+
+priv fn known_binding(result: Resolution, types: LocalTypes, id: BindingId) -> bool {
+    let walk = AliasWalk { bindings: result.bindings }
+    match types.bindings[id.raw.to_u64()] {
+        .Value(ty) => known_type(types, mut walk, ty, 0, 0),
+        .Alias(_) => known_alias(types, mut walk, id, 0, 0),
+        .Unavailable => result.bindings[id.raw.to_u64()].kind is .Generic | .GenericPack,
+    }
+}
+
+/// Only a table or function boundary can guard a recursive alias. `guarded` counts the names on
+/// the path before the last such boundary, so `type T = { next: T? }` works but `type T = T?` does not.
+priv fn known_alias(types: LocalTypes, mut walk: AliasWalk, id: BindingId, depth: u64, guarded: u64) -> bool {
+    for i in 0..walk.path.len() {
+        if walk.path[i] == id {
+            return i < guarded
+        }
+    }
+    let .Alias(index) = types.bindings[id.raw.to_u64()] else { return false }
+    let alias: view AliasType = types.store.aliases[index.to_u64()]
+    walk.path.push(id)
+    let valid = for parameter in alias.generics {
+        if parameter.default is .Some(arg) && !known_argument(types, mut walk, arg, depth, guarded) {
+            break false
+        }
+    } else { true }
+    let ok = valid && known_type(types, mut walk, alias.body, depth, guarded)
+    walk.path.truncate(walk.path.len() - 1)
+    ok
+}
+
+priv fn known_argument(types: LocalTypes, mut walk: AliasWalk, arg: TypeArgument, depth: u64, guarded: u64) -> bool {
+    match arg {
+        .Type(ty) => known_type(types, mut walk, ty, depth, guarded),
+        .Pack(pack) => known_pack(types, mut walk, pack, depth, guarded),
+    }
+}
+
+priv fn known_pack(types: LocalTypes, mut walk: AliasWalk, id: PackId, depth: u64, guarded: u64) -> bool {
+    let pack: view TypePack = types.store.packs[id.raw.to_u64()]
+    for item in pack.head {
+        if !known_type(types, mut walk, item.ty, depth, guarded) { return false }
+    }
+    if pack.tail is .Variadic(ty) { known_type(types, mut walk, ty, depth, guarded) } else { true }
+}
+
+priv fn known_type(types: LocalTypes, mut walk: AliasWalk, id: TypeId, depth: u64, guarded: u64) -> bool {
+    if walk.remaining == 0 || depth == MAX_TYPE_DEPTH { return false }
+    walk.remaining -= 1
+    let store: view TypeStore = types.store
+    let inner = depth + 1
+    match store.nodes[id.raw.to_u64()] {
+        .Primitive(_) | .Singleton(_) => true,
+        .Named(binding) => {
+            if walk.bindings[binding.raw.to_u64()].kind == .Generic { return true }
+            let .Alias(index) = types.bindings[binding.raw.to_u64()] else { return false }
+            let alias: view AliasType = store.aliases[index.to_u64()]
+            !alias.generics.any({ param => param.default.is_none() }) && known_alias(types, mut walk, binding, inner, guarded)
+        }
+        .Applied(index) => {
+            let applied: view AppliedType = store.applications[index.to_u64()]
+            if !fits_alias(types, walk.bindings, applied) { return false }
+            for arg in applied.arguments {
+                if !known_argument(types, mut walk, arg, inner, guarded) { return false }
+            }
+            known_alias(types, mut walk, applied.alias, inner, guarded)
+        }
+        .Optional(ty) => known_type(types, mut walk, ty, inner, guarded),
+        .Union(index) | .Intersection(index) => {
+            for member in store.joins[index.to_u64()] {
+                if !known_type(types, mut walk, member, inner, guarded) { return false }
+            }
+            true
+        }
+        .Table(index) => {
+            let boundary = walk.path.len()
+            for field in store.tables[index.to_u64()] {
+                if field.key is .Index(key) && !known_type(types, mut walk, key, inner, boundary) { return false }
+                if !known_type(types, mut walk, field.value, inner, boundary) { return false }
+            }
+            true
+        }
+        .Function(index) => {
+            let signature: view Signature = store.functions[index.to_u64()]
+            let boundary = walk.path.len()
+            known_pack(types, mut walk, signature.parameters, inner, boundary) && known_pack(types, mut walk, signature.returns, inner, boundary)
+        }
+    }
+}
+
+/// A one-item closed pack can stand for a type. Extra types form one pack, and an explicit
+/// argument list can leave a final pack empty. See Luau 0.751 TypeChecker2::visit(AstTypeReference*).
+priv fn fits_alias(types: LocalTypes, bindings: [Binding], applied: AppliedType) -> bool {
+    let .Alias(index) = types.bindings[applied.alias.raw.to_u64()] else { return false }
+    let generics = types.store.aliases[index.to_u64()].generics.view_of()
+    let split = std.slice.partition_point(generics, { p => bindings[p.binding.raw.to_u64()].kind == .Generic })
+    let supplied: u64 = 0
+    let packs: u64 = 0
+    let extra = false
+    for arg in applied.arguments {
+        match arg {
+            .Type(_) => {
+                if packs > 0 { return false }
+                if supplied < split { supplied += 1 } else { extra = true }
+            }
+            .Pack(id) => {
+                let pack: view TypePack = types.store.packs[id.raw.to_u64()]
+                if supplied < split && pack.tail == .Closed && pack.head.len() == 1 {
+                    supplied += 1
+                } else {
+                    packs += 1
+                }
+            }
+        }
+    }
+    if split > 0 && supplied == 0 && packs > 0 { return false }
+    if extra && packs == 0 { packs += 1 }
+    for i in supplied..split {
+        if generics[i].default.is_none() { return false }
+    }
+    let required = generics.len() - split
+    if packs > required { return false }
+    for i in packs..required {
+        if generics[split + i].default.is_some() { packs += 1 }
+    }
+    packs == required || !extra && packs + 1 == required
+}

@@ -1,0 +1,369 @@
+namespace luau_lsp
+
+/// The state of one analysis.
+priv struct Inference {
+    types: LocalTypes,
+    /// In increasing order of `body`.
+    signatures: Vec<BodySignature>,
+    /// By token: whether it is in a condition, where a check can narrow what it names.
+    guarded: Vec<bool>,
+    /// By binding.
+    uses: Vec<BindingUse>,
+}
+
+/// `body` is the index of a `FunctionBody` whose whole signature is annotated.
+@derive(Copy)
+priv struct BodySignature {
+    body: u32,
+    ty: TypeId,
+}
+
+@derive(Copy)
+priv struct BindingUse {
+    written: bool,
+    guarded: bool,
+}
+
+/// The types of a resolved document's bindings, as far as annotations and simple initializers
+/// prove them.
+priv fn infer_local_types(document: Document) -> LocalTypes {
+    let store = type_store(document)
+    let bindings = Vec.filled(document.resolution.bindings.len(), BindingType.Unavailable)
+    let guarded = guarded_tokens(document)
+    let uses = binding_uses(document.resolution, guarded)
+    let facts = Inference {
+        types: LocalTypes { store: move store, bindings: move bindings },
+        signatures: [],
+        guarded: move guarded,
+        uses: move uses,
+    }
+    let nodes = document.tree.nodes.view_of()
+    for i in 0..nodes.len() {
+        record_types(mut facts, document, nodes[i], i.to_u32())
+    }
+    // Children come before their parent in `nodes`, so this meets a local before any use of it.
+    for node in nodes {
+        if node.kind == .Local {
+            infer_local(mut facts, document, node)
+        }
+    }
+    facts.types.store.declarations = []
+    facts.types.store.primitives = []
+    facts.types
+}
+
+/// Marks the conditions, the left sides of `and` and `or`, and what `assert` takes.
+priv fn guarded_tokens(document: Document) -> Vec<bool> {
+    let file = parsed_file(document)
+    let guarded = Vec.filled<bool>(file.tokens.len(), false)
+    let at = file.tree.nodes.len()
+    // Backwards, the outermost of nested conditions comes first, so no token is marked twice.
+    while at > 0 {
+        at -= 1
+        if condition_of(file, file.tree.nodes[at]) is .Some(condition) && !guarded[condition.first.to_u64()] {
+            for token in condition.first..condition.end {
+                guarded[token.to_u64()] = true
+            }
+        }
+    }
+    guarded
+}
+
+priv fn condition_of(file: ParsedFile, node: Node) -> Option<Node> {
+    match node.kind {
+        .If | .ElseIf | .IfExpr | .While => .Some(first_child(file.tree, node)),
+        .Repeat => .Some(last_child(file.tree, node)),
+        .Binary => {
+            let operator = token_before(file.tokens, last_child(file.tree, node).first)
+            let checks = file.tokens[operator.to_u64()].kind is .ReservedAnd | .ReservedOr
+            if checks { .Some(first_child(file.tree, node)) } else { .None }
+        }
+        .Call => {
+            let callee = first_child(file.tree, node)
+            let checks = callee.kind == .Name && name_text(file, callee.first) == b"assert"
+            if checks { .Some(last_child(file.tree, node)) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn binding_uses(result: Resolution, guarded: Vec<bool>) -> Vec<BindingUse> {
+    let uses = Vec.filled(result.bindings.len(), BindingUse { written: false, guarded: false })
+    for reference in result.references {
+        if reference.target is .Bound(id) {
+            let i = id.raw.to_u64()
+            uses[i].written = uses[i].written || reference.access != .Read
+            uses[i].guarded = uses[i].guarded || guarded[reference.token.to_u64()]
+        }
+    }
+    uses
+}
+
+/// Records the types that the node at index `id` declares, whatever is assigned later.
+priv fn record_types(mut facts: Inference, document: Document, node: Node, id: u32) {
+    let file = parsed_file(document)
+    match node.kind {
+        .TypeAlias => declare_alias(mut facts, document, node),
+        .DeclareGlobal => {
+            let ty = annotation_type(mut facts.types.store, document, last_child(file.tree, node))
+            set_value(mut facts, declared_name(file.tree, node), ty)
+        }
+        .DeclareFunction => {
+            let ty = annotated_function(mut facts.types.store, document, node)
+            set_value(mut facts, declared_name(file.tree, node), ty)
+        }
+        .LocalFunction => {
+            let ty = body_signature(facts, document, node)
+            set_value(mut facts, declared_name(file.tree, node), ty)
+        }
+        .FunctionBody => declare_signature(mut facts, document, node, id),
+        .Bindings => {
+            for i in 0..node.child_count {
+                declare_annotated(mut facts, document, child_at(file, node, i))
+            }
+        }
+        .For => {
+            let index = first_child(file.tree, node)
+            declare_annotated(mut facts, document, index)
+            if awaiting_type(facts, document, index) is .Some(variable) {
+                let number = primitive_type(mut facts.types.store, .Number)
+                facts.types.bindings[variable.raw.to_u64()] = .Value(number)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn declare_alias(mut facts: Inference, document: Document, node: Node) {
+    let tree = document.tree
+    // Any other child is what the parser could not use.
+    let expected: u32 = if find_child(tree, node, .TypeParameters).is_some() { 3 } else { 2 }
+    if node.child_count != expected {
+        return
+    }
+    let .Some(id) = name_binding(facts, first_child(tree, node)) else { return }
+    let .Some(generics) = alias_generics(mut facts.types.store, document, node) else { return }
+    let .Some(body) = annotation_type(mut facts.types.store, document, last_child(tree, node)) else { return }
+    facts.types.bindings[id.raw.to_u64()] = add_alias_type(mut facts.types.store, move generics, body)
+}
+
+/// Records the signature of the `FunctionBody` at index `id`, and the types of its parameters. A
+/// parameter keeps its type even if the rest of the signature is not annotated.
+priv fn declare_signature(mut facts: Inference, document: Document, node: Node, id: u32) {
+    let signature = annotated_function(mut facts.types.store, document, node)
+    if signature is .Some(ty) {
+        facts.signatures.push(BodySignature { body: id, ty })
+    }
+    let file = parsed_file(document)
+    let .Some(parameters) = find_child(file.tree, node, .Parameters) else { return }
+    for i in 0..parameters.child_count {
+        let parameter = child_at(file, parameters, i)
+        if signature is .Some(ty) && parameter.kind == .Binding {
+            let declared = parameter_type(facts.types.store, ty, i.to_u64())
+            set_value(mut facts, first_child(file.tree, parameter), declared)
+        } else {
+            declare_annotated(mut facts, document, parameter)
+        }
+    }
+}
+
+priv fn parameter_type(store: TypeStore, function: TypeId, i: u64) -> Option<TypeId> {
+    let .Some(signature) = signature_of(store, function) else { return .None }
+    pack_type(store, store.functions[signature].parameters, i)
+}
+
+/// The index of a function type in `store.functions`.
+priv fn signature_of(store: TypeStore, ty: TypeId) -> Option<u64> {
+    if store.nodes[ty.raw.to_u64()] is .Function(i) { .Some(i.to_u64()) } else { .None }
+}
+
+/// A type that `pack` always has at `i`, which leaves out its tail.
+priv fn pack_type(store: TypeStore, pack: PackId, i: u64) -> Option<TypeId> {
+    let head = store.packs[pack.raw.to_u64()].head.view_of()
+    if i < head.len() { .Some(head[i].ty) } else { .None }
+}
+
+/// The type that `pack` gives a variable at `i`, which is `nil` past the end of a closed pack. A
+/// variadic tail may give any number of values.
+priv fn returned_type(mut store: TypeStore, pack: PackId, i: u64) -> Option<TypeId> {
+    let known = pack_type(store, pack, i)
+    if known.is_none() && store.packs[pack.raw.to_u64()].tail == .Closed {
+        return .Some(primitive_type(mut store, .Nil))
+    }
+    known
+}
+
+/// Takes any node, and records the type of an annotated `Binding`.
+priv fn declare_annotated(mut facts: Inference, document: Document, node: Node) {
+    if node.kind == .Binding && node.child_count > 1 {
+        let tree = document.tree
+        let ty = annotation_type(mut facts.types.store, document, last_child(tree, node))
+        set_value(mut facts, first_child(tree, node), ty)
+    }
+}
+
+priv fn set_value(mut facts: Inference, name: Node, ty: Option<TypeId>) {
+    if ty is .Some(known) && name_binding(facts, name) is .Some(id) {
+        facts.types.bindings[id.raw.to_u64()] = .Value(known)
+    }
+}
+
+/// What a declared name binds. A missing name sits on a token that is not its own.
+priv fn name_binding(facts: Inference, name: Node) -> Option<BindingId> {
+    if name.kind == .Name { declared_binding(facts.types.store, name.first) } else { .None }
+}
+
+/// The variable of a `Binding` that has no annotation and is never written again.
+priv fn awaiting_type(facts: Inference, document: Document, binding: Node) -> Option<BindingId> {
+    if binding.child_count > 1 {
+        return .None
+    }
+    let .Some(id) = name_binding(facts, first_child(document.tree, binding)) else { return .None }
+    if facts.uses[id.raw.to_u64()].written { .None } else { .Some(id) }
+}
+
+priv fn infer_local(mut facts: Inference, document: Document, node: Node) {
+    let file = parsed_file(document)
+    let .Some(names) = find_child(file.tree, node, .Bindings) else { return }
+    let values = find_child(file.tree, node, .Values)
+    // Without values, anything but the names stands for a missing `=`.
+    if values.is_none() && node.child_count > 1 {
+        return
+    }
+    let count: u32 = if values is .Some(list) { list.child_count } else { 0 }
+    let rest: Rest = if values is .Some(list) && names.child_count > count {
+        rest_of(mut facts, document, last_child(file.tree, list))
+    } else {
+        .Nil
+    }
+    for i in 0..names.child_count {
+        let .Some(id) = awaiting_type(facts, document, child_at(file, names, i)) else { continue }
+        let ty: Option<TypeId> = if values is .Some(list) && i < count {
+            let value = child_at(file, list, i)
+            if value.kind != .FunctionExpr && has_syntax_error(file, value.first, value.end) {
+                continue
+            }
+            value_type(mut facts, document, value)
+        } else {
+            match rest {
+                .Nil => .Some(primitive_type(mut facts.types.store, .Nil)),
+                .Returned(pack) => returned_type(mut facts.types.store, pack, (i + 1 - count).to_u64()),
+                .Unknown => .None,
+            }
+        }
+        // A local that is itself a condition is only visible where it holds.
+        if ty is .Some(known) && (!facts.guarded[node.first.to_u64()] || resists_checks(facts.types.store, known)) {
+            facts.types.bindings[id.raw.to_u64()] = .Value(known)
+        }
+    }
+}
+
+/// What the variables get that have no value of their own.
+@derive(Copy)
+priv enum Rest {
+    Nil,
+    /// The results of a call after its first.
+    Returned(PackId),
+    Unknown,
+}
+
+/// `last` is the last value of a list. Only a call or `...` there gives more than one.
+priv fn rest_of(mut facts: Inference, document: Document, last: Node) -> Rest {
+    match last.kind {
+        .Call => if returned_pack(mut facts, document, last) is .Some(pack) { .Returned(pack) } else { .Unknown },
+        .Vararg | .Error | .Missing => .Unknown,
+        _ => .Nil,
+    }
+}
+
+/// The type of an expression's first value. The parser's limit on nesting bounds the recursion.
+priv fn value_type(mut facts: Inference, document: Document, node: Node) -> Option<TypeId> {
+    let tree = document.tree
+    match node.kind {
+        .Nil => .Some(primitive_type(mut facts.types.store, .Nil)),
+        .Boolean => .Some(primitive_type(mut facts.types.store, .Boolean)),
+        .Number => .Some(primitive_type(mut facts.types.store, .Number)),
+        .Unary | .Binary => {
+            let kind = primitive_result(mut facts, document, node)?
+            .Some(primitive_type(mut facts.types.store, kind))
+        }
+        .String | .Interpolation => .Some(primitive_type(mut facts.types.store, .String)),
+        .Name => copied_type(facts, document, node.first),
+        .Group if node.child_count == 1 => value_type(mut facts, document, first_child(tree, node)),
+        .Cast => annotation_type(mut facts.types.store, document, last_child(tree, node)),
+        .FunctionExpr => body_signature(facts, document, node),
+        .Call => {
+            let .Some(pack) = returned_pack(mut facts, document, node) else { return .None }
+            returned_type(mut facts.types.store, pack, 0)
+        }
+        _ => .None,
+    }
+}
+
+/// Only operations whose result is known without overload resolution or a metatable lookup.
+priv fn primitive_result(mut facts: Inference, document: Document, node: Node) -> Option<Primitive> {
+    let first = first_child(document.tree, node)
+    if node.kind == .Unary {
+        let op = document.tokens[node.first.to_u64()].kind
+        if op == .ReservedNot && !(first.kind is .Missing | .Error) { return .Some(.Boolean) }
+        let ty = value_type(mut facts, document, first)?
+        let .Primitive(input) = facts.types.store.nodes[ty.raw.to_u64()] else { return .None }
+        return match op {
+            .Minus if input == .Number => .Some(.Number),
+            .Hash if input == .String => .Some(.Number),
+            _ => .None,
+        }
+    }
+    let last = last_child(document.tree, node)
+    let op = document.tokens[token_before(document.tokens, last.first).to_u64()].kind
+    if op is .ReservedAnd | .ReservedOr { return .None }
+    let lhs = value_type(mut facts, document, first)?
+    let rhs = value_type(mut facts, document, last)?
+    let .Primitive(a) = facts.types.store.nodes[lhs.raw.to_u64()] else { return .None }
+    let .Primitive(b) = facts.types.store.nodes[rhs.raw.to_u64()] else { return .None }
+    match op {
+        .Equal | .NotEqual => .Some(.Boolean),
+        .Less | .Greater | .LessEqual | .GreaterEqual if a == b && a is .Number | .String => .Some(.Boolean),
+        .Dot2 if a is .Number | .String && b is .Number | .String => .Some(.String),
+        .Plus | .Minus | .Star | .Slash | .FloorDiv | .Percent | .Caret if a == .Number && b == .Number => .Some(.Number),
+        _ => .None,
+    }
+}
+
+/// The type of the variable read at `token`, unless a write or a check may have changed it there.
+priv fn copied_type(facts: Inference, document: Document, token: u32) -> Option<TypeId> {
+    let .Some(.Bound(id)) = target_at(document, token) else { return .None }
+    let i = id.raw.to_u64()
+    let .Value(ty) = facts.types.bindings[i] else { return .None }
+    let use = facts.uses[i]
+    if use.written || use.guarded && !resists_checks(facts.types.store, ty) { .None } else { .Some(ty) }
+}
+
+/// Whether no condition can narrow a type to one that reads differently.
+priv fn resists_checks(store: TypeStore, ty: TypeId) -> bool {
+    match store.nodes[ty.raw.to_u64()] {
+        .Primitive(kind) => !(kind is .Boolean | .Any | .Unknown),
+        .Singleton(_) | .Function(_) => true,
+        _ => false,
+    }
+}
+
+/// What a call returns, if its callee has a known signature without generics.
+priv fn returned_pack(mut facts: Inference, document: Document, node: Node) -> Option<PackId> {
+    if node.kind != .Call {
+        return .None
+    }
+    let .Some(callee) = value_type(mut facts, document, first_child(document.tree, node)) else { return .None }
+    let store = facts.types.store
+    let .Some(i) = signature_of(store, callee) else { return .None }
+    if store.functions[i].generics.is_empty() { .Some(store.functions[i].returns) } else { .None }
+}
+
+/// The signature of the `FunctionBody` that ends `node`.
+priv fn body_signature(facts: Inference, document: Document, node: Node) -> Option<TypeId> {
+    let children = children_of(document.tree, node)
+    let body = children[children.len() - 1]
+    let signatures = facts.signatures.view_of()
+    let i = std.slice.partition_point(signatures, { signature => signature.body < body })
+    if i < signatures.len() && signatures[i].body == body { .Some(signatures[i].ty) } else { .None }
+}

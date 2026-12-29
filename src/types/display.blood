@@ -1,0 +1,316 @@
+namespace luau_lsp
+
+/// The most bytes of a description. A longer one is not shown at all, because a type that is cut
+/// short reads as a different type.
+priv const MAX_DISPLAY_BYTES: u64 = 4096
+
+/// A description passes `MAX_DISPLAY_BYTES`, or nests more than `MAX_TYPE_DEPTH` types.
+@derive(Copy)
+priv struct DisplayLimit {}
+
+/// What type ids, token indices and binding ids refer to.
+@derive(Copy)
+priv struct TypeNames {
+    file: ParsedFile,
+    bindings: [Binding],
+    store: view TypeStore,
+}
+
+/// Luau text for what is known about a binding, such as `name: string` or `type Id = number`. It
+/// is plain text that can hold any character of a string literal, so Markdown has to escape it.
+priv fn describe_binding(document: Document, types: LocalTypes, id: BindingId) -> Option<str> {
+    let names = TypeNames {
+        file: parsed_file(document),
+        bindings: document.resolution.bindings,
+        store: types.store,
+    }
+    let out = std.bytes.Bytes.new()
+    let known = write_binding(mut out, names, id, types.bindings[id.raw.to_u64()]) catch {
+        DisplayLimit { .. } => false,
+    }
+    if known { (try std.bytes.Bytes.into_str(move out)).ok() } else { .None }
+}
+
+/// Returns false if nothing is known about the binding.
+priv fn write_binding(
+    mut out: std.bytes.Bytes,
+    names: TypeNames,
+    id: BindingId,
+    known: BindingType,
+) -> bool fails { DisplayLimit } {
+    if names.bindings[id.raw.to_u64()].kind is .Generic | .GenericPack {
+        write_binding_name(mut out, names, id)?
+        return true
+    }
+    match known {
+        .Unavailable => return false,
+        .Value(ty) => {
+            write_binding_name(mut out, names, id)?
+            write_text(mut out, ": ")?
+            write_type(mut out, names, ty, 0)?
+        }
+        .Alias(index) => {
+            let alias: view AliasType = names.store.aliases[index.to_u64()]
+            write_text(mut out, "type ")?
+            write_binding_name(mut out, names, id)?
+            write_generics(mut out, names, alias.generics, 0)?
+            write_text(mut out, " = ")?
+            write_type(mut out, names, alias.body, 0)?
+        }
+    }
+    true
+}
+
+/// `depth` counts the types around this one. Its limit also stops a type that holds itself.
+priv fn write_type(mut out: std.bytes.Bytes, names: TypeNames, id: TypeId, depth: u64) fails { DisplayLimit } {
+    if depth == MAX_TYPE_DEPTH {
+        fail DisplayLimit {}
+    }
+    let inner = depth + 1
+    match names.store.nodes[id.raw.to_u64()] {
+        .Primitive(kind) => write_text(mut out, primitive_text(kind))?,
+        .Singleton(token) => write_literal(mut out, names, token)?,
+        .Named(binding) => write_binding_name(mut out, names, binding)?,
+        .Applied(index) => {
+            let applied: view AppliedType = names.store.applications[index.to_u64()]
+            write_binding_name(mut out, names, applied.alias)?
+            write_text(mut out, "<")?
+            for i in 0..applied.arguments.len() {
+                separate(mut out, i, ", ")?
+                write_argument(mut out, names, applied.arguments[i], inner)?
+            }
+            write_text(mut out, ">")?
+        }
+        .Optional(ty) => {
+            write_operand(mut out, names, ty, false, inner)?
+            write_text(mut out, "?")?
+        }
+        .Union(index) => {
+            let members = names.store.joins[index.to_u64()].view_of()
+            for i in 0..members.len() {
+                separate(mut out, i, " | ")?
+                write_operand(mut out, names, members[i], false, inner)?
+            }
+        }
+        .Intersection(index) => {
+            let members = names.store.joins[index.to_u64()].view_of()
+            for i in 0..members.len() {
+                separate(mut out, i, " & ")?
+                write_operand(mut out, names, members[i], true, inner)?
+            }
+        }
+        .Table(index) => write_table(mut out, names, names.store.tables[index.to_u64()], inner)?,
+        .Function(index) => {
+            let signature: view Signature = names.store.functions[index.to_u64()]
+            write_generics(mut out, names, signature.generics, inner)?
+            write_pack(mut out, names, names.store.packs[signature.parameters.raw.to_u64()], inner)?
+            write_text(mut out, " -> ")?
+            write_returns(mut out, names, names.store.packs[signature.returns.raw.to_u64()], inner)?
+        }
+    }
+}
+
+/// Writes a type that `?`, `|` or `&` applies to. A function's return type would take in an
+/// operator after it, and `&` does not mix with `|` or `?`.
+priv fn write_operand(
+    mut out: std.bytes.Bytes,
+    names: TypeNames,
+    id: TypeId,
+    in_intersection: bool,
+    depth: u64,
+) fails { DisplayLimit } {
+    let grouped = match names.store.nodes[id.raw.to_u64()] {
+        .Union(_) | .Intersection(_) | .Function(_) => true,
+        .Optional(_) => in_intersection,
+        _ => false,
+    }
+    if grouped {
+        write_text(mut out, "(")?
+    }
+    write_type(mut out, names, id, depth)?
+    if grouped {
+        write_text(mut out, ")")?
+    }
+}
+
+priv fn write_table(
+    mut out: std.bytes.Bytes,
+    names: TypeNames,
+    fields: [TypeField],
+    depth: u64,
+) fails { DisplayLimit } {
+    // An array is `{T}`, and a table without fields is `{}`.
+    let spaced = !fields.is_empty() && fields[0].key != .Array
+    write_text(mut out, if spaced { "{ " } else { "{" })?
+    for i in 0..fields.len() {
+        separate(mut out, i, ", ")?
+        write_field(mut out, names, fields[i], depth)?
+    }
+    write_text(mut out, if spaced { " }" } else { "}" })?
+}
+
+priv fn write_field(
+    mut out: std.bytes.Bytes,
+    names: TypeNames,
+    field: TypeField,
+    depth: u64,
+) fails { DisplayLimit } {
+    match field.access {
+        .Read => write_text(mut out, "read ")?,
+        .Write => write_text(mut out, "write ")?,
+        .Both => {}
+    }
+    match field.key {
+        .Name(token) => {
+            if names.file.tokens[token.to_u64()].kind == .Name {
+                write_text(mut out, name_text(names.file, token))?
+            } else {
+                write_text(mut out, "[")?
+                write_literal(mut out, names, token)?
+                write_text(mut out, "]")?
+            }
+            write_text(mut out, ": ")?
+        }
+        .Index(key) => {
+            write_text(mut out, "[")?
+            write_type(mut out, names, key, depth)?
+            write_text(mut out, "]: ")?
+        }
+        .Array => {}
+    }
+    write_type(mut out, names, field.value, depth)?
+}
+
+/// Writes `<T, U...>` with any defaults, or nothing if there are no parameters.
+priv fn write_generics(
+    mut out: std.bytes.Bytes,
+    names: TypeNames,
+    generics: [TypeParameter],
+    depth: u64,
+) fails { DisplayLimit } {
+    if generics.is_empty() {
+        return
+    }
+    write_text(mut out, "<")?
+    for i in 0..generics.len() {
+        separate(mut out, i, ", ")?
+        write_binding_name(mut out, names, generics[i].binding)?
+        if generics[i].default is .Some(default) {
+            write_text(mut out, " = ")?
+            write_argument(mut out, names, default, depth)?
+        }
+    }
+    write_text(mut out, ">")?
+}
+
+priv fn write_argument(
+    mut out: std.bytes.Bytes,
+    names: TypeNames,
+    argument: TypeArgument,
+    depth: u64,
+) fails { DisplayLimit } {
+    match argument {
+        .Type(ty) => write_type(mut out, names, ty, depth)?,
+        .Pack(id) => write_bare_pack(mut out, names, names.store.packs[id.raw.to_u64()], depth)?,
+    }
+}
+
+/// Unlike a type argument, a lone type is the same with and without parentheses.
+priv fn write_returns(
+    mut out: std.bytes.Bytes,
+    names: TypeNames,
+    pack: TypePack,
+    depth: u64,
+) fails { DisplayLimit } {
+    if pack.head.len() == 1 && pack.tail == .Closed {
+        write_type(mut out, names, pack.head[0].ty, depth)?
+    } else {
+        write_bare_pack(mut out, names, pack, depth)?
+    }
+}
+
+/// Leaves out the parentheses around a lone `...T` or `T...`.
+priv fn write_bare_pack(
+    mut out: std.bytes.Bytes,
+    names: TypeNames,
+    pack: TypePack,
+    depth: u64,
+) fails { DisplayLimit } {
+    if pack.head.is_empty() && pack.tail != .Closed {
+        write_tail(mut out, names, pack.tail, depth)?
+    } else {
+        write_pack(mut out, names, pack, depth)?
+    }
+}
+
+/// Always writes the parentheses, which tell the pack `(T)` from the type `T`.
+priv fn write_pack(
+    mut out: std.bytes.Bytes,
+    names: TypeNames,
+    pack: TypePack,
+    depth: u64,
+) fails { DisplayLimit } {
+    write_text(mut out, "(")?
+    for i in 0..pack.head.len() {
+        separate(mut out, i, ", ")?
+        if pack.head[i].label is .Some(label) {
+            write_text(mut out, name_text(names.file, label))?
+            write_text(mut out, ": ")?
+        }
+        write_type(mut out, names, pack.head[i].ty, depth)?
+    }
+    if pack.tail != .Closed {
+        separate(mut out, pack.head.len(), ", ")?
+        write_tail(mut out, names, pack.tail, depth)?
+    }
+    write_text(mut out, ")")?
+}
+
+priv fn write_tail(
+    mut out: std.bytes.Bytes,
+    names: TypeNames,
+    tail: PackTail,
+    depth: u64,
+) fails { DisplayLimit } {
+    match tail {
+        .Closed => {}
+        .Variadic(ty) => {
+            write_text(mut out, "...")?
+            write_type(mut out, names, ty, depth)?
+        }
+        .Generic(binding) => write_binding_name(mut out, names, binding)?,
+    }
+}
+
+/// Writes a generic pack as `T...`, as it is everywhere it is declared or used.
+priv fn write_binding_name(mut out: std.bytes.Bytes, names: TypeNames, id: BindingId) fails { DisplayLimit } {
+    let binding = names.bindings[id.raw.to_u64()]
+    write_text(mut out, binding_name(names.file, binding))?
+    if binding.kind == .GenericPack {
+        write_text(mut out, "...")?
+    }
+}
+
+/// Writes a string or boolean as the source spells it.
+priv fn write_literal(mut out: std.bytes.Bytes, names: TypeNames, token: u32) fails { DisplayLimit } {
+    let text = name_text(names.file, token)
+    // The key `[[[a]]]` would be a long string that starts with `[`, so it has to be `[ [[a]]]`.
+    if text[0] == '[' && byte_at(out, out.len() - 1) == '[' {
+        write_text(mut out, " ")?
+    }
+    write_text(mut out, text)?
+}
+
+priv fn separate(mut out: std.bytes.Bytes, index: u64, separator: str) fails { DisplayLimit } {
+    if index > 0 {
+        write_text(mut out, separator)?
+    }
+}
+
+/// Checks the length before it copies, so a huge literal costs nothing.
+priv fn write_text(mut out: std.bytes.Bytes, text: [u8]) fails { DisplayLimit } {
+    if out.len() + text.len() > MAX_DISPLAY_BYTES {
+        fail DisplayLimit {}
+    }
+    out.push_bytes(text)
+}
