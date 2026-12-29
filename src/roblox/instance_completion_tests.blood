@@ -1,0 +1,175 @@
+namespace luau_lsp
+
+test "bare call completion closes an unfinished class string, shadowing stays silent" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        server.roots = ["/w"]
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/luau-lsp.json", r#"{"environment":"roblox"}"#)?
+        let f = "file:///w/game.luau"
+        insert_document(mut server.documents, f.clone(), 1, "local t = Instance.new 'Fold")
+        let .Result { raw } = ask_here(mut server, "completion", f, r#"{"line":0,"character":28}"#, "null")? else { assert false }
+        let list = std.json.decode<OfferedList>(raw)?
+        assert list.items.any({ item => item.label == "Folder" && item.textEdit.newText == "Folder'" })
+        let out = std.bytes.Bytes.new()
+        let _ = handle_message(did_change(f, 2, "local Instance={}\\nlocal t = Instance.new 'Fold"), mut server, mut out)
+        let .Result { raw: next } = ask_here(mut server, "completion", f, r#"{"line":1,"character":28}"#, "null")? else { assert false }
+        assert std.json.decode<OfferedList>(next)?.items.is_empty()
+    }
+}
+
+priv const ENGINE_SETTINGS: str = r#"{"environment":"roblox"}"#
+
+/// What is offered where `^` stands in `marked`, which has to be ASCII, and the source without it.
+priv fn quoted_list(settings: str, marked: str) -> (OfferedList, str)
+    fails { std.sys.IoError, jsonrpc.Error, std.json.Bad, NotFound }
+{
+    let caret = marked.find("^")?
+    let before: view str = marked[0..caret]
+    let after: view str = marked[caret + 1..marked.len()]
+    let row: u32 = 0
+    let col: u32 = 0
+    for i in 0..before.len() {
+        if before.byte(i) == '\n' {
+            row += 1
+            col = 0
+        } else {
+            col += 1
+        }
+    }
+    let source = "$before$after"
+    let list = quoted_list_at(settings, source, at(row, col), .Utf16)?
+    (move list, move source)
+}
+
+priv fn quoted_list_at(settings: str, source: str, place: Position, encoding: Encoding) -> OfferedList
+    fails { std.sys.IoError, jsonrpc.Error, std.json.Bad }
+{
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        server.encoding = encoding
+        server.roots = ["/w"]
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/luau-lsp.json", settings)?
+        insert_document(mut server.documents, TYPE_MAIN.clone(), 1, source.clone())
+        let point = "{\"line\":${place.line},\"character\":${place.character}}"
+        let .Result { raw } = ask_here(mut server, "completion", TYPE_MAIN, point, "{\"triggerKind\":1}")? else { assert false }
+        std.json.decode<OfferedList>(raw)?
+    }
+}
+
+priv fn quoted_labels(marked: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.Error, std.json.Bad, NotFound } {
+    let (list, _) = quoted_list(ENGINE_SETTINGS, marked)?
+    let labels: Vec<str> = []
+    for item in move list.items { labels.push(move item.label) }
+    labels
+}
+
+/// `marked` after the client accepts `label` at the caret.
+priv fn accepted(marked: str, label: str) -> str fails { std.sys.IoError, jsonrpc.Error, std.json.Bad, NotFound } {
+    let (list, source) = quoted_list(ENGINE_SETTINGS, marked)?
+    for item in list.items {
+        if item.label != label { continue }
+        let line: u64 = 0
+        for _ in 0..item.textEdit.range.start.line { line = source.find_from("\n", line)? + 1 }
+        assert item.textEdit.range.start.line == item.textEdit.range.end.line
+        let start = line + item.textEdit.range.start.character.to_u64()
+        let end = line + item.textEdit.range.end.character.to_u64()
+        return "${source[..start]}${item.textEdit.newText}${source[end..]}"
+    }
+    fail NotFound {}
+}
+
+test "a new instance is offered only the classes that can be created" {
+    let names = quoted_labels("local p = Instance.new(\"par^\")")?
+    assert names.contains("Part") && names.contains("ParticleEmitter")
+    assert quoted_labels("local p = Instance.new('BasePar^')")?.is_empty()
+    assert quoted_labels("local p = Instance.new('Players^')")?.is_empty()
+}
+
+test "a service lookup is offered only services" {
+    let names = quoted_labels("local s = game:GetService(\"P^\")")?
+    assert names.contains("Players") && !names.contains("Part") && !names.contains("Player")
+    assert quoted_labels("local s = game:FindService('RunS^')")? == ["RunService"]
+}
+
+test "a class check is offered abstract classes too" {
+    for method in ["IsA", "FindFirstChildOfClass", "FindFirstChildWhichIsA", "FindFirstAncestorOfClass", "FindFirstAncestorWhichIsA"] {
+        assert quoted_labels("local found = workspace:$method('BasePar^')")? == ["BasePart"]
+    }
+}
+
+test "accepting a class name replaces the name and closes an open quote once" {
+    for (marked, label, expected) in [
+        ("local p = Instance.new(\"^\")", "Part", "local p = Instance.new(\"Part\")"),
+        ("local p = Instance.new(\"fOl^dxx\")", "Folder", "local p = Instance.new(\"Folder\")"),
+        ("local p = Instance.new('Fold^", "Folder", "local p = Instance.new('Folder'"),
+        ("local p = Instance.new(\"Fold^)\nlocal q = 1", "Folder", "local p = Instance.new(\"Folder\")\nlocal q = 1"),
+        ("local p = Instance.new(\"Fold^, workspace)", "Folder", "local p = Instance.new(\"Folder\", workspace)"),
+        ("local s = game:GetService(\"RunS^\nlocal q = 1", "RunService", "local s = game:GetService(\"RunService\"\nlocal q = 1"),
+        ("if workspace:IsA('Works^ then end", "Workspace", "if workspace:IsA('Workspace' then end"),
+        ("local p = Instance.new \"Fold^\"", "Folder", "local p = Instance.new \"Folder\""),
+    ] {
+        assert accepted(marked, label)? == expected
+    }
+}
+
+test "a class name edit counts characters in the negotiated encoding" {
+    // The letter before the call is four bytes and two UTF-16 units.
+    let source = "local a, p = '𐐀', Instance.new('Fold')"
+    for (encoding, start) in [(Encoding.Utf16, 33u32), (Encoding.Utf8, 35u32)] {
+        let list = quoted_list_at(ENGINE_SETTINGS, source, at(0, start + 4), encoding)?
+        assert list.items.len() == 1 && list.items[0].label == "Folder"
+        assert list.items[0].textEdit.range == Range { start: at(0, start), end: at(0, start + 4) }
+    }
+}
+
+test "a string that is not the class name argument has no suggestions" {
+    for marked in [
+        "local s = 'Par^'",
+        "local s = 'Par^",
+        "print('Par^')",
+        "local p = Instance.new('Part', 'Par^')",
+        "local p = Instance.new('Par^' .. suffix)",
+        "local p = Instance.new({ 'Par^' })",
+        "local p = Instance.new(tostring('Par^'))",
+        "local p = Instance.new(^'Part')",
+        "local p = Instance.new('Part'^)",
+        "local p = Instance.new('a Par^')",
+        "local p = workspace:FindFirstChild('Par^')",
+        "local p = workspace:WaitForChild('Par^')",
+        "local s = game.GetService('Play^')",
+        "-- Instance.new('Par^')",
+    ] {
+        let (list, _) = quoted_list(ENGINE_SETTINGS, marked)?
+        for item in list.items { assert item.label != "Part" && item.label != "Players" }
+    }
+}
+
+test "a method called with a dot takes the class name after the instance" {
+    assert quoted_labels("local s = game.GetService(game, 'RunS^')")? == ["RunService"]
+}
+
+test "only the engine's own functions are offered class names" {
+    assert quoted_labels("local Instance = { new = function(name: string) end }\nInstance.new('Par^')")?.is_empty()
+    assert quoted_labels("local game = {}\nfunction game:GetService(name: string) end\ngame:GetService('Play^')")?.is_empty()
+    assert quoted_labels("local new = Instance.new\nlocal p = new('Fold^')")? == ["Folder"]
+    let (standard, _) = quoted_list(r#"{"environment":"standard"}"#, "local p = Instance.new('Fold^')")?
+    assert standard.items.is_empty() && !standard.isIncomplete
+}
+
+test "a disabled function is not offered class names" {
+    let settings = r#"{"environment":"roblox","types":{"disabledGlobals":["Instance.new"]}}"#
+    let (created, _) = quoted_list(settings, "local p = Instance.new('Fold^')")?
+    assert created.items.is_empty()
+    let (service, _) = quoted_list(settings, "local s = game:GetService('RunS^')")?
+    assert service.items.len() == 1 && service.items[0].label == "RunService"
+}
+
+test "a list of every class says that it is incomplete" {
+    let (broad, _) = quoted_list(ENGINE_SETTINGS, "local b = workspace:IsA('^')")?
+    assert broad.isIncomplete && broad.items.len() == 512
+    let (narrow, _) = quoted_list(ENGINE_SETTINGS, "local b = workspace:IsA('Workspac^')")?
+    assert !narrow.isIncomplete && narrow.items[0].label == "Workspace"
+    assert narrow.items[0].detail == .Some("Workspace")
+}
