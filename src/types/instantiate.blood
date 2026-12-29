@@ -25,10 +25,14 @@ priv struct Substitution {
     foreign: Set<u32> = Set.new(),
     /// The same for declared generics.
     foreign_generics: Set<u32> = Set.new(),
+    /// The same for the inferred packs of method results.
+    foreign_packs: Set<u32> = Set.new(),
     /// By variable, what the functions in this result bind in its place.
     renamed: Map<u32, TypeId> = [],
     /// The same for declared generics.
     renamed_generics: Map<u32, TypeId> = [],
+    /// The same for inferred packs.
+    renamed_packs: Map<u32, PackId> = [],
     /// Without this, only types that have no parts are safe to use.
     complete: bool = true,
 }
@@ -40,6 +44,8 @@ priv struct TypeReach {
     uses: Vec<(u32, u32)> = [],
     /// Each generic pack with a type that has it.
     tails: Vec<(u32, u32)> = [],
+    /// Each inferred pack with a type that has it.
+    packs: Vec<(u32, u32)> = [],
     open: bool = false,
     complete: bool = true,
 }
@@ -48,6 +54,7 @@ priv struct TypeReach {
 priv struct UsedNames {
     variables: Set<u32> = Set.new(),
     generics: Set<u32> = Set.new(),
+    packs: Set<u32> = Set.new(),
     /// Some part is not known, so it can have any name.
     open: bool = false,
 }
@@ -59,6 +66,9 @@ priv fn instantiate_returns(mut facts: Inference, document: Document, function: 
     if !facts.types.store.functions[function].generics.is_empty() {
         scope.named = infer_named(mut facts, document, function, arguments)
     }
+    if !facts.types.store.functions[function].packs.is_empty() {
+        scope.packs = bind_method_packs(mut facts, document, function, arguments)
+    }
     let returns = facts.types.store.functions[function].returns
     let at = returns.raw.to_u64()
     let count = facts.types.store.packs[at].head.len()
@@ -68,7 +78,7 @@ priv fn instantiate_returns(mut facts: Inference, document: Document, function: 
     }
     let roots: Vec<TypeId> = []
     push_roots(facts.types, document, returns, mut roots)
-    let work = plan_substitution(mut facts, document, move scope, move roots, [], [])
+    let work = plan_substitution(mut facts, document, move scope, move roots, [], [], [])
     substituted_pack(mut facts, document, mut work, returns, 0, 0)
 }
 
@@ -86,23 +96,25 @@ priv fn specialize_signature(
     generics.retain { parameter => named_argument(bindings.named, parameter.binding).is_none() }
     let own = facts.types.store.functions[function].inferred.clone()
     own.retain { variable => replacement(bindings.inferred, variable).is_none() }
+    let packs = facts.types.store.functions[function].packs.clone()
+    packs.retain { pack => pack_replacement(bindings, pack).is_none() }
     let roots: Vec<TypeId> = []
     push_roots(facts.types, document, facts.types.store.functions[function].parameters, mut roots)
     push_roots(facts.types, document, facts.types.store.functions[function].returns, mut roots)
-    let work = plan_substitution(mut facts, document, move bindings, move roots, generics, own)
-    copied_function(mut facts, document, mut work, .None, function, 0, move generics, move own, 0)
+    let work = plan_substitution(mut facts, document, move bindings, move roots, generics, own, packs)
+    copied_function(mut facts, document, mut work, .None, function, 0, move generics, move own, move packs, 0)
 }
 
 /// A callback can have both declared and inferred variables. Its nested functions keep their
 /// own binders; only the variables matched at this call site are replaced.
 priv fn replace_variables(mut facts: Inference, document: Document, ty: TypeId, move scope: ExplicitBindings) -> TypeId {
     let roots: Vec<TypeId> = if has_parts(facts.types, document, ty) { [ty] } else { [] }
-    let work = plan_substitution(mut facts, document, move scope, move roots, [], [])
+    let work = plan_substitution(mut facts, document, move scope, move roots, [], [], [])
     substituted_type(mut facts, document, mut work, ty, 0, 0)
 }
 
 priv fn no_bindings(bindings: ExplicitBindings) -> bool {
-    bindings.named.is_empty() && bindings.inferred.is_empty()
+    bindings.named.is_empty() && bindings.inferred.is_empty() && bindings.packs.is_empty()
 }
 
 /// Appends the types in `pack` that have parts.
@@ -144,14 +156,14 @@ priv fn bind_arguments(mut facts: Inference, document: Document, function: u64, 
 priv fn actual_type(mut store: TypeStore, arguments: TypePack, index: u64) -> TypeId {
     if index < arguments.head.len() { return arguments.head[index].ty }
     match arguments.tail {
-        .Closed | .Generic(_) => primitive_type(mut store, .Unknown),
+        .Closed | .Generic(_) | .Inferred(_) => primitive_type(mut store, .Unknown),
         .Variadic(ty) | .HiddenAny(ty) => ty,
         .Pending(_) | .Unavailable => unavailable_type(mut store),
     }
 }
 
-/// `roots` are the types to change that have parts. `generics` and `own` are what the function around
-/// them still binds.
+/// `roots` are the types to change that have parts. `generics`, `own` and `packs` are what the
+/// function around them still binds.
 priv fn plan_substitution(
     mut facts: Inference,
     document: Document,
@@ -159,15 +171,16 @@ priv fn plan_substitution(
     move roots: Vec<TypeId>,
     generics: [TypeParameter],
     own: [VariableId],
+    packs: [PackId],
 ) -> Substitution {
     let work = Substitution { scopes: [] }
-    let binds = !generics.is_empty() || !own.is_empty()
+    let binds = !generics.is_empty() || !own.is_empty() || !packs.is_empty()
     if no_bindings(scope) || roots.is_empty() && !binds {
         work.scopes.push(move scope)
         return work
     }
     let actuals: Vec<TypeId> = []
-    let tails: Vec<BindingId> = []
+    let tails: Vec<u64> = []
     let given = UsedNames {}
     for entry in scope.inferred { actuals.push(entry.ty) }
     for entry in scope.named {
@@ -178,13 +191,20 @@ priv fn plan_substitution(
             }
         }
     }
+    for entry in scope.packs {
+        if !push_pack(facts.types.store, entry.1, mut actuals, mut tails) { given.open = true }
+    }
     work.scopes.push(move scope)
     let reach = reach_types(mut facts, document, move roots)
     // The solver stops looking for pending results in a very large type. One could still get a
     // variable of this call, so do not share it.
     work.complete = reach.complete && !reach.open
     if binds || binds_names(facts.types.store, reach.types) {
-        for id in tails { given.generics.insert(id.raw) }
+        for key in tails {
+            if key >= PACK_KEY_BASE {
+                given.packs.insert((key - PACK_KEY_BASE).to_u32())
+            } else { given.generics.insert(key.to_u32()) }
+        }
         let within = reach_types(mut facts, document, move actuals)
         work.complete = work.complete && within.complete
         given.open = given.open || within.open || !within.complete
@@ -196,11 +216,12 @@ priv fn plan_substitution(
             }
         }
         for tail in within.tails { given.generics.insert(tail.0) }
-        mark_foreign(document, mut work, given, generics, own)
+        for pack in within.packs { given.packs.insert(pack.0) }
+        mark_foreign(document, mut work, given, generics, own, packs)
         for ty in reach.types {
             if signature_of(facts.types.store, ty) is .Some(i) {
                 let signature: view Signature = facts.types.store.functions[i]
-                mark_foreign(document, mut work, given, signature.generics, signature.inferred)
+                mark_foreign(document, mut work, given, signature.generics, signature.inferred, signature.packs)
             }
         }
     }
@@ -223,9 +244,13 @@ priv fn mark_foreign(
     given: UsedNames,
     generics: [TypeParameter],
     inferred: [VariableId],
+    packs: [PackId],
 ) {
     for variable in inferred {
         if given.open || given.variables.contains(variable.raw) { work.foreign.insert(variable.raw) }
+    }
+    for pack in packs {
+        if given.open || given.packs.contains(pack.raw) { work.foreign_packs.insert(pack.raw) }
     }
     let clash = given.open
     for parameter in generics {
@@ -260,9 +285,11 @@ priv fn mark_affected(types: LocalTypes, document: Document, mut work: Substitut
     reach.uses.sort()
     let variables = work.foreign.clone()
     let generics = work.foreign_generics.clone()
+    let packs = work.foreign_packs.clone()
     for entry in work.scopes[0].inferred { variables.insert(entry.variable.raw) }
     for entry in work.scopes[0].named { generics.insert(entry.binding.raw) }
-    mark_uses(types.store, mut work, reach, variables, generics)
+    for entry in work.scopes[0].packs { packs.insert(entry.0.raw) }
+    mark_uses(types.store, mut work, reach, variables, generics, packs)
     // An alias whose body changes is written out, which puts its arguments in the body too.
     let parameters: Set<u32> = Set.new()
     for ty in reach.types {
@@ -286,7 +313,7 @@ priv fn mark_affected(types: LocalTypes, document: Document, mut work: Substitut
         }
         for parameter in generic { parameters.insert(parameter.binding.raw) }
     }
-    if !parameters.is_empty() { mark_uses(types.store, mut work, reach, Set.new(), parameters) }
+    if !parameters.is_empty() { mark_uses(types.store, mut work, reach, Set.new(), parameters, Set.new()) }
 }
 
 /// A function or table can hold itself, so follow the uses back from each name instead of asking
@@ -297,6 +324,7 @@ priv fn mark_uses(
     reach: TypeReach,
     variables: Set<u32>,
     generics: Set<u32>,
+    packs: Set<u32>,
 ) {
     let open: Vec<u32> = []
     for ty in reach.types {
@@ -309,6 +337,9 @@ priv fn mark_uses(
     }
     for tail in reach.tails {
         if generics.contains(tail.0) && work.affected.insert(tail.1) { open.push(tail.1) }
+    }
+    for pack in reach.packs {
+        if packs.contains(pack.0) && work.affected.insert(pack.1) { open.push(pack.1) }
     }
     while open.try_pop() is .Some(part) {
         let at = std.slice.partition_point(reach.uses.view_of(), { entry => entry.0 < part })
@@ -338,7 +369,7 @@ priv fn reach_types(mut facts: Inference, document: Document, move roots: Vec<Ty
     let seen: Set<u32> = Set.new()
     let next = roots
     let parts: Vec<TypeId> = []
-    let tails: Vec<BindingId> = []
+    let tails: Vec<u64> = []
     while next.try_pop() is .Some(ty) {
         if !seen.insert(ty.raw) { continue }
         reach.types.push(ty)
@@ -353,7 +384,11 @@ priv fn reach_types(mut facts: Inference, document: Document, move roots: Vec<Ty
             reach.uses.push((part.raw, ty.raw))
             next.push(part)
         }
-        for id in tails { reach.tails.push((id.raw, ty.raw)) }
+        for key in tails {
+            if key >= PACK_KEY_BASE {
+                reach.packs.push(((key - PACK_KEY_BASE).to_u32(), ty.raw))
+            } else { reach.tails.push((key.to_u32(), ty.raw)) }
+        }
     }
     reach
 }
@@ -369,13 +404,14 @@ priv fn has_parts(types: LocalTypes, document: Document, ty: TypeId) -> bool {
     }
 }
 
-/// Appends the types and generic packs directly in `ty`. False if some of them are not known yet.
+/// Appends the types directly in `ty`, and the keys of its declared and inferred packs. False if some
+/// of them are not known yet.
 priv fn push_parts(
     types: LocalTypes,
     document: Document,
     ty: TypeId,
     mut parts: Vec<TypeId>,
-    mut tails: Vec<BindingId>,
+    mut tails: Vec<u64>,
 ) -> bool {
     let store: view TypeStore = types.store
     match store.nodes[ty.raw.to_u64()] {
@@ -426,7 +462,7 @@ priv fn alias_parts(
     id: BindingId,
     supplied: u64,
     mut parts: Vec<TypeId>,
-    mut tails: Vec<BindingId>,
+    mut tails: Vec<u64>,
 ) -> bool {
     let .Some(body) = local_alias(types, document, id) else { return true }
     parts.push(body)
@@ -443,12 +479,13 @@ priv fn alias_parts(
     true
 }
 
-priv fn push_pack(store: TypeStore, pack: PackId, mut parts: Vec<TypeId>, mut tails: Vec<BindingId>) -> bool {
+priv fn push_pack(store: TypeStore, pack: PackId, mut parts: Vec<TypeId>, mut tails: Vec<u64>) -> bool {
     let source: view TypePack = store.packs[pack.raw.to_u64()]
     for item in source.head { parts.push(item.ty) }
     match source.tail {
         .Variadic(ty) => parts.push(ty),
-        .Generic(id) => tails.push(id),
+        .Generic(id) => tails.push(id.raw.to_u64()),
+        .Inferred(id) => tails.push(pack_key(id)),
         _ => {}
     }
     !(source.tail is .Pending(_))
@@ -677,7 +714,10 @@ priv fn written_alias(
         }
         if value is .Pack(_) != is_pack(document, binding) { return unavailable_type(mut facts.types.store) }
         let at = inner.to_u64()
-        if !spend_items(mut facts.solver, work.scopes[at].named.len() + work.scopes[at].inferred.len() + 1) {
+        if !spend_items(
+            mut facts.solver,
+            work.scopes[at].named.len() + work.scopes[at].inferred.len() + work.scopes[at].packs.len() + 1,
+        ) {
             return unavailable_type(mut facts.types.store)
         }
         let entries = work.scopes[at].clone()
@@ -703,16 +743,18 @@ priv fn substituted_function(
 ) -> TypeId {
     let generics = facts.types.store.functions[index].generics.clone()
     let own = facts.types.store.functions[index].inferred.clone()
-    let outer = scope_without(mut work, scope, generics, own)
+    let packs = facts.types.store.functions[index].packs.clone()
+    let outer = scope_without(mut work, scope, generics, own, packs)
     if no_bindings(work.scopes[outer.to_u64()]) { return ty }
     if work.results.lookup((outer, ty.raw)) is .Some(known) { return known }
-    copied_function(mut facts, document, mut work, .Some(ty), index, outer, move generics, move own, depth)
+    copied_function(mut facts, document, mut work, .Some(ty), index, outer, move generics, move own, move packs, depth)
         ?? unavailable_type(mut facts.types.store)
 }
 
-/// A function that binds `generics` and `own`. If an argument has one of them, the copy binds a new
-/// variable instead. Otherwise `h` in `function(y) local h = make(y) ... end` could confuse the `y`
-/// it was given with the `y` of the function that `make` returns. A type pack has no such variable.
+/// A function that binds `generics`, `own` and `packs`. If an argument has one of them, the copy binds
+/// a new variable or inferred pack instead. Otherwise `h` in `function(y) local h = make(y) ... end`
+/// could confuse the `y` it was given with the `y` of the function that `make` returns. A declared
+/// type pack has no such replacement.
 priv fn copied_function(
     mut facts: Inference,
     document: Document,
@@ -722,6 +764,7 @@ priv fn copied_function(
     outer: u32,
     move generics: Vec<TypeParameter>,
     move own: Vec<VariableId>,
+    move packs: Vec<PackId>,
     depth: u64,
 ) -> Option<TypeId> {
     for parameter in generics {
@@ -732,7 +775,8 @@ priv fn copied_function(
     let entries = work.scopes[outer.to_u64()].clone()
     let size = facts.types.store.packs[parameters.raw.to_u64()].head.len()
         + facts.types.store.packs[returns.raw.to_u64()].head.len()
-        + entries.named.len() + entries.inferred.len() + generics.len() + own.len() + 1
+        + entries.named.len() + entries.inferred.len() + entries.packs.len()
+        + generics.len() + own.len() + packs.len() + 1
     if !spend_items(mut facts.solver, size) { return .None }
     let at = facts.types.store.functions.len()
     let has_body = facts.types.store.functions[index].has_body
@@ -762,6 +806,13 @@ priv fn copied_function(
         if facts.types.store.nodes[fresh.raw.to_u64()] is .Inferred(other) { bound.push(other) }
         changed = true
     }
+    for i in 0..packs.len() {
+        if !work.foreign_packs.contains(packs[i].raw) { continue }
+        let fresh = renamed_pack(mut facts.types.store, mut work, packs[i])
+        entries.packs.push((packs[i], fresh))
+        packs[i] = fresh
+        changed = true
+    }
     let inner = outer
     if changed {
         std.slice.sort_by_key(mut entries.named, { entry => entry.binding.raw })
@@ -770,6 +821,7 @@ priv fn copied_function(
     }
     facts.types.store.functions[at].generics = move kept
     facts.types.store.functions[at].inferred = move bound
+    facts.types.store.functions[at].packs = move packs
     let taken = copied_pack(mut facts, document, mut work, parameters, inner, depth + 1)
     facts.types.store.functions[at].parameters = taken
     let given = copied_pack(mut facts, document, mut work, returns, inner, depth + 1)
@@ -795,21 +847,42 @@ priv fn renamed_generic(mut facts: Inference, mut work: Substitution, id: Bindin
     fresh
 }
 
-/// The scope that leaves `generics` and `own` alone.
-priv fn scope_without(mut work: Substitution, scope: u32, generics: [TypeParameter], own: [VariableId]) -> u32 {
+/// An inferred pack is its own tail, so a new one needs no declaration.
+priv fn renamed_pack(mut store: TypeStore, mut work: Substitution, id: PackId) -> PackId {
+    if work.renamed_packs.lookup(id.raw) is .Some(known) { return known }
+    let fresh = add_pack(mut store, TypePack { head: [], tail: .Closed })
+    store.packs[fresh.raw.to_u64()].tail = .Inferred(fresh)
+    work.renamed_packs.insert(id.raw, fresh)
+    fresh
+}
+
+/// The scope that leaves `generics`, `own` and `packs` alone.
+priv fn scope_without(
+    mut work: Substitution,
+    scope: u32,
+    generics: [TypeParameter],
+    own: [VariableId],
+    packs: [PackId],
+) -> u32 {
     let at = scope.to_u64()
     let hidden = generics.any({ parameter => named_argument(work.scopes[at].named, parameter.binding).is_some() })
         || own.any({ variable => replacement(work.scopes[at].inferred, variable).is_some() })
+        || packs.any({ pack => pack_replacement(work.scopes[at], pack).is_some() })
     if !hidden { return scope }
     let entries = work.scopes[at].clone()
     entries.named.retain { entry => !generics.any({ parameter => parameter.binding == entry.binding }) }
     entries.inferred.retain { entry => !own.any({ variable => variable == entry.variable }) }
+    entries.packs.retain { entry => !packs.any({ pack => pack == entry.0 }) }
     scope_index(mut work, move entries)
 }
 
 priv fn scope_index(mut work: Substitution, move entries: ExplicitBindings) -> u32 {
     for i in 0..work.scopes.len() {
-        if work.scopes[i].named == entries.named && work.scopes[i].inferred == entries.inferred { return i.to_u32() }
+        if work.scopes[i].named == entries.named && work.scopes[i].inferred == entries.inferred
+            && work.scopes[i].packs == entries.packs
+        {
+            return i.to_u32()
+        }
     }
     work.scopes.push(move entries)
     (work.scopes.len() - 1).to_u32()
@@ -840,14 +913,21 @@ priv fn substituted_pack(
         .Generic(id) => {
             if named_argument(work.scopes[scope.to_u64()].named, id) is .Some(value) {
                 pack.tail = .Unavailable
-                if value is .Pack(given) { extend_list(mut facts, mut pack, given) }
-                // Nothing would fill in a copy of a pending pack.
-                if pack.tail is .Pending(_) { pack.tail = .Unavailable }
+                if value is .Pack(given) { splice_pack(mut facts, mut pack, given) }
             }
+        }
+        .Inferred(id) => {
+            if pack_replacement(work.scopes[scope.to_u64()], id) is .Some(given) { splice_pack(mut facts, mut pack, given) }
         }
         _ => {}
     }
     pack
+}
+
+/// Puts `given` in place of the tail of `pack`. Nothing would fill in a copy of a pending pack.
+priv fn splice_pack(mut facts: Inference, mut pack: TypePack, given: PackId) {
+    extend_list(mut facts, mut pack, given)
+    if pack.tail is .Pending(_) { pack.tail = .Unavailable }
 }
 
 /// The same pack if nothing in it changes.

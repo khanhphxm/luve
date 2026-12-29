@@ -1,0 +1,120 @@
+namespace luau_lsp
+
+/// A member added to a constructor can itself receive a method before writes close. A
+/// pending call, in contrast, might still supply an explicit method contract.
+priv fn constructed_receiver(facts: Inference, owner: TypeId) -> bool {
+    let ty = owner
+    for _ in 0..MAX_TYPE_DEPTH {
+        match facts.types.store.nodes[ty.raw.to_u64()] {
+            .Table(index) => return facts.shapes.contains(index),
+            .Pending(task) => {
+                let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { return false }
+                ty = match operation {
+                    .Member(outer, _) | .Index(outer, _) => outer,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// A call through an inferred field constrains that field, not the table where the calling
+/// method happened to be defined. Its result pack belongs to the receiver's lexical owner.
+priv fn require_method(
+    mut facts: Inference,
+    document: Document,
+    field: TypeId,
+    variable: VariableId,
+    move given: TypePack,
+) -> Option<PackId> {
+    let body = facts.parameters.variables[variable.raw.to_u64()].body
+    if !inside(document, body, facts.returns.body) || given.tail is .Pending(_) | .Unavailable { return .None }
+    let function = signature_index(facts, body)?
+    let params = add_pack(mut facts.types.store, move given)
+    let returns = add_pack(mut facts.types.store, TypePack { head: [], tail: .Closed })
+    if body == facts.returns.body {
+        facts.types.store.packs[returns.raw.to_u64()].tail = .Inferred(returns)
+        facts.types.store.functions[function].packs.push(returns)
+        facts.method_results.insert(returns.raw, variable)
+    } else {
+        // A captured receiver cannot quantify the result pack of a different function.
+        let unknown = primitive_type(mut facts.types.store, .Unknown)
+        facts.types.store.packs[returns.raw.to_u64()].tail = .Variadic(unknown)
+    }
+    let signature = Signature { parameters: params, returns, generics: [] }
+    let at = facts.types.store.functions.len().to_u32()
+    facts.types.store.functions.push(move signature)
+    facts.types.store.nodes[field.raw.to_u64()] = .Function(at)
+    .Some(returns)
+}
+
+/// Another return can close a method's open results. Only the suffix beyond the caller's
+/// existing values belongs to the method, as in `return n, self:read()`.
+priv fn limit_method_pack(mut facts: Inference, source: PackId, skip: u64, known: TypePack) -> bool {
+    if !(known.tail is .Closed | .Variadic(_) | .Generic(_) | .Inferred(_)) { return false }
+    if known.tail == .Inferred(source) { return false }
+    let .Some(id) = facts.method_results.lookup(source.raw) else { return false }
+    let body = facts.parameters.variables[id.raw.to_u64()].body
+    if body != facts.returns.body { return false }
+    let .Some(index) = signature_index(facts, body) else { return false }
+    let n = known.head.len()
+    let start = std.num.min(n, skip)
+    if !spend_items(mut facts.solver, n - start) { return false }
+    let suffix = known.head.slice(start, n)
+    let at = source.raw.to_u64()
+    facts.types.store.packs[at].head.append_move(move suffix)
+    facts.types.store.packs[at].tail = known.tail
+    facts.types.store.functions[index].packs.retain { pack => pack != source }
+    let _ = facts.method_results.remove(source.raw)
+    true
+}
+
+priv fn limit_forwarded_results(mut facts: Inference, expected: PackId, actual: TypePack) {
+    let at = expected.raw.to_u64()
+    let tail = facts.types.store.packs[at].tail
+    let skip = facts.types.store.packs[at].head.len()
+    if tail is .Inferred(source) {
+        if limit_method_pack(mut facts, source, skip, actual) {
+            for i in skip..actual.head.len() { facts.types.store.packs[at].head.push(actual.head[i]) }
+            facts.types.store.packs[at].tail = actual.tail
+        }
+    } else if actual.tail is .Inferred(source) {
+        let known = facts.types.store.packs[at].clone()
+        let _ = limit_method_pack(mut facts, source, actual.head.len(), known)
+    }
+}
+
+/// Luau binds a forwarded pack before packs that appear only in receiver constraints.
+priv fn order_method_packs(mut facts: Inference) {
+    facts.method_results = []
+    for function in mut facts.types.store.functions {
+        if function.packs.len() < 2 { continue }
+        let .Inferred(first) = facts.types.store.packs[function.returns.raw.to_u64()].tail else { continue }
+        let at = for i in 0..function.packs.len() {
+            if function.packs[i] == first { break i }
+        } else { continue }
+        while at > 0 {
+            function.packs[at] = function.packs[at - 1]
+            at -= 1
+        }
+        function.packs[0] = first
+    }
+}
+
+/// `local x, y = self:read()` constrains two slots. An ungrouped `return self:read()`
+/// instead forwards the whole pack, including zero values.
+priv fn method_result(mut facts: Inference, source: PackId, index: u64) -> Option<TypeId> {
+    let at = source.raw.to_u64()
+    let variable = facts.method_results.lookup(source.raw)?
+    if index >= facts.types.store.packs[at].head.len() {
+        let count = index + 1 - facts.types.store.packs[at].head.len()
+        if !spend_items(mut facts.solver, count) { return .None }
+        for _ in 0..count {
+            let ty = field_variable(mut facts, variable)
+            facts.types.store.packs[at].head.push(PackItem { label: .None, ty })
+        }
+    }
+    pack_type(facts.types.store, source, index)
+}

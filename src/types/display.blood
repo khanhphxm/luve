@@ -8,11 +8,11 @@ priv const MAX_DISPLAY_BYTES: u64 = 4096
 @derive(Copy)
 priv struct DisplayLimit {}
 
-/// Text with a gap for each inferred variable. A variable has no name in the source, and a declared
+/// Text with a gap for each inferred type or pack. Neither has a name in the source, and a declared
 /// name that it must not repeat can come later in the text.
 priv struct TypeText {
     text: std.bytes.Bytes = std.bytes.Bytes.new(),
-    gaps: Vec<VariableGap> = [],
+    gaps: Vec<NameGap> = [],
     /// Every type name in the text.
     declared: Set<str> = Set.new(),
     /// How many of `declared` are generics.
@@ -37,9 +37,10 @@ priv enum Described {
 }
 
 @derive(Copy)
-priv struct VariableGap {
+priv struct NameGap {
     at: u64,
-    variable: VariableId,
+    /// The raw id of an inferred type, or the `pack_key` of an inferred pack.
+    key: u64,
     /// The generics declared before the gap.
     generics: u64,
 }
@@ -116,24 +117,30 @@ priv fn finish_text(move out: TypeText) -> Option<str> {
 }
 
 /// Fills the gaps with `T`, `U`, `V` and so on, in the order of the text. As in Luau 0.751
-/// `StringifierState::getName`, each name counts on from the generics before it. Luau can repeat a
-/// generic that is declared later, which would read as the same type, so this skips those.
+/// `StringifierState::getName`, a type counts on from the names before it and a pack from the last
+/// pack, and `T` and `T...` are never both used. Luau can repeat a generic that is declared later,
+/// which would read as the same type, so this skips those.
 priv fn name_variables(move out: TypeText) -> std.bytes.Bytes {
     if out.gaps.is_empty() { return move out.text }
     let text = std.bytes.Bytes.with_capacity(out.text.len() + 2 * out.gaps.len())
-    let chosen: Map<u32, str> = Map.new()
-    let next: u64 = 0
+    let used = std.mem.take(mut out.declared)
+    let chosen: Map<u64, u64> = Map.new()
+    let last_pack: u64 = 0
     let from: u64 = 0
     for gap in out.gaps {
         text.push_bytes(out.text.view_of()[from..gap.at])
         from = gap.at
-        if !chosen.contains(gap.variable.raw) {
-            next = std.num.max(next, gap.generics + chosen.len())
-            while out.declared.contains(variable_name(next)) { next += 1 }
-            chosen.insert(gap.variable.raw, variable_name(next))
-            next += 1
+        let index = if chosen.lookup(gap.key) is .Some(index) {
+            index
+        } else {
+            let pack = gap.key >= PACK_KEY_BASE
+            let next = if pack { last_pack } else { gap.generics + chosen.len() }
+            while !used.insert(variable_name(next)) { next += 1 }
+            if pack { last_pack = next }
+            chosen.insert(gap.key, next)
+            next
         }
-        if chosen.get_view(gap.variable.raw) is .Some(name) { text.push_str(name) }
+        text.push_str(variable_name(index))
     }
     text.push_bytes(out.text.view_of()[from..out.text.len()])
     text
@@ -170,7 +177,7 @@ priv fn write_binding(
             let alias: view AliasType = names.store.aliases[index.to_u64()]
             write_text(mut out, "type ")?
             write_binding_name(mut out, names, id)?
-            write_generics(mut out, names, alias.generics, [], 0)?
+            write_generics(mut out, names, alias.generics, [], [], 0)?
             write_text(mut out, " = ")?
             write_whole(mut out, names, alias.body)?
         }
@@ -207,7 +214,7 @@ priv fn write_type(mut out: TypeText, names: TypeNames, id: TypeId, depth: u64) 
         .StringLiteral(token) => write_literal(mut out, names, token)?,
         .BooleanLiteral(value) => write_text(mut out, if value { "true" } else { "false" })?,
         .Named(binding) => write_binding_name(mut out, names, binding)?,
-        .Inferred(variable) => write_variable(mut out, variable)?,
+        .Inferred(variable) => write_gap(mut out, variable.raw.to_u64())?,
         .Operation(index) => {
             let operation = names.store.operations[index.to_u64()]
             write_text(mut out, operation_name(operation))?
@@ -258,7 +265,7 @@ priv fn write_type(mut out: TypeText, names: TypeNames, id: TypeId, depth: u64) 
         },
         .Function(index) => {
             let signature: view Signature = names.store.functions[index.to_u64()]
-            write_generics(mut out, names, signature.generics, signature.inferred, inner)?
+            write_generics(mut out, names, signature.generics, signature.inferred, signature.packs, inner)?
             write_pack(mut out, names, names.store.packs[signature.parameters.raw.to_u64()], inner)?
             write_text(mut out, " -> ")?
             write_returns(mut out, names, names.store.packs[signature.returns.raw.to_u64()], inner)?
@@ -378,30 +385,35 @@ priv fn write_field(
 }
 
 /// Writes `<T, U...>` with any defaults, or nothing if there are no parameters. Luau declares every
-/// type before the first pack, so inferred types go between them.
+/// type before the first pack, so inferred types go between them and inferred packs go last.
 priv fn write_generics(
     mut out: TypeText,
     names: TypeNames,
     generics: [TypeParameter],
     inferred: [VariableId],
+    packs: [PackId],
     depth: u64,
 ) fails { DisplayLimit } {
-    if generics.is_empty() && inferred.is_empty() {
+    if generics.is_empty() && inferred.is_empty() && packs.is_empty() {
         return
     }
-    let packs = std.slice.partition_point(generics, { p => names.bindings[p.binding.raw.to_u64()].kind == .Generic })
+    let split = std.slice.partition_point(generics, { p => names.bindings[p.binding.raw.to_u64()].kind == .Generic })
     write_text(mut out, "<")?
-    for i in 0..packs {
+    for i in 0..split {
         separate(mut out, i, ", ")?
         write_generic(mut out, names, generics[i], depth)?
     }
     for i in 0..inferred.len() {
-        separate(mut out, packs + i, ", ")?
-        write_variable(mut out, inferred[i])?
+        separate(mut out, split + i, ", ")?
+        write_gap(mut out, inferred[i].raw.to_u64())?
     }
-    for i in packs..generics.len() {
+    for i in split..generics.len() {
         separate(mut out, inferred.len() + i, ", ")?
         write_generic(mut out, names, generics[i], depth)?
+    }
+    for i in 0..packs.len() {
+        separate(mut out, inferred.len() + generics.len() + i, ", ")?
+        write_inferred_pack(mut out, packs[i])?
     }
     write_text(mut out, ">")?
 }
@@ -470,7 +482,7 @@ priv fn write_pack(
     for i in 0..pack.head.len() {
         separate(mut out, i, ", ")?
         if pack.head[i].label is .Some(label) {
-            write_text(mut out, name_text(names.file, label))?
+            write_text(mut out, label_text(names.file, label))?
             write_text(mut out, ": ")?
         }
         write_type(mut out, names, pack.head[i].ty, depth)?
@@ -480,6 +492,12 @@ priv fn write_pack(
         write_tail(mut out, names, pack.tail, depth)?
     }
     write_text(mut out, ")")?
+}
+
+/// The receiver that `function T:m()` declares has no name token, so the colon labels it.
+priv fn label_text(file: ParsedFile, label: u32) -> [u8] from { file } {
+    if file.tokens[label.to_u64()].kind == .Colon { return b"self" }
+    name_text(file, label)
 }
 
 priv fn write_tail(
@@ -496,7 +514,13 @@ priv fn write_tail(
             write_type(mut out, names, ty, depth)?
         }
         .Generic(binding) => write_binding_name(mut out, names, binding)?,
+        .Inferred(id) => write_inferred_pack(mut out, id)?,
     }
+}
+
+priv fn write_inferred_pack(mut out: TypeText, id: PackId) fails { DisplayLimit } {
+    write_gap(mut out, pack_key(id))?
+    write_text(mut out, "...")?
 }
 
 /// Writes a generic pack as `T...`, as it is everywhere it is declared or used.
@@ -514,9 +538,9 @@ priv fn write_binding_name(mut out: TypeText, names: TypeNames, id: BindingId) f
 }
 
 /// `name_variables` writes the name, which takes at least one byte.
-priv fn write_variable(mut out: TypeText, variable: VariableId) fails { DisplayLimit } {
+priv fn write_gap(mut out: TypeText, key: u64) fails { DisplayLimit } {
     if out.text.len() + out.gaps.len() == MAX_DISPLAY_BYTES { fail DisplayLimit {} }
-    out.gaps.push(VariableGap { at: out.text.len(), variable, generics: out.generics })
+    out.gaps.push(NameGap { at: out.text.len(), key, generics: out.generics })
 }
 
 /// Interpolated strings are values but cannot be written as Luau types. Quote their decoded
