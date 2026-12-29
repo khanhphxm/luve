@@ -1,0 +1,218 @@
+namespace luau_lsp
+
+/// A generation changes only when the solved interface changes, not when the file moves a
+/// declaration to a different line. Zero stands for an unresolved dependency.
+priv struct TypedWorkspace {
+    modules: std.BTreeMap<str, u32> = std.BTreeMap.new(),
+    entries: Vec<TypedModule> = [],
+    bytes: u64 = 0,
+    generation: u64 = 0,
+}
+
+@derive(Eq)
+priv enum ModuleStamp {
+    Editor { uri: str, version: i32 },
+    Disk(std.sys.Stat),
+}
+
+priv struct TypedModule {
+    path: str,
+    stamp: Option<ModuleStamp>,
+    public: ModuleInterface,
+    generation: u64,
+}
+
+priv fn changed_input(mut typed: TypedWorkspace, path: str) {
+    if typed.modules.get_cloned(path) is .Some(index) {
+        typed.entries[index.to_u64()].stamp = .None
+    }
+}
+
+priv fn retain_interfaces(mut typed: TypedWorkspace, old: [str], roots: [str]) {
+    for i in 0..typed.entries.len() {
+        if !same_root(old, roots, typed.entries[i].path) {
+            typed.bytes -= typed.entries[i].public.bytes
+            typed.entries[i].public = empty_interface()
+            typed.entries[i].stamp = .None
+            typed.entries[i].generation = 0
+        }
+    }
+}
+
+priv fn typed_sites(document: Document) -> Vec<ImportSite> {
+    let file = parsed_file(document)
+    for reference in document.resolution.references {
+        if reference.access != .Read && reference.target == .Global && name_text(file, reference.token) == b"require" {
+            return []
+        }
+    }
+    let sites: Vec<ImportSite> = []
+    let remaining = MAX_CACHED_BYTES
+    for node in file.tree.nodes {
+        let .Some(argument) = module_argument(document, node) else { continue }
+        if import_site(document, node.first, argument) is .Some(site) {
+            let size = import_bytes(site)
+            if size > remaining || sites.len() == MAX_GRAPH_MODULES { break }
+            remaining -= size
+            sites.push(move site)
+        }
+    }
+    sites
+}
+
+/// Recheck import resolution even on a type cache hit. An edit to a path alias or to a
+/// sourcemap can redirect a call without changing the text of either file.
+priv fn active_types(
+    mut cache: Option<HoverCache>,
+    mut typed: TypedWorkspace,
+    mut maps: MapCache,
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    document: Document,
+    uri: str,
+) -> view LocalTypes from { cache } needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let sites: Vec<ImportSite> = []
+    let dependencies: Vec<Option<u32>> = []
+    let inputs: Vec<u64> = []
+    if cache is .Some(active) && active.uri == uri {
+        if active.sites.is_empty() { return active.types }
+        dependencies = resolve_inputs(mut typed, mut maps, roots, documents, uri, active.sites)
+        inputs = input_generations(typed, dependencies)
+        if active.inputs == inputs { return active.types }
+        let .Some(previous) = std.mem.take(mut cache) else { assert false }
+        sites = move previous.sites
+    } else {
+        cache = .None
+        sites = typed_sites(document)
+        dependencies = resolve_inputs(mut typed, mut maps, roots, documents, uri, sites)
+        inputs = input_generations(typed, dependencies)
+    }
+    let types = local_arena(document)
+    install_inputs(mut types, document, typed, sites, dependencies)
+    cache = .Some(HoverCache { uri: uri.clone(), types: infer_types(document, move types, false), sites, inputs })
+    let .Some(current) = cache else { assert false }
+    current.types
+}
+
+priv fn input_generations(typed: TypedWorkspace, dependencies: [Option<u32>]) -> Vec<u64> {
+    [if item is .Some(i) { typed.entries[i.to_u64()].generation } else { 0 } for item in dependencies]
+}
+
+priv fn install_inputs(mut types: LocalTypes, document: Document, typed: TypedWorkspace, sites: [ImportSite], inputs: [Option<u32>]) {
+    let installed: Map<u32, u32> = []
+    for i in 0..inputs.len() {
+        let .Some(source) = inputs[i] else { continue }
+        let at = if installed.lookup(source) is .Some(index) {
+            index
+        } else {
+            let index = add_interface(mut types, document, typed.entries[source.to_u64()].public)
+            installed.insert(source, index)
+            index
+        }
+        types.imports.sites.insert(sites[i].token, at)
+    }
+}
+
+priv fn resolve_inputs(
+    mut typed: TypedWorkspace,
+    mut maps: MapCache,
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    uri: str,
+    sites: [ImportSite],
+) -> Vec<Option<u32>> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    if sites.is_empty() { return [] }
+    if typed.entries.len() >= MAX_GRAPH_MODULES || typed.bytes >= MAX_CACHED_BYTES {
+        typed = TypedWorkspace { generation: typed.generation }
+    }
+    let results: Vec<Option<u32>> = Vec.with_capacity(sites.len())
+    let visit: std.BTreeMap<str, Option<u32>> = std.BTreeMap.new()
+    let remaining = MAX_SEARCH_BYTES
+    for site in sites {
+        let resolved = resolve_import(mut maps, roots, documents, uri, site.import, true) catch {
+            ConfigError.Invalid | ConfigError.Unsupported | ConfigError.Cycle | ConfigError.Ambiguous | ConfigError.Unavailable | ConfigError.Limit => .None,
+            MapError.Invalid | MapError.Unavailable | MapError.Limit => .None,
+        }
+        let .Some(target) = resolved else {
+            results.push(.None)
+            continue
+        }
+        if visit.get_cloned(target) is .Some(id) {
+            results.push(id)
+            continue
+        }
+        let input = if uri == target { Option<u32>.None } else {
+            load_interface(mut typed, roots, documents, target, mut remaining)
+        }
+        visit.insert(move target, input)
+        results.push(input)
+    }
+    results
+}
+
+priv fn load_interface(
+    mut typed: TypedWorkspace,
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    uri: str,
+    mut remaining: u64,
+) -> Option<u32> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let path = file_path(uri)?
+    let before = typed.modules.get_cloned(path)
+    let (stamp, text) = if documents.get_view_str(uri) is .Some(open) {
+        if !open.synced || open.text.len() > remaining { return .None }
+        let current = ModuleStamp.Editor { uri: uri.clone(), version: open.version }
+        if unchanged_source(typed, before, current) { return before }
+        remaining -= open.text.len()
+        (move current, open.text.clone())
+    } else {
+        let root = enclosing_root(roots, path)?
+        let opened = open_module(roots[root], path) catch {
+            ConfigError.Invalid | ConfigError.Unsupported | ConfigError.Cycle | ConfigError.Ambiguous | ConfigError.Unavailable | ConfigError.Limit => return .None,
+        }
+        let .Some(fd) = move opened else { return .None }
+        defer std.sys.Fs.close_quiet(move fd)
+        let stat = (try module_stat(fd)).ok()?
+        if stat.kind != .File || stat.len > MAX_MODULE_BYTES || stat.len > remaining { return .None }
+        let current = ModuleStamp.Disk(stat)
+        if unchanged_source(typed, before, current) { return before }
+        remaining -= stat.len
+        (move current, (try read_module(fd, stat)).ok()?)
+    }
+    let source = closed_document(move text)
+    let .Some(resolved) = (try cached_resolution(mut source, parse_mode(uri), true)).ok()? else { return .None }
+    let public = module_interface(resolved, infer_producer(resolved))
+    store_interface(mut typed, before, move path, move stamp, move public)
+}
+
+priv fn unchanged_source(typed: TypedWorkspace, before: Option<u32>, current: ModuleStamp) -> bool {
+    let .Some(i) = before else { return false }
+    let .Some(old) = typed.entries[i.to_u64()].stamp else { return false }
+    current == old
+}
+
+priv fn store_interface(
+    mut typed: TypedWorkspace, before: Option<u32>, move path: str, move stamp: ModuleStamp, move public: ModuleInterface,
+) -> Option<u32> {
+    let bytes = public.bytes + path.len()
+    if before is .Some(raw) {
+        let i = raw.to_u64()
+        if typed.entries[i].generation != 0 && same_interface(typed.entries[i].public, public) {
+            typed.entries[i].stamp = .Some(move stamp)
+            return before
+        }
+        if typed.bytes - typed.entries[i].public.bytes - path.len() + bytes > MAX_CACHED_BYTES { return .None }
+        typed.bytes -= typed.entries[i].public.bytes + path.len()
+    } else if typed.entries.len() >= MAX_GRAPH_MODULES || typed.bytes + bytes > MAX_CACHED_BYTES { return .None }
+    typed.generation += 1
+    typed.bytes += bytes
+    let entry = TypedModule { path: path.clone(), stamp: .Some(move stamp), public, generation: typed.generation }
+    if before is .Some(index) {
+        typed.entries[index.to_u64()] = move entry
+        return before
+    }
+    let index = typed.entries.len().to_u32()
+    typed.modules.insert(move path, index)
+    typed.entries.push(move entry)
+    .Some(index)
+}

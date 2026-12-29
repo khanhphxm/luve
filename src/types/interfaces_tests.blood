@@ -1,0 +1,174 @@
+namespace luau_lsp
+
+priv fn exported(source: str) -> ModuleInterface fails { std.sys.IoError } {
+    let document = resolved_text(source)?
+    module_interface(document, infer_producer(document))
+}
+
+/// A module with tokens, names and types of its own, so an id kept from the producer reads as
+/// something else.
+priv fn importer() -> Document fails { std.sys.IoError } {
+    resolved_text("type Own<A, B...> = { own: A, call: (B...) -> 'own' }
+local mine: Own<number, string> = nil :: any
+local function other(left, right) return right, left end
+local last = { mine, other }")?
+}
+
+/// How another module shows the value that `source` returns, or `.None` if it gets none.
+priv fn roundtrip_value(source: str) -> Option<str> fails { std.sys.IoError } {
+    let interface = exported(source)?
+    let document = importer()?
+    let types = infer_local_types(document)
+    let imported = install_interface(mut types, document, interface)
+    let .Some(value) = imported.result else { return .None }
+    describe(document, types, .Detail(value))
+}
+
+/// How another module shows the type that `source` exports as `name`.
+priv fn roundtrip_alias(source: str, name: str) -> Option<str> fails { std.sys.IoError } {
+    let interface = exported(source)?
+    let document = importer()?
+    let types = infer_local_types(document)
+    let imported = install_interface(mut types, document, interface)
+    let .Some(id) = imported.exports.lookup(name) else { return .None }
+    describe_type(document, types, id, types.bindings[id.raw.to_u64()])
+}
+
+priv fn same_exports(a: str, b: str) -> bool fails { std.sys.IoError } {
+    same_interface(exported(a)?, exported(b)?)
+}
+
+test "a returned table keeps its fields in another module" {
+    assert roundtrip_value("local count = 1
+local function greet(name: string): boolean return true end
+return { count = count, greet = greet, nested = { ok = true } }")?
+        == .Some("{ count: number, greet: (name: string) -> boolean, nested: { ok: boolean } }")
+}
+
+test "a generic function keeps its own parameters in another module" {
+    assert roundtrip_value("local function id<Item>(x: Item): Item return x end\nreturn id")?
+        == .Some("<Item>(x: Item) -> Item")
+    assert roundtrip_value("local function call<A, R...>(f: (A) -> R..., a: A): R... return f(a) end\nreturn call")?
+        == .Some("<A, R...>(f: (A) -> R..., a: A) -> R...")
+}
+
+test "a returned value can use a type that its module does not export" {
+    assert roundtrip_value("type Hidden = { value: number, next: Hidden? }
+local node: Hidden = { value = 1 }
+return node")? == .Some("Hidden")
+    assert roundtrip_value("type Box<T> = { value: T }
+local box: Box<string> = { value = '' }
+return { box = box }")? == .Some("{ box: Box<string> }")
+}
+
+test "a table that holds itself keeps its cycle in another module" {
+    assert roundtrip_value("local t = {}\nt.x = t\nreturn t")? == .Some("t1 where t1 = { x: t1 }")
+}
+
+test "a module without a known value gives none, but still gives its types" {
+    let source = "export type Id = number\ntype Hidden = string"
+    assert roundtrip_value(source)? == .None
+    assert roundtrip_alias(source, "Id")? == .Some("type Id = number")
+    assert roundtrip_alias(source, "Hidden")? == .None
+}
+
+test "an exported type keeps its generics and defaults in another module" {
+    assert roundtrip_alias("local before = 1
+export type Pair<A, B = { A }> = { first: A, second: B }", "Pair")?
+        == .Some("type Pair<A, B = {A}> = { first: A, second: B }")
+}
+
+test "an edit that importers cannot see leaves the interface the same" {
+    let base = "export type Id = number
+export type Name = string
+local function greet(id: Id): Name return '' end
+return { greet = greet }"
+    assert same_exports(base, base)?
+    assert same_exports(base, "-- A comment
+type Private = { unused: boolean }
+local unused = { 1, 2, 3 }
+export type Name = string
+
+export type Id = number
+local function helper<T>(x: T) return { x } end
+local function greet(id: Id): Name
+    local text = 'changed'
+    return text
+end
+return { greet = greet }")?
+}
+
+test "an edit that importers can see changes the interface" {
+    let base = "export type Id = number
+local function greet(id: number): string return '' end
+return { greet = greet }"
+    for edited in [
+        "export type Key = number
+local function greet(id: number): string return '' end
+return { greet = greet }",
+        "export type Id = string
+local function greet(id: number): string return '' end
+return { greet = greet }",
+        "type Id = number
+local function greet(id: number): string return '' end
+return { greet = greet }",
+        "export type Id = number
+local function greet(key: number): string return '' end
+return { greet = greet }",
+        "export type Id = number
+local function greet(id: number): string return '' end
+return { welcome = greet }",
+        "export type Id = number
+local function greet(id: number, ...: string): string return '' end
+return { greet = greet }",
+        "export type Id = number
+local function greet(id: number): string return '' end",
+    ] {
+        assert !same_exports(base, edited)?
+    }
+    assert !same_exports("export type T = { read x: number }", "export type T = { x: number }")?
+    assert !same_exports("export type T = 'a'", "export type T = 'b'")?
+}
+
+test "a module that returns an imported value has the interface that it imported" {
+    let interface = exported("type Hidden<T> = { value: T, next: Hidden<T>? }
+local t = {}
+t.x = t
+local function make<T, P...>(value: T, ...: P...): Hidden<T> return { value = value } end
+local function any(x, ...) return x end
+return { t = t, make = make, any = any, mode = 'on' :: 'on' }")?
+    assert interface.result.is_some()
+    let document = importer()?
+    let types = infer_local_types(document)
+    types.module_result = install_interface(mut types, document, interface).result
+    assert same_interface(module_interface(document, types), interface)
+}
+
+test "two installed interfaces do not share or change each other's names" {
+    let first = exported("export type Item = number\nreturn { first = 1 }")?
+    let second = exported("export type Item = string\nreturn { second = '' }")?
+    let document = importer()?
+    let types = infer_local_types(document)
+    let a = install_interface(mut types, document, first)
+    let b = install_interface(mut types, document, second)
+    let shown: Vec<Option<str>> = []
+    for module in [a, b] {
+        let .Some(id) = module.exports.lookup("Item") else { continue }
+        shown.push(describe_type(document, types, id, types.bindings[id.raw.to_u64()]))
+        let .Some(value) = module.result else { continue }
+        shown.push(describe(document, types, .Detail(value)))
+    }
+    assert shown == [
+        .Some("type Item = number"), .Some("{ first: number }"),
+        .Some("type Item = string"), .Some("{ second: string }"),
+    ]
+}
+
+test "a module whose types are too large gives none of them" {
+    let text = std.bytes.Bytes.new()
+    text.push_str("export type A = number\nexport type Large = '")
+    text.resize(text.len() + MAX_INTERFACE_BYTES, 'x')
+    text.push_str("'\nreturn 1")
+    let interface = exported(text.to_str() ?? "")?
+    assert same_interface(interface, empty_interface())
+}

@@ -1,0 +1,309 @@
+namespace luau_lsp
+
+/// `mentions` holds the tokens of declared names, and new names from here on.
+priv const NEW_NAME: u64 = 4_294_967_296
+
+/// Stands for more names than are worth listing.
+priv const MANY_NAMES: u64 = std.u64.MAX
+
+/// A binder with more names than this in it avoids every declared name instead.
+priv const MAX_LISTED_NAMES: u64 = 4096
+
+/// One type cannot use the names of more binders around it than this.
+priv const MAX_NEEDED_BINDERS: u32 = 64
+
+/// The generics that the open functions and aliases bind. Functions apart from each other get
+/// different names in the copy, even if they bind the same one in the source.
+priv struct TransferBinders {
+    frames: Vec<BinderFrame> = [],
+    names: Vec<BoundName> = [],
+    /// By source key, the innermost of `names`.
+    active: Map<u64, u32> = [],
+    /// Keys that were used outside their binder, and how many open frames bind one of them.
+    unbound: Set<u64> = [],
+    risky: u64 = 0,
+    serial: u32 = 0,
+    /// Functions with inferred parameters, which get their spelling last.
+    scopes: Vec<NameScope> = [],
+    scope: Option<u32> = .None,
+    named: u64 = 0,
+    fresh: Vec<FreshName> = [],
+    /// The names in the text of what was copied, in order.
+    mentions: Vec<u64> = [],
+    /// The text of every declared name.
+    declared: Set<Vec<u8>> = [],
+}
+
+@derive(Copy)
+priv struct BinderFrame {
+    /// Counts up from 1, so an inner frame has a greater one, and none is used twice.
+    serial: u32,
+    /// The list of only this binder.
+    needs: u32,
+    first: u64,
+    risky: bool,
+    outer: Option<u32>,
+}
+
+/// `key` is a binding's raw id, a `variable_key` or a `pack_key`.
+@derive(Copy)
+priv struct BoundName {
+    key: u64,
+    binding: BindingId,
+    /// The list of only its binder.
+    needs: u32,
+    mention: u64,
+    defaulted: bool,
+    shadowed: Option<u32>,
+    /// The type that is only this name, once something uses it.
+    ty: Option<TypeId> = .None,
+}
+
+@derive(Copy)
+priv struct NameScope {
+    outer: Option<u32>,
+    /// Its range in `fresh`.
+    first: u64,
+    last: u64,
+    /// How many types it declares by name.
+    declared: u64,
+    /// Its range in `mentions`.
+    from: u64,
+    to: u64,
+}
+
+/// A new name for an inferred type or pack, as an index for `variable_name`.
+@derive(Copy)
+priv struct FreshName {
+    binding: BindingId,
+    pack: bool,
+    index: u64 = 0,
+}
+
+/// Binds the names of the innermost open part and lists their defaults. Types come before packs and
+/// declared names before inferred ones, which is the order of explicit type arguments.
+priv fn open_binder(
+    mut work: TypeTransfer,
+    source: LocalTypes,
+    origin: Document,
+    mut dest: LocalTypes,
+    generics: [TypeParameter],
+    inferred: [VariableId],
+    packs: [PackId],
+) {
+    let count = generics.len() + inferred.len() + packs.len()
+    if count == 0 || !charge_items(mut work, count) { return }
+    let top = work.open.len() - 1
+    work.open[top].binds = true
+    work.binders.serial += 1
+    let outer = work.binders.scope
+    let first = work.binders.names.len()
+    let needs = extend_numbers(mut work.lists, work.binders.serial, 0)
+    work.binders.frames.push(BinderFrame { serial: work.binders.serial, needs, first, risky: false, outer })
+    let from = work.binders.mentions.len()
+    let start = work.binders.fresh.len()
+    bind_declared(mut work, source, origin, mut dest, generics, .Generic)
+    let declared = work.binders.names.len() - first
+    for variable in inferred { bind_inferred(mut work, mut dest, variable_key(variable), .Generic) }
+    bind_declared(mut work, source, origin, mut dest, generics, .GenericPack)
+    for pack in packs { bind_inferred(mut work, mut dest, pack_key(pack), .GenericPack) }
+    let last = work.binders.fresh.len()
+    if last > start {
+        work.binders.scope = .Some(work.binders.scopes.len().to_u32())
+        work.binders.scopes.push(NameScope { outer, first: start, last, declared, from, to: from })
+    }
+}
+
+priv fn bind_declared(
+    mut work: TypeTransfer,
+    source: LocalTypes,
+    origin: Document,
+    mut dest: LocalTypes,
+    generics: [TypeParameter],
+    kind: BindingKind,
+) {
+    for parameter in generics {
+        let symbol = type_symbol(source.store, origin.resolution.bindings, parameter.binding)
+        if symbol.kind != kind { continue }
+        let key = parameter.binding.raw.to_u64()
+        let defaulted = parameter.default.is_some()
+        if !rebind_name(mut work.binders, key, defaulted) {
+            let name = copy_text(mut work, source.store, origin, symbol.token)
+            let binding = add_symbol(mut work, mut dest, kind, move name)
+            let mention = symbol_mention(work, dest, binding.raw)
+            work.binders.mentions.push(mention)
+            bind_name(mut work.binders, key, binding, mention, defaulted)
+        }
+        if parameter.default is .Some(default) { push_argument(mut work, default) }
+    }
+}
+
+/// `name_binders` fills in the empty name.
+priv fn bind_inferred(mut work: TypeTransfer, mut dest: LocalTypes, key: u64, kind: BindingKind) {
+    if rebind_name(mut work.binders, key, false) { return }
+    let binding = add_symbol(mut work, mut dest, kind, [])
+    let mention = NEW_NAME + work.binders.fresh.len()
+    work.binders.fresh.push(FreshName { binding, pack: kind == .GenericPack })
+    bind_name(mut work.binders, key, binding, mention, false)
+}
+
+/// A function can hold another that binds the same name, and the two can share the types that use
+/// it. Those types need one copy for both, so the inner function binds the outer one's name too.
+priv fn rebind_name(mut binders: TransferBinders, key: u64, defaulted: bool) -> bool {
+    let .Some(at) = binders.active.lookup(key) else { return false }
+    let same = binders.names[at.to_u64()]
+    binders.mentions.push(same.mention)
+    bind_name(mut binders, key, same.binding, same.mention, defaulted)
+    true
+}
+
+priv fn bind_name(mut binders: TransferBinders, key: u64, binding: BindingId, mention: u64, defaulted: bool) {
+    let frame = binders.frames.len() - 1
+    if binders.unbound.contains(key) && !binders.frames[frame].risky {
+        binders.frames[frame].risky = true
+        binders.risky += 1
+    }
+    let shadowed = binders.active.lookup(key)
+    binders.active.insert(key, binders.names.len().to_u32())
+    binders.names.push(BoundName { key, binding, needs: binders.frames[frame].needs, mention, defaulted, shadowed })
+}
+
+/// Ends the innermost binder and returns its serial.
+priv fn close_binder(mut binders: TransferBinders) -> u32 {
+    let at = binders.frames.len() - 1
+    let frame = binders.frames[at]
+    while binders.names.len() > frame.first {
+        let last = binders.names.len() - 1
+        let name = binders.names[last]
+        if name.shadowed is .Some(outer) {
+            binders.active.insert(name.key, outer)
+        } else {
+            let _ = binders.active.remove(name.key)
+        }
+        binders.names.truncate(last)
+    }
+    if binders.scope != frame.outer && binders.scope is .Some(scope) {
+        binders.scopes[scope.to_u64()].to = binders.mentions.len()
+        binders.scope = frame.outer
+    }
+    if frame.risky { binders.risky -= 1 }
+    binders.frames.truncate(at)
+    frame.serial
+}
+
+/// Whether the binder `serial` and those around it are open. They have not changed since it opened,
+/// so no other one that a type uses needs a check. True if it uses none, for the serial 0.
+priv fn binder_open(binders: TransferBinders, serial: u32) -> bool {
+    if serial == 0 { return true }
+    let at = std.slice.partition_point(binders.frames.view_of(), { frame => frame.serial < serial })
+    at < binders.frames.len() && binders.frames[at].serial == serial
+}
+
+/// The binders in either list.
+priv fn join_needs(mut work: TypeTransfer, a: u32, b: u32) -> u32 {
+    let joined = join_numbers(mut work.lists, a, b)
+    if list_count(work.lists, joined) > MAX_NEEDED_BINDERS { work.complete = false }
+    joined
+}
+
+/// The innermost open name for `key`, which the innermost open part now depends on.
+priv fn bound_name(mut work: TypeTransfer, key: u64) -> Option<u64> {
+    let found = work.binders.active.lookup(key)
+    if found.is_none() { let _ = work.binders.unbound.insert(key) }
+    if work.open.is_empty() { return .None }
+    let top = work.open.len() - 1
+    let .Some(index) = found else {
+        work.open[top].missing = true
+        return .None
+    }
+    let name = work.binders.names[index.to_u64()]
+    let needs = join_needs(mut work, work.open[top].needs, name.needs)
+    work.open[top].needs = needs
+    work.binders.mentions.push(name.mention)
+    .Some(index.to_u64())
+}
+
+/// The type that is only the name for `key`.
+priv fn named_copy(mut work: TypeTransfer, mut dest: LocalTypes, key: u64) -> TypeId {
+    let .Some(at) = bound_name(mut work, key) else { return unavailable_type(mut dest.store) }
+    let name = work.binders.names[at]
+    if name.ty is .Some(ty) { return ty }
+    let _ = charge_items(mut work, 1)
+    let ty = add_type(mut dest.store, .Named(name.binding))
+    work.binders.names[at].ty = .Some(ty)
+    ty
+}
+
+priv fn tail_copy(mut work: TypeTransfer, key: u64) -> PackTail {
+    let .Some(at) = bound_name(mut work, key) else { return .Unavailable }
+    .Generic(work.binders.names[at].binding)
+}
+
+priv fn symbol_mention(work: TypeTransfer, dest: LocalTypes, raw: u32) -> u64 {
+    dest.store.external[(raw - work.binding_base).to_u64()].token.to_u64()
+}
+
+/// Repeats the names in the text of a type that is used again.
+priv fn share_mentions(mut binders: TransferBinders, from: u64, to: u64) {
+    if to - from > MAX_SHARED_MENTIONS {
+        binders.mentions.push(MANY_NAMES)
+        return
+    }
+    for i in from..to { binders.mentions.push(binders.mentions[i]) }
+}
+
+/// Spells the new names once the text of their functions is known. An outer function comes first.
+priv fn name_binders(mut work: TypeTransfer, mut dest: LocalTypes) {
+    while work.binders.named < work.binders.scopes.len() {
+        name_scope(mut work, mut dest, work.binders.named)
+        work.binders.named += 1
+    }
+}
+
+/// Gives inferred parameters the names that `name_variables` would. None of them repeats a name
+/// that the text of the function uses for something else.
+priv fn name_scope(mut work: TypeTransfer, mut dest: LocalTypes, at: u64) {
+    let scope = work.binders.scopes[at]
+    let used: Set<u64> = Set.new()
+    let declared: Set<Vec<u8>> = Set.new()
+    let many = scope.to - scope.from > MAX_LISTED_NAMES
+    if !many {
+        for i in scope.from..scope.to {
+            let mention = work.binders.mentions[i]
+            if mention == MANY_NAMES {
+                many = true
+                break
+            }
+            if mention < NEW_NAME {
+                let _ = declared.insert(dest.store.words[mention - work.word_base.to_u64()].spelling.clone())
+            } else if mention - NEW_NAME < scope.first {
+                let _ = used.insert(work.binders.fresh[mention - NEW_NAME].index)
+            }
+        }
+    }
+    let next = scope.outer
+    while next is .Some(outer) {
+        let around = work.binders.scopes[outer.to_u64()]
+        for i in around.first..around.last { let _ = used.insert(work.binders.fresh[i].index) }
+        // The listed names already have what is used from further out.
+        if !many { break }
+        next = around.outer
+    }
+    let next_type = scope.declared
+    let next_pack: u64 = 0
+    for i in scope.first..scope.last {
+        let name = work.binders.fresh[i]
+        let index = if name.pack { next_pack } else { next_type }
+        let text = std.bytes.of_str(variable_name(index))
+        while used.contains(index) || (if many { work.binders.declared.contains(text) } else { declared.contains(text) }) {
+            index += 1
+            text = std.bytes.of_str(variable_name(index))
+        }
+        let _ = used.insert(index)
+        if name.pack { next_pack = index + 1 } else { next_type = index + 1 }
+        work.binders.fresh[i].index = index
+        let _ = charge_bytes(mut work, text.len())
+        let word = symbol_mention(work, dest, name.binding.raw) - work.word_base.to_u64()
+        dest.store.words[word].spelling = move text
+    }
+}

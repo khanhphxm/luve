@@ -1,0 +1,561 @@
+namespace luau_lsp
+
+/// What each copied type, field, name or list item is taken to occupy.
+priv const TRANSFER_ITEM_BYTES: u64 = 32
+
+/// A longer list of names is not repeated for each use of a shared type.
+priv const MAX_SHARED_MENTIONS: u64 = 8
+
+/// Copies types from one store to another, with every type that they are made of. The ids of the
+/// copies follow the order in which the types are reached, not the ids in the source.
+priv struct TypeTransfer {
+    /// The first token index and binding id that the destination's document does not have.
+    word_base: u32,
+    binding_base: u32,
+    /// False once the types pass a limit. The copies cannot be used then.
+    complete: bool = true,
+    items: u64 = 0,
+    bytes: u64 = 0,
+    /// The latest entry of each part of the source.
+    memo: Map<TransferKey, u32> = [],
+    entries: Vec<TransferEntry> = [],
+    /// The parts being copied, each inside the one before it. The depth of a large class graph is
+    /// not limited by its text, so this cannot use the call stack.
+    open: Vec<OpenPart> = [],
+    /// What each open part is made of. Visiting one replaces its id with that of its copy.
+    parts: Vec<TypePart> = [],
+    path: Vec<u32> = [],
+    lists: NumberLists = NumberLists {},
+    heaps: Vec<PlaceHeap> = [],
+    /// By source token, then by text.
+    tokens: Map<u32, u32> = [],
+    spellings: Map<Vec<u8>, u32> = [],
+    binders: TransferBinders = TransferBinders {},
+}
+
+@derive(Copy, Eq)
+priv enum PartKind {
+    Type,
+    Pack,
+    Alias,
+}
+
+@derive(Copy)
+priv struct TypePart {
+    kind: PartKind,
+    raw: u32,
+}
+
+/// What a part is copied once for. Several types can be the same function or table, by its index.
+@derive(Copy, Eq, Hash)
+priv enum TransferKey {
+    Type(u32),
+    Function(u32),
+    Table(u32),
+    Metatable(u32),
+    Pack(u32),
+    Alias(u32),
+}
+
+/// A copy, and where it can be used again. A type that mentions a generic has a different copy in
+/// each function that binds the generic.
+@derive(Copy)
+priv struct TransferEntry {
+    copy: u32,
+    /// Its place in `open` until it is done.
+    place: u64,
+    done: bool = false,
+    /// It refers back to something around it, so it also needs what `parent` needs. That is the
+    /// innermost such thing, which itself refers back to the others.
+    cyclic: bool = false,
+    parent: u32 = 0,
+    /// Some name in it had no binder.
+    missing: bool = false,
+    /// The serials of the binders around it that it uses, as a list in `lists`.
+    needs: u32 = 0,
+    /// Its range in `mentions`.
+    from: u64,
+    to: u64 = 0,
+}
+
+@derive(Copy)
+priv struct OpenPart {
+    entry: u32,
+    part: TypePart,
+    /// Its parts in `parts`, and the next one to visit.
+    first: u64,
+    next: u64,
+    /// The places that something in it refers back to, as a heap in `heaps`.
+    targets: u32 = 0,
+    missing: bool = false,
+    needs: u32 = 0,
+    binds: bool = false,
+}
+
+/// Copies `ty` from `source`, which belongs to `origin`. A type that is not known, or a name
+/// outside its binder, becomes `Unavailable`.
+priv fn transfer_type(mut work: TypeTransfer, source: LocalTypes, origin: Document, mut dest: LocalTypes, ty: TypeId) -> TypeId {
+    if !work.complete { return unavailable_type(mut dest.store) }
+    TypeId { raw: transfer_part(mut work, source, origin, mut dest, TypePart { kind: .Type, raw: ty.raw }) }
+}
+
+/// Copies the alias `id` with its parameters and body.
+priv fn transfer_binding(
+    mut work: TypeTransfer,
+    source: LocalTypes,
+    origin: Document,
+    mut dest: LocalTypes,
+    id: BindingId,
+) -> BindingId {
+    if !work.complete { return add_symbol(mut work, mut dest, .Alias, []) }
+    BindingId { raw: transfer_part(mut work, source, origin, mut dest, TypePart { kind: .Alias, raw: id.raw }) }
+}
+
+priv fn transfer_part(mut work: TypeTransfer, source: LocalTypes, origin: Document, mut dest: LocalTypes, root: TypePart) -> u32 {
+    work.parts.push(root)
+    visit_part(mut work, source, origin, mut dest, 0)
+    while work.complete && !work.open.is_empty() {
+        let top = work.open.len() - 1
+        let next = work.open[top].next
+        if next < work.parts.len() {
+            work.open[top].next = next + 1
+            visit_part(mut work, source, origin, mut dest, next)
+        } else {
+            close_part(mut work, source, origin, mut dest)
+        }
+    }
+    let copy = work.parts[0].raw
+    work.parts.clear()
+    if work.complete { name_binders(mut work, mut dest) }
+    copy
+}
+
+priv fn charge_items(mut work: TypeTransfer, count: u64) -> bool {
+    work.items += count
+    charge_bytes(mut work, count * TRANSFER_ITEM_BYTES)
+    if work.items > MAX_INTERFACE_ITEMS { work.complete = false }
+    work.complete
+}
+
+priv fn charge_bytes(mut work: TypeTransfer, count: u64) -> bool {
+    work.bytes += count
+    if work.bytes > MAX_INTERFACE_BYTES { work.complete = false }
+    work.complete
+}
+
+/// Puts the copy of the part at `at` in its place. The copy is not filled in yet if it has parts.
+priv fn visit_part(mut work: TypeTransfer, source: LocalTypes, origin: Document, mut dest: LocalTypes, at: u64) {
+    let part = work.parts[at]
+    if part.kind == .Type && visit_leaf(mut work, source, origin, mut dest, at) { return }
+    let key = transfer_key(source.store, part)
+    if work.memo.lookup(key) is .Some(entry) && reuse_entry(mut work, entry) {
+        let copy = work.entries[entry.to_u64()].copy
+        work.parts[at].raw = copy
+        if part.kind == .Alias { work.binders.mentions.push(symbol_mention(work, dest, copy)) }
+        return
+    }
+    let copy = match part.kind {
+        .Pack => add_pack(mut dest.store, TypePack { head: [], tail: .Unavailable }).raw,
+        .Type => add_type(mut dest.store, .Unavailable).raw,
+        .Alias => {
+            let id = BindingId { raw: part.raw }
+            let symbol = type_symbol(source.store, origin.resolution.bindings, id)
+            let name = copy_text(mut work, source.store, origin, symbol.token)
+            let copy = add_symbol(mut work, mut dest, .Alias, move name)
+            if local_alias(source, origin, id).is_some() { set_captures(work, mut dest, copy.raw) }
+            copy.raw
+        }
+    }
+    work.parts[at].raw = copy
+    if part.kind == .Alias { work.binders.mentions.push(symbol_mention(work, dest, copy)) }
+    let entry = work.entries.len().to_u32()
+    work.entries.push(TransferEntry { copy, place: work.open.len(), from: work.binders.mentions.len() })
+    work.memo.insert(key, entry)
+    let first = work.parts.len()
+    work.open.push(OpenPart { entry, part, first, next: first })
+    if !charge_items(mut work, 1) { return }
+    match part.kind {
+        .Type => open_type(mut work, source, origin, mut dest, TypeId { raw: part.raw }),
+        .Pack => open_pack(mut work, source.store, PackId { raw: part.raw }),
+        .Alias => {
+            if source.bindings[part.raw.to_u64()] is .Alias(index) {
+                let alias: view AliasType = source.store.aliases[index.to_u64()]
+                open_binder(mut work, source, origin, mut dest, alias.generics, [], [])
+                push_type(mut work, alias.body)
+            }
+        }
+    }
+}
+
+priv fn transfer_key(store: TypeStore, part: TypePart) -> TransferKey {
+    match part.kind {
+        .Pack => .Pack(part.raw),
+        .Alias => .Alias(part.raw),
+        .Type => match store.nodes[part.raw.to_u64()] {
+            .Function(index) => .Function(index),
+            .Table(index) => .Table(index),
+            .Metatable(index) => .Metatable(index),
+            _ => .Type(part.raw),
+        },
+    }
+}
+
+/// Copies a type that has no parts and is not worth an entry. False if `ty` is not one.
+priv fn visit_leaf(mut work: TypeTransfer, source: LocalTypes, origin: Document, mut dest: LocalTypes, at: u64) -> bool {
+    let node = source.store.nodes[work.parts[at].raw.to_u64()]
+    let copy = match node {
+        .Primitive(_) | .BooleanLiteral(_) => interned_type(mut dest.store, node),
+        .Pending(_) | .Unavailable => unavailable_type(mut dest.store),
+        .Inferred(variable) => named_copy(mut work, mut dest, variable_key(variable)),
+        .Named(id) => {
+            if copied_alias(source, origin, id) { return false }
+            if type_symbol(source.store, origin.resolution.bindings, id).kind == .Generic {
+                named_copy(mut work, mut dest, id.raw.to_u64())
+            } else { unavailable_type(mut dest.store) }
+        }
+        .Applied(index) => {
+            if copied_alias(source, origin, source.store.applications[index.to_u64()].alias) { return false }
+            unavailable_type(mut dest.store)
+        }
+        _ => return false,
+    }
+    work.parts[at].raw = copy.raw
+    true
+}
+
+/// An alias without a valid body has nothing to copy, so its uses are not known either.
+priv fn copied_alias(source: LocalTypes, origin: Document, id: BindingId) -> bool {
+    type_symbol(source.store, origin.resolution.bindings, id).kind == .Alias && source.bindings[id.raw.to_u64()] is .Alias(_)
+}
+
+/// Uses what an earlier copy needs on behalf of the innermost open part. False if a name in the
+/// copy means something else here.
+priv fn reuse_entry(mut work: TypeTransfer, entry: u32) -> bool {
+    settle_entry(mut work, entry)
+    let found = work.entries[entry.to_u64()]
+    if found.done {
+        if found.missing && work.binders.risky > 0 { return false }
+        if !binder_open(work.binders, list_first(work.lists, found.needs)) { return false }
+        share_mentions(mut work.binders, found.from, found.to)
+    }
+    if work.open.is_empty() { return true }
+    let top = work.open.len() - 1
+    let item = work.open[top]
+    if !found.done || found.cyclic {
+        let place = if found.done { work.entries[found.parent.to_u64()].place } else { found.place }
+        let target = add_place(mut work.heaps, place)
+        item.targets = merge_places(mut work.heaps, item.targets, target)
+    }
+    item.needs = join_needs(mut work, item.needs, found.needs)
+    item.missing = item.missing || found.missing
+    work.open[top] = item
+    true
+}
+
+/// Adds to an entry what the finished entries that it refers back to need, so that `parent` is
+/// either still open or no longer used.
+priv fn settle_entry(mut work: TypeTransfer, entry: u32) {
+    let at = entry
+    loop {
+        let found = work.entries[at.to_u64()]
+        if !found.done || !found.cyclic || !work.entries[found.parent.to_u64()].done { break }
+        work.path.push(at)
+        at = found.parent
+    }
+    while work.path.try_pop() is .Some(inner) {
+        let outer = work.entries[at.to_u64()]
+        let found = work.entries[inner.to_u64()]
+        found.needs = join_needs(mut work, found.needs, outer.needs)
+        found.missing = found.missing || outer.missing
+        found.cyclic = outer.cyclic
+        found.parent = outer.parent
+        work.entries[inner.to_u64()] = found
+        at = inner
+    }
+}
+
+priv fn push_type(mut work: TypeTransfer, ty: TypeId) {
+    work.parts.push(TypePart { kind: .Type, raw: ty.raw })
+}
+
+priv fn push_argument(mut work: TypeTransfer, argument: TypeArgument) {
+    work.parts.push(match argument {
+        .Type(ty) => TypePart { kind: .Type, raw: ty.raw },
+        .Pack(id) => TypePart { kind: .Pack, raw: id.raw },
+    })
+}
+
+/// Lists the parts of a type in the order in which `close_type` takes their copies.
+priv fn open_type(mut work: TypeTransfer, source: LocalTypes, origin: Document, mut dest: LocalTypes, ty: TypeId) {
+    let store: view TypeStore = source.store
+    match store.nodes[ty.raw.to_u64()] {
+        .Optional(inner) | .Negation(inner) | .Suppressed(inner) => push_type(mut work, inner),
+        .Union(index) | .Intersection(index) => {
+            let members = store.joins[index.to_u64()].view_of()
+            if !charge_items(mut work, members.len()) { return }
+            for member in members { push_type(mut work, member) }
+        }
+        .Operation(index) => {
+            let operation = store.operations[index.to_u64()]
+            push_type(mut work, operation.left)
+            if operation.right is .Some(right) { push_type(mut work, right) }
+        }
+        .Table(index) => {
+            let fields = store.tables[index.to_u64()].view_of()
+            if !charge_items(mut work, fields.len()) { return }
+            for field in fields {
+                if field.key is .Index(key) { push_type(mut work, key) }
+                push_type(mut work, field.value)
+            }
+        }
+        .Metatable(index) => {
+            let pair = store.metatables[index.to_u64()]
+            push_type(mut work, pair.base)
+            push_type(mut work, pair.meta)
+        }
+        .Function(index) => {
+            let signature: view Signature = store.functions[index.to_u64()]
+            open_binder(mut work, source, origin, mut dest, signature.generics, signature.inferred, signature.packs)
+            work.parts.push(TypePart { kind: .Pack, raw: signature.parameters.raw })
+            work.parts.push(TypePart { kind: .Pack, raw: signature.returns.raw })
+        }
+        .Named(id) => work.parts.push(TypePart { kind: .Alias, raw: id.raw }),
+        .Applied(index) => {
+            let applied: view AppliedType = store.applications[index.to_u64()]
+            if !charge_items(mut work, applied.arguments.len()) { return }
+            work.parts.push(TypePart { kind: .Alias, raw: applied.alias.raw })
+            for argument in applied.arguments { push_argument(mut work, argument) }
+        }
+        .Inferred(_) | .Pending(_) | .Unavailable | .Primitive(_) | .BooleanLiteral(_) | .StringLiteral(_) => {}
+    }
+}
+
+priv fn open_pack(mut work: TypeTransfer, store: TypeStore, id: PackId) {
+    let pack: view TypePack = store.packs[id.raw.to_u64()]
+    if !charge_items(mut work, pack.head.len()) { return }
+    for item in pack.head { push_type(mut work, item.ty) }
+    if pack.tail is .Variadic(ty) | .HiddenAny(ty) { push_type(mut work, ty) }
+}
+
+/// Fills in the copy of the innermost open part, whose parts all have copies now.
+priv fn close_part(mut work: TypeTransfer, source: LocalTypes, origin: Document, mut dest: LocalTypes) {
+    let top = work.open.len() - 1
+    let part = work.open[top].part
+    let copy = work.entries[work.open[top].entry.to_u64()].copy
+    match part.kind {
+        .Type => {
+            let node = close_type(mut work, source.store, origin, mut dest.store, TypeId { raw: part.raw })
+            dest.store.nodes[copy.to_u64()] = node
+        }
+        .Pack => {
+            let pack = close_pack(mut work, source.store, origin, mut dest.store, PackId { raw: part.raw })
+            dest.store.packs[copy.to_u64()] = move pack
+        }
+        .Alias => {
+            if source.bindings[part.raw.to_u64()] is .Alias(_) {
+                let next = work.open[top].first
+                let generics = close_generics(work, mut next)
+                dest.bindings[copy.to_u64()] = add_alias_type(mut dest.store, move generics, type_copy(work, next))
+            }
+        }
+    }
+    // Filling in a pack can still use a name, so read this only now.
+    let item = work.open[top]
+    work.open.truncate(top)
+    work.parts.truncate(item.first)
+    if item.binds {
+        let serial = close_binder(mut work.binders)
+        if list_first(work.lists, item.needs) == serial { item.needs = list_rest(work.lists, item.needs) }
+    }
+    item.targets = remove_place(mut work.heaps, item.targets, top)
+    if part.kind == .Alias && item.needs != 0 { set_captures(work, mut dest, copy) }
+    let entry = work.entries[item.entry.to_u64()]
+    entry.done = true
+    entry.missing = item.missing
+    entry.needs = item.needs
+    // The text of an alias is only its name, which is mentioned where it is used.
+    let named = part.kind == .Type && source.store.nodes[part.raw.to_u64()] is .Named(_)
+    entry.to = if part.kind == .Alias { entry.from } else if named { entry.from + 1 } else { work.binders.mentions.len() }
+    if item.targets != 0 {
+        entry.cyclic = true
+        entry.parent = work.open[work.heaps[item.targets.to_u64() - 1].place].entry
+    }
+    if top > 0 {
+        let outer = work.open[top - 1]
+        outer.missing = outer.missing || item.missing
+        outer.targets = merge_places(mut work.heaps, outer.targets, item.targets)
+        outer.needs = join_needs(mut work, outer.needs, item.needs)
+        work.open[top - 1] = outer
+    }
+    work.entries[item.entry.to_u64()] = entry
+}
+
+priv fn type_copy(work: TypeTransfer, at: u64) -> TypeId {
+    TypeId { raw: work.parts[at].raw }
+}
+
+priv fn argument_copy(work: TypeTransfer, at: u64) -> TypeArgument {
+    let part = work.parts[at]
+    if part.kind == .Pack { .Pack(PackId { raw: part.raw }) } else { .Type(TypeId { raw: part.raw }) }
+}
+
+/// The names that the innermost binder declares, in their order, if the innermost open part is one.
+priv fn close_generics(work: TypeTransfer, mut next: u64) -> Vec<TypeParameter> {
+    if !work.open[work.open.len() - 1].binds { return [] }
+    let names = work.binders.names.view_of()
+    let first = work.binders.frames[work.binders.frames.len() - 1].first
+    let generics: Vec<TypeParameter> = Vec.with_capacity(names.len() - first)
+    for i in first..names.len() {
+        let default: Option<TypeArgument> = .None
+        if names[i].defaulted {
+            default = .Some(argument_copy(work, next))
+            next += 1
+        }
+        generics.push(TypeParameter { binding: names[i].binding, default })
+    }
+    generics
+}
+
+priv fn close_type(mut work: TypeTransfer, store: TypeStore, origin: Document, mut dest: TypeStore, ty: TypeId) -> TypeNode {
+    let next = work.open[work.open.len() - 1].first
+    let node = store.nodes[ty.raw.to_u64()]
+    match node {
+        .Optional(_) => .Optional(type_copy(work, next)),
+        .Negation(_) => .Negation(type_copy(work, next)),
+        .Suppressed(_) => .Suppressed(type_copy(work, next)),
+        .StringLiteral(token) => .StringLiteral(copy_word(mut work, store, origin, mut dest, token)),
+        .Union(_) => .Union(close_join(work, mut dest, next)),
+        .Intersection(_) => .Intersection(close_join(work, mut dest, next)),
+        .Operation(index) => {
+            let operation = store.operations[index.to_u64()]
+            let at = dest.operations.len().to_u32()
+            let right: Option<TypeId> = if operation.right.is_some() { .Some(type_copy(work, next + 1)) } else { .None }
+            dest.operations.push(TypeOperation { op: operation.op, left: type_copy(work, next), right })
+            .Operation(at)
+        }
+        .Table(index) => {
+            let fields: Vec<TypeField> = Vec.with_capacity(store.tables[index.to_u64()].len())
+            for field in store.tables[index.to_u64()] {
+                let key: FieldKey = match field.key {
+                    .Name(token) => .Name(copy_word(mut work, store, origin, mut dest, token)),
+                    .Index(_) => {
+                        next += 1
+                        .Index(type_copy(work, next - 1))
+                    }
+                    .Array => .Array,
+                }
+                fields.push(TypeField { key, access: field.access, value: type_copy(work, next) })
+                next += 1
+            }
+            let at = dest.tables.len().to_u32()
+            dest.tables.push(fields)
+            .Table(at)
+        }
+        .Metatable(index) => {
+            let meta = type_copy(work, next + 1)
+            if store.shared_prototypes.contains(store.metatables[index.to_u64()].meta.raw) {
+                let _ = dest.shared_prototypes.insert(meta.raw)
+            }
+            let at = dest.metatables.len().to_u32()
+            dest.metatables.push(Metatable { base: type_copy(work, next), meta })
+            .Metatable(at)
+        }
+        .Function(_) => {
+            let generics = close_generics(work, mut next)
+            let at = dest.functions.len().to_u32()
+            dest.functions.push(Signature {
+                generics,
+                parameters: PackId { raw: work.parts[next].raw },
+                returns: PackId { raw: work.parts[next + 1].raw },
+            })
+            .Function(at)
+        }
+        .Named(_) => .Named(BindingId { raw: work.parts[next].raw }),
+        .Applied(_) => {
+            let arguments: Vec<TypeArgument> = Vec.with_capacity(work.parts.len() - next - 1)
+            for i in next + 1..work.parts.len() { arguments.push(argument_copy(work, i)) }
+            let at = dest.applications.len().to_u32()
+            dest.applications.push(AppliedType { alias: BindingId { raw: work.parts[next].raw }, arguments })
+            .Applied(at)
+        }
+        .Inferred(_) | .Pending(_) | .Unavailable | .Primitive(_) | .BooleanLiteral(_) => .Unavailable,
+    }
+}
+
+priv fn close_join(work: TypeTransfer, mut dest: TypeStore, first: u64) -> u32 {
+    let members: Vec<TypeId> = Vec.with_capacity(work.parts.len() - first)
+    for i in first..work.parts.len() { members.push(type_copy(work, i)) }
+    add_join(mut dest, move members)
+}
+
+priv fn close_pack(mut work: TypeTransfer, store: TypeStore, origin: Document, mut dest: TypeStore, id: PackId) -> TypePack {
+    let first = work.open[work.open.len() - 1].first
+    let pack: view TypePack = store.packs[id.raw.to_u64()]
+    let head: Vec<PackItem> = Vec.with_capacity(pack.head.len())
+    for i in 0..pack.head.len() {
+        let label: Option<u32> = .None
+        if pack.head[i].label is .Some(token) { label = .Some(copy_word(mut work, store, origin, mut dest, token)) }
+        head.push(PackItem { label, ty: type_copy(work, first + i) })
+    }
+    let rest = first + pack.head.len()
+    let tail: PackTail = match pack.tail {
+        .HiddenAny(_) => .HiddenAny(type_copy(work, rest)),
+        .Variadic(_) => .Variadic(type_copy(work, rest)),
+        .Closed => .Closed,
+        .Generic(binding) => tail_copy(mut work, binding.raw.to_u64()),
+        .Inferred(variable) => tail_copy(mut work, pack_key(variable)),
+        .Pending(_) | .Unavailable => .Unavailable,
+    }
+    TypePack { head, tail }
+}
+
+/// The index of a word with the same text as `token`. Its text also decides its kind.
+priv fn copy_word(mut work: TypeTransfer, store: TypeStore, origin: Document, mut dest: TypeStore, token: u32) -> u32 {
+    if work.tokens.lookup(token) is .Some(copy) { return copy }
+    let spelling = copy_text(mut work, store, origin, token)
+    let copy = if work.spellings.lookup(spelling) is .Some(same) {
+        same
+    } else {
+        let added = add_word(mut work, mut dest, type_word_kind(store, parsed_file(origin), token), spelling.clone())
+        work.spellings.insert(move spelling, added)
+        added
+    }
+    work.tokens.insert(token, copy)
+    copy
+}
+
+/// A literal can be as long as the file, so this checks the limit before it copies the text.
+priv fn copy_text(mut work: TypeTransfer, store: TypeStore, origin: Document, token: u32) -> Vec<u8> {
+    let text = type_word(store, parsed_file(origin), token)
+    let copy: Vec<u8> = []
+    if work.bytes + text.len() > MAX_INTERFACE_BYTES {
+        work.complete = false
+    } else {
+        copy.push_bytes(text)
+    }
+    copy
+}
+
+priv fn add_word(mut work: TypeTransfer, mut dest: TypeStore, kind: TokenKind, move spelling: Vec<u8>) -> u32 {
+    let _ = charge_bytes(mut work, spelling.len() + TRANSFER_ITEM_BYTES)
+    let copy = work.word_base + dest.words.len().to_u32()
+    dest.words.push(TypeWord { kind, spelling })
+    copy
+}
+
+/// Adds a name that no scope of the destination's document has. Names do not share their words, so
+/// one that is chosen later does not move the others.
+priv fn add_symbol(mut work: TypeTransfer, mut dest: LocalTypes, kind: BindingKind, move name: Vec<u8>) -> BindingId {
+    let raw = work.binding_base + dest.store.external.len().to_u32()
+    if kind == .Generic { let _ = dest.store.generic_names.insert(raw) }
+    if !name.is_empty() { let _ = work.binders.declared.insert(name.clone()) }
+    let token = add_word(mut work, mut dest.store, .Name, move name)
+    dest.store.external.push(TypeSymbol { kind, token })
+    dest.bindings.push(.Unavailable)
+    BindingId { raw }
+}
+
+/// Marks an alias that uses the generics of a function around it.
+priv fn set_captures(work: TypeTransfer, mut dest: LocalTypes, raw: u32) {
+    dest.store.external[(raw - work.binding_base).to_u64()].captures = true
+}

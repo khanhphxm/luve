@@ -1,0 +1,107 @@
+namespace luau_lsp
+
+/// The value that a file gives to `require`. It can still be pending until all calls are solved.
+@derive(Copy)
+priv enum ModuleReturn {
+    /// Nobody asks for the value, as when only the open file is inferred.
+    Unused,
+    /// No `return` of the file itself has been seen yet.
+    Waiting,
+    Nothing,
+    Value(TypeId),
+    /// The first of the results of a call.
+    First(PackId),
+}
+
+/// Call it before the statements of the file are walked.
+priv fn begin_module(mut facts: Inference) {
+    facts.returns.module = .Waiting
+}
+
+/// Takes the first `Return` of the file itself in source order. As in a function, no later one can
+/// replace it, even if its value is not known.
+priv fn observe_module_return(mut facts: Inference, document: Document, node: Node) {
+    facts.returns.module = .Nothing
+    if node.child_count == 0 { return }
+    let pack = expression_list(mut facts, document, first_child(document.tree, node))
+    if !pack.head.is_empty() {
+        facts.returns.module = .Value(pack.head[0].ty)
+        return
+    }
+    facts.returns.module = match pack.tail {
+        .Pending(task) => .First(produced_pack(facts.solver, task)),
+        .Variadic(ty) | .HiddenAny(ty) => .Value(ty),
+        .Unavailable | .Closed | .Generic(_) | .Inferred(_) => .Nothing,
+    }
+}
+
+/// Ends what `begin_module` started. `exit` is that of the file's block. Call it before any function
+/// body is walked, while the flow state is still that of the end of the file.
+priv fn finish_module(mut facts: Inference, document: Document, exit: FlowExit) {
+    // What is broken might have been a `return` or an `export`.
+    if !document.tree.errors.is_empty() {
+        facts.returns.module = .Nothing
+        return
+    }
+    if exported_values(mut facts, document) is .Some(ty) {
+        facts.returns.module = .Value(ty)
+    } else if facts.returns.module is .Waiting {
+        // Like a function that always throws, such a file can stand for anything.
+        facts.returns.module = if exit == .Throw {
+            .Value(primitive_type(mut facts.types.store, .Unknown))
+        } else {
+            .Nothing
+        }
+    }
+}
+
+/// The table of what the file exports with `export`, or `.None` if it exports no value. Each field
+/// has the type that its variable has at the end of the file.
+priv fn exported_values(mut facts: Inference, document: Document) -> Option<TypeId> {
+    let fields: Vec<TypeField> = []
+    for i in 0..document.resolution.bindings.len() {
+        let binding = document.resolution.bindings[i]
+        if !binding.exported || binding.space != .Value { continue }
+        let known = flow_value(facts.flow, BindingId { raw: i.to_u32() })
+        let value = known ?? unavailable_type(mut facts.types.store)
+        fields.push(TypeField { key: .Name(binding.token), access: .Read, value })
+    }
+    if fields.is_empty() { return .None }
+    let index = facts.types.store.tables.len().to_u32()
+    facts.types.store.tables.push(move fields)
+    .Some(add_type(mut facts.types.store, .Table(index)))
+}
+
+/// Publishes the value once every call is solved and every function has its final signature.
+priv fn export_result(mut facts: Inference, document: Document) {
+    if !document.tree.errors.is_empty() { return }
+    let store = facts.types.store
+    let value: Option<TypeId> = match facts.returns.module {
+        .Unused | .Waiting | .Nothing => .None,
+        .Value(ty) => .Some(ty),
+        // Unlike an expression, a module does not turn a missing value into nil.
+        .First(pack) => expected_item(store, pack, 0),
+    }
+    let .Some(ty) = value else { return }
+    facts.types.module_result = available_type(store, ty)
+}
+
+/// The aliases that other files can name, sorted by name. The first of several types with the same
+/// name is the only one that counts, so no name repeats. The document must be resolved.
+priv fn module_aliases(document: Document) -> Vec<PublicType> {
+    let aliases: Vec<PublicType> = []
+    if !document.tree.errors.is_empty() { return aliases }
+    let file = parsed_file(document)
+    for i in 0..document.resolution.bindings.len() {
+        let binding = document.resolution.bindings[i]
+        if !binding.exported || binding.kind != .Alias || binding.scope.raw != 0
+            || binding.visible_from == NEVER_VISIBLE
+        {
+            continue
+        }
+        let name = token_str(file, file.tokens[binding.token.to_u64()])
+        aliases.push(PublicType { name, binding: BindingId { raw: i.to_u32() } })
+    }
+    aliases.sort_by({ a, b => std.text.cmp(a.name, b.name) })
+    aliases
+}
