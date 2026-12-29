@@ -1,0 +1,318 @@
+namespace luau_lsp
+
+/// The most parts of types, fields and shared names that one completion looks at.
+priv const MAX_MEMBER_STEPS: u64 = 262_144
+
+/// Limits that stop a search only make it miss names. It never offers one that it did not prove.
+priv struct MemberSearch {
+    dot: bool,
+    /// The token after the separator. An assignment to the name being typed can declare it, which
+    /// is no reason to offer it.
+    typed: u32,
+    left: u64 = MAX_MEMBER_STEPS,
+    budget: ScalarBudget = ScalarBudget {},
+    /// The unions around the current type, which can lead back to them.
+    unions: Vec<u32> = [],
+    /// Whether a limit left something out.
+    cut: bool = false,
+}
+
+priv struct FoundMembers {
+    names: Map<str, SuggestionType> = [],
+    /// The types whose names are in `names`.
+    seen: Set<u32> = [],
+}
+
+/// Offers the names that start with `prefix` and can be read from `owner`, the type of what is
+/// before the `.` or `:` at token `separator`.
+///
+/// As in Luau 0.751, a union has the names that all of its members have, an intersection has those
+/// of any part, and both take the type of a name from the first one. Unlike Luau, this does not
+/// offer a name that only the assignment at the cursor declares.
+priv fn member_suggestions(document: Document, types: LocalTypes, separator: u32, owner: TypeId, prefix: [u8]) -> Suggestions {
+    let search = MemberSearch {
+        dot: document.tokens[separator.to_u64()].kind == .Dot,
+        typed: skip_comments(document.tokens, separator.to_u64() + 1).to_u32(),
+    }
+    let found = FoundMembers {}
+    collect_members(document, types, prefix, mut search, mut found, owner, 0)
+    let result = Suggestions { incomplete: search.cut }
+    let receiver = present_part(types, owner)
+    // Data must not take the place of methods if there are too many names.
+    let data: Vec<Suggestion> = []
+    for i in 0..found.names.len() {
+        let name = found.names.keys_view()[i].clone()
+        let ty = found.names.values_view()[i]
+        let plain = is_identifier(name) && name_kind(name) == .Name
+        if !plain && !search.dot { continue }
+        let kind = member_kind(document, types, receiver, ty)
+        let lower = !search.dot && kind == .Field
+        let item = Suggestion { name, kind, ty, lower, bracket: !plain }
+        if lower {
+            data.push(move item)
+        } else if !offer(mut result, move item) {
+            return result
+        }
+    }
+    for item in move data {
+        if !offer(mut result, move item) { break }
+    }
+    result
+}
+
+/// The type behind the names of aliases. One with arguments stays as it is if inference did not
+/// open it.
+priv fn opened_part(types: LocalTypes, ty: TypeId) -> TypeId {
+    let source = unaliased(types, ty)
+    if types.openings.lookup(source.raw) is .Some(open) { unaliased(types, open) } else { source }
+}
+
+/// The same for the type inside an optional one.
+priv fn present_part(types: LocalTypes, ty: TypeId) -> TypeId {
+    let at = opened_part(types, ty)
+    for _ in 0..MAX_TYPE_DEPTH {
+        let .Optional(inner) = types.store.nodes[at.raw.to_u64()] else { break }
+        at = opened_part(types, inner)
+    }
+    at
+}
+
+/// Adds the names of `ty` that `found` does not have yet.
+priv fn collect_members(
+    document: Document,
+    types: LocalTypes,
+    prefix: [u8],
+    mut search: MemberSearch,
+    mut found: FoundMembers,
+    ty: TypeId,
+    depth: u64,
+) {
+    if depth == MAX_TYPE_DEPTH || search.left == 0 {
+        search.cut = true
+        return
+    }
+    search.left -= 1
+    let part = opened_part(types, ty)
+    if !found.seen.insert(part.raw) { return }
+    match types.store.nodes[part.raw.to_u64()] {
+        .Table(table) => collect_fields(document, types, prefix, mut search, mut found, table.to_u64()),
+        .Metatable(index) => {
+            let parts = types.store.metatables[index.to_u64()]
+            collect_members(document, types, prefix, mut search, mut found, parts.base, depth + 1)
+            collect_prototype(document, types, prefix, mut search, mut found, parts.meta, depth + 1)
+        }
+        .Intersection(index) => {
+            for member in types.store.joins[index.to_u64()] {
+                collect_members(document, types, prefix, mut search, mut found, member, depth + 1)
+            }
+        }
+        .Optional(_) | .Suppressed(_) | .Union(_) => {
+            collect_shared(document, types, prefix, mut search, mut found, part, depth + 1)
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_fields(
+    document: Document,
+    types: LocalTypes,
+    prefix: [u8],
+    mut search: MemberSearch,
+    mut found: FoundMembers,
+    table: u64,
+) {
+    let fields: view Vec<TypeField> = types.store.tables[table]
+    if fields.len() > search.left {
+        // Without these names, those of a prototype could have the wrong types.
+        search.left = 0
+        search.cut = true
+        return
+    }
+    search.left -= fields.len()
+    let file = parsed_file(document)
+    let indexer: Option<TypeField> = .None
+    let i = fields.len()
+    // The last field with a name wins, but the first indexer does.
+    while i > 0 {
+        i -= 1
+        let field = fields[i]
+        if field.access == .Write { continue }
+        let .Name(token) = field.key else {
+            indexer = .Some(field)
+            continue
+        }
+        if token == search.typed { continue }
+        if file.tokens[token.to_u64()].kind == .Name {
+            collect_name(mut found.names, prefix, name_text(file, token), field.value)
+        } else if field_name(document, token) is .Some(name) {
+            collect_name(mut found.names, prefix, name, field.value)
+        }
+    }
+    if !search.dot { return }
+    let .Some(TypeField { key: .Index(key), value, .. }) = indexer else { return }
+    let work = ScalarWork {}
+    let keys = bounded_scalar(types, document, key, mut search.budget, mut work)
+    if work.remaining == 0 { search.cut = true }
+    let .Some(listed) = keys else { return }
+    if listed.excluded { return }
+    for item in listed.strings {
+        collect_name(mut found.names, prefix, item.value.view_of(), value)
+    }
+}
+
+priv fn collect_name(mut names: Map<str, SuggestionType>, prefix: [u8], name: [u8], ty: TypeId) {
+    if !prefix_matches(name, prefix) { return }
+    // A client cannot be sent any other name.
+    let .Some(text) = (try std.text.from_utf8_slice(name)).ok() else { return }
+    if !names.contains(text) { names.insert(move text, .Value(ty)) }
+}
+
+/// Adds the names that `__index` of the metatable `meta` supplies.
+priv fn collect_prototype(
+    document: Document,
+    types: LocalTypes,
+    prefix: [u8],
+    mut search: MemberSearch,
+    mut found: FoundMembers,
+    meta: TypeId,
+    depth: u64,
+) {
+    // Luau reads a metamethod directly, not through the metatable of the metatable.
+    let base = opened_part(types, meta)
+    for _ in 0..MAX_TYPE_DEPTH {
+        let .Metatable(index) = types.store.nodes[base.raw.to_u64()] else { break }
+        base = opened_part(types, types.store.metatables[index.to_u64()].base)
+    }
+    let .Table(table) = types.store.nodes[base.raw.to_u64()] else { return }
+    let .Some(value) = index_field(document, types, mut search, table.to_u64()) else { return }
+    let .Some(function) = signature_of(types.store, opened_part(types, value)) else {
+        collect_members(document, types, prefix, mut search, mut found, value, depth)
+        return
+    }
+    // Luau offers the names of the first result. But a read of any name gives that whole result,
+    // which can depend on the arguments.
+    let signature: view Signature = types.store.functions[function]
+    let .Some(result) = expected_item(types.store, signature.returns, 0) else { return }
+    let ty: SuggestionType = if polymorphic(signature) { .Unknown } else { .Value(result) }
+    let inner = FoundMembers { seen: std.mem.take(mut found.seen) }
+    collect_members(document, types, prefix, mut search, mut inner, result, depth)
+    found.seen = std.mem.take(mut inner.seen)
+    for name in inner.names.keys_view() {
+        if !found.names.contains(name) { found.names.insert(name.clone(), ty) }
+    }
+}
+
+/// The type of `__index` in the table at index `table`, if it can be read.
+priv fn index_field(document: Document, types: LocalTypes, mut search: MemberSearch, table: u64) -> Option<TypeId> {
+    let fields: view Vec<TypeField> = types.store.tables[table]
+    if fields.len() > search.left {
+        search.left = 0
+        search.cut = true
+        return .None
+    }
+    search.left -= fields.len()
+    let file = parsed_file(document)
+    let i = fields.len()
+    while i > 0 {
+        i -= 1
+        let field = fields[i]
+        if field.access == .Write { continue }
+        let .Name(token) = field.key else { continue }
+        if file.tokens[token.to_u64()].kind == .Name {
+            if name_text(file, token) == b"__index" { return .Some(field.value) }
+        } else if field_name(document, token) is .Some(name) && name.view_of() == b"__index" {
+            return .Some(field.value)
+        }
+    }
+    .None
+}
+
+/// Adds the names that all members of the union `ty` have. Like Luau, skips nil, never and types
+/// that are errors, but no other type without members.
+priv fn collect_shared(
+    document: Document,
+    types: LocalTypes,
+    prefix: [u8],
+    mut search: MemberSearch,
+    mut found: FoundMembers,
+    ty: TypeId,
+    depth: u64,
+) {
+    let outer = search.unions.len()
+    let members: Vec<TypeId> = []
+    let seen: Set<u32> = []
+    let rest: Vec<TypeId> = [ty]
+    while rest.try_pop() is .Some(next) {
+        if search.left == 0 {
+            search.cut = true
+            search.unions.truncate(outer)
+            return
+        }
+        search.left -= 1
+        let part = opened_part(types, next)
+        if search.unions.contains(part.raw) || !seen.insert(part.raw) { continue }
+        match types.store.nodes[part.raw.to_u64()] {
+            .Optional(inner) | .Suppressed(inner) => {
+                search.unions.push(part.raw)
+                rest.push(inner)
+            }
+            .Union(index) => {
+                search.unions.push(part.raw)
+                let joined: view Vec<TypeId> = types.store.joins[index.to_u64()]
+                for i in 0..joined.len() { rest.push(joined[joined.len() - 1 - i]) }
+            }
+            .Primitive(.Nil | .Never) | .Unavailable => {}
+            _ => members.push(part),
+        }
+    }
+    let shared: Map<str, SuggestionType> = []
+    for i in 0..members.len() {
+        let inner = FoundMembers {}
+        collect_members(document, types, prefix, mut search, mut inner, members[i], depth)
+        if i == 0 {
+            shared = std.mem.take(mut inner.names)
+        } else {
+            search.left -= std.num.min(search.left, shared.len())
+            let kept: Map<str, SuggestionType> = []
+            for at in 0..shared.len() {
+                let name = shared.keys_view()[at]
+                if inner.names.contains(name) { kept.insert(name.clone(), shared.values_view()[at]) }
+            }
+            shared = move kept
+        }
+        if shared.is_empty() { break }
+    }
+    search.unions.truncate(outer)
+    for at in 0..shared.len() {
+        let name = shared.keys_view()[at]
+        if !found.names.contains(name) { found.names.insert(name.clone(), shared.values_view()[at]) }
+    }
+}
+
+/// `receiver` is the opened type of the value that has the member.
+priv fn member_kind(document: Document, types: LocalTypes, receiver: TypeId, item: SuggestionType) -> SuggestionKind {
+    let .Value(ty) = item else { return .Field }
+    let part = opened_part(types, ty)
+    if takes_receiver(document, types, receiver, part) { return .Method }
+    let .Intersection(index) = types.store.nodes[part.raw.to_u64()] else {
+        return if callable_suggestion(types, part) { .Function } else { .Field }
+    }
+    // Overloads. An intersection of tables is data.
+    let kind = SuggestionKind.Field
+    for member in types.store.joins[index.to_u64()] {
+        let overload = opened_part(types, member)
+        if takes_receiver(document, types, receiver, overload) { return .Method }
+        if signature_of(types.store, overload).is_some() { kind = .Function }
+    }
+    kind
+}
+
+/// Whether `ty` is a function whose first parameter is called `self` or has the type `receiver`.
+priv fn takes_receiver(document: Document, types: LocalTypes, receiver: TypeId, ty: TypeId) -> bool {
+    let .Some(function) = signature_of(types.store, ty) else { return false }
+    let parameters = types.store.functions[function].parameters
+    let head: view Vec<PackItem> = types.store.packs[parameters.raw.to_u64()].head
+    if head.is_empty() { return false }
+    if head[0].label is .Some(label) && label_text(parsed_file(document), label) == b"self" { return true }
+    present_part(types, head[0].ty) == receiver
+}

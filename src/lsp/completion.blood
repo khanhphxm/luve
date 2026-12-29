@@ -1,0 +1,142 @@
+namespace luau_lsp
+
+priv fn respond_completion(
+    id: jsonrpc.Id,
+    mut documents: std.SecureMap<str, Document>,
+    mut cache: Option<HoverCache>,
+    encoding: Encoding,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } {
+    try {
+        complete_request(id, mut documents, mut cache, encoding, params, mut out)?
+    } catch {
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+priv fn complete_request(
+    id: jsonrpc.Id,
+    mut documents: std.SecureMap<str, Document>,
+    mut cache: Option<HoverCache>,
+    encoding: Encoding,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { jsonrpc.RpcError } {
+    let (uri, position) = try {
+        (document_uri(params)?, std.json.Cursor.new(params).field("position")?.decode<Position>()?)
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid completion params"),
+    }
+    let document = requested_document(mut documents, uri)?
+    let offset = requested_offset(document, position, encoding)?
+    let site = completion_site(document, offset.to_u32())
+    let w = begin_result(id, std.mem.take(mut out))
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    let incomplete = false
+    if site.context != .Silent {
+        let types = active_types(mut cache, document, uri)
+        let prefix = document.text.view_of()[site.start.to_u64()..offset]
+        let found = if site.context is .Member(separator) {
+            if types.receivers.lookup(separator) is .Some(owner) {
+                member_suggestions(document, types, separator, owner, prefix)
+            } else { Suggestions {} }
+        } else { lexical_suggestions(document, site, prefix) }
+        incomplete = found.incomplete
+        if !found.entries.is_empty() {
+            let range = completion_range(document, site, encoding)?
+            let bracket = bracket_range(document, site, range)
+            found.entries.sort_by({ a, b =>
+                if a.lower != b.lower { return if a.lower { .Greater } else { .Less } }
+                std.bytes.cmp(a.name, b.name)
+            })
+            for item in found.entries {
+                if item.bracket && bracket.is_none() { continue }
+                // Allow for JSON escaping of the label, sort key, edit and bounded detail.
+                if w.len() + 24 * item.name.len() + 6 * MAX_DISPLAY_BYTES + 512 > jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES {
+                    incomplete = true
+                    continue
+                }
+                let edit = if item.bracket { bracket ?? range } else { range }
+                write_suggestion(mut w, document, types, item, edit)
+            }
+        }
+    }
+    w.end_array()
+    w.field_bool("isIncomplete", incomplete)
+    w.end_object()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+priv fn completion_range(document: Document, site: CompletionSite, encoding: Encoding) -> Range fails { jsonrpc.RpcError } {
+    try {
+        let start = move_cursor(document.text, document.line_starts, TEXT_START, site.start.to_u64(), encoding)?
+        let end = move_cursor(document.text, document.line_starts, start, site.end.to_u64(), encoding)?
+        Range { start: start.position, end: end.position }
+    } catch {
+        std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("invalid completion range"),
+    }
+}
+
+/// Replace the dot itself for a field that cannot be written as an identifier. Never
+/// delete comments or jump a line to do this.
+priv fn bracket_range(document: Document, site: CompletionSite, range: Range) -> Option<Range> {
+    let .Member(token) = site.context else { return .None }
+    let dot = document.tokens[token.to_u64()]
+    if dot.kind != .Dot || dot.end != site.start || range.start.character == 0 { return .None }
+    let start = range.start
+    start.character -= 1
+    .Some(Range { start, end: range.end })
+}
+
+priv fn write_suggestion(mut w: std.json.Writer, document: Document, types: LocalTypes, item: Suggestion, range: Range) {
+    w.begin_object()
+    w.field_str("label", item.name)
+    let kind: u64 = match item.kind {
+        .Method => 2,
+        .Function => 3,
+        .Field => 5,
+        .Variable | .Parameter => {
+            if item.ty is .Binding(id) && types.bindings[id.raw.to_u64()] is .Value(ty) && callable_suggestion(types, ty) { 3 } else { 6 }
+        }
+        .Type => 7,
+        .Keyword => 14,
+        .Constant => 21,
+    }
+    w.field_u64("kind", kind)
+    if suggestion_detail(document, types, item.ty) is .Some(detail) { w.field_str("detail", detail) }
+    if item.lower { w.field_str("sortText", "1${item.name}") } else { w.field_str("sortText", "0${item.name}") }
+    w.key("textEdit")
+    w.begin_object()
+    w.field("range", range)
+    if item.bracket {
+        w.field_str("newText", bracket_key(item.name))
+    } else {
+        w.field_str("newText", item.name)
+    }
+    w.end_object()
+    w.end_object()
+}
+
+priv fn bracket_key(name: str) -> str {
+    let text = std.bytes.Bytes.with_capacity(name.len() + 4)
+    text.push_str("[\"")
+    let digits = "0123456789abcdef"
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32 || c == 127 {
+            text.push_str("\\x")
+            text.push_byte(digits.byte(c.to_u64() / 16))
+            text.push_byte(digits.byte(c.to_u64() % 16))
+        } else {
+            if c == '"' || c == '\\' { text.push_byte('\\') }
+            text.push_byte(c)
+        }
+    }
+    text.push_str("\"]")
+    let .Ok(quoted) = try std.bytes.Bytes.into_str(move text) else { assert false }
+    quoted
+}
