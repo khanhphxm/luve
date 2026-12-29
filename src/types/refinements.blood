@@ -1,0 +1,370 @@
+namespace luau_lsp
+
+/// The kinds of values that `type` tells apart but `SCALAR_OTHER` does not. A narrowing uses these
+/// bits in the mask of its set and leaves `SCALAR_OTHER` without meaning.
+priv const GUARD_TABLE: u32 = 256
+priv const GUARD_FUNCTION: u32 = 512
+priv const GUARD_EXTERN: u32 = 1024
+priv const GUARD_SHAPES: u32 = 1792
+
+/// The set depends on what an extern type's name means, so it is only exact for scalars, tables
+/// and functions.
+priv const GUARD_VAGUE: u32 = 2048
+
+/// The condition holds a string that is malformed or exceeds the budget, so nothing is known.
+priv const GUARD_LOST: u32 = 4096
+
+/// The values that a condition leaves a variable.
+priv struct Narrowing {
+    id: BindingId,
+    values: Scalar,
+}
+
+/// Narrows what the flow knows of each variable to what it can be where `node` is truthy, or falsy
+/// if not `sense`.
+priv fn refine_condition(mut facts: Inference, document: Document, node: Node, sense: bool) {
+    let found = condition_narrowings(mut facts, document, node, sense)
+    for i in 0..found.len() {
+        let Narrowing { id, values } = take_narrowing(mut found[i])
+        narrow_binding(mut facts, document, id, move values)
+    }
+}
+
+priv fn refine_binding(mut facts: Inference, document: Document, id: BindingId, sense: bool) {
+    narrow_binding(mut facts, document, id, truthiness(sense))
+}
+
+/// What a call to the global `assert` checks.
+priv fn asserted_condition(document: Document, call: Node) -> Option<Node> {
+    if call.kind != .Call || !names_global(document, ungrouped(document.tree, first_child(document.tree, call)), b"assert") {
+        return .None
+    }
+    let arguments = last_child(document.tree, call)
+    if arguments.child_count == 0 { .None } else { .Some(first_child(document.tree, arguments)) }
+}
+
+/// Whether a call never returns. Luau only recognizes a literal `false` without parentheses.
+priv fn terminating_call(document: Document, call: Node) -> bool {
+    if call.kind != .Call {
+        return false
+    }
+    let callee = ungrouped(document.tree, first_child(document.tree, call))
+    if names_global(document, callee, b"error") {
+        return true
+    }
+    if !names_global(document, callee, b"assert") {
+        return false
+    }
+    let arguments = last_child(document.tree, call)
+    arguments.child_count == 0
+        || document.tokens[first_child(document.tree, arguments).first.to_u64()].kind == .ReservedFalse
+            && first_child(document.tree, arguments).kind == .Boolean
+}
+
+priv fn names_global(document: Document, node: Node, name: [u8]) -> bool {
+    node.kind == .Name
+        && name_text(parsed_file(document), node.first) == name
+        && target_at(document, node.first) == .Some(.Global)
+}
+
+/// In increasing order of `id`, with one entry for each variable.
+priv fn condition_narrowings(mut facts: Inference, document: Document, node: Node, sense: bool) -> Vec<Narrowing> {
+    let tree = document.tree
+    let value = node
+    let holds = sense
+    while value.kind == .Unary || value.kind == .Group && value.child_count == 1 {
+        if value.kind == .Unary {
+            match document.tokens[value.first.to_u64()].kind {
+                .ReservedNot => holds = !holds,
+                // Luau takes these for a check of their operand.
+                .Minus | .Hash => {}
+                _ => return [],
+            }
+        }
+        value = first_child(tree, value)
+    }
+    if value.kind == .Name {
+        let .Some(id) = narrowed_variable(document, value) else { return [] }
+        return [Narrowing { id, values: truthiness(holds) }]
+    }
+    if value.kind != .Binary {
+        return []
+    }
+    let operator = operator_kind(document, value)
+    match operator {
+        .Equal | .NotEqual => equality_narrowings(mut facts, document, value, holds == (operator == .Equal)),
+        .ReservedAnd | .ReservedOr => {
+            let operands: Vec<Node> = []
+            while value.kind == .Binary && operator_kind(document, value) == operator {
+                operands.push(last_child(tree, value))
+                value = first_child(tree, value)
+            }
+            operands.push(value)
+            let op: ScalarOp = if holds == (operator == .ReservedAnd) { .Intersection } else { .Union }
+            operand_narrowings(mut facts, document, operands, holds, op)
+        }
+        _ => [],
+    }
+}
+
+priv fn operator_kind(document: Document, node: Node) -> TokenKind {
+    document.tokens[token_before(document.tokens, last_child(document.tree, node).first).to_u64()].kind
+}
+
+/// Merges balanced halves, so that a long chain does not copy a growing set at each operand.
+priv fn operand_narrowings(
+    mut facts: Inference,
+    document: Document,
+    operands: [Node],
+    sense: bool,
+    op: ScalarOp,
+) -> Vec<Narrowing> {
+    if operands.len() == 1 {
+        return condition_narrowings(mut facts, document, operands[0], sense)
+    }
+    let middle = operands.len() / 2
+    let left = operand_narrowings(mut facts, document, operands[..middle], sense, op)
+    let right = operand_narrowings(mut facts, document, operands[middle..], sense, op)
+    join_narrowings(move left, move right, op)
+}
+
+/// A union only narrows the variables that both sides narrow.
+priv fn join_narrowings(move left: Vec<Narrowing>, move right: Vec<Narrowing>, op: ScalarOp) -> Vec<Narrowing> {
+    let keep = op == .Intersection
+    if left.is_empty() {
+        return if keep { right } else { [] }
+    }
+    if right.is_empty() {
+        return if keep { left } else { [] }
+    }
+    let joined: Vec<Narrowing> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.len() && j < right.len() {
+        let a = left[i].id.raw
+        let b = right[j].id.raw
+        if a == b {
+            let doubts = (left[i].values.mask | right[j].values.mask) & (GUARD_VAGUE | GUARD_LOST)
+            let Narrowing { id, values: first } = take_narrowing(mut left[i])
+            let Narrowing { values: second, .. } = take_narrowing(mut right[j])
+            let values = combine_scalars(move first, move second, op)
+            values.mask |= doubts
+            joined.push(Narrowing { id, values })
+            i += 1
+            j += 1
+        } else if a < b {
+            if keep { joined.push(take_narrowing(mut left[i])) }
+            i += 1
+        } else {
+            if keep { joined.push(take_narrowing(mut right[j])) }
+            j += 1
+        }
+    }
+    while keep && i < left.len() {
+        joined.push(take_narrowing(mut left[i]))
+        i += 1
+    }
+    while keep && j < right.len() {
+        joined.push(take_narrowing(mut right[j]))
+        j += 1
+    }
+    joined
+}
+
+priv fn take_narrowing(mut narrowing: Narrowing) -> Narrowing {
+    Narrowing { id: narrowing.id, values: std.mem.replace(mut narrowing.values, Scalar {}) }
+}
+
+priv fn equality_narrowings(mut facts: Inference, document: Document, node: Node, sense: bool) -> Vec<Narrowing> {
+    let left = first_child(document.tree, node)
+    let right = last_child(document.tree, node)
+    let call = if right.kind == .Call { right } else { left }
+    let name = if right.kind == .Call { left } else { right }
+    // Unlike in other comparisons, Luau does not look inside parentheses here.
+    if name.kind == .String && type_check(document, call) is .Some(check) {
+        let .Some(id) = narrowed_variable(document, check.target) else { return [] }
+        let values = values_of_type(mut facts.budget, document, name.first, check.extended)
+        return [Narrowing { id, values: matching(move values, sense) }]
+    }
+    let first = compared_narrowing(mut facts, document, left, right, sense)
+    let second = compared_narrowing(mut facts, document, right, left, sense)
+    join_narrowings(move first, move second, .Intersection)
+}
+
+/// Only a comparison with a single value says anything about the variable.
+priv fn compared_narrowing(
+    mut facts: Inference,
+    document: Document,
+    variable: Node,
+    other: Node,
+    sense: bool,
+) -> Vec<Narrowing> {
+    let .Some(id) = narrowed_variable(document, variable) else { return [] }
+    let .Some(values) = single_value(mut facts, document, other) else { return [] }
+    [Narrowing { id, values: matching(move values, sense) }]
+}
+
+/// The variable that a check of `node` is about. A cast changes the type of an expression, but not
+/// what it reads.
+priv fn narrowed_variable(document: Document, node: Node) -> Option<BindingId> {
+    let value = bare_value(document.tree, node)
+    if value.kind == .Name { bound_target(target_at(document, value.first)?) } else { .None }
+}
+
+/// `extended` is for `typeof`, which also knows the names of extern types.
+@derive(Copy)
+priv struct TypeCheck {
+    target: Node,
+    extended: bool,
+}
+
+priv fn type_check(document: Document, call: Node) -> Option<TypeCheck> {
+    if call.kind != .Call {
+        return .None
+    }
+    let callee = first_child(document.tree, call)
+    let arguments = last_child(document.tree, call)
+    let extended = names_global(document, callee, b"typeof")
+    if arguments.child_count != 1 || !extended && !names_global(document, callee, b"type") {
+        return .None
+    }
+    .Some(TypeCheck { target: first_child(document.tree, arguments), extended })
+}
+
+/// The values for which `type` returns the string at `token`.
+priv fn values_of_type(mut budget: ScalarBudget, document: Document, token: u32, extended: bool) -> Scalar {
+    let .Some(text) = guard_text(mut budget, document, token) else { return Scalar { mask: GUARD_LOST } }
+    let name = text.view_of()
+    if primitive_named(name) is .Some(kind) && !(kind is .Any | .Unknown | .Never) {
+        return primitive_scalar(kind)
+    }
+    let mask: u32 = if name == b"table" {
+        GUARD_TABLE
+    } else if name == b"function" {
+        GUARD_FUNCTION
+    } else if name == b"userdata" {
+        GUARD_EXTERN
+    } else if extended {
+        GUARD_VAGUE
+    } else {
+        0
+    }
+    Scalar { mask }
+}
+
+/// The value of the string at `token`, which counts against the budget before it is decoded.
+priv fn guard_text(mut budget: ScalarBudget, document: Document, token: u32) -> Option<std.bytes.Bytes> {
+    let at = document.tokens[token.to_u64()]
+    let len = (at.end - at.start).to_u64()
+    if len > budget.bytes {
+        return .None
+    }
+    budget.bytes -= len
+    literal_bytes(document.text, at)
+}
+
+/// The value of an expression whose type has no other: `nil`, a boolean or a string.
+priv fn single_value(mut facts: Inference, document: Document, node: Node) -> Option<Scalar> {
+    let value = ungrouped(document.tree, node)
+    let token = match value.kind {
+        .Nil | .Boolean | .String => value.first,
+        .Cast => {
+            let annotation = last_child(document.tree, value)
+            if annotation.kind != .TypeSingleton { return .None }
+            annotation.first
+        }
+        .Name => return variable_value(mut facts, document, value),
+        _ => return .None,
+    }
+    match document.tokens[token.to_u64()].kind {
+        .ReservedNil => .Some(Scalar { mask: SCALAR_NIL }),
+        .ReservedFalse => .Some(Scalar { mask: SCALAR_FALSE }),
+        .ReservedTrue => .Some(Scalar { mask: SCALAR_TRUE }),
+        _ => {
+            let .Some(text) = guard_text(mut facts.budget, document, token) else {
+                return .Some(Scalar { mask: GUARD_LOST })
+            }
+            .Some(Scalar { strings: [ScalarString { token, value: text }] })
+        }
+    }
+}
+
+priv fn variable_value(mut facts: Inference, document: Document, name: Node) -> Option<Scalar> {
+    let id = bound_target(target_at(document, name.first)?)?
+    let ty = flow_value(facts.flow, id)?
+    let work = ScalarWork {}
+    let value = bounded_scalar(facts.types, document, ty, mut facts.budget, mut work)?
+    if value.suppress || value.excluded {
+        return .None
+    }
+    let single = if value.mask == 0 {
+        value.strings.len() == 1
+    } else {
+        value.strings.is_empty() && value.mask is SCALAR_NIL | SCALAR_FALSE | SCALAR_TRUE
+    }
+    if single { .Some(value) } else { .None }
+}
+
+priv fn truthiness(sense: bool) -> Scalar {
+    matching(Scalar { mask: SCALAR_NIL | SCALAR_FALSE }, !sense)
+}
+
+/// `values`, or all others if not `sense`.
+priv fn matching(move values: Scalar, sense: bool) -> Scalar {
+    if sense {
+        return values
+    }
+    let others = scalar_complement(move values)
+    others.mask ^= GUARD_SHAPES
+    others
+}
+
+priv fn narrow_binding(mut facts: Inference, document: Document, id: BindingId, move values: Scalar) {
+    let .Some(ty) = flow_value(facts.flow, id) else { return }
+    let narrowed = narrowed_type(mut facts, document, ty, move values)
+    if narrowed != .Some(ty) {
+        flow_narrow(mut facts.flow, id, narrowed)
+    }
+}
+
+/// Keeps `ty` itself if all of its values remain, and with it the name of an alias.
+priv fn narrowed_type(mut facts: Inference, document: Document, ty: TypeId, move values: Scalar) -> Option<TypeId> {
+    if values.mask & GUARD_LOST != 0 {
+        return .None
+    }
+    let work = ScalarWork {}
+    let .Some(current) = bounded_scalar(facts.types, document, ty, mut facts.budget, mut work) else {
+        return if values.mask & opaque_shape(facts.types, ty) != 0 { .Some(ty) } else { .None }
+    }
+    let shapes = values.mask & GUARD_SHAPES
+    let partial = shapes != 0 && shapes != GUARD_SHAPES || values.mask & GUARD_VAGUE != 0
+    if partial && current.mask & SCALAR_OTHER != 0 {
+        return .None
+    }
+    values.mask &= SCALAR_OTHER - 1
+    if shapes == GUARD_SHAPES {
+        values.mask |= SCALAR_OTHER
+    }
+    if scalar_subset(current, values) {
+        return .Some(ty)
+    }
+    .Some(scalar_type(mut facts.types.store, combine_scalars(move current, move values, .Intersection)))
+}
+
+/// The `GUARD_SHAPES` bit of a type that has only tables or only functions, or 0.
+priv fn opaque_shape(types: LocalTypes, ty: TypeId) -> u32 {
+    let at = ty
+    // An alias can lead back to itself.
+    for _ in 0..MAX_TYPE_DEPTH {
+        let alias = match types.store.nodes[at.raw.to_u64()] {
+            .Table(_) => return GUARD_TABLE,
+            .Function(_) => return GUARD_FUNCTION,
+            .Named(binding) => binding,
+            .Applied(i) => types.store.applications[i.to_u64()].alias,
+            _ => return 0,
+        }
+        let .Alias(index) = types.bindings[alias.raw.to_u64()] else { return 0 }
+        at = types.store.aliases[index.to_u64()].body
+    }
+    0
+}

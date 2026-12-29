@@ -1,0 +1,199 @@
+namespace luau_lsp
+
+/// What is known of one binding at the current point of the walk.
+@derive(Copy)
+priv struct FlowSlot {
+    /// Tells the values of one binding apart. A check narrows a value without replacing it.
+    def: u32 = 0,
+    /// Definitions increase with each write. A join that still contains the incoming definition
+    /// has an oldest contributor no newer than that definition, even through nested branches.
+    oldest: u32 = 0,
+    /// The mark under which the trail already has this slot, or under which the binding began.
+    logged: u32 = 0,
+    /// The type the value was assigned, which is all that outlives the branch that assigned it.
+    assigned: Option<TypeId> = .None,
+    current: Option<TypeId> = .None,
+}
+
+@derive(Copy)
+priv struct FlowChange {
+    id: BindingId,
+    slot: FlowSlot,
+}
+
+priv struct Flow {
+    /// By binding.
+    slots: Vec<FlowSlot> = [],
+    /// The slots to put back, each logged once per open mark. Empty while no mark is open.
+    trail: Vec<FlowChange> = [],
+    /// The innermost open mark, or 0.
+    mark: u32 = 0,
+    marks: u32 = 0,
+    defs: u32 = 0,
+}
+
+/// Opens at `flow_mark` and closes at its one `flow_take` or `flow_restore`. Each arm of a branch
+/// needs its own.
+@derive(Copy)
+priv struct FlowMark {
+    trail: u64,
+    outer: u32,
+}
+
+/// The slots that differ from those at the mark, in increasing order of `id`.
+priv struct FlowDelta {
+    changes: Vec<FlowChange> = [],
+}
+
+priv fn new_flow(bindings: [BindingType]) -> Flow {
+    let slots: Vec<FlowSlot> = Vec.with_capacity(bindings.len())
+    for binding in bindings {
+        let ty: Option<TypeId> = if binding is .Value(known) { .Some(known) } else { .None }
+        slots.push(FlowSlot { assigned: ty, current: ty })
+    }
+    Flow { slots }
+}
+
+priv fn flow_value(flow: Flow, id: BindingId) -> Option<TypeId> {
+    flow.slots[id.raw.to_u64()].current
+}
+
+/// Starts a binding. No path around the innermost mark can see it, so there is nothing to undo.
+priv fn flow_declare(mut flow: Flow, id: BindingId, ty: Option<TypeId>) {
+    flow.defs += 1
+    flow.slots[id.raw.to_u64()] = FlowSlot { def: flow.defs, oldest: flow.defs, logged: flow.mark, assigned: ty, current: ty }
+}
+
+/// Replaces the value of a binding.
+priv fn flow_assign(mut flow: Flow, id: BindingId, ty: Option<TypeId>) {
+    log_slot(mut flow, id)
+    flow_declare(mut flow, id, ty)
+}
+
+/// Changes what is known of the same value. `.None` hides what was known before.
+priv fn flow_narrow(mut flow: Flow, id: BindingId, ty: Option<TypeId>) {
+    if flow_value(flow, id) != ty {
+        log_slot(mut flow, id)
+        flow.slots[id.raw.to_u64()].current = ty
+    }
+}
+
+priv fn log_slot(mut flow: Flow, id: BindingId) {
+    let i = id.raw.to_u64()
+    let slot = flow.slots[i]
+    if slot.logged != flow.mark {
+        flow.trail.push(FlowChange { id, slot })
+        flow.slots[i].logged = flow.mark
+    }
+}
+
+priv fn flow_mark(mut flow: Flow) -> FlowMark {
+    let mark = FlowMark { trail: flow.trail.len(), outer: flow.mark }
+    flow.marks += 1
+    flow.mark = flow.marks
+    mark
+}
+
+/// Undoes every change since `mark`, and returns what they came to.
+priv fn flow_take(mut flow: Flow, mark: FlowMark) -> FlowDelta {
+    let changes: Vec<FlowChange> = []
+    for i in mark.trail..flow.trail.len() {
+        let before = flow.trail[i]
+        let slot = flow.slots[before.id.raw.to_u64()]
+        if slot.def != before.slot.def || slot.current != before.slot.current {
+            changes.push(FlowChange { id: before.id, slot })
+        }
+    }
+    flow_restore(mut flow, mark)
+    std.slice.sort_by_key(mut changes, { change => change.id.raw })
+    FlowDelta { changes }
+}
+
+/// Undoes every change since `mark`.
+priv fn flow_restore(mut flow: Flow, mark: FlowMark) {
+    let at = flow.trail.len()
+    while at > mark.trail {
+        at -= 1
+        let before = flow.trail[at]
+        flow.slots[before.id.raw.to_u64()] = before.slot
+    }
+    flow.trail.truncate(mark.trail)
+    flow.mark = mark.outer
+}
+
+/// Continues from the end of the only path that goes on.
+priv fn flow_apply(mut flow: Flow, delta: FlowDelta) {
+    for change in delta.changes {
+        log_slot(mut flow, change.id)
+        let slot = change.slot
+        slot.logged = flow.mark
+        flow.slots[change.id.raw.to_u64()] = slot
+    }
+}
+
+/// Forgets the values that `delta` replaced. What it only narrowed stays as it is.
+priv fn flow_forget_writes(mut flow: Flow, delta: FlowDelta) {
+    for change in delta.changes {
+        if change.slot.def != flow.slots[change.id.raw.to_u64()].def {
+            flow_assign(mut flow, change.id, .None)
+        }
+    }
+}
+
+/// Joins two paths that both began at the current state.
+priv fn flow_merge(mut facts: Inference, document: Document, left: FlowDelta, right: FlowDelta) {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < left.changes.len() || j < right.changes.len() {
+        let from_left = j == right.changes.len()
+            || i < left.changes.len() && left.changes[i].id.raw <= right.changes[j].id.raw
+        let id = if from_left { left.changes[i].id } else { right.changes[j].id }
+        let base = facts.flow.slots[id.raw.to_u64()]
+        let a = base
+        let b = base
+        if from_left {
+            a = left.changes[i].slot
+            i += 1
+        }
+        if j < right.changes.len() && right.changes[j].id == id {
+            b = right.changes[j].slot
+            j += 1
+        }
+        if a.def != base.def || b.def != base.def {
+            // The base goes first, so that its spelling wins over an equal type.
+            let ty = if b.def == base.def {
+                flow_union(mut facts, document, base.current, a.assigned)
+            } else {
+                let other = if a.def == base.def { base.current } else { a.assigned }
+                flow_union(mut facts, document, other, b.assigned)
+            }
+            let oldest = std.num.min(a.oldest, b.oldest)
+            if oldest <= base.def && a.def != base.def && b.def != base.def {
+                // A nested join used the branch's narrower view of the input. Outside the
+                // branch the same surviving value must be read in the enclosing scope.
+                ty = flow_union(mut facts, document, base.current, ty)
+            }
+            flow_assign(mut facts.flow, id, ty)
+            facts.flow.slots[id.raw.to_u64()].oldest = oldest
+        }
+    }
+}
+
+/// The type of a value that has either type, or `.None` if either is unknown or not a scalar.
+priv fn flow_union(mut facts: Inference, document: Document, a: Option<TypeId>, b: Option<TypeId>) -> Option<TypeId> {
+    if a == b { return a }
+    let first = a?
+    let second = b?
+    let work = ScalarWork {}
+    let left = bounded_scalar(facts.types, document, first, mut facts.budget, mut work)?
+    let right = bounded_scalar(facts.types, document, second, mut facts.budget, mut work)?
+    if covers(left, right) { return a }
+    if covers(right, left) { return b }
+    let union = combine_scalars(move left, move right, .Union)
+    .Some(scalar_type(mut facts.types.store, move union))
+}
+
+/// Whether adding `part` to `set` changes nothing.
+priv fn covers(set: Scalar, part: Scalar) -> bool {
+    (set.suppress || !part.suppress) && scalar_subset(part, set)
+}

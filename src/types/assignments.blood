@@ -1,0 +1,136 @@
+namespace luau_lsp
+
+/// `node` is a `Local`, which in a condition declares its variable like any other.
+priv fn flow_local(mut facts: Inference, document: Document, node: Node) {
+    let file = parsed_file(document)
+    let .Some(names) = find_child(file.tree, node, .Bindings) else { return }
+    let values = adjusted_values(mut facts, document, node, names.child_count)
+    for i in 0..names.child_count {
+        let .Some(id) = name_binding(facts, first_child(file.tree, child_at(file, names, i))) else { continue }
+        let at = id.raw.to_u64()
+        let known: Option<TypeId> = if facts.types.bindings[at] is .Value(ty) { .Some(ty) } else { .None }
+        if facts.annotated[at] {
+            flow_declare(mut facts.flow, id, known)
+            continue
+        }
+        let value = values[i.to_u64()]
+        facts.types.bindings[at] = if value is .Some(ty) { .Value(ty) } else { .Unavailable }
+        flow_declare(mut facts.flow, id, value)
+    }
+}
+
+/// `node` is an `Assign` or a `CompoundAssign`.
+priv fn flow_assignment(mut facts: Inference, document: Document, node: Node) {
+    let file = parsed_file(document)
+    let first = first_child(file.tree, node)
+    if node.kind == .CompoundAssign {
+        // Luau gives the variable no new type here, and reads it after the value.
+        let _ = flow_expression(mut facts, document, last_child(file.tree, node))
+        let _ = flow_expression(mut facts, document, first)
+        return
+    }
+    let values = adjusted_values(mut facts, document, node, first.child_count)
+    for i in 0..first.child_count {
+        let target = child_at(file, first, i)
+        if target.kind == .Name {
+            assign_binding(mut facts, document, target.first, values[i.to_u64()])
+        } else {
+            let _ = flow_expression(mut facts, document, target)
+        }
+    }
+}
+
+/// Writes `value` to the variable named at `token`, which is not its declaration.
+priv fn assign_binding(mut facts: Inference, document: Document, token: u32, value: Option<TypeId>) {
+    let .Some(reference) = reference_at(document.resolution, token) else { return }
+    // Luau leaves a write from an inner function out of both the flow and the declared type.
+    if reference.captured {
+        return
+    }
+    let .Some(id) = bound_target(reference.target) else { return }
+    let at = id.raw.to_u64()
+    let kind = document.resolution.bindings[at].kind
+    if facts.annotated[at] && kind != .Declared {
+        let held = held_type(mut facts, document, facts.types.bindings[at], value)
+        flow_assign(mut facts.flow, id, held)
+        return
+    }
+    flow_assign(mut facts.flow, id, value)
+    // Without a type for every value so far, the variable has none.
+    if kind is .Local | .Loop && facts.types.bindings[at] is .Value(declared) {
+        let all = flow_union(mut facts, document, .Some(declared), value)
+        facts.types.bindings[at] = if all is .Some(ty) { .Value(ty) } else { .Unavailable }
+    }
+}
+
+/// What a variable with the annotation `declared` holds after a write of `value`. An annotation
+/// that takes in errors, such as `any`, adds them to every value.
+priv fn held_type(
+    mut facts: Inference,
+    document: Document,
+    declared: BindingType,
+    value: Option<TypeId>,
+) -> Option<TypeId> {
+    let ty = value?
+    let .Value(contract) = declared else { return .None }
+    if facts.types.store.nodes[contract.raw.to_u64()] is .Table(_) | .Function(_) {
+        return value
+    }
+    let work = ScalarWork {}
+    let allowed = bounded_scalar(facts.types, document, contract, mut facts.budget, mut work)?
+    if !allowed.suppress {
+        return value
+    }
+    let .Some(set) = bounded_scalar(facts.types, document, ty, mut facts.budget, mut work) else {
+        return .Some(add_type(mut facts.types.store, .Suppressed(ty)))
+    }
+    set.suppress = true
+    .Some(scalar_type(mut facts.types.store, move set))
+}
+
+/// Evaluates every value of a `Local` or an `Assign` in order, even one that no variable takes,
+/// and returns what each of its `count` variables gets.
+priv fn adjusted_values(mut facts: Inference, document: Document, node: Node, count: u32) -> Vec<Option<TypeId>> {
+    let file = parsed_file(document)
+    let .Some(list) = find_child(file.tree, node, .Values) else {
+        // Anything but the names stands for a missing `=`.
+        let unset: Option<TypeId> = if node.kind == .Local && node.child_count == 1 {
+            .Some(primitive_type(mut facts.types.store, .Nil))
+        } else {
+            .None
+        }
+        return Vec.filled(count.to_u64(), unset)
+    }
+    let types: Vec<Option<TypeId>> = Vec.with_capacity(count.to_u64())
+    for i in 0..list.child_count {
+        let value = child_at(file, list, i)
+        let broken = value.kind != .FunctionExpr && has_syntax_error(file, value.first, value.end)
+        if value.kind == .Call && i + 1 == list.child_count && i + 1 < count {
+            let pack = flow_call(mut facts, document, value)
+            for at in i..count {
+                let ty: Option<TypeId> = if !broken && pack is .Some(returned) {
+                    returned_type(mut facts.types.store, returned, (at - i).to_u64())
+                } else {
+                    .None
+                }
+                types.push(ty)
+            }
+            return types
+        }
+        let ty = flow_expression(mut facts, document, value)
+        if i < count {
+            types.push(if broken { .None } else { ty })
+        }
+    }
+    if list.child_count < count {
+        let rest: Option<TypeId> = if last_child(file.tree, list).kind is .Vararg | .Error | .Missing {
+            .None
+        } else {
+            .Some(primitive_type(mut facts.types.store, .Nil))
+        }
+        for _ in list.child_count..count {
+            types.push(rest)
+        }
+    }
+    types
+}

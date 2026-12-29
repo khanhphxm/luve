@@ -3,20 +3,27 @@ namespace luau_lsp
 /// The string and boolean literals that variables hold, and what the uses of those expect. Copies
 /// share the literal of the original.
 priv struct Literals {
-    /// By binding.
+    /// By binding: the source literal and the first use after which it might not be the value.
     held: Vec<HeldLiteral>,
+    conditional: Vec<bool> = [],
     sources: Vec<LiteralSource>,
     demands: Vec<LiteralDemand>,
-    /// The indices of `Return` nodes that give such a variable back, until their function ends.
-    returns: Vec<u32>,
+    /// By binding then token: a test no longer constrains a value written after it.
+    tests: Vec<(u32, u32)> = [],
+    returns: Vec<ReturnedLiteral>,
 }
 
-/// `source` is an index into `Literals.sources`, or `std.u32.MAX`. A `refined` variable is a copy
-/// from where a check may have narrowed the original, so what it is used for says nothing about it.
+@derive(Copy)
+priv struct ReturnedLiteral {
+    token: u32,
+    slot: u32,
+    source: u32,
+}
+
 @derive(Copy)
 priv struct HeldLiteral {
-    source: u32,
-    refined: bool,
+    source: u32 = std.u32.MAX,
+    stop: u32 = std.u32.MAX,
 }
 
 /// `demand` is an index into `Literals.demands`, or `std.u32.MAX` while nothing is expected.
@@ -29,7 +36,6 @@ priv struct LiteralSource {
 
 priv struct LiteralDemand {
     literal: TypeId,
-    wide: TypeId,
     bounds: LiteralBounds,
 }
 
@@ -43,8 +49,97 @@ priv enum Callee {
 }
 
 priv fn no_literals(bindings: u64) -> Literals {
-    let held = Vec.filled(bindings, HeldLiteral { source: std.u32.MAX, refined: false })
-    Literals { held, sources: [], demands: [], returns: [] }
+    Literals { held: Vec.filled(bindings, HeldLiteral {}), sources: [], demands: [], returns: [] }
+}
+
+/// This pass links expectations to literal initializers, not to a later assignment or to the
+/// result of narrowing a value. It never supplies the type of a read; the flow walk does that.
+priv fn collect_demands(mut facts: Inference, document: Document) {
+    let file = parsed_file(document)
+    let nodes = file.tree.nodes.view_of()
+    let tests = Vec.filled(file.tokens.len(), false)
+    facts.literals.conditional = Vec.filled(file.tokens.len(), false)
+    let at = nodes.len()
+    while at > 0 {
+        at -= 1
+        let node = nodes[at]
+        let condition = match node.kind {
+            .If | .ElseIf | .IfExpr | .While => first_child(file.tree, node),
+            .Repeat => last_child(file.tree, node),
+            .Call => asserted_condition(document, node) ?? continue,
+            .Binary => {
+                let rhs = last_child(file.tree, node)
+                let op = file.tokens[token_before(file.tokens, rhs.first).to_u64()].kind
+                if op is .ReservedAnd | .ReservedOr && !facts.literals.conditional[rhs.first.to_u64()] {
+                    for i in rhs.first..rhs.end { facts.literals.conditional[i.to_u64()] = true }
+                }
+                continue
+            }
+            _ => continue,
+        }
+        if !tests[condition.first.to_u64()] {
+            for i in condition.first..condition.end { tests[i.to_u64()] = true }
+        }
+    }
+    for reference in document.resolution.references {
+        if reference.target is .Bound(id) && (reference.captured && reference.access != .Read || tests[reference.token.to_u64()]) {
+            facts.literals.tests.push((id.raw, reference.token))
+        }
+    }
+    facts.literals.tests.sort()
+    // A write inside one arm can constrain later uses in that block, not a sibling or the
+    // continuation. Only the ordered flow pass can decide which values survive the join.
+    let ends: Vec<(u32, u32)> = []
+    for block in nodes {
+        if block.kind != .Block { continue }
+        for child in children_of(file.tree, block) {
+            if nodes[child.to_u64()].kind == .Assign { ends.push((child, block.end)) }
+        }
+    }
+    ends.sort()
+    let next: u64 = 0
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        match node.kind {
+            .Local => observe_local(mut facts, document, node),
+            .Assign => {
+                let end = if next < ends.len() && ends[next].0 == i {
+                    next += 1
+                    ends[next - 1].1
+                } else { node.end }
+                expect_targets(mut facts, document, node, end)
+            }
+            .Call => expect_arguments(mut facts, document, node),
+            .Return => defer_return(mut facts, document, node),
+            .FunctionBody => expect_returns(mut facts, document, node, i.to_u32()),
+            _ => {}
+        }
+    }
+    settle_literals(mut facts)
+    facts.literals = no_literals(0)
+}
+
+priv fn observe_local(mut facts: Inference, document: Document, node: Node) {
+    let file = parsed_file(document)
+    let .Some(names) = find_child(file.tree, node, .Bindings) else { return }
+    let .Some(values) = find_child(file.tree, node, .Values) else { return }
+    expect_annotations(mut facts, document, names, values)
+    for i in 0..std.num.min(names.child_count, values.child_count) {
+        let binding = child_at(file, names, i)
+        if binding.child_count != 1 { continue }
+        let .Some(id) = name_binding(facts, first_child(file.tree, binding)) else { continue }
+        let value = ungrouped(file.tree, child_at(file, values, i))
+        let at = id.raw.to_u64()
+        if literal_origin(mut facts, document, value) is .Some(source) {
+            hold_literal(mut facts.literals, id, source, node.end, std.u32.MAX)
+        } else if !facts.written[at] {
+            if function_body(facts, document, value) is .Some(body) {
+                facts.bodies[at] = body
+            } else if value.kind == .Name && signature_value(facts, document, value) is .Some(ty) {
+                facts.types.bindings[at] = .Value(ty)
+            }
+        }
+    }
 }
 
 /// The expression inside any complete parentheses.
@@ -56,20 +151,21 @@ priv fn ungrouped(tree: Tree, node: Node) -> Node {
     value
 }
 
-/// Records what literal the variable `id` holds, if `value` is one or a copy of one.
-priv fn hold_literal(mut facts: Inference, document: Document, id: BindingId, value: Node, wide: TypeId) {
-    let literal = ungrouped(document.tree, value)
-    let at = id.raw.to_u64()
-    if literal.kind is .String | .Boolean {
-        let source = facts.literals.sources.len().to_u32()
-        facts.literals.sources.push(LiteralSource { token: literal.first, wide, demand: std.u32.MAX })
-        facts.literals.held[at] = HeldLiteral { source, refined: false }
-    } else if literal.kind == .Name && !facts.literals.sources.is_empty() {
-        let .Some(.Bound(from)) = target_at(document, literal.first) else { return }
-        let original = facts.literals.held[from.raw.to_u64()]
-        let refined = original.refined || literal.first > facts.uses[from.raw.to_u64()].guard
-        facts.literals.held[at] = HeldLiteral { source: original.source, refined }
-    }
+priv fn hold_literal(mut literals: Literals, id: BindingId, source: u32, start: u32, end: u32) {
+    let tests = literals.tests.view_of()
+    let next = std.slice.partition_point(tests, { guard => guard.0 < id.raw || guard.0 == id.raw && guard.1 < start })
+    let stop = if next < tests.len() && tests[next].0 == id.raw { std.num.min(end, tests[next].1) } else { end }
+    literals.held[id.raw.to_u64()] = HeldLiteral { source, stop }
+}
+
+priv fn literal_origin(mut facts: Inference, document: Document, value: Node) -> Option<u32> {
+    if !(value.kind is .Boolean | .String) { return reached_literal(facts, document, value) }
+    if has_syntax_error(parsed_file(document), value.first, value.end) { return .None }
+    let kind = if value.kind == .String { Primitive.String } else { Primitive.Boolean }
+    let wide = primitive_type(mut facts.types.store, kind)
+    let index = facts.literals.sources.len().to_u32()
+    facts.literals.sources.push(LiteralSource { token: value.first, wide, demand: std.u32.MAX })
+    .Some(index)
 }
 
 /// The literal that has to fit whatever is expected of `value`.
@@ -83,8 +179,10 @@ priv fn reached_literal(facts: Inference, document: Document, value: Node) -> Op
     }
     let .Some(.Bound(id)) = target_at(document, name.first) else { return .None }
     let held = facts.literals.held[id.raw.to_u64()]
-    let refined = held.refined || name.first > facts.uses[id.raw.to_u64()].guard || facts.guarded[name.first.to_u64()] == .ShortCircuit
-    if held.source == std.u32.MAX || refined { .None } else { .Some(held.source) }
+    if held.source == std.u32.MAX || name.first > held.stop || facts.literals.conditional[name.first.to_u64()] {
+        return .None
+    }
+    .Some(held.source)
 }
 
 priv fn expect_type(mut facts: Inference, document: Document, source: u32, expected: TypeId) {
@@ -94,7 +192,7 @@ priv fn expect_type(mut facts: Inference, document: Document, source: u32, expec
         let file = parsed_file(document)
         let .Some(literal) = singleton_type(mut facts.types.store, file, found.token) else { return }
         at = facts.literals.demands.len()
-        facts.literals.demands.push(LiteralDemand { literal, wide: found.wide, bounds: LiteralBounds {} })
+        facts.literals.demands.push(LiteralDemand { literal, bounds: LiteralBounds {} })
         facts.literals.sources[source.to_u64()].demand = at.to_u32()
     }
     let literal = facts.literals.demands[at].literal
@@ -121,23 +219,29 @@ priv fn expect_annotations(mut facts: Inference, document: Document, names: Node
     }
 }
 
-/// `node` is an `Assign`. Only an annotation gives a variable that is written a type, except that a
-/// local function has that of its first value.
-priv fn expect_targets(mut facts: Inference, document: Document, node: Node) {
+priv fn expect_targets(mut facts: Inference, document: Document, node: Node, end: u32) {
     let file = parsed_file(document)
-    let .Some(values) = find_child(file.tree, node, .Values) else { return }
+    let .Some(list) = find_child(file.tree, node, .Values) else { return }
     let targets = first_child(file.tree, node)
-    for i in 0..std.num.min(targets.child_count, values.child_count) {
+    let writes: Vec<(BindingId, u32)> = []
+    for i in 0..targets.child_count {
         let target = child_at(file, targets, i)
-        if target.kind != .Name {
-            continue
-        }
-        let .Some(source) = reached_literal(facts, document, child_at(file, values, i)) else { continue }
-        let .Some(.Bound(id)) = target_at(document, target.first) else { continue }
-        let at = id.raw.to_u64()
-        if document.resolution.bindings[at].kind != .Function && facts.types.bindings[at] is .Value(expected) {
+        if target.kind != .Name { continue }
+        let .Some(reference) = reference_at(document.resolution, target.first) else { continue }
+        let .Bound(id) = reference.target else { continue }
+        let source = if i < list.child_count {
+            let value = ungrouped(file.tree, child_at(file, list, i))
+            literal_origin(mut facts, document, value) ?? std.u32.MAX
+        } else { std.u32.MAX }
+        if source != std.u32.MAX && facts.annotated[id.raw.to_u64()]
+            && facts.types.bindings[id.raw.to_u64()] is .Value(expected)
+        {
             expect_type(mut facts, document, source, expected)
         }
+        if !reference.captured { writes.push((id, source)) }
+    }
+    for (id, source) in writes {
+        hold_literal(mut facts.literals, id, source, node.end, end)
     }
 }
 
@@ -148,7 +252,7 @@ priv fn expect_arguments(mut facts: Inference, document: Document, node: Node) {
     let callee: Option<Callee> = .None
     for i in 0..arguments.child_count {
         let .Some(source) = reached_literal(facts, document, child_at(file, arguments, i)) else { continue }
-        let known = callee ?? find_callee(mut facts, document, first_child(file.tree, node))
+        let known = callee ?? find_callee(facts, document, first_child(file.tree, node))
         callee = .Some(known)
         let expected = match known {
             .Signature(pack) => expected_item(facts.types.store, pack, i.to_u64()),
@@ -161,13 +265,26 @@ priv fn expect_arguments(mut facts: Inference, document: Document, node: Node) {
     }
 }
 
-priv fn find_callee(mut facts: Inference, document: Document, node: Node) -> Callee {
-    if value_type(mut facts, document, node) is .Some(ty) {
+priv fn signature_value(facts: Inference, document: Document, node: Node) -> Option<TypeId> {
+    let .Some(.Bound(id)) = target_at(document, node.first) else { return .None }
+    let index = id.raw.to_u64()
+    if facts.written[index] { return .None }
+    let .Value(ty) = facts.types.bindings[index] else { return .None }
+    if facts.types.store.nodes[ty.raw.to_u64()] is .Function(_) { .Some(ty) } else { .None }
+}
+
+priv fn find_callee(facts: Inference, document: Document, node: Node) -> Callee {
+    let function = ungrouped(document.tree, node)
+    if function.kind == .Name && signature_value(facts, document, function) is .Some(ty) {
         let store = facts.types.store
         let .Some(i) = plain_signature(store, ty) else { return .Unknown }
         return .Signature(store.functions[i].parameters)
     }
     let .Some(body) = function_body(facts, document, node) else { return .Unknown }
+    if type_of_body(facts.signatures, body) is .Some(ty) {
+        let .Some(i) = plain_signature(facts.types.store, ty) else { return .Unknown }
+        return .Signature(facts.types.store.functions[i].parameters)
+    }
     let generic = find_child(document.tree, document.tree.nodes[body.to_u64()], .TypeParameters).is_some()
     if generic { .Unknown } else { .Body(body) }
 }
@@ -183,7 +300,7 @@ priv fn function_body(facts: Inference, document: Document, value: Node) -> Opti
         .Name => {
             let .Some(.Bound(id)) = target_at(document, function.first) else { return .None }
             let body = facts.bodies[id.raw.to_u64()]
-            if body == std.u32.MAX || facts.uses[id.raw.to_u64()].written { .None } else { .Some(body) }
+            if body == std.u32.MAX || facts.written[id.raw.to_u64()] { .None } else { .Some(body) }
         }
         _ => .None,
     }
@@ -208,26 +325,24 @@ priv fn expected_item(store: TypeStore, pack: PackId, i: u64) -> Option<TypeId> 
     known
 }
 
-/// Keeps the `Return` at index `id` for its function, which comes after it in `Tree.nodes`.
-priv fn defer_return(mut facts: Inference, document: Document, node: Node, id: u32) {
+/// Save the source here, not when the function ends: another branch might reassign the name.
+priv fn defer_return(mut facts: Inference, document: Document, node: Node) {
     if node.child_count == 0 {
         return
     }
     let file = parsed_file(document)
     let values = first_child(file.tree, node)
     for i in 0..values.child_count {
-        if reached_literal(facts, document, child_at(file, values, i)).is_some() {
-            facts.literals.returns.push(id)
-            return
+        if reached_literal(facts, document, child_at(file, values, i)) is .Some(source) {
+            facts.literals.returns.push(ReturnedLiteral { token: node.first, slot: i, source })
         }
     }
 }
 
 /// `node` is the `FunctionBody` at index `id`. Functions inside it have taken their own returns.
 priv fn expect_returns(mut facts: Inference, document: Document, node: Node, id: u32) {
-    let file = parsed_file(document)
     let first = facts.literals.returns.len()
-    while first > 0 && file.tree.nodes[facts.literals.returns[first - 1].to_u64()].first >= node.first {
+    while first > 0 && facts.literals.returns[first - 1].token >= node.first {
         first -= 1
     }
     if first == facts.literals.returns.len() {
@@ -235,12 +350,9 @@ priv fn expect_returns(mut facts: Inference, document: Document, node: Node, id:
     }
     if return_pack(mut facts, document, node, id) is .Some(pack) {
         for at in first..facts.literals.returns.len() {
-            let values = first_child(file.tree, file.tree.nodes[facts.literals.returns[at].to_u64()])
-            for i in 0..values.child_count {
-                let .Some(source) = reached_literal(facts, document, child_at(file, values, i)) else { continue }
-                if expected_item(facts.types.store, pack, i.to_u64()) is .Some(expected) {
-                    expect_type(mut facts, document, source, expected)
-                }
+            let item = facts.literals.returns[at]
+            if expected_item(facts.types.store, pack, item.slot.to_u64()) is .Some(expected) {
+                expect_type(mut facts, document, item.source, expected)
             }
         }
     }
@@ -261,23 +373,16 @@ priv fn return_pack(mut facts: Inference, document: Document, node: Node, id: u3
     read_pack(mut facts.types.store, document, first_child(file.tree, returns), 0)
 }
 
-/// Gives every variable that holds an expected literal the type that all its uses agree on.
+/// Store facts at the producing expression, not at the variable's last assignment.
 priv fn settle_literals(mut facts: Inference) {
-    if facts.literals.demands.is_empty() {
-        return
-    }
-    let settled: Vec<TypeId> = Vec.with_capacity(facts.literals.demands.len())
-    for demand in facts.literals.demands {
-        settled.push(settled_literal(demand.bounds, demand.literal, demand.wide))
-    }
-    for i in 0..facts.literals.held.len() {
-        let source = facts.literals.held[i].source
-        if source == std.u32.MAX {
-            continue
-        }
-        let demand = facts.literals.sources[source.to_u64()].demand
-        if demand != std.u32.MAX {
-            facts.types.bindings[i] = .Value(settled[demand.to_u64()])
+    if facts.literals.demands.is_empty() { return }
+    for source in facts.literals.sources {
+        if source.demand == std.u32.MAX { continue }
+        let demand: view LiteralDemand = facts.literals.demands[source.demand.to_u64()]
+        let ty = settled_literal(demand.bounds, demand.literal, source.wide)
+        if ty != source.wide {
+            facts.settled.push(TypedRead { token: source.token, ty: .Some(ty) })
         }
     }
+    std.slice.sort_by_key(mut facts.settled, { entry => entry.token })
 }
