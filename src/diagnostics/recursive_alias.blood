@@ -1,0 +1,657 @@
+namespace luau_lsp
+
+/// How many terms the check may visit in one file. After that it reports only what it has found.
+priv const MAX_ALIAS_WORK: u64 = 262_144
+
+priv const EMPTY_PACK: u32 = 0
+priv const NOT_COPIED: u32 = 4_294_967_295
+priv const TO_COPY: u32 = 4_294_967_294
+
+@derive(Copy, Eq)
+priv enum TermKind {
+    /// A type parameter, or a type with nothing in it that matters here.
+    Leaf,
+    /// A type that is not known. It can stand for any other.
+    Failed,
+    /// Holds other types in a way that does not matter here.
+    Parts,
+    /// A union or an intersection.
+    Join,
+    Pack,
+    /// The last child is the rest of the pack.
+    OpenPack,
+    Variadic,
+    /// A pack parameter, or a pack that is not known.
+    NamedPack,
+    /// The body of an alias.
+    Alias(u32),
+    /// An alias with arguments that is still to be replaced by its body.
+    Use(u32),
+    /// The same for a type function, and for an alias whose body is in another file.
+    Computed,
+    Imported,
+    Same(u32),
+}
+
+/// Two types are the same here only if they are the same term. `mark` and `copy` belong to the
+/// walk that last visited the term.
+@derive(Copy)
+priv struct AliasTerm {
+    kind: TermKind,
+    start: u64 = 0,
+    count: u64 = 0,
+    queued: bool = false,
+    mark: u32 = 0,
+    copy: u32 = NOT_COPIED,
+}
+
+priv struct AliasBody {
+    source: Node,
+    scope: ScopeId,
+    /// The types come before the packs.
+    parameters: Vec<u32> = [],
+    defaults: Vec<Option<u32>> = [],
+    types: u64 = 0,
+    /// The empty pack, which holds no use, until the body is read.
+    body: u32 = EMPTY_PACK,
+    /// Whether it can reach an alias that is in a cycle.
+    cyclic: bool,
+    /// The last use in the body that fails, and the body if the alias is wrong only as a whole.
+    failed_use: Option<Node> = .None,
+    failed_body: Option<Node> = .None,
+}
+
+/// `owner` is the alias that holds the use, if a failure there counts for it.
+@derive(Copy)
+priv struct AliasStep {
+    term: u32,
+    site: Node,
+    owner: Option<u32>,
+    /// Checks the whole body of `owner`, after its uses.
+    whole: bool = false,
+}
+
+priv struct AliasGraph {
+    /// Starts with the empty pack, which is the same wherever it is.
+    terms: Vec<AliasTerm> = [AliasTerm { kind: .Pack }],
+    links: Vec<u32> = [],
+    aliases: Vec<AliasBody> = [],
+    /// By the token of the declared name.
+    indexes: Map<u32, u32> = [],
+    parameters: Map<u32, u32> = [],
+    leaves: Map<str, u32> = [],
+    /// The names of aliases that are themselves, or a union or intersection with themselves, and
+    /// the uses that would make one so.
+    loops: Vec<Node> = [],
+    steps: Vec<AliasStep> = [],
+    expanded: Map<Vec<u32>, u32> = [],
+    pass: u32 = 0,
+    remaining: u64 = MAX_ALIAS_WORK,
+}
+
+/// Where a type is written. Luau does not expand the arguments of an alias by themselves, and does
+/// not report a use in a function type that has generics of its own.
+@derive(Copy)
+priv struct AliasPlace {
+    owner: Option<u32>,
+    argument: bool = false,
+}
+
+/// Reports aliases that have no end, and in strict mode those that use themselves with other
+/// parameters than their own, once each. It expands the aliases in the order of Luau 0.751, which
+/// decides where the problem is and whether two aliases that use each other have one. See
+/// ConstraintSolver::tryDispatch and InfiniteTypeFinder.
+priv fn check_recursive_aliases(mut facts: Inference, document: Document) {
+    let .Some(graph) = cyclic_aliases(document) else { return }
+    read_aliases(mut graph, facts.types, document)
+    let next: u64 = 0
+    while next < graph.steps.len() && spend_work(mut graph) {
+        let step = graph.steps[next]
+        next += 1
+        if step.whole { check_alias_body(mut graph, step) } else { expand_use(mut graph, step) }
+    }
+    for site in graph.loops {
+        let message = "Type contains a self-recursive construct that cannot be resolved."
+        type_problem(mut facts, document, node_span(document, site), "self-recursive-type", message.clone(), .None)
+    }
+    if facts.types.mode != .Strict { return }
+    for alias in graph.aliases {
+        let .Some(site) = if alias.failed_use.is_some() { alias.failed_use } else { alias.failed_body } else { continue }
+        let message = "Recursive type being used with different parameters."
+        let declared = declared_name(document.tree, alias.source).first
+        type_problem(mut facts, document, node_span(document, site), "recursive-alias", message.clone(), .Some(declared))
+    }
+}
+
+/// The aliases of the file without their bodies, or `.None` if no alias can reach itself. The
+/// references are enough to tell, so most files need no terms.
+priv fn cyclic_aliases(document: Document) -> Option<AliasGraph> {
+    let graph = AliasGraph {}
+    let scopes: Map<u32, ScopeId> = []
+    for binding in document.resolution.bindings {
+        if binding.kind == .Alias && binding.visible_from != NEVER_VISIBLE { scopes.insert(binding.token, binding.scope) }
+    }
+    if scopes.is_empty() { return .None }
+    for node in document.tree.nodes {
+        if node.kind != .TypeAlias { continue }
+        let name = declared_name(document.tree, node).first
+        let .Some(scope) = scopes.lookup(name) else { continue }
+        graph.indexes.insert(name, graph.aliases.len().to_u32())
+        graph.aliases.push(AliasBody { source: node, scope, cyclic: true })
+    }
+    // Each alias that is used, with the one that uses it.
+    let edges: Vec<(u64, u64)> = []
+    let open: Vec<u64> = Vec.filled(graph.aliases.len(), 0)
+    let owner: u64 = 0
+    for reference in document.resolution.references {
+        while owner < open.len() && graph.aliases[owner].source.end <= reference.token { owner += 1 }
+        if owner == open.len() { break }
+        let .Bound(id) = reference.target else { continue }
+        if reference.token < graph.aliases[owner].source.first { continue }
+        let .Some(used) = graph.indexes.lookup(document.resolution.bindings[id.raw.to_u64()].token) else { continue }
+        edges.push((used.to_u64(), owner))
+        open[owner] += 1
+    }
+    std.slice.sort_by_key(mut edges, { edge => edge.0 })
+    let closed: Vec<u64> = [i for i in 0..open.len() if open[i] == 0]
+    let next: u64 = 0
+    while next < closed.len() {
+        let used = closed[next]
+        next += 1
+        graph.aliases[used].cyclic = false
+        for i in std.slice.partition_point(edges, { edge => edge.0 < used })..edges.len() {
+            if edges[i].0 != used { break }
+            open[edges[i].1] -= 1
+            if open[edges[i].1] == 0 { closed.push(edges[i].1) }
+        }
+    }
+    if closed.len() == open.len() { .None } else { .Some(graph) }
+}
+
+priv fn spend_work(mut graph: AliasGraph) -> bool {
+    if graph.remaining == 0 { return false }
+    graph.remaining -= 1
+    true
+}
+
+priv fn read_aliases(mut graph: AliasGraph, types: LocalTypes, document: Document) {
+    let tree = document.tree
+    let file = parsed_file(document)
+    // Aliases of one block share the parameters that have the same name.
+    let shared: Map<str, u32> = []
+    for i in 0..graph.aliases.len() {
+        let source = graph.aliases[i].source
+        let .Some(generics) = find_child(tree, source, .TypeParameters) else { continue }
+        let scope = graph.aliases[i].scope.raw
+        for id in children_of(tree, generics) {
+            let parameter = tree.nodes[id.to_u64()]
+            let token = first_child(tree, parameter).first
+            let pack = parameter.kind == .TypeGenericPack
+            let key = "$scope ${token_str(file, file.tokens[token.to_u64()])}"
+            if pack { key.push("...") }
+            let term = shared.lookup(key) ?? add_alias_term(mut graph, if pack { .NamedPack } else { .Leaf }, [])
+            shared.insert(move key, term)
+            graph.parameters.insert(token, term)
+            graph.aliases[i].parameters.push(term)
+            if !pack { graph.aliases[i].types += 1 }
+        }
+    }
+    for i in 0..graph.aliases.len() {
+        let source = graph.aliases[i].source
+        let place = AliasPlace { owner: .Some(i.to_u32()) }
+        if find_child(tree, source, .TypeParameters) is .Some(generics) {
+            for id in children_of(tree, generics) {
+                let parameter = tree.nodes[id.to_u64()]
+                let default: Option<u32> = if parameter.child_count < 2 {
+                    .None
+                } else if parameter.kind == .TypeGenericPack {
+                    .Some(pack_term(mut graph, types, document, last_child(tree, parameter), place, 0))
+                } else {
+                    .Some(type_term(mut graph, types, document, last_child(tree, parameter), place, 0))
+                }
+                graph.aliases[i].defaults.push(default)
+            }
+        }
+        let site = last_child(tree, source)
+        let itself = add_alias_term(mut graph, .Leaf, [])
+        graph.aliases[i].body = itself
+        let body = type_term(mut graph, types, document, site, place, 0)
+        // Only the aliases above have a body so far, so the last one of a loop is the wrong one.
+        if joins(mut graph, body, itself) {
+            graph.loops.push(declared_name(tree, source))
+            body = itself
+        }
+        if graph.remaining == 0 { return }
+        graph.aliases[i].body = body
+        graph.steps.push(AliasStep { term: body, site, owner: place.owner, whole: true })
+    }
+}
+
+priv fn add_alias_term(mut graph: AliasGraph, kind: TermKind, children: [u32]) -> u32 {
+    let id = graph.terms.len().to_u32()
+    graph.terms.push(AliasTerm { kind, start: graph.links.len(), count: children.len() })
+    for child in children { graph.links.push(child) }
+    id
+}
+
+/// Every use of one name that takes no arguments is the same type.
+priv fn leaf_term(mut graph: AliasGraph, document: Document, node: Node, kind: TermKind) -> u32 {
+    let span = node_span(document, node)
+    let name = std.text.from_utf8_lossy(parsed_file(document).source[span.start.to_u64()..span.end.to_u64()])
+    if graph.leaves.lookup(name) is .Some(id) { return id }
+    let id = add_alias_term(mut graph, kind, [])
+    graph.leaves.insert(move name, id)
+    id
+}
+
+priv fn type_term(mut graph: AliasGraph, types: LocalTypes, document: Document, node: Node, place: AliasPlace, depth: u64) -> u32 {
+    let tree = document.tree
+    if depth == MAX_TYPE_DEPTH { return add_alias_term(mut graph, .Failed, []) }
+    match node.kind {
+        .TypeName => named_term(mut graph, types, document, node, place, depth),
+        .TypeGroup => type_term(mut graph, types, document, first_child(tree, node), place, depth + 1),
+        .TypeSingleton if document.tokens[node.first.to_u64()].kind is .ReservedNil | .ReservedTrue | .ReservedFalse => {
+            leaf_term(mut graph, document, node, .Leaf)
+        }
+        .TypeUnion | .TypeIntersection if node.child_count == 1 => {
+            type_term(mut graph, types, document, first_child(tree, node), place, depth + 1)
+        }
+        .TypeUnion | .TypeIntersection => {
+            let members: Vec<u32> = Vec.with_capacity(node.child_count.to_u64())
+            for id in children_of(tree, node) {
+                let member = tree.nodes[id.to_u64()]
+                if member.kind != .TypeOptional { members.push(type_term(mut graph, types, document, member, place, depth + 1)) }
+            }
+            add_alias_term(mut graph, .Join, members)
+        }
+        .TypeTable => {
+            let parts: Vec<u32> = Vec.with_capacity(node.child_count.to_u64())
+            // Luau reads the indexer after the properties, wherever it is.
+            for indexer in [false, true] {
+                for id in children_of(tree, node) {
+                    let field = tree.nodes[id.to_u64()]
+                    if (field.kind == .TypeIndexer) != indexer { continue }
+                    if indexer && field.child_count > 1 {
+                        parts.push(type_term(mut graph, types, document, first_child(tree, field), place, depth + 1))
+                    }
+                    parts.push(type_term(mut graph, types, document, last_child(tree, field), place, depth + 1))
+                }
+            }
+            add_alias_term(mut graph, .Parts, parts)
+        }
+        .TypeFunctionSignature => {
+            let inner = place
+            let parts: Vec<u32> = Vec.with_capacity(2)
+            for id in children_of(tree, node) {
+                let part = tree.nodes[id.to_u64()]
+                match part.kind {
+                    .TypeParameters => inner.owner = .None,
+                    .TypeParameterList => parts.push(pack_term(mut graph, types, document, part, inner, depth + 1)),
+                    .TypeReturn => parts.push(pack_term(mut graph, types, document, first_child(tree, part), inner, depth + 1)),
+                    _ => {}
+                }
+            }
+            add_alias_term(mut graph, .Parts, parts)
+        }
+        // A string is a new type each time, and the type of a `typeof` is not known here.
+        _ => add_alias_term(mut graph, .Leaf, []),
+    }
+}
+
+/// `node` is a list of types, or stands for a list of only itself.
+priv fn pack_term(mut graph: AliasGraph, types: LocalTypes, document: Document, node: Node, place: AliasPlace, depth: u64) -> u32 {
+    let tree = document.tree
+    match node.kind {
+        .TypeGenericPack => {
+            let .Some(.Bound(id)) = target_at(document, first_child(tree, node).first) else {
+                return add_alias_term(mut graph, .NamedPack, [])
+            }
+            graph.parameters.lookup(document.resolution.bindings[id.raw.to_u64()].token) ?? leaf_term(mut graph, document, node, .NamedPack)
+        }
+        .TypeVariadic => {
+            let item = type_term(mut graph, types, document, first_child(tree, node), place, depth + 1)
+            add_alias_term(mut graph, .Variadic, [item])
+        }
+        .TypePack | .TypeParameterList => {
+            let items: Vec<u32> = Vec.with_capacity(node.child_count.to_u64())
+            let open = false
+            for id in children_of(tree, node) {
+                let item = tree.nodes[id.to_u64()]
+                open = item.kind is .TypeVariadic | .TypeGenericPack
+                items.push(if open {
+                    pack_term(mut graph, types, document, item, place, depth + 1)
+                } else {
+                    let ty = if item.kind == .TypeNamedParameter { last_child(tree, item) } else { item }
+                    type_term(mut graph, types, document, ty, place, depth + 1)
+                })
+            }
+            if items.is_empty() { return EMPTY_PACK }
+            if open && items.len() == 1 { items[0] } else { add_alias_term(mut graph, if open { .OpenPack } else { .Pack }, items) }
+        }
+        _ => {
+            let item = type_term(mut graph, types, document, node, place, depth + 1)
+            add_alias_term(mut graph, .Pack, [item])
+        }
+    }
+}
+
+priv fn named_term(mut graph: AliasGraph, types: LocalTypes, document: Document, node: Node, place: AliasPlace, depth: u64) -> u32 {
+    let tree = document.tree
+    let name = first_child(tree, node).first
+    let list = find_child(tree, node, .TypeArguments)
+    let kind: TermKind = .Leaf
+    let room: u64 = 0
+    if qualified_name(tree, node) {
+        let member = tree.nodes[children_of(tree, node)[1].to_u64()].first
+        let known = types.store.qualified.contains(member) || types.store.enum_names.contains(member)
+        kind = if !known { .Failed } else if list.is_some() { .Imported } else { .Leaf }
+    } else if target_at(document, name) is .Some(.Bound(id)) {
+        let binding = document.resolution.bindings[id.raw.to_u64()]
+        if graph.parameters.lookup(binding.token) is .Some(parameter) { return parameter }
+        if graph.indexes.lookup(binding.token) is .Some(index) {
+            let alias: view AliasBody = graph.aliases[index.to_u64()]
+            room = alias.types
+            kind = if list.is_none() && alias.parameters.is_empty() { .Alias(index) } else { .Use(index) }
+        } else if binding.kind == .TypeFunction {
+            kind = .Computed
+        }
+    } else {
+        let file = parsed_file(document)
+        let spelling = token_str(file, file.tokens[name.to_u64()])
+        if types.store.ambient_types.contains(spelling) {
+            if list.is_some() { kind = .Imported }
+        } else if ambient_arity(types, document, spelling).is_none() {
+            kind = .Failed
+        } else if list.is_some() {
+            kind = .Computed
+        }
+    }
+    if kind == .Leaf { return leaf_term(mut graph, document, node, .Leaf) }
+    if kind == .Failed { return add_alias_term(mut graph, .Failed, []) }
+    let arguments: Vec<u32> = []
+    let packs: Vec<u32> = []
+    if list is .Some(given) {
+        let inner = AliasPlace { owner: place.owner, argument: true }
+        for id in children_of(tree, given) {
+            let argument = tree.nodes[id.to_u64()]
+            if !(argument.kind is .TypePack | .TypeVariadic | .TypeGenericPack) {
+                arguments.push(type_term(mut graph, types, document, argument, inner, depth + 1))
+                continue
+            }
+            let pack = pack_term(mut graph, types, document, argument, inner, depth + 1)
+            let items = graph.terms[pack.to_u64()]
+            if arguments.len() < room && items.kind == .Pack && items.count == 1 {
+                arguments.push(graph.links[items.start])
+            } else {
+                packs.push(pack)
+            }
+        }
+    }
+    for pack in packs { arguments.push(pack) }
+    let term = add_alias_term(mut graph, kind, arguments)
+    if !place.argument && kind is .Use(_) | .Computed | .Imported {
+        graph.steps.push(AliasStep { term, site: node, owner: place.owner })
+    }
+    term
+}
+
+/// The term that `id` stands for. Nothing is made to stand for itself.
+priv fn followed(graph: AliasGraph, id: u32) -> u32 {
+    let at = id
+    while true {
+        match graph.terms[at.to_u64()].kind {
+            .Same(next) => at = next,
+            .Alias(index) => at = graph.aliases[index.to_u64()].body,
+            _ => break,
+        }
+    }
+    at
+}
+
+/// `root` and the terms in it, each once and the nearest first. It does not enter a term whose
+/// kind `ends` accepts.
+priv fn reached(mut graph: AliasGraph, root: u32, ends: TermKind -> bool) -> Vec<u32> {
+    graph.pass += 1
+    let order: Vec<u32> = []
+    visit_term(mut graph, mut order, followed(graph, root))
+    let next: u64 = 0
+    while next < order.len() && spend_work(mut graph) {
+        let term = graph.terms[order[next].to_u64()]
+        next += 1
+        if ends(term.kind) { continue }
+        for i in 0..term.count {
+            let child = child_term(graph, term, i)
+            visit_term(mut graph, mut order, child)
+        }
+    }
+    order
+}
+
+priv fn visit_term(mut graph: AliasGraph, mut order: Vec<u32>, id: u32) {
+    if graph.terms[id.to_u64()].mark == graph.pass { return }
+    graph.terms[id.to_u64()].mark = graph.pass
+    graph.terms[id.to_u64()].copy = NOT_COPIED
+    order.push(id)
+}
+
+/// Whether `root` is `id`, or a union or intersection that needs `id` to be known first.
+priv fn joins(mut graph: AliasGraph, root: u32, id: u32) -> bool {
+    reached(mut graph, root, { kind => kind != .Join }).contains(id)
+}
+
+priv fn child_term(graph: AliasGraph, term: AliasTerm, i: u64) -> u32 {
+    followed(graph, graph.links[term.start + i])
+}
+
+/// How many types `pack` starts with, the first of them, and whether nothing can follow them.
+priv fn pack_items(graph: AliasGraph, pack: u32) -> (u64, Option<u32>, bool) {
+    let count: u64 = 0
+    let first: Option<u32> = .None
+    let at = followed(graph, pack)
+    for _ in 0..MAX_TYPE_DEPTH {
+        let term = graph.terms[at.to_u64()]
+        if !(term.kind is .Pack | .OpenPack) { return (count, first, false) }
+        let items = if term.kind == .Pack { term.count } else { term.count - 1 }
+        if first.is_none() && items > 0 { first = .Some(child_term(graph, term, 0)) }
+        count += items
+        if term.kind == .Pack { return (count, first, true) }
+        at = child_term(graph, term, items)
+    }
+    (count, first, false)
+}
+
+priv fn single_item(graph: AliasGraph, pack: u32) -> Option<u32> {
+    let (count, first, closed) = pack_items(graph, pack)
+    if closed && count == 1 { first } else { .None }
+}
+
+priv fn is_pack_term(graph: AliasGraph, id: u32) -> bool {
+    graph.terms[id.to_u64()].kind is .Pack | .OpenPack | .Variadic | .NamedPack
+}
+
+/// One argument for each parameter of the alias that `term` uses. See Luau's saturateArguments.
+priv fn full_arguments(mut graph: AliasGraph, index: u64, term: AliasTerm) -> Vec<u32> {
+    let parameters = graph.aliases[index].parameters.clone()
+    let split = graph.aliases[index].types
+    let types: Vec<u32> = Vec.with_capacity(parameters.len())
+    let extra: Vec<u32> = []
+    let packs: Vec<u32> = []
+    let given: Vec<u32> = [child_term(graph, term, i) for i in 0..term.count]
+    for id in given {
+        if is_pack_term(graph, id) { continue }
+        if types.len() < split { types.push(id) } else { extra.push(id) }
+    }
+    let wanted = parameters.len() - split
+    if !extra.is_empty() && wanted > 0 { packs.push(add_alias_term(mut graph, .Pack, extra)) }
+    for id in given {
+        if !is_pack_term(graph, id) { continue }
+        if types.len() < split && packs.is_empty() && single_item(graph, id) is .Some(item) {
+            types.push(item)
+        } else if packs.len() < wanted {
+            packs.push(id)
+        }
+    }
+    if types.len() < split && packs.is_empty() || types.len() == split && packs.len() < wanted {
+        while types.len() < split {
+            let .Some(default) = graph.aliases[index].defaults[types.len()] else { break }
+            let source = followed(graph, default)
+            types.push(replaced(mut graph, source, parameters[..types.len()], types))
+        }
+        while types.len() == split && packs.len() < wanted {
+            let .Some(default) = graph.aliases[index].defaults[split + packs.len()] else { break }
+            let actual = types.clone()
+            for pack in packs { actual.push(pack) }
+            let source = followed(graph, default)
+            packs.push(replaced(mut graph, source, parameters[..actual.len()], actual))
+        }
+    }
+    if extra.is_empty() && packs.len() + 1 == wanted { packs.push(EMPTY_PACK) }
+    while types.len() < split { types.push(add_alias_term(mut graph, .Failed, [])) }
+    while packs.len() < wanted { packs.push(add_alias_term(mut graph, .NamedPack, [])) }
+    for pack in packs { types.push(pack) }
+    types
+}
+
+/// `root` with `actual` in place of `parameters`. What does not hold any of them is not copied.
+priv fn replaced(mut graph: AliasGraph, root: u32, parameters: [u32], actual: [u32]) -> u32 {
+    let order = reached(mut graph, root, { _ => false })
+    if graph.remaining == 0 { return root }
+    for i in 0..parameters.len() { graph.terms[parameters[i].to_u64()].copy = actual[i] }
+    let changed = true
+    while changed {
+        changed = false
+        for n in 0..order.len() {
+            if !spend_work(mut graph) { return root }
+            let id = order[order.len() - 1 - n]
+            let term = graph.terms[id.to_u64()]
+            if term.copy != NOT_COPIED { continue }
+            for i in 0..term.count {
+                if graph.terms[child_term(graph, term, i).to_u64()].copy == NOT_COPIED { continue }
+                graph.terms[id.to_u64()].copy = TO_COPY
+                changed = true
+                break
+            }
+        }
+    }
+    let first = graph.terms.len()
+    for id in order {
+        let term = graph.terms[id.to_u64()]
+        if term.copy != TO_COPY { continue }
+        graph.terms[id.to_u64()].copy = graph.terms.len().to_u32()
+        let children: Vec<u32> = [child_term(graph, term, i) for i in 0..term.count]
+        let _ = add_alias_term(mut graph, term.kind, children)
+    }
+    for i in first..graph.terms.len() {
+        let term = graph.terms[i]
+        for at in term.start..term.start + term.count {
+            let copy = graph.terms[graph.links[at].to_u64()].copy
+            if copy != NOT_COPIED { graph.links[at] = copy }
+        }
+    }
+    let copy = graph.terms[root.to_u64()].copy
+    if copy == NOT_COPIED { root } else { copy }
+}
+
+/// Whether `root` holds a use of the alias with anything but its own parameters or their defaults.
+priv fn has_other_use(mut graph: AliasGraph, root: u32, index: u32) -> bool {
+    if !graph.aliases[index.to_u64()].cyclic { return false }
+    for id in reached(mut graph, root, { kind => kind == .Use(index) }) {
+        let term = graph.terms[id.to_u64()]
+        if term.kind == .Use(index) && differs(mut graph, index.to_u64(), term) { return true }
+    }
+    false
+}
+
+priv fn differs(mut graph: AliasGraph, index: u64, term: AliasTerm) -> bool {
+    let actual = full_arguments(mut graph, index, term)
+    let alias: view AliasBody = graph.aliases[index]
+    for i in 0..actual.len() {
+        if actual[i] == alias.parameters[i] { continue }
+        if i < alias.types {
+            if graph.terms[actual[i].to_u64()].kind == .Failed { continue }
+            if alias.defaults[i] is .Some(default) && followed(graph, default) == actual[i] { continue }
+        } else {
+            let (count, _, closed) = pack_items(graph, actual[i])
+            if closed && count == 0 { continue }
+        }
+        return true
+    }
+    false
+}
+
+priv fn check_alias_body(mut graph: AliasGraph, step: AliasStep) {
+    let .Some(owner) = step.owner else { return }
+    if graph.terms[followed(graph, step.term).to_u64()].kind is .Use(_) | .Computed | .Imported {
+        // A body that is only a use has to wait until that is expanded.
+        graph.steps.push(step)
+    } else if has_other_use(mut graph, step.term, owner) {
+        graph.aliases[owner.to_u64()].failed_body = .Some(step.site)
+    }
+}
+
+priv fn fail_term(mut graph: AliasGraph, id: u32) {
+    graph.terms[id.to_u64()].kind = .Failed
+    graph.terms[id.to_u64()].count = 0
+}
+
+priv fn expand_use(mut graph: AliasGraph, step: AliasStep) {
+    let term = graph.terms[step.term.to_u64()]
+    let index: u32 = match term.kind {
+        .Use(index) => index,
+        .Computed | .Imported => {
+            for i in 0..term.count { queue_uses(mut graph, child_term(graph, term, i), step) }
+            graph.terms[step.term.to_u64()].kind = .Parts
+            // What a body in another file does with its arguments is not known.
+            if term.kind == .Imported { graph.terms[step.term.to_u64()].count = 0 }
+            return
+        }
+        _ => return,
+    }
+    let alias = index.to_u64()
+    let body = followed(graph, graph.aliases[alias].body)
+    if has_no_end(mut graph, step, body) { return }
+    let parameters = graph.aliases[alias].parameters.clone()
+    let actual = full_arguments(mut graph, alias, term)
+    if actual == parameters {
+        graph.terms[step.term.to_u64()].kind = .Same(body)
+        return
+    }
+    let key = actual.clone()
+    key.push(index)
+    let result = body
+    if graph.expanded.lookup(key) is .Some(known) {
+        result = known
+    } else {
+        if has_other_use(mut graph, body, index) {
+            fail_term(mut graph, step.term)
+            if step.owner == .Some(index) { graph.aliases[alias].failed_use = .Some(step.site) }
+            return
+        }
+        result = replaced(mut graph, body, parameters, actual)
+        queue_uses(mut graph, result, step)
+        for argument in actual { queue_uses(mut graph, argument, step) }
+        graph.expanded.insert(move key, result)
+    }
+    if !has_no_end(mut graph, step, result) { graph.terms[step.term.to_u64()].kind = .Same(result) }
+}
+
+/// Whether the use of `step` would be `result` that needs the use itself to be known first. A walk
+/// that was cut short cannot tell, and leaves the use as it is.
+priv fn has_no_end(mut graph: AliasGraph, step: AliasStep, result: u32) -> bool {
+    if joins(mut graph, result, step.term) {
+        if !graph.loops.any({ site => site.first == step.site.first }) { graph.loops.push(step.site) }
+        fail_term(mut graph, step.term)
+        return true
+    }
+    graph.remaining == 0
+}
+
+/// Expands the uses in `root` after everything that is already waiting, as a part of `step`.
+priv fn queue_uses(mut graph: AliasGraph, root: u32, step: AliasStep) {
+    for id in reached(mut graph, root, { kind => kind is .Use(_) | .Computed | .Imported }) {
+        let term = graph.terms[id.to_u64()]
+        if term.queued || !(term.kind is .Use(_) | .Computed | .Imported) { continue }
+        graph.terms[id.to_u64()].queued = true
+        graph.steps.push(AliasStep { term: id, site: step.site, owner: step.owner })
+    }
+}

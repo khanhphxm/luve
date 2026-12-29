@@ -1,0 +1,179 @@
+namespace luau_lsp
+
+/// What all the arguments of one call say together about the generics that its callee declares.
+@derive(Copy)
+priv enum JointArguments {
+    /// Some choice fits every argument. It is only here if the call leaves out a parameter.
+    Fits(Option<JointParameters>),
+    /// Nothing proves that no choice does.
+    Open,
+    /// No choice fits.
+    Refused(JointParameters),
+    /// The arguments limit this generic to no value at all.
+    Empty(BindingId),
+}
+
+/// The parameters of a generic function with the choice that Luau settles on.
+@derive(Copy)
+priv struct JointParameters {
+    pack: PackId,
+    /// Whether a callback's parameters have to match the arguments one by one. Luau relaxes that
+    /// to the rules of a direct call once it puts a type in place of some generic.
+    exact: bool,
+}
+
+/// An argument that fits on its own can still conflict with what another one makes of a generic.
+priv fn joint_arguments(mut facts: Inference, document: Document, function: u64, args: TypePack) -> JointArguments {
+    if facts.types.store.functions[function].generics.is_empty() { return .Open }
+    match joint_relation(mut facts, document, function, args) {
+        .Yes => {
+            let whole = args.tail != .Closed || args.head.len() >= declared_parameters(facts.types.store, function)
+            return .Fits(if whole { .None } else { joint_parameters(mut facts, document, function, args, []) })
+        }
+        .Undetermined => return .Open,
+        .No => {}
+    }
+    let .Some(given) = without_overloads(mut facts, document, function, args) else { return .Open }
+    let named = infer_named(mut facts, document, function, given)
+    let never = primitive_type(mut facts.types.store, .Never)
+    for entry in named {
+        if entry.value != TypeArgument.Type(never) { continue }
+        for i in 0..given.head.len() {
+            if refuses_argument(mut facts, document, function, i, given.head[i].ty) { return .Open }
+        }
+        return .Empty(entry.binding)
+    }
+    let .Some(chosen) = joint_parameters(mut facts, document, function, given, move named) else { return .Open }
+    .Refused(chosen)
+}
+
+/// Whether some choice of the generics lets `function` take all of `args`.
+/// `check_count` reports the parameters that a call leaves out, so they fit here.
+priv fn joint_relation(mut facts: Inference, document: Document, function: u64, args: TypePack) -> Relation {
+    let never = primitive_type(mut facts.types.store, .Never)
+    let any = primitive_type(mut facts.types.store, .Any)
+    let given = OverloadArguments { head: args.head.clone(), evidence: [], never, any }
+    if args.tail == .Closed {
+        let wanted = declared_parameters(facts.types.store, function)
+        for _ in args.head.len()..wanted { given.head.push(PackItem { label: .None, ty: never }) }
+    }
+    compare_arguments(mut facts, document, function, given, args.tail)
+}
+
+/// `args` with one overload in place of an overloaded callback, or `.None` unless every overload is
+/// proven not to fit. Inference alone would only look at the first.
+priv fn without_overloads(mut facts: Inference, document: Document, function: u64, args: TypePack) -> Option<TypePack> {
+    let given = args.clone()
+    let place: Option<u64> = .None
+    let overloads: Vec<OverloadMember> = []
+    for i in 0..args.head.len() {
+        let ty = opened_context(mut facts, document, args.head[i].ty)
+        if !(facts.types.store.nodes[ty.raw.to_u64()] is .Intersection(_)) { continue }
+        let found = overload_members(mut facts, document, ty)
+        if found.functions.is_empty() { continue }
+        if place.is_some() || !found.complete || found.mixed { return .None }
+        place = .Some(i)
+        overloads = move found.functions
+    }
+    let .Some(at) = place else { return .Some(move given) }
+    let count = args.head.len()
+    let fixed = declared_parameters(facts.types.store, function)
+    let passes = passes_pack(mut facts, document, function, at)
+    let never = primitive_type(mut facts.types.store, .Never)
+    let chosen: Option<TypeId> = .None
+    for overload in overloads {
+        given.head[at].ty = overload.ty
+        let taken = fixed + declared_parameters(facts.types.store, overload.function)
+        if passes && args.tail == .Closed {
+            // What the call leaves out proves nothing, since it can be optional.
+            for _ in count..taken { given.head.push(PackItem { label: .None, ty: never }) }
+        }
+        let relation = joint_relation(mut facts, document, function, given)
+        given.head.truncate(count)
+        if relation != .No { return .None }
+        // One that takes as many values as the call passes on says best what is wrong.
+        if chosen.is_none() && passes && taken == count { chosen = .Some(overload.ty) }
+    }
+    given.head[at].ty = chosen ?? overloads[0].ty
+    .Some(move given)
+}
+
+/// The parameters of `function` for `args`. `named` is empty if nothing has solved the generics yet.
+priv fn joint_parameters(
+    mut facts: Inference, document: Document, function: u64, args: TypePack, move named: Vec<NamedArgument>,
+) -> Option<JointParameters> {
+    if named.is_empty() { named = infer_named(mut facts, document, function, args) }
+    let solved = named.any({ entry => solves_generic(facts.types.store, entry.value) })
+    let exact = !solved && !solves_callback(mut facts, document, function, args)
+    let ty = specialize_signature(mut facts, document, function, ExplicitBindings { named })?
+    let chosen = signature_of(facts.types.store, ty)?
+    .Some(JointParameters { pack: facts.types.store.functions[chosen].parameters, exact })
+}
+
+/// Whether the arguments solve every generic that the parameters from `start` on need to take nil.
+/// A generic that is still `unknown` was not solved, so Luau does not let the call leave it out.
+priv fn omits_solved(mut facts: Inference, document: Document, declared: u64, solved: u64, start: u64) -> bool {
+    for i in start..facts.types.store.packs[declared].head.len() {
+        let ty = facts.types.store.packs[solved].head[i].ty
+        if ty != facts.types.store.packs[declared].head[i].ty && !solves_generic(facts.types.store, .Type(ty)) { return false }
+    }
+    !needs_argument(mut facts, document, solved, start)
+}
+
+/// A generic that nothing limits is `unknown`.
+priv fn solves_generic(store: TypeStore, value: TypeArgument) -> bool {
+    let .Type(ty) = value else { return false }
+    store.nodes[ty.raw.to_u64()] != TypeNode.Primitive(.Unknown)
+}
+
+/// Whether parameter `index` is a callback that takes the generic pack at the end of `function`.
+priv fn passes_pack(mut facts: Inference, document: Document, function: u64, index: u64) -> bool {
+    let declared = facts.types.store.functions[function].parameters.raw.to_u64()
+    if !(facts.types.store.packs[declared].tail is .Generic(_)) || index >= facts.types.store.packs[declared].head.len() { return false }
+    let formal = opened_context(mut facts, document, facts.types.store.packs[declared].head[index].ty)
+    let .Some(taken) = signature_of(facts.types.store, formal) else { return false }
+    let inner = facts.types.store.functions[taken].parameters.raw.to_u64()
+    facts.types.store.packs[inner].tail == facts.types.store.packs[declared].tail
+}
+
+/// Whether the call solves a type of a callback that is generic itself. The one that takes the
+/// generic pack needs a value for that. A body that returns nothing leaves nothing to solve.
+priv fn solves_callback(mut facts: Inference, document: Document, function: u64, args: TypePack) -> bool {
+    let fixed = declared_parameters(facts.types.store, function)
+    for i in 0..std.num.min(fixed, args.head.len()) {
+        if args.head.len() <= fixed && passes_pack(mut facts, document, function, i) { continue }
+        let actual = opened_context(mut facts, document, args.head[i].ty)
+        let .Some(callback) = signature_of(facts.types.store, actual) else { continue }
+        let signature: view Signature = facts.types.store.functions[callback]
+        let returns: view TypePack = facts.types.store.packs[signature.returns.raw.to_u64()]
+        if !signature.generics.is_empty() || !signature.inferred.is_empty() && !returns.head.is_empty() { return true }
+    }
+    false
+}
+
+/// Whether `any` or a type that is not known hides a wrong number of values for `params`.
+priv fn hides_count(mut facts: Inference, document: Document, params: u64) -> bool {
+    let count = facts.types.store.packs[params].head.len()
+    for i in 0..count {
+        let ty = opened_context(mut facts, document, facts.types.store.packs[params].head[i].ty)
+        if hides_errors(facts.types.store, ty) { return true }
+    }
+    if facts.types.store.packs[params].tail is .Variadic(ty) { hides_errors(facts.types.store, ty) } else { false }
+}
+
+priv fn hides_errors(store: TypeStore, ty: TypeId) -> bool {
+    store.nodes[ty.raw.to_u64()] is .Primitive(.Any) | .Unavailable | .Suppressed(_)
+}
+
+priv fn declared_parameters(store: TypeStore, function: u64) -> u64 {
+    store.packs[store.functions[function].parameters.raw.to_u64()].head.len()
+}
+
+/// No single argument is at fault, so this points at the callee, as Luau does.
+priv fn report_empty_generic(mut facts: Inference, document: Document, site: CheckedCall, binding: BindingId) {
+    let token = type_symbol(facts.types.store, document.resolution.bindings, binding).token
+    let name = std.text.from_utf8_lossy(type_word(facts.types.store, parsed_file(document), token))
+    type_problem(
+        mut facts, document, callee_span(document, site.call), "type-mismatch", "No type for '$name' fits all the arguments.", .None,
+    )
+}

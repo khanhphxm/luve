@@ -13,6 +13,7 @@ priv struct Parameters {
     demands: Vec<ParameterDemand> = [],
     flows: Vec<ParameterFlow> = [],
     uses: Vec<ParameterUse> = [],
+    conflicts: Vec<BoundConflict> = [],
     /// Where the functions start in which some use was too much to follow.
     skipped: Vec<u32> = [],
     remaining: u64 = 1_048_576,
@@ -31,6 +32,14 @@ priv struct ParameterVariable {
     field: bool = false,
     last_write: u32 = 0,
     rejected: bool = false,
+}
+
+/// Uses of `variable` limit it to `first` and then to `second`, which have no value in common.
+@derive(Copy)
+priv struct BoundConflict {
+    variable: VariableId,
+    first: TypeId,
+    second: TypeId,
 }
 
 /// `actual` has to fit `expected` somewhere in the function `body`.
@@ -155,6 +164,7 @@ priv fn inside(document: Document, outer: u32, inner: u32) -> bool {
 /// ones become the same. Call this once, after the walk of every body.
 priv fn settle_parameters(mut facts: Inference, document: Document) {
     if facts.parameters.variables.is_empty() { return }
+    relate_callees(mut facts, document)
     // These could be about any function, so they come first in case there is a use too many.
     let demands = std.mem.take(mut facts.parameters.demands)
     demand_tasks(mut facts, document)
@@ -163,8 +173,58 @@ priv fn settle_parameters(mut facts: Inference, document: Document) {
     relate_demands(mut facts, document)
     std.slice.sort_by_key(mut facts.parameters.uses, { use => use.formal.raw })
     generalize_parameters(mut facts, document)
+    find_conflicts(mut facts, document)
     facts.parameters.flows = []
     facts.parameters.uses = []
+}
+
+/// Finds which limits left a parameter without a value. Only the limits of the parameter itself
+/// count, since Luau does not blame it for those that reach it through another parameter.
+priv fn find_conflicts(mut facts: Inference, document: Document) {
+    if facts.types.mode != .Strict || !document.tree.errors.is_empty() { return }
+    let never = TypeNode.Primitive(.Never)
+    // What this spends must not change what the rest of the file infers.
+    let budget = facts.budget
+    facts.budget = ScalarBudget {}
+    let limits: Map<u32, Vec<TypeId>> = []
+    let done: Set<u32> = []
+    for i in 0..facts.parameters.flows.len() {
+        // One more than can be shown tells that some are not.
+        if facts.parameters.conflicts.len() > MAX_DIAGNOSTICS || facts.budget.nodes == 0 { break }
+        let flow = facts.parameters.flows[i]
+        let .Variable(id) = flow.below else { continue }
+        let .Known(limit) = flow.above else { continue }
+        let variable = facts.parameters.variables[id.raw.to_u64()]
+        if variable.field || variable.rejected || done.contains(id.raw)
+            || document.resolution.bindings[variable.binding.raw.to_u64()].kind != .Parameter
+            || facts.types.store.nodes[limit.raw.to_u64()] == never
+        {
+            continue
+        }
+        // Types without a scalar form leave a parameter without a known type instead of `never`.
+        let ty = facts.types.store.nodes[variable.ty.raw.to_u64()]
+        if ty != never && ty != .Unavailable { continue }
+        let known = limits.remove(id.raw) ?? []
+        let merged = false
+        for at in 0..known.len() {
+            let first = known[at]
+            let conflict = if meet_types(mut facts, document, first, limit) is .Some(both) {
+                known[at] = both
+                merged = true
+                facts.types.store.nodes[both.raw.to_u64()] == never
+            } else {
+                unrelated_types(facts.types, document, first, limit, mut facts.budget)
+            }
+            if conflict {
+                facts.parameters.conflicts.push(BoundConflict { variable: id, first, second: limit })
+                let _ = done.insert(id.raw)
+                break
+            }
+        }
+        if !merged { known.push(limit) }
+        limits.insert(id.raw, move known)
+    }
+    facts.budget = budget
 }
 
 priv fn spend(mut parameters: Parameters) -> bool {

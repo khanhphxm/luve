@@ -31,6 +31,8 @@ priv fn compare_tables(
     depth: u64,
 ) -> Verdict {
     let fields = FieldVerdict { all: verdict(true) }
+    let origin = if state.settled { table_source(types.store, state.origins, left, right) } else { TableSource {} }
+    let listed = origin.open && types.store.tables[right].any({ field => !(field.key is .Name(_)) })
     for wanted in types.store.tables[right] {
         let given = matching_field(types.store, document, mut work, left, wanted.key)
         if given.is_none() && wanted.key is .Name(_) {
@@ -50,22 +52,108 @@ priv fn compare_tables(
                 }
                 if !work.complete { return unsure() }
             }
-            if wanted.key is .Name(_) && wanted.access != .Both {
-                let answer = compare_types(types, document, mut work, mut state, .Primitive(.Unknown), y, depth + 1)
-                record_field(mut fields, if wanted.access == .Read { answer } else { unsure() })
+            // An open table can still gain an indexer, and Luau then does not look at its fields. A
+            // checked view of one does not say that it is open.
+            if origin.loose || listed && wanted.key is .Name(_) || origin.split && !(wanted.key is .Name(_)) {
+                record_field(mut fields, unsure())
                 continue
             }
-            record_field(mut fields, verdict(false))
+            if origin.open && !(wanted.key is .Name(_)) { continue }
+            let absent = if !(wanted.key is .Name(_)) || wanted.access == .Both {
+                verdict(false)
+            } else if wanted.access == .Read {
+                compare_types(types, document, mut work, mut state, .Primitive(.Unknown), y, depth + 1)
+            } else {
+                unsure()
+            }
+            // Like Luau, a report does not count this against an `any` in another field.
+            if state.settled { fields.all = both_verdicts(fields.all, absent) } else { record_field(mut fields, absent) }
             continue
         }
         let x = Operand.Type(Term { ty: field.value, scope: a.scope })
-        if !(wanted.key is .Name(_)) {
-            record_field(mut fields, compare_indexers(types, document, mut work, mut state, field, a.scope, wanted, b.scope, depth))
-            continue
+        let answer = if wanted.key is .Name(_) {
+            let access = if origin.split && field.access == .Read { wanted.access } else { field.access }
+            compare_access(types, document, mut work, mut state, x, access, y, wanted.access, depth + 1)
+        } else {
+            compare_indexers(types, document, mut work, mut state, field, a.scope, wanted, b.scope, depth)
         }
-        record_field(mut fields, compare_access(types, document, mut work, mut state, x, field.access, y, wanted.access, depth + 1))
+        if state.settled && answer.relation == .No && !answer.suppress {
+            let guessed = origin.loose || origin.split && field.access == .Read
+                || origin.grown && !(field.key is .Name(_))
+                    && !settled_indexer(types, document, mut work, mut state, field.key, a.scope, wanted.key, b.scope, x, depth)
+                || (origin.open || origin.split) && widened_literal(types, document, mut work, mut state, x, y, depth)
+            if guessed { answer = unsure() }
+        }
+        record_field(mut fields, answer)
     }
     fields_verdict(fields)
+}
+
+/// How far to trust what inference says about the table on the left.
+@derive(Copy)
+priv struct TableSource {
+    /// Inference built the table, so it has no more than what the source writes to it.
+    open: bool = false,
+    /// Its indexer comes from later writes, whose values Luau fits to what the table is used for.
+    grown: bool = false,
+    /// A check gave some field a type for reads that is narrower than its declaration.
+    split: bool = false,
+    /// Something else can have changed either table.
+    loose: bool = false,
+}
+
+priv fn table_source(store: TypeStore, origins: TableOrigins, left: u64, right: u64) -> TableSource {
+    let given = left.to_u32()
+    let wanted = right.to_u32()
+    let shape = origins.shapes.lookup(given)
+    TableSource {
+        open: shape.is_some(),
+        grown: if shape is .Some(known) { known.indexed } else { false },
+        split: store.tables[left].any({ field => field.access == .Write }),
+        loose: origins.escaped.contains(given) || origins.contracts.contains(given) || origins.contracts.contains(wanted)
+            || origins.inserted.contains(given),
+    }
+}
+
+/// Whether later writes give an indexer the wanted keys and a value that has no shape of its own.
+/// Luau blames the write for any other key.
+priv fn settled_indexer(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    given: FieldKey,
+    inner: u32,
+    wanted: FieldKey,
+    outer: u32,
+    value: Operand,
+    depth: u64,
+) -> bool {
+    if closed_values(types, document, mut work, mut state, value, depth).is_none() { return false }
+    let first = index_operand(given, inner)
+    let second = index_operand(wanted, outer)
+    compare_both_ways(types, document, mut work, mut state, first, second, depth + 1).relation == .Yes
+}
+
+/// Whether `x` only fails to fit `y` because inference stored a literal as `string` or `boolean`,
+/// which Luau still lets fit the literal types.
+priv fn widened_literal(
+    types: LocalTypes, document: Document, mut work: GenericMatch, mut state: RelationWork, x: Operand, y: Operand, depth: u64,
+) -> bool {
+    let .Some(got) = closed_values(types, document, mut work, mut state, x, depth) else { return false }
+    let wide_string = got.excluded && got.strings.is_empty()
+    let wide_boolean = got.mask & SCALAR_BOOLEAN == SCALAR_BOOLEAN
+    if !wide_string && !wide_boolean { return false }
+    let options: Vec<Operand> = []
+    push_options(types, document, mut work, y, mut options, depth)
+    options.any({ option =>
+        match operand_node(types.store, option) {
+            .StringLiteral(_) => wide_string,
+            .BooleanLiteral(_) => wide_boolean,
+            .Unavailable => true,
+            _ => false,
+        }
+    })
 }
 
 /// Both the keys and the values of two indexers must be the same.

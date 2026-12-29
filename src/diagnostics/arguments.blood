@@ -14,15 +14,29 @@ priv fn check_call(mut facts: Inference, document: Document, site: CheckedCall, 
     let .Some(selected) = site.selected else { return }
     let .Some(function) = signature_of(facts.types.store, selected) else { return }
     if facts.types.mode == .Nonstrict && !facts.types.store.functions[function].checked { return }
-    check_count(mut facts, document, site, function, args)
     let params = facts.types.store.functions[function].parameters
     let syntax = last_child(document.tree, site.call)
     let generic = facts.types.mode == .Strict && polymorphic(facts.types.store.functions[function])
+    let joint: Option<JointParameters> = .None
+    if generic {
+        match joint_arguments(mut facts, document, function, args) {
+            .Fits(chosen) => {
+                check_count(mut facts, document, site, function, chosen, args, false)
+                return
+            }
+            .Open => {}
+            .Refused(chosen) => joint = .Some(chosen),
+            .Empty(binding) => report_empty_generic(mut facts, document, site, binding),
+        }
+    }
+    let issues = facts.types.issues.len()
     for i in 0..args.head.len() {
-        let .Some(expected) = expected_item(facts.types.store, params, i) else { break }
-        let .Some(value) = argument_node(document, site, i) else { continue }
         let actual = args.head[i].ty
-        if generic && !refuses_argument(mut facts, document, function, i, actual) { continue }
+        let formal = if generic {
+            generic_parameter(mut facts, document, function, joint, i, actual)
+        } else { expected_item(facts.types.store, params, i) }
+        let .Some(expected) = formal else { continue }
+        let .Some(value) = argument_node(document, site, i) else { continue }
         if facts.types.mode == .Strict {
             // A receiver has no parameter that the reader wrote for it.
             let related = if i < site.offset { Option<u32>.None } else { parameter_label(facts.types.store, params, i) }
@@ -32,18 +46,32 @@ priv fn check_call(mut facts: Inference, document: Document, site: CheckedCall, 
             check_certain_failure(mut facts, document, value, actual, expected)
         }
     }
+    check_count(mut facts, document, site, function, joint, args, facts.types.issues.len() != issues)
     if facts.types.mode != .Strict { return }
     let .Variadic(rest) = args.tail else { return }
     let .Some(value) = argument_node(document, site, args.head.len()) else { return }
     // The same values go to every remaining parameter, so one mismatch is enough.
-    let issues = facts.types.issues.len()
-    for i in args.head.len()..facts.types.store.packs[params.raw.to_u64()].head.len() + 1 {
-        let .Some(expected) = expected_item(facts.types.store, params, i) else { return }
-        if generic && !refuses_argument(mut facts, document, function, i, rest) { continue }
+    issues = facts.types.issues.len()
+    let last = if joint is .Some(chosen) { chosen.pack } else { params }
+    for i in args.head.len()..facts.types.store.packs[last.raw.to_u64()].head.len() + 1 {
+        let formal = if generic {
+            generic_parameter(mut facts, document, function, joint, i, rest)
+        } else { expected_item(facts.types.store, params, i) }
+        let .Some(expected) = formal else { continue }
         let related = parameter_label(facts.types.store, params, i)
         value_mismatch(mut facts, document, value, rest, expected, related)
         if facts.types.issues.len() != issues { return }
     }
+}
+
+/// What the generic `function` wants at `index` in place of `actual`, or `.None` if nothing proves
+/// that `actual` is wrong. `joint` holds the parameters that all the arguments together leave.
+priv fn generic_parameter(
+    mut facts: Inference, document: Document, function: u64, joint: Option<JointParameters>, index: u64, actual: TypeId,
+) -> Option<TypeId> {
+    let own = expected_item(facts.types.store, facts.types.store.functions[function].parameters, index)
+    if own.is_some() && refuses_argument(mut facts, document, function, index, actual) { return own }
+    expected_item(facts.types.store, joint?.pack, index)
 }
 
 /// Whether no choice of its generics lets `function` take `actual` at `index`. A plain comparison
@@ -81,20 +109,38 @@ priv fn parameter_label(store: TypeStore, params: PackId, index: u64) -> Option<
     if index < head.len() { head[index].label } else { .None }
 }
 
-priv fn check_count(mut facts: Inference, document: Document, site: CheckedCall, function: u64, args: TypePack) {
+/// `joint` can say what a generic pack at the end takes, once each parameter before it has a value.
+/// Like Luau, says nothing about values missing from such a pack if another one is `mismatched`.
+priv fn check_count(
+    mut facts: Inference, document: Document, site: CheckedCall, function: u64, joint: Option<JointParameters>, args: TypePack,
+    mismatched: bool,
+) {
     let params = facts.types.store.functions[function].parameters.raw.to_u64()
-    let wanted = facts.types.store.packs[params].head.len()
     let given = args.head.len()
+    let fixed = facts.types.store.packs[params].head.len()
+    let exact = false
+    // A body ignores extra arguments.
+    let ignores = facts.types.store.functions[function].has_body
+    if joint is .Some(chosen) && given < fixed && args.tail == .Closed {
+        if omits_solved(mut facts, document, params, chosen.pack.raw.to_u64(), given) { return }
+    } else if joint is .Some(chosen) && facts.types.store.packs[params].tail is .Generic(_) {
+        params = chosen.pack.raw.to_u64()
+        if hides_count(mut facts, document, params) { return }
+        exact = chosen.exact
+        ignores = false
+    }
+    let wanted = facts.types.store.packs[params].head.len()
+    // Even an exact count lets a callback without parameters ignore them all.
     let closed = facts.types.store.packs[params].tail == .Closed
+        || exact && wanted > fixed && facts.types.store.packs[params].tail is .HiddenAny(_)
     let wrong = if given > wanted {
-        // A body ignores extra arguments.
-        closed && !facts.types.store.functions[function].has_body
+        closed && !ignores
     } else {
-        args.tail == .Closed && needs_argument(mut facts, document, params, given)
+        args.tail == .Closed && given < wanted && !(mismatched && given >= fixed) && (exact || needs_argument(mut facts, document, params, given))
     }
     if !wrong { return }
     let least = wanted
-    while least > 0 && !needs_argument(mut facts, document, params, least - 1) { least -= 1 }
+    while !exact && least > 0 && !needs_argument(mut facts, document, params, least - 1) { least -= 1 }
     let limits = ArgumentLimits { least, most: if closed { .Some(wanted) } else { .None } }
     let message = count_message(limits, given, args.tail != .Closed, site.offset)
     if facts.types.mode == .Strict {

@@ -1,0 +1,235 @@
+namespace luau_lsp
+
+/// The two types of a cast, to compare once every call has settled.
+@derive(Copy)
+priv struct CastCheck {
+    node: Node,
+    source: TypeId,
+    target: TypeId,
+}
+
+priv fn record_cast(mut facts: Inference, document: Document, node: Node, source: Option<TypeId>, target: Option<TypeId>) {
+    if facts.types.mode != .Strict || !document.tree.errors.is_empty() || source == target { return }
+    if source is .Some(from) && target is .Some(to) { facts.casts.push(CastCheck { node, source: from, target: to }) }
+}
+
+/// Reports a cast between types that share no value. As in Luau, any overlap allows it.
+priv fn check_casts(mut facts: Inference, document: Document) {
+    let work = std.mem.take(mut facts.casts)
+    for check in work {
+        if facts.problem_counts.lookup("unrelated-cast") is .Some(count) && count > MAX_DIAGNOSTICS { return }
+        prepare_engine(mut facts, document, check.source)
+        prepare_engine(mut facts, document, check.target)
+        if !unrelated_types(facts.types, document, check.source, check.target, mut facts.check_budget) { continue }
+        let .Some(source) = type_description(facts.types, document, check.source) else { continue }
+        let .Some(target) = type_description(facts.types, document, check.target) else { continue }
+        if source == target { continue }
+        let message = "Cannot cast '$source' to '$target' because the types are unrelated."
+        type_problem(mut facts, document, node_span(document, check.node), "unrelated-cast", message, .None)
+    }
+}
+
+/// Whether `source` has values, and it is certain that none of them is in `target`. A cast to
+/// `never` is a way to say that code cannot run, so Luau lets it pass.
+priv fn unrelated_types(types: LocalTypes, document: Document, source: TypeId, target: TypeId, mut budget: ScalarBudget) -> bool {
+    let work = new_match(0, [], .Closed, source)
+    let limit = std.num.min(budget.nodes, MATCH_STEPS)
+    work.steps = limit
+    let state = RelationWork { first_type: 0, first_pack: 0, budget }
+    let from = Operand.Type(Term { ty: source })
+    let to = opened_operand(types, document, mut work, .Type(Term { ty: target }))
+    let proven = to != Operand.Primitive(.Never)
+        && shares_nothing(types, document, mut work, mut state, from, to, 0)
+        && !shares_nothing(types, document, mut work, mut state, from, from, 0)
+    budget = state.budget
+    budget.nodes -= std.num.min(budget.nodes, limit - work.steps)
+    proven && work.complete
+}
+
+/// Whether it is certain that no value is in both types. A type that shares nothing with itself
+/// is empty. Anything that is not known, such as a generic, might share a value.
+priv fn shares_nothing(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    first: Operand,
+    second: Operand,
+    depth: u64,
+) -> bool {
+    if !matching_step(mut work, depth) { return false }
+    let a = opened_operand(types, document, mut work, first)
+    let b = opened_operand(types, document, mut work, second)
+    let left = operand_node(types.store, a)
+    let right = operand_node(types.store, b)
+    if left is .Unavailable | .Suppressed(_) || right is .Unavailable | .Suppressed(_) { return false }
+    let lower = if is_opaque(left) { Option<Scalar>.None } else { closed_values(types, document, mut work, mut state, a, depth) }
+    let upper = if is_opaque(right) { Option<Scalar>.None } else { closed_values(types, document, mut work, mut state, b, depth) }
+    if lower is .Some(set) {
+        if is_opaque(right) { return scalars_share_nothing(types, document, mut work, mut state, set, b, depth) }
+        if upper is .Some(other) { return !set.suppress && !other.suppress && scalar_subset(set, scalar_complement(other.clone())) }
+    }
+    if upper is .Some(set) && is_opaque(left) { return scalars_share_nothing(types, document, mut work, mut state, set, a, depth) }
+    if left is .Optional(_) | .Union(_) || right is .Optional(_) | .Union(_) {
+        let members: Vec<Operand> = []
+        push_options(types, document, mut work, a, mut members, depth)
+        let options: Vec<Operand> = []
+        push_options(types, document, mut work, b, mut options, depth)
+        for member in members {
+            for option in options {
+                if !shares_nothing(types, document, mut work, mut state, member, option, depth + 1) { return false }
+            }
+        }
+        return true
+    }
+    if left is .Intersection(i) && a is .Type(x) {
+        return member_shares_nothing(types, document, mut work, mut state, x, i.to_u64(), b, depth + 1)
+    }
+    if right is .Intersection(i) && b is .Type(y) {
+        return member_shares_nothing(types, document, mut work, mut state, y, i.to_u64(), a, depth + 1)
+    }
+    if !is_opaque(left) || !is_opaque(right) { return false }
+    if left is .Function(_) || right is .Function(_) { return !(left is .Function(_) && right is .Function(_)) }
+    let .Type(x) = a else { return false }
+    let .Type(y) = b else { return false }
+    // A recursive type only shares nothing if some other part of it does.
+    let pair = (x.ty.raw, x.scope, y.ty.raw, y.scope)
+    if !work.compared.insert(pair) { return false }
+    let answer = shapes_share_nothing(types, document, mut work, mut state, x, y, depth)
+    let _ = work.compared.remove(pair)
+    answer
+}
+
+/// The scalars that a value of an opaque type could also be. A vector can have the fields that a
+/// table asks for, and an engine class can describe it.
+priv fn opaque_values(node: TypeNode) -> u32 {
+    if node is .Function(_) { SCALAR_OTHER } else { SCALAR_OTHER | SCALAR_VECTOR }
+}
+
+/// Whether none of the values in `set` is in an opaque type. Only a table says which fields a
+/// vector needs. As in Luau, a field that is `never` does not rule a vector out.
+priv fn scalars_share_nothing(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    set: Scalar,
+    shape: Operand,
+    depth: u64,
+) -> bool {
+    let node = operand_node(types.store, shape)
+    let shared = set.mask & opaque_values(node)
+    if shared != SCALAR_VECTOR || set.suppress { return shared == 0 }
+    let .Table(i) = node else { return false }
+    let .Type(table) = shape else { return false }
+    for field in types.store.tables[i.to_u64()] {
+        if !matching_step(mut work, depth) { return false }
+        let .Name(token) = field.key else { continue }
+        if field.access == .Write { continue }
+        let .Some(name) = type_field_name(types.store, document, token) else { continue }
+        let known = false
+        for own in VECTOR_FIELDS {
+            let bytes: [u8] = own
+            known = known || name.view_of() == bytes
+        }
+        if !known { continue }
+        let value = opened_operand(types, document, mut work, .Type(Term { ty: field.value, scope: table.scope }))
+        if value == Operand.Primitive(.Never) { continue }
+        if shares_nothing(types, document, mut work, mut state, value, .Primitive(.Number), depth + 1) { return true }
+    }
+    false
+}
+
+/// Whether `other` shares nothing with some member of an intersection, and so with all of it.
+priv fn member_shares_nothing(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    a: Term,
+    join: u64,
+    other: Operand,
+    depth: u64,
+) -> bool {
+    let apart = false
+    for ty in types.store.joins[join] {
+        let member = opened_operand(types, document, mut work, .Type(Term { ty, scope: a.scope }))
+        // Luau reports nothing about a type with an `any` or an error in it.
+        if member == Operand.Gap || member == Operand.Primitive(.Any) { return false }
+        if operand_node(types.store, member) is .Suppressed(_) { return false }
+        apart = apart || shares_nothing(types, document, mut work, mut state, member, other, depth)
+    }
+    apart
+}
+
+/// Neither side is a function.
+priv fn shapes_share_nothing(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    a: Term,
+    b: Term,
+    depth: u64,
+) -> bool {
+    let left = types.store.nodes[a.ty.raw.to_u64()]
+    let right = types.store.nodes[b.ty.raw.to_u64()]
+    if left is .Extern(i) {
+        if right is .Extern(j) { return classes_share_nothing(types, i, j) }
+        if right is .Table(j) { return class_shares_nothing(types, document, mut work, mut state, i, b, j.to_u64(), depth) }
+        return false
+    }
+    if right is .Extern(j) {
+        if left is .Table(i) { return class_shares_nothing(types, document, mut work, mut state, j, a, i.to_u64(), depth) }
+        return false
+    }
+    // Only the fields of the tables themselves are compared, not what their metatables add.
+    if left is .Metatable(i) {
+        let base = Operand.Type(Term { ty: types.store.metatables[i.to_u64()].base, scope: a.scope })
+        return shares_nothing(types, document, mut work, mut state, base, .Type(b), depth + 1)
+    }
+    if right is .Metatable(j) {
+        let base = Operand.Type(Term { ty: types.store.metatables[j.to_u64()].base, scope: b.scope })
+        return shares_nothing(types, document, mut work, mut state, .Type(a), base, depth + 1)
+    }
+    let .Table(i) = left else { return false }
+    let .Table(j) = right else { return false }
+    for field in types.store.tables[i.to_u64()] {
+        let .Name(token) = field.key else { continue }
+        if field.access == .Write { continue }
+        let .Some(member) = table_access(types.store, document, mut work, j.to_u64(), token) else { continue }
+        let .Some(ty) = member.read else { continue }
+        let value = Operand.Type(Term { ty: field.value, scope: a.scope })
+        let other = Operand.Type(Term { ty, scope: b.scope })
+        if shares_nothing(types, document, mut work, mut state, value, other, depth + 1) { return true }
+    }
+    false
+}
+
+/// What a source map says about an instance is only certain with strict data model types.
+priv fn classes_share_nothing(types: LocalTypes, a: u32, b: u32) -> bool {
+    if !types.store.strict_data_model && (types.store.mapped.contains(a) || types.store.mapped.contains(b)) { return false }
+    !class_extends(types, a, b) && !class_extends(types, b, a)
+}
+
+/// A class can have members beyond those it declares, so only the fields of both count.
+priv fn class_shares_nothing(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    class: u32,
+    b: Term,
+    table: u64,
+    depth: u64,
+) -> bool {
+    for field in types.store.tables[table] {
+        let .Name(token) = field.key else { continue }
+        if field.access == .Write { continue }
+        let .Some(member) = class_access(types, document, mut work, class, token) else { continue }
+        let .Some(ty) = member.read else { continue }
+        let value = Operand.Type(Term { ty: field.value, scope: b.scope })
+        if shares_nothing(types, document, mut work, mut state, value, .Type(Term { ty }), depth + 1) { return true }
+    }
+    false
+}

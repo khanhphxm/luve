@@ -27,23 +27,70 @@ priv struct OperandPart {
     ty: TypeId,
 }
 
-/// Reports an operation that fails for some values of its operands. Stays silent if any part of an
-/// operand is not known, since that part could carry the operator.
+/// Reports an operation that fails for some values of its operands. For an operation in the result
+/// of a function, `entry.node` is the call that gave it these operands.
 priv fn check_operator(mut facts: Inference, document: Document, entry: OperatorCheck) {
-    let OperatorCheck { node, op, left, right, .. } = entry
     if facts.types.mode != .Strict || !document.tree.errors.is_empty() { return }
-    if op is .ReservedAnd | .ReservedOr | .ReservedNot || plain_numbers(facts.types.store, op, left, right) { return }
     let lefts: Vec<OperandPart> = []
     let rights: Vec<OperandPart> = []
-    if !operand_parts(mut facts, document, left, mut lefts, 0) || lefts.is_empty() { return }
-    if right is .Some(other) && (!operand_parts(mut facts, document, other, mut rights, 0) || rights.is_empty()) { return }
+    let fault = operator_fault(mut facts, document, entry.op, entry.left, entry.right, mut lefts, mut rights)
+    if fault.is_none() && entry.op != .Hash || guessed_operands(facts, document, entry, lefts, rights) { return }
+    if fault is .Some(code) { operator_problem(mut facts, document, entry, code) } else {
+        check_length(mut facts, document, entry, lefts)
+    }
+}
+
+/// Reports a `__len` that cannot be called or does not give a number. The length still has the type
+/// `number`, so this is not a fault of the operation.
+priv fn check_length(mut facts: Inference, document: Document, entry: OperatorCheck, parts: [OperandPart]) {
+    // Exports come later, so what this spends must not count against them.
+    let overloads = facts.overload_left
+    let items = facts.solver.remaining_items
+    for part in parts {
+        if part.kind != .Object || escaped_metatable(facts, part.ty) { continue }
+        let .Found(hook) = operand_method(mut facts, document, part.ty, "__len") else { continue }
+        let callee = CalleeParts {}
+        read_callee(mut facts, document, hook, mut callee, 0)
+        if callee.vague || callee.nil { continue }
+        if callee.wrong is .Some(wrong) {
+            if !callee.calls.is_empty() || facts.types.store.nodes[wrong.raw.to_u64()] == .Primitive(.Unknown) { continue }
+            operator_problem(mut facts, document, entry, "invalid-operation")
+            break
+        }
+        if callee.calls.len() != 1 { continue }
+        let .Found(result) = metamethod_result(mut facts, document, hook, part.ty, .None) else { continue }
+        let open = opened_context(mut facts, document, result)
+        if facts.types.store.nodes[open.raw.to_u64()] == .Primitive(.Unknown) { continue }
+        let number = primitive_type(mut facts.types.store, .Number)
+        value_mismatch(mut facts, document, entry.node, result, number, .None)
+    }
+    facts.overload_left = overloads
+    facts.solver.remaining_items = items
+}
+
+/// Whether something that inference did not follow can have replaced the metamethods of `ty`.
+priv fn escaped_metatable(facts: Inference, ty: TypeId) -> bool {
+    let .Some(object) = meta_parts(facts.types, ty) else { return false }
+    let meta = unaliased(facts.types, meta_base(facts.types, object.meta))
+    facts.types.store.nodes[meta.raw.to_u64()] is .Table(table)
+        && (facts.contract_tables.contains(table) || facts.escaped_tables.contains(table))
+}
+
+/// The code of the problem with an operation that fails for some values of its operands. `.None` if
+/// any part of an operand is not known, since that part could carry the operator. `lefts` is then
+/// empty if the part is of the left operand.
+priv fn operator_fault(
+    mut facts: Inference, document: Document, op: TokenKind, left: TypeId, right: Option<TypeId>,
+    mut lefts: Vec<OperandPart>, mut rights: Vec<OperandPart>,
+) -> Option<str> {
+    if op is .ReservedAnd | .ReservedOr | .ReservedNot || plain_numbers(facts.types.store, op, left, right) { return .None }
+    if !operand_parts(mut facts, document, left, mut lefts, 0) { lefts.clear() }
+    if lefts.is_empty() { return .None }
+    if right is .Some(other) && (!operand_parts(mut facts, document, other, mut rights, 0) || rights.is_empty()) { return .None }
     let equality = op is .Equal | .NotEqual
     if equality || op is .Less | .Greater | .LessEqual | .GreaterEqual {
-        if unrelated_parts(lefts, rights) {
-            if !guessed_operands(facts, document, entry, lefts, rights) { operator_problem(mut facts, document, entry, "unrelated-comparison") }
-            return
-        }
-        if equality { return }
+        if unrelated_parts(lefts, rights) { return .Some("unrelated-comparison") }
+        if equality { return .None }
     }
     let optional = false
     let invalid = false
@@ -53,19 +100,18 @@ priv fn check_operator(mut facts: Inference, document: Document, entry: Operator
             match unary_relation(mut facts, document, op, a) {
                 .Yes => {}
                 .No => if skips { optional = true } else { invalid = true },
-                .Undetermined => return,
+                .Undetermined => return .None,
             }
         }
         for b in rights {
             match binary_relation(mut facts, document, op, a, b) {
                 .Yes => {}
                 .No => if skips || b.kind == .Nil && rights.len() > 1 { optional = true } else { invalid = true },
-                .Undetermined => return,
+                .Undetermined => return .None,
             }
         }
     }
-    if !(invalid || optional) || guessed_operands(facts, document, entry, lefts, rights) { return }
-    operator_problem(mut facts, document, entry, if invalid { "invalid-operation" } else { "optional-value" })
+    if invalid { .Some("invalid-operation") } else if optional { .Some("optional-value") } else { .None }
 }
 
 /// Whether the type of an operand is too weak as evidence. The type of a parameter without an
@@ -73,6 +119,18 @@ priv fn check_operator(mut facts: Inference, document: Document, entry: Operator
 /// `unknown` that no annotation spells can stand for a value that inference could not follow.
 priv fn guessed_operands(facts: Inference, document: Document, entry: OperatorCheck, lefts: [OperandPart], rights: [OperandPart]) -> bool {
     let tree = document.tree
+    if entry.node.kind == .Call {
+        // The operands can be any part of any argument.
+        for child in children_of(tree, last_child(tree, entry.node)) {
+            let value = ungrouped(tree, tree.nodes[child.to_u64()])
+            if value.kind == .Name && target_at(document, value.first) is .Some(.Bound(id)) && !facts.annotated[id.raw.to_u64()]
+                && facts.parameters.variables.any({ variable => variable.binding == id })
+            {
+                return true
+            }
+        }
+        return guessed_type(facts, entry.left, lefts) || entry.right is .Some(other) && guessed_type(facts, other, rights)
+    }
     if guessed_operand(facts, document, first_child(tree, entry.node), entry.left, lefts) { return true }
     entry.right is .Some(other) && guessed_operand(facts, document, last_child(tree, entry.node), other, rights)
 }
@@ -83,6 +141,10 @@ priv fn guessed_operand(facts: Inference, document: Document, expression: Node, 
         if facts.annotated[id.raw.to_u64()] { return false }
         if facts.parameters.variables.any({ variable => variable.binding == id }) { return true }
     }
+    guessed_type(facts, ty, parts)
+}
+
+priv fn guessed_type(facts: Inference, ty: TypeId, parts: [OperandPart]) -> bool {
     if parts.any({ part => part.kind == .Unknown }) { return true }
     facts.parameters.variables.any({ variable => variable.ty == ty || parts.any({ part => part.ty == variable.ty }) })
 }
@@ -290,20 +352,39 @@ priv fn scalable(types: LocalTypes, part: OperandPart) -> bool {
 priv fn operator_problem(mut facts: Inference, document: Document, entry: OperatorCheck, code: str) {
     if facts.problem_counts.lookup(code) is .Some(count) && count > MAX_DIAGNOSTICS { return }
     let .Some(left) = type_description(facts.types, document, entry.left) else { return }
-    let file = parsed_file(document)
-    let token = if entry.right.is_some() {
-        token_before(document.tokens, last_child(document.tree, entry.node).first)
-    } else { entry.node.first }
-    let text = std.text.from_utf8_slice(name_text(file, token)) ?? ""
+    let call = entry.node.kind == .Call
+    let place = if call { " in this call" } else { "" }
+    let text: str = if call { operator_spelling(entry.op) } else {
+        let token = if entry.right.is_some() {
+            token_before(document.tokens, last_child(document.tree, entry.node).first)
+        } else { entry.node.first }
+        std.text.from_utf8_slice(name_text(parsed_file(document), token)) ?? ""
+    }
     let message = if entry.right is .Some(other) {
         let .Some(right) = type_description(facts.types, document, other) else { return }
         match code {
             "unrelated-comparison" => "Cannot compare unrelated types '$left' and '$right' with '$text'.",
-            "optional-value" => "Operator '$text' cannot be applied to '$left' and '$right' because a value could be nil.",
-            _ => "Operator '$text' cannot be applied to '$left' and '$right'.",
+            "optional-value" => "Operator '$text' cannot be applied to '$left' and '$right'$place because a value could be nil.",
+            _ => "Operator '$text' cannot be applied to '$left' and '$right'$place.",
         }
     } else if code == "optional-value" {
-        "Operator '$text' cannot be applied to '$left' because the value could be nil."
-    } else { "Operator '$text' cannot be applied to '$left'." }
+        "Operator '$text' cannot be applied to '$left'$place because the value could be nil."
+    } else { "Operator '$text' cannot be applied to '$left'$place." }
     type_problem(mut facts, document, node_span(document, entry.node), code, message, .None)
+}
+
+/// How the source spells an operator that a type can still hold.
+priv fn operator_spelling(op: TokenKind) -> str {
+    match op {
+        .Plus => "+",
+        .Minus => "-",
+        .Star => "*",
+        .Slash => "/",
+        .FloorDiv => "//",
+        .Percent => "%",
+        .Caret => "^",
+        .Dot2 => "..",
+        .Hash => "#",
+        _ => assert false,
+    }
 }

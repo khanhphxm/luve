@@ -1,0 +1,246 @@
+namespace luau_lsp
+
+/// One value that a call of a union can run.
+@derive(Copy)
+priv struct UnionCallee {
+    ty: TypeId,
+    /// The only part of the receiver that has this method, if a colon call reads one from each.
+    receiver: Option<TypeId> = .None,
+}
+
+/// A member of the union after `__call` is looked up.
+@derive(Copy)
+priv struct UnionRoute {
+    function: TypeId,
+    receiver: Option<TypeId>,
+    /// The callable table itself, which `__call` takes first.
+    object: Option<TypeId> = .None,
+}
+
+/// Any member can be the one that runs, so the results hold what each of them gives. They stay
+/// unknown if a member cannot be called. `object` is a callable table whose `__call` is the union.
+/// Returns what still has to settle, and leaves the arguments alone until then.
+priv fn finish_union_call(
+    mut facts: Inference,
+    document: Document,
+    target: PackId,
+    function: TypeId,
+    object: Option<TypeId>,
+    arguments: u32,
+    token: u32,
+) -> Option<u32> {
+    let routes: Vec<UnionRoute> = []
+    let waiting = union_routes(mut facts, document, function, object, arguments, mut routes)
+    if waiting.is_some() { return waiting }
+    let result = joined_results(mut facts, document, routes, object, arguments, token)
+        ?? TypePack { head: [], tail: .Unavailable }
+    facts.types.store.packs[target.raw.to_u64()] = move result
+    .None
+}
+
+/// Leaves `routes` empty if some member might not be callable.
+priv fn union_routes(
+    mut facts: Inference,
+    document: Document,
+    function: TypeId,
+    object: Option<TypeId>,
+    arguments: u32,
+    mut routes: Vec<UnionRoute>,
+) -> Option<u32> {
+    let .Some(site) = facts.solver.sites.lookup(arguments) else { return .None }
+    let parts = CalleeParts {}
+    read_callee(mut facts, document, function, mut parts, 0)
+    if parts.vague { return parts.waiting }
+    if parts.wrong.is_some() { return .None }
+    let receiver: Option<TypeId> = if object.is_none() && site.offset > 0 {
+        pack_head(facts.solver.arguments[arguments.to_u64()])
+    } else { .None }
+    let CalleeParts { calls, .. } = move parts
+    let found: Vec<UnionRoute> = []
+    for callee in union_callees(mut facts, document, move calls, receiver, site.token) {
+        let route = UnionRoute { function: callee.ty, receiver: callee.receiver }
+        if meta_parts(facts.types, callee.ty) is .Some(pair) {
+            match meta_field(mut facts, document, pair.meta, b"__call") {
+                .Found(hook) => route.function = invoked_type(mut facts, document, hook),
+                .Waiting(hook) => return blocked(facts.types.store, hook),
+                _ => return .None,
+            }
+            route.object = .Some(callee.ty)
+        }
+        // The union itself has settled, but not always the metatables of its members.
+        if object.is_some() || route.object.is_some() {
+            let vars = ResultVariables {}
+            inspect_type(facts.types.store, route.function, mut vars, 0)
+            if vars.blocked.is_some() { return vars.blocked }
+        }
+        found.push(route)
+    }
+    routes.append_move(move found)
+    .None
+}
+
+priv fn pack_head(pack: TypePack) -> Option<TypeId> {
+    if pack.head.is_empty() { .None } else { .Some(pack.head[0].ty) }
+}
+
+priv fn joined_results(
+    mut facts: Inference,
+    document: Document,
+    routes: [UnionRoute],
+    object: Option<TypeId>,
+    arguments: u32,
+    token: u32,
+) -> Option<TypePack> {
+    if routes.is_empty() { return .None }
+    let site = facts.solver.sites.lookup(arguments)?
+    let empty = TypePack { head: [], tail: .Closed }
+    let args = std.mem.replace(mut facts.solver.arguments[arguments.to_u64()], move empty)
+    if args.tail is .Pending(task) {
+        let pack = produced_pack(facts.solver, task)
+        extend_list(mut facts, mut args, pack)
+    }
+    if object is .Some(table) {
+        prepend_receiver(mut args, table)
+        site.offset += 1
+    }
+    let joined = TypePack { head: [], tail: .Closed }
+    for i in 0..routes.len() {
+        let route = routes[i]
+        if route.receiver is .Some(ty) { args.head[0].ty = ty }
+        let results = if route.object is .Some(table) {
+            let given = args.clone()
+            prepend_receiver(mut given, table)
+            let call = site
+            call.offset += 1
+            route_results(mut facts, document, route.function, given, call, token)?
+        } else {
+            route_results(mut facts, document, route.function, args, site, token)?
+        }
+        if i == 0 { joined = move results } else { join_results(mut facts, document, mut joined, results) }
+    }
+    .Some(move joined)
+}
+
+/// `.None` if the results are not known, also for a builtin that needs more than its signature.
+priv fn route_results(
+    mut facts: Inference,
+    document: Document,
+    function: TypeId,
+    args: TypePack,
+    site: CallSite,
+    token: u32,
+) -> Option<TypePack> {
+    let selected = function
+    if facts.types.store.nodes[function.raw.to_u64()] is .Intersection(_) {
+        let syntax = document.tree.nodes[site.arguments.to_u64()]
+        if has_syntax_error(parsed_file(document), syntax.first, syntax.end) { return .None }
+        let .Unique(ty) = choose_overload(mut facts, document, function, args, syntax, site.offset) else { return .None }
+        selected = ty
+    }
+    let index = signature_of(facts.types.store, selected)?
+    if facts.types.store.functions[index].builtin != .Ordinary || facts.types.store.functions[index].engine_call != .None {
+        return .None
+    }
+    if polymorphic(facts.types.store.functions[index]) {
+        facts.call_token = token
+        let results = instantiate_returns(mut facts, document, index, args)
+        facts.call_token = std.u32.MAX
+        return .Some(move results)
+    }
+    let results = TypePack { head: [], tail: .Closed }
+    let returns = facts.types.store.functions[index].returns
+    extend_list(mut facts, mut results, returns)
+    .Some(move results)
+}
+
+/// Adds to each result in `joined` what `other` has in its place. A closed pack gives nil past its
+/// end.
+priv fn join_results(mut facts: Inference, document: Document, mut joined: TypePack, other: TypePack) {
+    for i in 0..std.num.max(joined.head.len(), other.head.len()) {
+        let left = result_item(mut facts.types.store, joined, i)
+        let right = result_item(mut facts.types.store, other, i)
+        if left.is_none() || right.is_none() {
+            joined.head.truncate(i)
+            joined.tail = .Unavailable
+            return
+        }
+        let ty = joined_result(mut facts, document, left, right) ?? unavailable_type(mut facts.types.store)
+        if i < joined.head.len() { joined.head[i].ty = ty } else { joined.head.push(PackItem { label: .None, ty }) }
+    }
+    if joined.tail == other.tail { return }
+    let count = joined.head.len()
+    let left = result_item(mut facts.types.store, TypePack { head: [], tail: joined.tail }, count)
+    let right = result_item(mut facts.types.store, TypePack { head: [], tail: other.tail }, count)
+    joined.tail = if joined_result(mut facts, document, left, right) is .Some(ty) { .Variadic(ty) } else { .Unavailable }
+}
+
+/// `.None` if it is not known whether `pack` has a result there.
+priv fn result_item(mut store: TypeStore, pack: TypePack, index: u64) -> Option<TypeId> {
+    if index < pack.head.len() { return .Some(pack.head[index].ty) }
+    match pack.tail {
+        .Closed => .Some(primitive_type(mut store, .Nil)),
+        .Variadic(ty) | .HiddenAny(ty) => .Some(ty),
+        _ => .None,
+    }
+}
+
+priv fn joined_result(mut facts: Inference, document: Document, a: Option<TypeId>, b: Option<TypeId>) -> Option<TypeId> {
+    let left = available_type(facts.types.store, a?)?
+    let right = available_type(facts.types.store, b?)?
+    let fuel = MAX_TYPE_DEPTH
+    if same_type(facts.types.store, left, right, mut fuel) { return .Some(left) }
+    // No task may start while the solver runs.
+    if blocked(facts.types.store, left).is_some() || blocked(facts.types.store, right).is_some() { return .None }
+    .Some(flow_union(mut facts, document, .Some(left), .Some(right)) ?? join_members(mut facts, document, [left, right], .Union)?)
+}
+
+/// The members `calls` of a union. In `v:get()`, the method of each part of `v` only ever gets that
+/// part, so pair them up again. `name` is the token of the method.
+priv fn union_callees(
+    mut facts: Inference,
+    document: Document,
+    move calls: Vec<TypeId>,
+    receiver: Option<TypeId>,
+    name: Option<u32>,
+) -> Vec<UnionCallee> {
+    if receiver is .Some(owner) && name is .Some(token) && receiver_callees(mut facts, document, owner, token) is .Some(found) {
+        return move found
+    }
+    let callees: Vec<UnionCallee> = Vec.with_capacity(calls.len())
+    for ty in calls { callees.push(UnionCallee { ty }) }
+    callees
+}
+
+/// `.None` if some part of `owner` might not have the method.
+priv fn receiver_callees(mut facts: Inference, document: Document, owner: TypeId, name: u32) -> Option<Vec<UnionCallee>> {
+    let found: Vec<UnionCallee> = []
+    let next: Vec<TypeId> = [owner]
+    while next.try_pop() is .Some(part) {
+        if !spend_overload(mut facts, 1) { return .None }
+        let open = opened_context(mut facts, document, part)
+        match facts.types.store.nodes[open.raw.to_u64()] {
+            .Optional(inner) => {
+                next.push(inner)
+                continue
+            }
+            .Union(i) => {
+                let count = facts.types.store.joins[i.to_u64()].len()
+                if !spend_overload(mut facts, count) { return .None }
+                for j in 0..count { next.push(facts.types.store.joins[i.to_u64()][count - 1 - j]) }
+                continue
+            }
+            _ => {}
+        }
+        match named_read(mut facts, document, part, name) {
+            .Found(ty) => {
+                let parts = CalleeParts {}
+                read_callee(mut facts, document, ty, mut parts, 0)
+                if parts.vague || parts.wrong.is_some() { return .None }
+                for call in parts.calls { found.push(UnionCallee { ty: call, receiver: .Some(part) }) }
+            }
+            .Nothing => {}
+            _ => return .None,
+        }
+    }
+    if found.is_empty() { .None } else { .Some(move found) }
+}
