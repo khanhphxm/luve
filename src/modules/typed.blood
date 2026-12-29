@@ -7,6 +7,8 @@ priv struct TypedWorkspace {
     entries: Vec<TypedModule> = [],
     bytes: u64 = 0,
     generation: u64 = 0,
+    full: bool = false,
+    next_cycle: u64 = 0,
 }
 
 @derive(Eq)
@@ -20,6 +22,12 @@ priv struct TypedModule {
     stamp: Option<ModuleStamp>,
     public: ModuleInterface,
     generation: u64,
+    sites: Vec<ImportSite> = [],
+    inputs: Vec<u64> = [],
+    explicit: bool = false,
+    joint: bool = false,
+    cycle: u64 = 0,
+    bytes: u64 = 0,
 }
 
 priv fn changed_input(mut typed: TypedWorkspace, path: str) {
@@ -31,10 +39,7 @@ priv fn changed_input(mut typed: TypedWorkspace, path: str) {
 priv fn retain_interfaces(mut typed: TypedWorkspace, old: [str], roots: [str]) {
     for i in 0..typed.entries.len() {
         if !same_root(old, roots, typed.entries[i].path) {
-            typed.bytes -= typed.entries[i].public.bytes
-            typed.entries[i].public = empty_interface()
-            typed.entries[i].stamp = .None
-            typed.entries[i].generation = 0
+            forget_interface(mut typed, i.to_u32())
         }
     }
 }
@@ -122,67 +127,83 @@ priv fn resolve_inputs(
     sites: [ImportSite],
 ) -> Vec<Option<u32>> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
     if sites.is_empty() { return [] }
-    if typed.entries.len() >= MAX_GRAPH_MODULES || typed.bytes >= MAX_CACHED_BYTES {
-        typed = TypedWorkspace { generation: typed.generation }
+    if typed.full { typed = TypedWorkspace { generation: typed.generation } }
+    let graph = input_graph(mut typed, mut maps, roots, documents, uri, sites)
+    for component in input_components(graph) {
+        if component.cyclic {
+            if current_cycle(typed, graph, component.members) { continue }
+            typed.next_cycle += 1
+            let cycle = typed.next_cycle
+            if solve_cycle(mut graph, mut typed, roots, documents, component.members, cycle) {
+                for index in component.members {
+                    let .Some(node) = graph.nodes.get_view(index) else { assert false }
+                    // Zero also means absent. Keep the actual internal destination so a
+                    // redirected alias in an otherwise unchanged cycle still invalidates it.
+                    for i in 0..node.deps.len() {
+                        if node.deps[i] is .Some(target) && has_member(component.members, target) {
+                            typed.entries[index.to_u64()].inputs[i] = std.u64.MAX - target.to_u64()
+                        }
+                    }
+                }
+            } else {
+                for index in component.members { forget_interface(mut typed, index) }
+            }
+        } else {
+            let index = component.members[0]
+            if !solve_input(mut graph, mut typed, roots, documents, index) { forget_interface(mut typed, index) }
+        }
     }
-    let results: Vec<Option<u32>> = Vec.with_capacity(sites.len())
-    let visit: std.BTreeMap<str, Option<u32>> = std.BTreeMap.new()
-    let remaining = MAX_SEARCH_BYTES
-    for site in sites {
-        let resolved = resolve_import(mut maps, roots, documents, uri, site.import, true) catch {
-            ConfigError.Invalid | ConfigError.Unsupported | ConfigError.Cycle | ConfigError.Ambiguous | ConfigError.Unavailable | ConfigError.Limit => .None,
-            MapError.Invalid | MapError.Unavailable | MapError.Limit => .None,
+    // An active document may itself belong to the cycle. Use the same visible inputs
+    // here as when producing its interface, independent of which member was opened first.
+    if file_path(uri) is .Some(path) && typed.modules.get_cloned(path) is .Some(index) {
+        let entry: view TypedModule = typed.entries[index.to_u64()]
+        if graph.nodes.contains(index) && entry.cycle != 0 && !entry.joint {
+            for i in 0..graph.roots.len() {
+                if graph.roots[i] is .Some(dep) && typed.entries[dep.to_u64()].cycle == entry.cycle {
+                    graph.roots[i] = .None
+                }
+            }
         }
-        let .Some(target) = resolved else {
-            results.push(.None)
-            continue
-        }
-        if visit.get_cloned(target) is .Some(id) {
-            results.push(id)
-            continue
-        }
-        let input = if uri == target { Option<u32>.None } else {
-            load_interface(mut typed, roots, documents, target, mut remaining)
-        }
-        visit.insert(move target, input)
-        results.push(input)
     }
-    results
+    graph.roots
 }
 
-priv fn load_interface(
+priv fn solve_input(
+    mut graph: InputGraph,
     mut typed: TypedWorkspace,
     roots: [str],
     documents: std.SecureMap<str, Document>,
-    uri: str,
-    mut remaining: u64,
-) -> Option<u32> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
-    let path = file_path(uri)?
-    let before = typed.modules.get_cloned(path)
-    let (stamp, text) = if documents.get_view_str(uri) is .Some(open) {
-        if !open.synced || open.text.len() > remaining { return .None }
-        let current = ModuleStamp.Editor { uri: uri.clone(), version: open.version }
-        if unchanged_source(typed, before, current) { return before }
-        remaining -= open.text.len()
-        (move current, open.text.clone())
-    } else {
-        let root = enclosing_root(roots, path)?
-        let opened = open_module(roots[root], path) catch {
-            ConfigError.Invalid | ConfigError.Unsupported | ConfigError.Cycle | ConfigError.Ambiguous | ConfigError.Unavailable | ConfigError.Limit => return .None,
+    index: u32,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let at = index.to_u64()
+    let .Some(node) = graph.nodes.get_view(index) else { return false }
+    let .Some(stamp) = node.stamp else { return false }
+    let inputs = input_generations(typed, node.deps)
+    let entry: view TypedModule = typed.entries[at]
+    if entry.cycle == 0 && unchanged_source(typed, .Some(index), stamp) && entry.inputs == inputs { return true }
+    let current = stamp.clone()
+    let .Some(document) = take_source(mut graph, index, typed, roots, documents) else { return false }
+    let .Some(known) = graph.nodes.get_view(index) else { return false }
+    let public = solve_with(document, typed, typed.entries[at].sites, known.deps)
+    store_solution(mut typed, index, move current, move public, move inputs, 0)
+}
+
+priv fn current_cycle(typed: TypedWorkspace, graph: InputGraph, members: [u32]) -> bool {
+    let cycle = typed.entries[members[0].to_u64()].cycle
+    if cycle == 0 { return false }
+    for i in members {
+        let entry: view TypedModule = typed.entries[i.to_u64()]
+        let .Some(node) = graph.nodes.get_view(i) else { return false }
+        if entry.cycle != cycle || entry.stamp.is_none() || entry.stamp != node.stamp { return false }
+        if entry.inputs.len() != node.deps.len() { return false }
+        for at in 0..node.deps.len() {
+            let revision = if node.deps[at] is .Some(target) {
+                if has_member(members, target) { std.u64.MAX - target.to_u64() } else { typed.entries[target.to_u64()].generation }
+            } else { 0 }
+            if entry.inputs[at] != revision { return false }
         }
-        let .Some(fd) = move opened else { return .None }
-        defer std.sys.Fs.close_quiet(move fd)
-        let stat = (try module_stat(fd)).ok()?
-        if stat.kind != .File || stat.len > MAX_MODULE_BYTES || stat.len > remaining { return .None }
-        let current = ModuleStamp.Disk(stat)
-        if unchanged_source(typed, before, current) { return before }
-        remaining -= stat.len
-        (move current, (try read_module(fd, stat)).ok()?)
     }
-    let source = closed_document(move text)
-    let .Some(resolved) = (try cached_resolution(mut source, parse_mode(uri), true)).ok()? else { return .None }
-    let public = module_interface(resolved, infer_producer(resolved))
-    store_interface(mut typed, before, move path, move stamp, move public)
+    true
 }
 
 priv fn unchanged_source(typed: TypedWorkspace, before: Option<u32>, current: ModuleStamp) -> bool {
@@ -191,28 +212,3 @@ priv fn unchanged_source(typed: TypedWorkspace, before: Option<u32>, current: Mo
     current == old
 }
 
-priv fn store_interface(
-    mut typed: TypedWorkspace, before: Option<u32>, move path: str, move stamp: ModuleStamp, move public: ModuleInterface,
-) -> Option<u32> {
-    let bytes = public.bytes + path.len()
-    if before is .Some(raw) {
-        let i = raw.to_u64()
-        if typed.entries[i].generation != 0 && same_interface(typed.entries[i].public, public) {
-            typed.entries[i].stamp = .Some(move stamp)
-            return before
-        }
-        if typed.bytes - typed.entries[i].public.bytes - path.len() + bytes > MAX_CACHED_BYTES { return .None }
-        typed.bytes -= typed.entries[i].public.bytes + path.len()
-    } else if typed.entries.len() >= MAX_GRAPH_MODULES || typed.bytes + bytes > MAX_CACHED_BYTES { return .None }
-    typed.generation += 1
-    typed.bytes += bytes
-    let entry = TypedModule { path: path.clone(), stamp: .Some(move stamp), public, generation: typed.generation }
-    if before is .Some(index) {
-        typed.entries[index.to_u64()] = move entry
-        return before
-    }
-    let index = typed.entries.len().to_u32()
-    typed.modules.insert(move path, index)
-    typed.entries.push(move entry)
-    .Some(index)
-}

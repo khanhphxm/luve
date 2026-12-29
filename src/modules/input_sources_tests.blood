@@ -1,0 +1,115 @@
+namespace luau_lsp
+
+priv const MIDDLE_FILE: str = "/w/Middle.luau"
+priv const LEAF_FILE: str = "/w/Leaf.luau"
+priv const LEAF: str = "file:///w/Leaf.luau"
+priv const FORWARD_LEAF: str = "return { flag = require('./Leaf') }"
+
+/// A server where only `Main` is open. It shows the type of what the closed `Middle` has as `flag`.
+priv fn server_with_middle(middle: str) -> Server needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/w")?
+    std.sys.write_text(MIDDLE_FILE, middle)?
+    let server = server_in(.Running)?
+    server.roots = ["/w"]
+    insert_document(mut server.documents, TYPE_MAIN.clone(), 1, "local seen = require('./Middle').flag")
+    server
+}
+
+priv fn seen_type(mut server: Server) -> Option<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error, std.json.Bad }
+{
+    imported_hover(mut server, TYPE_MAIN, 0, 6)?
+}
+
+test "an indirect import is resolved again although no importer changed" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_with_middle(FORWARD_LEAF)?
+        assert seen_type(mut server)?.is_none()
+        std.sys.write_text(LEAF_FILE, "return 1")?
+        assert seen_type(mut server)? == .Some("seen: number")
+        std.sys.write_text(LEAF_FILE, "return 'changed'")?
+        assert seen_type(mut server)? == .Some("seen: string")
+        std.sys.write_text("/w/Leaf.lua", "return true")?
+        assert seen_type(mut server)?.is_none()
+        std.sys.Fs.remove(LEAF_FILE)?
+        assert seen_type(mut server)? == .Some("seen: boolean")
+        std.sys.Fs.remove("/w/Leaf.lua")?
+        assert seen_type(mut server)?.is_none()
+    }
+}
+
+test "a closed importer that changes on disk brings its new imports" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_with_middle("return { flag = 1 }")?
+        assert seen_type(mut server)? == .Some("seen: number")
+        std.sys.write_text(LEAF_FILE, "return 'leaf'")?
+        std.sys.write_text(MIDDLE_FILE, FORWARD_LEAF)?
+        assert seen_type(mut server)? == .Some("seen: string")
+        std.sys.Fs.remove(MIDDLE_FILE)?
+        assert seen_type(mut server)?.is_none()
+        std.sys.write_text(MIDDLE_FILE, FORWARD_LEAF)?
+        assert seen_type(mut server)? == .Some("seen: string")
+    }
+}
+
+test "an open indirect module hides its file, however its URI is spelled and even out of sync" {
+    for uri in [LEAF, "file:///w/%4Ceaf.luau"] {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let server = server_with_middle(FORWARD_LEAF)?
+            std.sys.write_text(LEAF_FILE, "return 1")?
+            assert seen_type(mut server)? == .Some("seen: number")
+            let out = std.bytes.Bytes.new()
+            let _ = handle_message(did_open(uri, 1, "return 'open'"), mut server, mut out)
+            assert seen_type(mut server)? == .Some("seen: string")
+            let broken = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"$uri\",\"version\":2},\"contentChanges\":[{\"range\":null,\"text\":\"\"}]}}"
+            let _ = handle_message(broken, mut server, mut out)
+            assert seen_type(mut server)?.is_none()
+            let _ = handle_message(did_change(uri, 3, "return true"), mut server, mut out)
+            assert seen_type(mut server)? == .Some("seen: boolean")
+            // A client may give another text the version that was seen last.
+            let _ = handle_message(did_close(uri), mut server, mut out)
+            let _ = handle_message(did_open(uri, 3, "return 'again'"), mut server, mut out)
+            assert seen_type(mut server)? == .Some("seen: string")
+            let _ = handle_message(did_close(uri), mut server, mut out)
+            assert seen_type(mut server)? == .Some("seen: number")
+        }
+    }
+}
+
+test "an indirect import never leaves the workspace" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_with_middle("return { flag = require('../other/Leaf') }")?
+        std.sys.Fs.make_dir_all("/other")?
+        std.sys.write_text("/other/Leaf.luau", "return 1")?
+        assert seen_type(mut server)?.is_none()
+    }
+}
+
+test "a chain of imports can be long, and its sources too large to be kept together" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_with_middle("return { flag = require('./M0') }")?
+        let padding = std.text.repeat("x", MAX_RETAINED_SOURCES / 4)
+        for i in 0..100u64 {
+            let comment = if i < 6 { "--$padding" } else { "" }
+            std.sys.write_text("/w/M$i.luau", "$comment\nreturn require('./M${i + 1}')")?
+        }
+        std.sys.write_text("/w/M100.luau", "return 1")?
+        assert seen_type(mut server)? == .Some("seen: number")
+        std.sys.write_text("/w/M100.luau", "return 'changed'")?
+        assert seen_type(mut server)? == .Some("seen: string")
+    }
+}
+
+test "a cycle that leads back to the open document reads its unsaved text" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/Main.luau", "export function own(): string return '' end")?
+        std.sys.write_text("/w/Api.luau", "local main = require('./Main')\nexport function peer() return main.own() end")?
+        let server = server_in(.Running)?
+        server.roots = ["/w"]
+        let main = "local api = require('./Api')\nexport function own(): number return 1 end\nlocal seen = api.peer()"
+        insert_document(mut server.documents, TYPE_MAIN.clone(), 1, main)
+        assert imported_hover(mut server, TYPE_MAIN, 2, 6)? == .Some("seen: number")
+    }
+}
