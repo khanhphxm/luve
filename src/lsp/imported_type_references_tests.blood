@@ -1,0 +1,138 @@
+namespace luau_lsp
+
+test "references to a type outlive assigning to its import or shadowing the value" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let main = "local A = require('./Api')
+A = 42
+local x: A.T
+do local A = 5 local y: A.T end
+local function f(A) return 1 :: A.T end"
+        let server = searched_server(
+            [
+                ("/w/Api.luau", "export type T = number\nreturn {}"),
+                ("/w/Closed.luau", main.clone()),
+                ("/w/Main.luau", main),
+            ],
+            ["/w/Api.luau", "/w/Main.luau"],
+        )?
+        let want = [
+            "/w/Api.luau 0:12-13",
+            "/w/Closed.luau 2:11-12", "/w/Closed.luau 3:26-27", "/w/Closed.luau 4:34-35",
+            "/w/Main.luau 2:11-12", "/w/Main.luau 3:26-27", "/w/Main.luau 4:34-35",
+        ]
+        assert references_at(mut server, "/w/Api.luau", at(0, 12), WITH_DECLARATION)? == want
+        for position in [at(2, 11), at(3, 26), at(4, 34)] {
+            assert references_at(mut server, "/w/Main.luau", position, WITH_DECLARATION)? == want
+        }
+    }
+}
+
+test "a type belongs to the nearest import that exports it, one for each scope" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let main = "local A = require('./Api')
+do local A = require('./Other') local x: A.T end
+do local A = require('./Rival') local x: A.T end
+do local A = require('./Missing') local x: A.T end
+local A = require('./Other')
+local y: A.T"
+        let server = searched_server(
+            [
+                ("/w/Api.luau", "export type T = number\nreturn {}"),
+                ("/w/Other.luau", "export type U = number\ntype T = number\nreturn {}"),
+                ("/w/Rival.luau", "export type T = string\nreturn {}"),
+                ("/w/Main.luau", main),
+            ],
+            ["/w/Main.luau"],
+        )?
+        let outer = ["/w/Api.luau 0:12-13", "/w/Main.luau 1:43-44", "/w/Main.luau 3:45-46"]
+        assert references_at(mut server, "/w/Main.luau", at(1, 43), WITH_DECLARATION)? == outer
+        assert references_at(mut server, "/w/Main.luau", at(3, 45), WITH_DECLARATION)? == outer
+        assert references_at(mut server, "/w/Main.luau", at(2, 43), WITH_DECLARATION)?
+            == ["/w/Main.luau 2:43-44", "/w/Rival.luau 0:12-13"]
+        assert ask_here(mut server, "references", "file:///w/Main.luau", r#"{"line":5,"character":11}"#, WITH_DECLARATION)?
+            == .Result { raw: "null" }
+        assert server.warning.is_empty()
+    }
+}
+
+test "references to a type do not pass through a copied local or a returned module" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let copies = "local A = require('./Api')
+local B = A
+local C = (require('./Api'))
+local x: B.T
+local y: C.T
+type T = string
+local z: T"
+        let server = searched_server(
+            [
+                ("/w/Api.luau", "export type T = number\nreturn {}"),
+                ("/w/Copies.luau", copies),
+                ("/w/Again.luau", "local A = require('./Api')\nexport type T = A.T\nreturn {}"),
+                ("/w/Relay.luau", "return require('./Api')"),
+                ("/w/UseAgain.luau", "local M = require('./Again')\nlocal x: M.T"),
+                ("/w/UseRelay.luau", "local M = require('./Relay')\nlocal x: M.T"),
+            ],
+            ["/w/Api.luau", "/w/UseAgain.luau", "/w/UseRelay.luau"],
+        )?
+        assert references_at(mut server, "/w/Api.luau", at(0, 12), WITH_DECLARATION)?
+            == ["/w/Again.luau 1:18-19", "/w/Api.luau 0:12-13"]
+        assert references_at(mut server, "/w/UseAgain.luau", at(1, 11), WITH_DECLARATION)?
+            == ["/w/Again.luau 1:12-13", "/w/UseAgain.luau 1:11-12"]
+        assert ask_here(mut server, "references", "file:///w/UseRelay.luau", r#"{"line":1,"character":11}"#, WITH_DECLARATION)?
+            == .Result { raw: "null" }
+    }
+}
+
+test "a type search is refused while a nearer import is broken, and then sees its current text" {
+    let out = std.bytes.Bytes.new()
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/Api.luau", "export type T = number\nreturn {}"),
+                ("/w/Other.luau", "return {"),
+                ("/w/Main.luau", "local A = require('./Api')\ndo local A = require('./Other') local x: A.T end"),
+            ],
+            ["/w/Api.luau", "/w/Main.luau"],
+        )?
+        assert refused_search(mut server, "/w/Main.luau", r#"{"line":1,"character":43}"#)?.contains("cannot be analyzed")
+        assert refused_search(mut server, "/w/Api.luau", r#"{"line":0,"character":12}"#)?.contains("cannot be analyzed")
+
+        std.sys.write_text("/w/Other.luau", "export type T = string\nreturn {}")?
+        assert references_at(mut server, "/w/Api.luau", at(0, 12), WITH_DECLARATION)? == ["/w/Api.luau 0:12-13"]
+
+        let uri = "file:///w/Other.luau"
+        let api = ["/w/Api.luau 0:12-13", "/w/Main.luau 1:43-44"]
+        let other = ["/w/Main.luau 1:43-44", "/w/Other.luau 0:12-13"]
+        let steps = [
+            (did_open(uri, 1, "return {}"), api.clone()),
+            (did_change(uri, 2, "export type T = string"), other.clone()),
+            (did_change(uri, 3, "type T = string"), api),
+            (did_close(uri), other),
+        ]
+        for (notification, want) in steps {
+            assert lifecycle_send(notification, mut server, mut out).is_none()
+            assert references_at(mut server, "/w/Main.luau", at(1, 43), WITH_DECLARATION)? == want
+        }
+    }
+}
+
+test "type references leave out excluded closed files, but not the declaration" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let use = "local A = require('./Api')\nlocal x: A.T"
+        let server = searched_server(
+            [
+                ("/w/luau-lsp.json", r#"{"exclude":["Api.luau","Closed.luau","Open.luau"]}"#),
+                ("/w/Api.luau", "export type T = number\nreturn {}"),
+                ("/w/Closed.luau", use.clone()),
+                ("/w/Kept.luau", use.clone()),
+                ("/w/Open.luau", use),
+            ],
+            ["/w/Open.luau"],
+        )?
+        assert references_at(mut server, "/w/Open.luau", at(1, 11), WITH_DECLARATION)?
+            == ["/w/Api.luau 0:12-13", "/w/Kept.luau 1:11-12", "/w/Open.luau 1:11-12"]
+        assert references_at(mut server, "/w/Open.luau", at(1, 11), WITHOUT_DECLARATION)?
+            == ["/w/Kept.luau 1:11-12", "/w/Open.luau 1:11-12"]
+    }
+}
