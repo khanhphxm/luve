@@ -1,0 +1,162 @@
+namespace luau_lsp
+
+/// What the entries of a table constructor without a fixed name say about its indexer.
+@derive(Copy)
+priv struct ConstructorIndex {
+    key: IndexPart = .Empty,
+    value: IndexPart = .Empty,
+}
+
+@derive(Copy, Eq)
+priv enum IndexPart {
+    Empty,
+    Known(TypeId),
+    /// Some entry has no known type. No later entry can make up for that.
+    Unknown,
+}
+
+/// The state of one read with a key that is not a fixed name.
+priv struct IndexRead {
+    /// By union or intersection. One that is still being looked up is `Unknown`.
+    joined: Map<u32, MemberRead> = [],
+    /// Only indexers that take the key count.
+    selective: bool = false,
+    /// The values of the key, if `selective` and known.
+    given: Option<Scalar> = .None,
+    /// Several parts of one intersection have an indexer.
+    several: bool = false,
+}
+
+/// Adds an entry of a table constructor. `.None` is a key or value without a known type.
+priv fn include_element(
+    mut facts: Inference,
+    document: Document,
+    mut index: ConstructorIndex,
+    key: Option<TypeId>,
+    value: Option<TypeId>,
+) {
+    index.key = widened_part(mut facts, document, index.key, key)
+    index.value = widened_part(mut facts, document, index.value, value)
+}
+
+priv fn widened_part(mut facts: Inference, document: Document, part: IndexPart, ty: Option<TypeId>) -> IndexPart {
+    if part == .Unknown { return part }
+    let .Some(next) = ty else { return .Unknown }
+    let node = facts.types.store.nodes[next.raw.to_u64()]
+    if node == .Unavailable { return .Unknown }
+    let .Known(known) = part else { return .Known(next) }
+    // Most lists repeat one type. Equal strings can still have different ids.
+    if facts.types.store.nodes[known.raw.to_u64()] == node { return part }
+    if flow_union(mut facts, document, .Some(known), .Some(next)) is .Some(both) { .Known(both) } else { .Unknown }
+}
+
+/// The indexer of a table constructor, or `.None` if it only has fixed names. `mixed` tells whether
+/// it also has those, which the short form of an array cannot stand next to.
+priv fn constructor_index(mut facts: Inference, index: ConstructorIndex, mixed: bool) -> Option<TypeField> {
+    if index.key == .Empty { return .None }
+    let value = part_type(mut facts.types.store, index.value)
+    let ty = part_type(mut facts.types.store, index.key)
+    let number = facts.types.store.nodes[unaliased(facts.types, ty).raw.to_u64()] == .Primitive(.Number)
+    let key: FieldKey = if number && !mixed { .Array } else { .Index(ty) }
+    .Some(TypeField { key, access: .Both, value })
+}
+
+priv fn part_type(mut store: TypeStore, part: IndexPart) -> TypeId {
+    if part is .Known(ty) { ty } else { unavailable_type(mut store) }
+}
+
+/// The type that `owner` gives for a key of type `key` that is not a fixed name. `.None` if it has
+/// no indexer for it, or if some part of `owner` is not known. Can be pending even if both inputs
+/// are settled.
+///
+/// Like Luau 0.751, ignores the fields with a name, reads an optional table as if it were there, and
+/// gives the type of the indexer even if it does not take the key. Unlike Luau, a union needs an
+/// indexer in all of its tables, and an intersection only gives what its indexers for the key do.
+priv fn indexed_value(mut facts: Inference, document: Document, owner: TypeId, key: TypeId) -> Option<TypeId> {
+    let work = IndexRead {}
+    let result = read_index(mut facts, document, owner, mut work, 0)
+    if work.several {
+        let scalar = ScalarWork {}
+        let given = bounded_scalar(facts.types, document, key, mut facts.budget, mut scalar)
+        work = IndexRead { selective: true, given }
+        result = read_index(mut facts, document, owner, mut work, 0)
+    }
+    match result {
+        .Found(ty) => .Some(ty),
+        .Waiting(ty) => .Some(if facts.parameters_settled { ty } else { pending_value(mut facts, .Index(owner, key)) }),
+        _ => .None,
+    }
+}
+
+priv fn read_index(mut facts: Inference, document: Document, owner: TypeId, mut work: IndexRead, depth: u64) -> MemberRead {
+    if depth == MAX_TYPE_DEPTH { return .Unknown }
+    let .Some(open) = opened_member(mut facts, document, owner) else { return .Unknown }
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Table(i) => table_index(mut facts, document, i, work),
+        .Optional(inner) => read_index(mut facts, document, inner, mut work, depth + 1),
+        .Union(i) => joined_index(mut facts, document, open, i.to_u64(), .Union, mut work, depth),
+        .Intersection(i) => joined_index(mut facts, document, open, i.to_u64(), .Intersection, mut work, depth),
+        .Primitive(.Nil | .Never) => .Nothing,
+        .Primitive(.Any) | .Suppressed(_) => .Unknown,
+        _ => .Absent,
+    }
+}
+
+priv fn table_index(mut facts: Inference, document: Document, table: u32, work: IndexRead) -> MemberRead {
+    if !index_members(mut facts, document, table) { return .Unknown }
+    let .Some(known) = facts.members.tables.get_view(table) else { return .Unknown }
+    let .Some(indexer) = known.indexer else { return .Absent }
+    if !work.selective { return .Found(indexer.value) }
+    if indexer.pending is .Some(ty) { return .Waiting(ty) }
+    let .Some(keys) = indexer.keys else { return .Unknown }
+    let .Some(given) = work.given else { return .Unknown }
+    if scalar_subset(given, keys) { return .Found(indexer.value) }
+    if no_values(combine_scalars(given.clone(), keys.clone(), .Intersection)) { .Absent } else { .Unknown }
+}
+
+/// Shared and recursive members are only read once.
+priv fn joined_index(
+    mut facts: Inference,
+    document: Document,
+    ty: TypeId,
+    join: u64,
+    op: ScalarOp,
+    mut work: IndexRead,
+    depth: u64,
+) -> MemberRead {
+    if work.joined.lookup(ty.raw) is .Some(known) { return known }
+    work.joined.insert(ty.raw, .Unknown)
+    let result = read_indexes(mut facts, document, join, op, mut work, depth)
+    work.joined.insert(ty.raw, result)
+    result
+}
+
+priv fn read_indexes(mut facts: Inference, document: Document, join: u64, op: ScalarOp, mut work: IndexRead, depth: u64) -> MemberRead {
+    let count = facts.types.store.joins[join].len()
+    if !spend_members(mut facts, count + 1) { return .Unknown }
+    let found: Vec<TypeId> = []
+    let absent = false
+    for i in 0..count {
+        let member = facts.types.store.joins[join][i]
+        match read_index(mut facts, document, member, mut work, depth + 1) {
+            .Found(ty) => found.push(ty),
+            .Waiting(ty) => return .Waiting(ty),
+            .Absent => absent = true,
+            .Nothing if op == .Union => {}
+            .Nothing | .Unknown => return .Unknown,
+        }
+    }
+    if found.is_empty() { return if absent { .Absent } else { .Nothing } }
+    if absent && op == .Union { return .Unknown }
+    if found.len() == 1 { return .Found(found[0]) }
+    if op == .Intersection && !work.selective {
+        work.several = true
+        return .Unknown
+    }
+    for ty in found {
+        if blocked(facts.types.store, ty).is_some() || !facts.parameters_settled && symbolic(facts.types.store, ty) {
+            return .Waiting(ty)
+        }
+    }
+    if join_members(mut facts, document, found, op) is .Some(ty) { .Found(ty) } else { .Unknown }
+}

@@ -20,6 +20,7 @@ priv struct TableMembers {
 }
 
 priv struct MemberIndexer {
+    pending: Option<TypeId> = .None,
     /// `.None` if it is not known which strings it takes.
     keys: Option<Scalar>,
     value: TypeId,
@@ -28,6 +29,7 @@ priv struct MemberIndexer {
 @derive(Copy, Eq)
 priv enum MemberRead {
     Found(TypeId),
+    Waiting(TypeId),
     /// The type is known, and does not declare the name.
     Absent,
     /// The type has no value that a read could succeed on, such as nil.
@@ -56,7 +58,11 @@ priv struct MemberParts {
 /// name in all of its tables.
 priv fn annotated_member(mut facts: Inference, document: Document, owner: TypeId, token: u32) -> Option<TypeId> {
     let name = field_name(document, token)?
-    if read_member(mut facts, document, owner, name, 0) is .Found(ty) { .Some(ty) } else { .None }
+    match read_member(mut facts, document, owner, name, 0) {
+        .Found(ty) => .Some(ty),
+        .Waiting(ty) => .Some(if facts.parameters_settled { ty } else { pending_value(mut facts, .Member(owner, token)) }),
+        _ => .None,
+    }
 }
 
 priv fn spend_members(mut facts: Inference, count: u64) -> bool {
@@ -93,6 +99,7 @@ priv fn table_member(mut facts: Inference, document: Document, table: u32, name:
     let .Some(known) = facts.members.tables.get_view(table) else { return .Unknown }
     if known.names.lookup(name) is .Some(ty) { return .Found(ty) }
     let .Some(indexer) = known.indexer else { return .Absent }
+    if indexer.pending is .Some(ty) { return .Waiting(ty) }
     let .Some(keys) = indexer.keys else { return .Unknown }
     let listed = keys.strings.any({ item => item.value.view_of() == name })
     if listed != keys.excluded { .Found(indexer.value) } else { .Absent }
@@ -100,7 +107,11 @@ priv fn table_member(mut facts: Inference, document: Document, table: u32, name:
 
 /// Returns false if the table at index `table` is too large.
 priv fn index_members(mut facts: Inference, document: Document, table: u32) -> bool {
-    if facts.members.tables.contains(table) { return true }
+    if facts.members.tables.get_view(table) is .Some(existing) {
+        if !(existing.indexer is .Some(entry) && entry.pending is .Some(ty) && blocked(facts.types.store, ty).is_none()) {
+            return true
+        }
+    }
     let count = facts.types.store.tables[table.to_u64()].len()
     if !spend_members(mut facts, count + 1) { return false }
     let names: Map<Vec<u8>, TypeId> = Map.new()
@@ -112,6 +123,10 @@ priv fn index_members(mut facts: Inference, document: Document, table: u32) -> b
             continue
         }
         if field.access == .Write || indexer.is_some() { continue }
+        if field.key is .Index(key) && blocked(facts.types.store, key).is_some() {
+            indexer = .Some(MemberIndexer { pending: .Some(key), keys: .None, value: field.value })
+            continue
+        }
         let keys: Option<Scalar> = if field.key is .Index(ty) {
             let work = ScalarWork {}
             bounded_scalar(facts.types, document, ty, mut facts.budget, mut work)
@@ -140,7 +155,11 @@ priv fn joined_member(
     if facts.members.joined.lookup(key) is .Some(known) { return known }
     facts.members.joined.insert((ty.raw, name.clone()), .Unknown)
     let result = read_members(mut facts, document, join, op, name, depth)
-    facts.members.joined.insert(move key, result)
+    if result is .Waiting(_) {
+        let _ = facts.members.joined.remove(key)
+    } else {
+        facts.members.joined.insert(move key, result)
+    }
     result
 }
 
@@ -153,6 +172,7 @@ priv fn read_members(mut facts: Inference, document: Document, join: u64, op: Sc
         let member = facts.types.store.joins[join][i]
         match read_member(mut facts, document, member, name, depth + 1) {
             .Found(ty) => found.push(ty),
+            .Waiting(ty) => return .Waiting(ty),
             .Absent => absent = true,
             .Nothing if op == .Union => {}
             .Nothing | .Unknown => return .Unknown,
@@ -161,6 +181,11 @@ priv fn read_members(mut facts: Inference, document: Document, join: u64, op: Sc
     if found.is_empty() { return if absent { .Absent } else { .Nothing } }
     if absent && op == .Union { return .Unknown }
     if found.len() == 1 { return .Found(found[0]) }
+    for ty in found {
+        if blocked(facts.types.store, ty).is_some() || !facts.parameters_settled && symbolic(facts.types.store, ty) {
+            return .Waiting(ty)
+        }
+    }
     if join_members(mut facts, document, found, op) is .Some(ty) { .Found(ty) } else { .Unknown }
 }
 
@@ -204,23 +229,24 @@ priv fn add_member_part(mut facts: Inference, document: Document, mut parts: Mem
         if same_type(facts.types.store, other, open, mut fuel) { return true }
         if !(node is .Table(_)) || !(facts.types.store.nodes[other.raw.to_u64()] is .Table(_)) { continue }
         tables += 1
-        if tables <= MAX_MEMBER_TABLES && same_table(mut facts, document, other, open) { return true }
+        if tables <= MAX_MEMBER_TABLES && equal_types(mut facts, document, other, open) == .Yes { return true }
     }
     parts.types.push(some)
     parts.opens.push(open)
     true
 }
 
-/// Whether two table types that are spelled apart hold the same values.
-priv fn same_table(mut facts: Inference, document: Document, a: TypeId, b: TypeId) -> bool {
+/// Whether two types that are spelled apart hold the same values.
+priv fn equal_types(mut facts: Inference, document: Document, a: TypeId, b: TypeId) -> Relation {
     let work = new_match(0, [], .Closed, a)
     for (left, right) in [(a, b), (b, a)] {
         work.steps = facts.member_left
         let answer = relate_terms(facts.types, document, mut work, mut facts.budget, Term { ty: left }, Term { ty: right })
         facts.member_left = std.num.min(facts.member_left, work.steps)
-        if answer.vague || answer.suppress || answer.relation != .Yes { return false }
+        if answer.relation == .Undetermined { return .Undetermined }
+        if answer.vague || answer.suppress || answer.relation != .Yes { return .No }
     }
-    true
+    .Yes
 }
 
 /// Like Luau, spells a union with nil with `?`.
@@ -232,7 +258,14 @@ priv fn member_union(mut store: TypeStore, move parts: MemberParts) -> Option<Ty
             optional = true
             values.mask ^= SCALAR_NIL
         }
-        if !no_values(values) { types.push(scalar_type(mut store, move values)) }
+        if !no_values(values) {
+            let rest = scalar_type(mut store, move values)
+            if store.nodes[rest.raw.to_u64()] is .Union(i) {
+                for member in store.joins[i.to_u64()] { types.push(member) }
+            } else {
+                types.push(rest)
+            }
+        }
     }
     let ty = union_of(mut store, move types)
     .Some(if optional { add_type(mut store, .Optional(ty)) } else { ty })

@@ -1,0 +1,277 @@
+namespace luau_lsp
+
+/// The most members of a union that holds a table. A longer one says nothing useful, and a list of
+/// many different records would copy it for each of them.
+priv const MAX_SHAPE_MEMBERS: u64 = 32
+
+/// The same while some members only look different because calls in them are pending. Also the most
+/// members of a union in the source that can join with something else.
+priv const MAX_OPEN_MEMBERS: u64 = 128
+
+/// The most unions that can wait for calls. Any more are left unknown.
+priv const MAX_OPEN_UNIONS: u64 = 4096
+
+/// The unions of tables that have to be joined again once all calls are solved.
+priv struct ShapeUnions {
+    /// In the order they were made, so that a union comes after those inside it.
+    made: Vec<ShapeJoin> = [],
+    /// Their indexes in `store.joins`, which a solved call shares when it copies the node.
+    open: Set<u32> = [],
+}
+
+@derive(Copy)
+priv struct ShapeJoin {
+    left: TypeId,
+    right: TypeId,
+    result: TypeId,
+}
+
+/// The parts of one side of a union, without unions, optional types and the names of aliases.
+priv struct ShapeSide {
+    /// Everything that is only nil, primitives and literals.
+    scalar: Scalar = Scalar {},
+    /// All others, as they were spelled.
+    types: Vec<TypeId> = [],
+    /// Each of `types` without the names of aliases.
+    opens: Vec<TypeId> = [],
+    /// Some of `types` is a table.
+    table: bool = false,
+    steps: u64 = 512,
+}
+
+/// What one join can still spend on comparing tables. Without any left, two tables count as
+/// different, which only leaves a duplicate.
+@derive(Copy)
+priv struct ShapeWork {
+    fields: u64 = 1024,
+    /// Comparisons that take from `member_left`.
+    relations: u64 = 8,
+    /// Some tables can still turn out to be alike.
+    unsure: bool = false,
+}
+
+/// The union of two settled types of which at least one holds a table, or `.None` if some part is
+/// not known. Keeps the id, and so the spelling, of a side that already holds the other. Never
+/// changes a table. Two that are alike become the first one.
+priv fn shape_union(mut facts: Inference, document: Document, a: TypeId, b: TypeId) -> Option<TypeId> {
+    if a == b { return available_type(facts.types.store, a) }
+    let work = ShapeWork {}
+    let result = join_shapes(mut facts, document, a, b, mut work)?
+    if result == a || result == b { return .Some(result) }
+    if work.unsure || open_union(facts, a) || open_union(facts, b) {
+        if facts.shape_unions.made.len() == MAX_OPEN_UNIONS { return .None }
+        if union_index(facts.types.store, result) is .Some(join) {
+            facts.shape_unions.made.push(ShapeJoin { left: a, right: b, result })
+            let _ = facts.shape_unions.open.insert(join)
+        }
+    }
+    .Some(result)
+}
+
+priv fn open_union(facts: Inference, ty: TypeId) -> bool {
+    if union_index(facts.types.store, ty) is .Some(join) { facts.shape_unions.open.contains(join) } else { false }
+}
+
+/// The index in `store.joins` of a union, or of the one in an optional type.
+priv fn union_index(store: TypeStore, ty: TypeId) -> Option<u32> {
+    let at = if store.nodes[ty.raw.to_u64()] is .Optional(inner) { inner } else { ty }
+    if store.nodes[at.raw.to_u64()] is .Union(join) { .Some(join) } else { .None }
+}
+
+/// Joins again what looked different only because calls in it were pending. To run once all calls
+/// are solved.
+priv fn settle_shape_unions(mut facts: Inference, document: Document) {
+    let made = std.mem.take(mut facts.shape_unions.made)
+    let single = false
+    for join in made {
+        let work = ShapeWork {}
+        let ty = join_shapes(mut facts, document, join.left, join.right, mut work) ?? unavailable_type(mut facts.types.store)
+        if replace_union(mut facts.types.store, join.result, ty) { single = true }
+    }
+    if !single { return }
+    // A solved call has its own copy of the node.
+    for i in 0..facts.types.store.nodes.len() {
+        let .Union(join) = facts.types.store.nodes[i] else { continue }
+        if facts.types.store.joins[join.to_u64()].len() != 1 { continue }
+        let only = facts.types.store.joins[join.to_u64()][0]
+        facts.types.store.nodes[i] = facts.types.store.nodes[only.raw.to_u64()]
+    }
+}
+
+/// Gives the union `old` the values of `new`, also where its node was copied. Returns true if that
+/// can leave copies of a union with one member.
+priv fn replace_union(mut store: TypeStore, old: TypeId, new: TypeId) -> bool {
+    let .Some(index) = union_index(store, old) else { return false }
+    let join = index.to_u64()
+    let from = old
+    let to = new
+    if store.nodes[old.raw.to_u64()] is .Optional(x) && store.nodes[new.raw.to_u64()] is .Optional(y) {
+        from = x
+        to = y
+    }
+    let node = store.nodes[to.raw.to_u64()]
+    store.nodes[from.raw.to_u64()] = node
+    if node is .Union(other) {
+        store.joins[join] = store.joins[other.to_u64()].clone()
+        return false
+    }
+    store.joins[join] = [to]
+    true
+}
+
+/// `shape_union` without a record of what has to be joined again.
+priv fn join_shapes(mut facts: Inference, document: Document, a: TypeId, b: TypeId, mut work: ShapeWork) -> Option<TypeId> {
+    let left = ShapeSide {}
+    let right = ShapeSide {}
+    if !add_shape_part(mut facts, document, mut left, a, 0) || !add_shape_part(mut facts, document, mut right, b, 0) { return .None }
+    if !left.table && !right.table { return .None }
+
+    let shared = Vec.filled(left.types.len(), false)
+    let extra: Vec<TypeId> = []
+    for j in 0..right.types.len() {
+        let open = right.opens[j]
+        let known = for i in 0..left.types.len() {
+            if same_part(mut facts, document, left.opens[i], open, mut work) {
+                shared[i] = true
+                break true
+            }
+        } else {
+            false
+        }
+        if !known { extra.push(right.types[j]) }
+    }
+    let holds_right = extra.is_empty() || left.scalar.mask & SCALAR_OTHER != 0
+    if holds_right && covers(left.scalar, right.scalar) { return .Some(a) }
+    let holds_left = right.scalar.mask & SCALAR_OTHER != 0 || !shared.any({ found => !found })
+    if holds_left && covers(right.scalar, left.scalar) { return .Some(b) }
+
+    let ShapeSide { scalar: first, types, .. } = move left
+    let ShapeSide { scalar: second, .. } = move right
+    let limit = if work.unsure || types.len() > MAX_SHAPE_MEMBERS { MAX_OPEN_MEMBERS } else { MAX_SHAPE_MEMBERS }
+    if !extra.is_empty() && types.len() + extra.len() > limit { return .None }
+    types.append_move(move extra)
+    let scalar = combine_scalars(move first, move second, .Union)
+    member_union(mut facts.types.store, MemberParts { scalar: .Some(scalar), types })
+}
+
+/// Returns false if `ty` is not known or too large.
+priv fn add_shape_part(mut facts: Inference, document: Document, mut side: ShapeSide, ty: TypeId, depth: u64) -> bool {
+    if depth == MAX_TYPE_DEPTH || side.steps == 0 { return false }
+    side.steps -= 1
+    let open = ty
+    if !(facts.types.store.nodes[ty.raw.to_u64()] is .Inferred(_) | .Operation(_)) {
+        let .Some(known) = opened_member(mut facts, document, ty) else { return false }
+        open = known
+    }
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Optional(inner) => {
+            side.scalar.mask |= SCALAR_NIL
+            return add_shape_part(mut facts, document, mut side, inner, depth + 1)
+        }
+        .Union(i) => {
+            for at in 0..facts.types.store.joins[i.to_u64()].len() {
+                let member = facts.types.store.joins[i.to_u64()][at]
+                if !add_shape_part(mut facts, document, mut side, member, depth + 1) { return false }
+            }
+            return true
+        }
+        .Table(_) => side.table = true,
+        .Function(_) | .Inferred(_) | .Operation(_) | .Named(_) => {}
+        node => {
+            let work = ScalarWork {}
+            if bounded_scalar(facts.types, document, open, mut facts.budget, mut work) is .Some(values) {
+                let before = std.mem.replace(mut side.scalar, Scalar {})
+                side.scalar = combine_scalars(move before, move values, .Union)
+                return true
+            }
+            let .Intersection(i) = node else { return false }
+            for member in facts.types.store.joins[i.to_u64()] {
+                if opaque_shape(facts.types, member) == GUARD_TABLE { side.table = true }
+            }
+        }
+    }
+    if side.types.len() == MAX_OPEN_MEMBERS { return false }
+    side.types.push(ty)
+    side.opens.push(open)
+    true
+}
+
+/// Whether two members of a union are the same. Two functions stay apart even if they are spelled
+/// alike, since a call of their union has no single signature.
+priv fn same_part(mut facts: Inference, document: Document, a: TypeId, b: TypeId, mut work: ShapeWork) -> bool {
+    if facts.types.store.nodes[a.raw.to_u64()] is .Table(i) && facts.types.store.nodes[b.raw.to_u64()] is .Table(j) {
+        return same_shape(mut facts, document, i.to_u64(), j.to_u64(), mut work, 0)
+    }
+    let fuel = MAX_TYPE_DEPTH
+    same_type(facts.types.store, a, b, mut fuel)
+}
+
+/// Whether two tables have the same fields, in any order. Rows of one list mostly do in the same
+/// order, so that their comparison takes one step for each field and nothing from `member_left`.
+priv fn same_shape(mut facts: Inference, document: Document, a: u64, b: u64, mut work: ShapeWork, depth: u64) -> bool {
+    if a == b { return true }
+    let count = facts.types.store.tables[a].len()
+    if depth == MAX_TYPE_DEPTH || count != facts.types.store.tables[b].len() { return false }
+    for i in 0..count {
+        let field = facts.types.store.tables[a][i]
+        let found = for step in 0..count {
+            if work.fields == 0 { return false }
+            work.fields -= 1
+            let at = if i + step < count { i + step } else { i + step - count }
+            let other = facts.types.store.tables[b][at]
+            if !same_key(mut facts, document, field.key, other.key, mut work, depth) { continue }
+            if field.access != other.access || !same_value(mut facts, document, field.value, other.value, mut work, depth) { return false }
+            break true
+        } else {
+            false
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn same_key(mut facts: Inference, document: Document, a: FieldKey, b: FieldKey, mut work: ShapeWork, depth: u64) -> bool {
+    if a is .Name(x) && b is .Name(y) {
+        if x == y { return true }
+        if document.tokens[x.to_u64()].kind == .Name && document.tokens[y.to_u64()].kind == .Name {
+            let file = parsed_file(document)
+            return name_text(file, x) == name_text(file, y)
+        }
+        let .Some(name) = field_name(document, x) else { return false }
+        return field_name(document, y) == .Some(move name)
+    }
+    let .Some(x) = index_key(mut facts.types.store, a) else { return false }
+    let .Some(y) = index_key(mut facts.types.store, b) else { return false }
+    same_value(mut facts, document, x, y, mut work, depth)
+}
+
+/// The type that an indexer takes, or `.None` for a named field.
+priv fn index_key(mut store: TypeStore, key: FieldKey) -> Option<TypeId> {
+    match key {
+        .Name(_) => .None,
+        .Index(ty) => .Some(ty),
+        .Array => .Some(primitive_type(mut store, .Number)),
+    }
+}
+
+/// Whether two types of fields hold the same values.
+priv fn same_value(mut facts: Inference, document: Document, a: TypeId, b: TypeId, mut work: ShapeWork, depth: u64) -> bool {
+    let fuel = MAX_TYPE_DEPTH
+    if same_type(facts.types.store, a, b, mut fuel) { return true }
+    let first = opened_member(mut facts, document, a)
+    let second = opened_member(mut facts, document, b)
+    if first.is_none() || second.is_none() { work.unsure = true }
+    let .Some(x) = first else { return false }
+    let .Some(y) = second else { return false }
+    let left = facts.types.store.nodes[x.raw.to_u64()]
+    let right = facts.types.store.nodes[y.raw.to_u64()]
+    if left == right { return true }
+    if left is .Table(i) && right is .Table(j) { return same_shape(mut facts, document, i.to_u64(), j.to_u64(), mut work, depth + 1) }
+    let plain = left is .Primitive(_) | .Table(_) && right is .Primitive(_) | .Table(_) | .Function(_)
+        || left is .Function(_) && right is .Primitive(_) | .Table(_)
+    if plain || work.relations == 0 { return false }
+    work.relations -= 1
+    let relation = equal_types(mut facts, document, x, y)
+    if relation == .Undetermined { work.unsure = true }
+    relation == .Yes
+}
