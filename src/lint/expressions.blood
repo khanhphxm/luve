@@ -1,0 +1,174 @@
+namespace luau_lsp
+
+/// Runs the rules that only need one expression or statement and its direct operands.
+priv fn lint_expressions(mut state: LintState, document: Document, types: LocalTypes, node: Node) {
+    let tree = document.tree
+    match node.kind {
+        .Binary => lint_binary(mut state, document, node),
+        .Call => lint_type_call(mut state, document, types, node),
+        .If => {
+            // An `if` expression shares `ElseIf`, so its branches are reached from the statement.
+            lint_condition(mut state, document, first_child(tree, node))
+            for id in children_of(tree, node) {
+                let branch = tree.nodes[id.to_u64()]
+                if branch.kind == .ElseIf { lint_condition(mut state, document, first_child(tree, branch)) }
+            }
+        }
+        .While => lint_condition(mut state, document, first_child(tree, node)),
+        .Repeat => lint_condition(mut state, document, last_child(tree, node)),
+        .For => lint_reverse_loop(mut state, document, node),
+        .Local | .Assign => lint_balance(mut state, document, node),
+        _ => {}
+    }
+}
+
+priv fn lint_binary(mut state: LintState, document: Document, node: Node) {
+    let left = first_child(document.tree, node)
+    let right = last_child(document.tree, node)
+    match operator_kind(document, node) {
+        .Slash => {
+            // `1 / -0` is left alone: nobody writes that zero by accident.
+            if bare_value(document.tree, right).kind == .Number && is_zero(document, right) && !is_zero(document, left) {
+                emit_lint(
+                    mut state, "divide-by-zero", node_span(document, node),
+                    "Dividing by zero gives an infinity or nan; use `math.huge` if you want infinity",
+                )
+            }
+        }
+        .Equal => lint_equality(mut state, document, node, left, right, true),
+        .NotEqual => lint_equality(mut state, document, node, left, right, false),
+        _ => {}
+    }
+}
+
+priv fn lint_equality(mut state: LintState, document: Document, node: Node, left: Node, right: Node, equal: bool) {
+    let tree = document.tree
+    if is_nan(document, left) || is_nan(document, right) {
+        let message = if equal {
+            "Nothing equals nan, so this is always false; use `x ~= x` to test for nan"
+        } else {
+            "Nothing equals nan, so this is always true; use `x ~= x` to test for nan"
+        }
+        emit_lint(mut state, "compare-nan", node_span(document, node), message)
+    }
+    if bare_value(tree, left).kind == .Table || bare_value(tree, right).kind == .Table {
+        let message = if equal {
+            "A new table equals no other value, so this is always false; use `next(t) == nil` to test for an empty table"
+        } else {
+            "A new table equals no other value, so this is always true; use `next(t) ~= nil` to test for a table with entries"
+        }
+        emit_lint(mut state, "constant-table-comparison", node_span(document, node), message)
+    }
+}
+
+/// Reports `type(x == "number")`, which is always `"boolean"`.
+priv fn lint_type_call(mut state: LintState, document: Document, types: LocalTypes, call: Node) {
+    let tree = document.tree
+    let callee = first_child(tree, call)
+    let extended = names_global(document, callee, b"typeof")
+    if !extended && !names_global(document, callee, b"type") { return }
+    let arguments = last_child(tree, call)
+    if arguments.child_count == 0 { return }
+    let comparison = bare_value(tree, first_child(tree, arguments))
+    if comparison.kind != .Binary || operator_kind(document, comparison) != .Equal { return }
+    if bare_value(tree, first_child(tree, comparison)).kind != .String && bare_value(tree, last_child(tree, comparison)).kind != .String { return }
+    if !lint_enabled(state, "type-check-inside-call") || !builtin_active(types, if extended { "typeof" } else { "type" }) { return }
+    // A file that replaces the global can give it any meaning.
+    if !lint_step(mut state, document.resolution.references.len()) || is_written(document, callee.first, .Global) { return }
+    let message = if extended {
+        "This passes the comparison to `typeof`; compare the result of the call instead"
+    } else {
+        "This passes the comparison to `type`; compare the result of the call instead"
+    }
+    emit_lint(mut state, "type-check-inside-call", node_span(document, comparison), message)
+}
+
+priv fn lint_condition(mut state: LintState, document: Document, condition: Node) {
+    if condition.kind != .Group { return }
+    emit_lint(mut state, "parenthese-conditions", node_span(document, condition), "Luau does not need parentheses around a condition")
+}
+
+/// Reports `for i = #t, 1 do`, which counts up without a step.
+priv fn lint_reverse_loop(mut state: LintState, document: Document, node: Node) {
+    let tree = document.tree
+    let .Some(range) = find_child(tree, node, .Values) else { return }
+    if range.child_count != 2 { return }
+    let start = bare_value(tree, first_child(tree, range))
+    if start.kind != .Unary || document.tokens[start.first.to_u64()].kind != .Hash { return }
+    let .Some(stop) = lint_number(document, last_child(tree, range)) else { return }
+    if stop > 1.0 { return }
+    emit_lint(
+        mut state, "suspicious-reverse-loop", node_span(document, range),
+        "This loop counts up from a length; add a step of `-1` to count down",
+    )
+}
+
+/// Reports values without a variable, and variables without a value. A last value of `nil` says
+/// that the rest are meant to be nil.
+priv fn lint_balance(mut state: LintState, document: Document, node: Node) {
+    let tree = document.tree
+    let .Some(targets) = find_child(tree, node, .Bindings) else { return }
+    let .Some(values) = find_child(tree, node, .Values) else { return }
+    if values.child_count == targets.child_count { return }
+    let span = node_span(document, values)
+    if values.child_count > targets.child_count {
+        let extra = tree.nodes[children_of(tree, values)[targets.child_count.to_u64()].to_u64()]
+        span.start = node_span(document, extra).start
+        emit_lint(mut state, "unbalanced-assignments", span, "This assignment has more values than variables")
+        return
+    }
+    if last_child(tree, values).kind is .Call | .Vararg | .Nil { return }
+    // A call before the last value gives only its first result, which is easy to miss.
+    let cut = find_child(tree, values, .Call)
+    let message = if cut.is_some() {
+        "This assignment has fewer values than variables; a call that is not last gives only one value"
+    } else {
+        "This assignment has fewer values than variables, so the rest are nil"
+    }
+    let related: Option<ByteSpan> = if cut is .Some(call) { .Some(node_span(document, call)) } else { .None }
+    emit_lint(mut state, "unbalanced-assignments", span, message, related)
+}
+
+/// Whether `node` is `0 / 0`, however its zeros are spelled or signed.
+priv fn is_nan(document: Document, node: Node) -> bool {
+    let value = unsigned_value(document, node)
+    value.kind == .Binary
+        && operator_kind(document, value) == .Slash
+        && is_zero(document, first_child(document.tree, value))
+        && is_zero(document, last_child(document.tree, value))
+}
+
+priv fn is_zero(document: Document, node: Node) -> bool {
+    lint_number(document, node) is .Some(value) && value == 0.0
+}
+
+/// The expression inside any parentheses and type casts, and at most one minus sign.
+priv fn unsigned_value(document: Document, node: Node) -> Node {
+    let value = bare_value(document.tree, node)
+    if is_negation(document, value) { bare_value(document.tree, first_child(document.tree, value)) } else { value }
+}
+
+priv fn is_negation(document: Document, node: Node) -> bool {
+    node.kind == .Unary && document.tokens[node.first.to_u64()].kind == .Minus
+}
+
+/// The value of a number literal in any of Luau's spellings, with at most one minus sign, inside
+/// any parentheses and type casts. `.None` for any other node, and for a malformed literal.
+priv fn lint_number(document: Document, node: Node) -> Option<f64> {
+    let literal = unsigned_value(document, node)
+    if literal.kind != .Number { return .None }
+    let size = literal_number(name_text(parsed_file(document), literal.first))?
+    .Some(if is_negation(document, bare_value(document.tree, node)) { -size } else { size })
+}
+
+/// A hexadecimal or binary number past the range of `u64` gives the largest one.
+priv fn literal_number(text: [u8]) -> Option<f64> {
+    let digits = std.bytes.Bytes.with_capacity(text.len())
+    for byte in text {
+        if byte != '_' { digits.push_byte(byte) }
+    }
+    if digits.len() > 1 && digits.byte(0) == '0' && digits.byte(1) is 'x' | 'X' | 'b' | 'B' {
+        return .Some(whole_number(text)?.to_f64())
+    }
+    (try std.num.parse_f64_bytes(digits)).ok()
+}

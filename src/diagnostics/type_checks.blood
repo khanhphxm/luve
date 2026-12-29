@@ -1,0 +1,194 @@
+namespace luau_lsp
+
+@derive(Copy, Eq, Show)
+priv enum CheckMode { Strict, Nonstrict, Nocheck }
+
+@derive(Copy)
+priv struct CheckedAccess {
+    node: Node,
+    owner: TypeId,
+    key: FieldKey,
+    write: bool,
+}
+
+/// A body can be checked before another function has supplied the type of its call.
+/// Keep the original source position and compare the two graph ids only once both settle.
+@derive(Copy)
+priv struct TypeObligation {
+    expression: Node,
+    actual: TypeId,
+    expected: TypeId,
+    related: Option<u32>,
+}
+
+priv fn node_span(document: Document, node: Node) -> ByteSpan {
+    let start = document.tokens[node.first.to_u64()].start
+    let end = if node.end > node.first { document.tokens[node.end.to_u64() - 1].end } else { start }
+    ByteSpan { start, end }
+}
+
+priv fn require_type(
+    mut facts: Inference, document: Document, expression: Node, actual: Option<TypeId>, expected: TypeId, related: Option<u32>,
+) {
+    if facts.types.mode != .Strict || actual.is_none() || actual == .Some(expected) || !document.tree.errors.is_empty() { return }
+    if actual is .Some(ty) { facts.obligations.push(TypeObligation { expression, actual: ty, expected, related }) }
+}
+
+priv fn type_problem(
+    mut facts: Inference, document: Document, span: ByteSpan, code: str, move message: str, related: Option<u32>,
+) {
+    if facts.types.mode == .Nocheck || !document.tree.errors.is_empty() { return }
+    let count = facts.problem_counts.lookup(code) ?? 0
+    if count > MAX_DIAGNOSTICS { return }
+    facts.problem_counts.insert(code.clone(), count + 1)
+    let origin: Option<ByteSpan> = if related is .Some(token) { declaration_elsewhere(document, span, token) } else { .None }
+    facts.types.issues.push(Diagnostic { span, code: code.clone(), message, related: origin })
+}
+
+priv fn type_description(types: LocalTypes, document: Document, ty: TypeId) -> Option<str> {
+    let walk = AliasWalk { bindings: document.resolution.bindings }
+    if !known_type(types, mut walk, ty, 0, 0) { return .None }
+    describe(document, types, .Detail(ty))
+}
+
+priv fn value_mismatch(
+    mut facts: Inference, document: Document, expression: Node, actual: TypeId, expected: TypeId, related: Option<u32>,
+) {
+    if actual == expected || !document.tree.errors.is_empty() || facts.types.mode == .Nocheck { return }
+    if facts.problem_counts.lookup("type-mismatch") is .Some(n) && n > MAX_DIAGNOSTICS { return }
+    let value = ungrouped(document.tree, expression)
+    if value.kind == .IfExpr {
+        for i in 1..value.child_count {
+            let child = child_at(parsed_file(document), value, i)
+            let arm = if child.kind is .ElseIf | .Else { last_child(document.tree, child) } else { child }
+            if facts.branches.lookup((arm.first, arm.end)) is .Some(part) {
+                value_mismatch(mut facts, document, arm, part, expected, related)
+            }
+        }
+        return
+    }
+    if value.kind == .Table {
+        constructor_mismatch(mut facts, document, value, actual, expected, related)
+        return
+    }
+    let target = opened_context(mut facts, document, expected)
+    let source = opened_context(mut facts, document, actual)
+    if symbolic(facts.types.store, source) || symbolic(facts.types.store, target) { return }
+    let evidence = source
+    if value.kind is .Boolean | .String {
+        let work = ScalarWork {}
+        let _ = bounded_scalar(facts.types, document, target, mut facts.check_budget, mut work)
+        if value.kind == .Boolean && work.boolean_literal {
+            evidence = interned_type(mut facts.types.store, .BooleanLiteral(document.tokens[value.first.to_u64()].kind == .ReservedTrue))
+        } else if value.kind == .String && work.string_literal {
+            evidence = add_type(mut facts.types.store, .StringLiteral(value.first))
+        }
+    }
+    let verdict = subtype(facts.types, document, evidence, target, mut facts.check_budget)
+    if verdict.relation == .Undetermined {
+        let work = ScalarWork {}
+        let limit = ScalarWork {}
+        // Two tables stay undetermined: a shape that inference built can still differ from Luau's.
+        if bounded_scalar(facts.types, document, evidence, mut facts.check_budget, mut work).is_none()
+            && bounded_scalar(facts.types, document, target, mut facts.check_budget, mut limit).is_none()
+        { return }
+        verdict = structural_subtype(facts.types, document, evidence, target, mut facts.check_budget)
+    }
+    if verdict.suppress || verdict.relation != .No { return }
+    if may_hold_literal(mut facts, document, value, source, target) { return }
+    if value.kind == .Binary && operator_kind(document, value) == .ReservedOr {
+        let count = facts.types.issues.len()
+        let left = first_child(document.tree, value)
+        if left.kind == .Binary && operator_kind(document, left) == .ReservedAnd {
+            left = last_child(document.tree, left)
+        }
+        if facts.branches.lookup((left.first, left.end)) is .Some(part)
+            && short_circuit(mut facts, document, part, true) is .Some(kept)
+        { value_mismatch(mut facts, document, left, kept, expected, related) }
+        let right = last_child(document.tree, value)
+        if facts.branches.lookup((right.first, right.end)) is .Some(part) {
+            value_mismatch(mut facts, document, right, part, expected, related)
+        }
+        if count < facts.types.issues.len() { return }
+    }
+    let .Some(want) = type_description(facts.types, document, expected) else { return }
+    let .Some(got) = type_description(facts.types, document, if source == evidence { actual } else { evidence }) else { return }
+    if got == want { return }
+    type_problem(mut facts, document, node_span(document, value), "type-mismatch", "Expected '$want', got '$got'.", related)
+}
+
+priv fn branch_value(mut facts: Inference, document: Document, expression: Node) -> Option<TypeId> {
+    let ty = flow_expression(mut facts, document, expression)?
+    if facts.types.mode == .Strict { facts.branches.insert((expression.first, expression.end), ty) }
+    .Some(ty)
+}
+
+priv fn check_obligations(mut facts: Inference, document: Document) {
+    if facts.types.mode == .Nocheck || !document.tree.errors.is_empty() { return }
+    check_returns(mut facts, document)
+    check_calls(mut facts, document)
+    check_symbols(mut facts, document)
+    report_module_faults(mut facts, document)
+    if facts.types.mode == .Strict { check_properties(mut facts, document) }
+    let operators = std.mem.take(mut facts.operators)
+    for entry in operators { check_operator(mut facts, document, entry) }
+    let work = std.mem.take(mut facts.obligations)
+    for item in work {
+        value_mismatch(mut facts, document, item.expression, item.actual, item.expected, item.related)
+    }
+}
+
+/// Aggregate only after applying code-specific policy. A disabled finding cannot consume
+/// the last report slot or cause a spurious truncation marker.
+priv fn checked_report(mut diagnostics: Vec<Diagnostic>, types: LocalTypes, policy: ReportPolicy, move lints: Vec<Diagnostic> = []) {
+    if policy.file.ignored || (types.issues.is_empty() && lints.is_empty()) { return }
+    let hidden = Severity.Off
+    let cut: Option<ByteSpan> = .None
+    if !diagnostics.is_empty() && diagnostics[diagnostics.len() - 1].code == "too-many-errors" {
+        let marker = diagnostics[diagnostics.len() - 1]
+        hidden = marker.severity
+        cut = .Some(marker.span)
+        diagnostics.truncate(diagnostics.len() - 1)
+    }
+    for issue in types.issues {
+        let level = reported_severity(policy, issue.code, issue.severity)
+        if level == .Off { continue }
+        let entry = issue.clone()
+        entry.severity = level
+        diagnostics.push(move entry)
+    }
+    let compiler_count = diagnostics.len()
+    for lint in move lints {
+        if !repeats_type_error(lint, diagnostics[..compiler_count]) { diagnostics.push(move lint) }
+    }
+    std.slice.sort_by_key(mut diagnostics, { issue => (issue.span.start, issue.span.end) })
+    let count = diagnostics.len()
+    let write: u64 = 0
+    for i in 0..count {
+        // Another problem of the same span can be between two copies.
+        let first = write
+        while first != 0 && diagnostics[first - 1].span == diagnostics[i].span && !same_problem(diagnostics[first - 1], diagnostics[i]) {
+            first -= 1
+        }
+        if first != 0 && diagnostics[first - 1].span == diagnostics[i].span { continue }
+        if write != i { diagnostics.swap(write, i) }
+        write += 1
+    }
+    diagnostics.truncate(write)
+    if cut.is_none() && write <= MAX_DIAGNOSTICS { return }
+    if reported_severity(policy, "too-many-errors", .Error) == .Off {
+        diagnostics.truncate(MAX_DIAGNOSTICS)
+        return
+    }
+    let shown = MAX_DIAGNOSTICS - 1
+    if write > shown { cut = .Some(diagnostics[shown].span) }
+    let .Some(span) = cut else { return }
+    for i in shown..write { hidden = std.num.max(hidden, diagnostics[i].severity) }
+    diagnostics.truncate(shown)
+    let severity = reported_severity(policy, "too-many-errors", hidden)
+    diagnostics.push(Diagnostic { span, code: "too-many-errors", message: "Too many errors; the rest are not shown.", severity, related: .None })
+}
+
+priv fn same_problem(a: Diagnostic, b: Diagnostic) -> bool {
+    a.span == b.span && a.code == b.code && a.message == b.message
+}

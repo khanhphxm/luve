@@ -1,0 +1,267 @@
+namespace luau_lsp
+
+/// Where the variables of a file are declared and used, by the tokens of their names.
+priv struct VariableSites {
+    /// The body of each local function. A call from there does not make the function used.
+    bodies: Map<u32, (u32, u32)> = [],
+    /// Variables that start as a new table, which nothing else can hold yet.
+    tables: Set<u32> = [],
+    /// Variables that start as the result of `require`.
+    imports: Set<u32> = [],
+    /// Uses that only put something into the variable's table.
+    stores: Set<u32> = [],
+}
+
+@derive(Copy)
+priv struct VariableUse {
+    read: bool = false,
+    written: bool = false,
+    stored: bool = false,
+}
+
+/// Runs once for each file.
+priv fn lint_names(mut state: LintState, document: Document, types: LocalTypes) {
+    if !document.tree.errors.is_empty() { return }
+    if lint_enabled(state, "unused-variable") {
+        lint_unused(mut state, document, types)
+        lint_unused_varargs(mut state, document)
+    }
+    if lint_enabled(state, "shadowing") { lint_shadowing(mut state, document) }
+    if lint_enabled(state, "global-usage") || lint_enabled(state, "unscoped-variables") {
+        let sites = name_sites(document, true)
+        lint_shared_tables(mut state, document, types, sites)
+        lint_unscoped(mut state, document, types, sites)
+    }
+    if lint_enabled(state, "undefined-variable") {
+        for issue in types.issues {
+            if issue.code == "unknown-global" {
+                emit_lint(mut state, "undefined-variable", issue.span, issue.message.clone())
+            }
+        }
+    }
+}
+
+priv fn is_variable(binding: Binding) -> bool {
+    binding.space == .Value && binding.kind is .Local | .Function | .Parameter | .Loop | .Receiver
+}
+
+priv fn variable_sites(document: Document, types: LocalTypes) -> VariableSites {
+    let sites = VariableSites {}
+    let tree = document.tree
+    let table_known = builtin_active(types, "table")
+    for node in tree.nodes {
+        match node.kind {
+            .LocalFunction => {
+                let body = last_child(tree, node)
+                sites.bodies.insert(declared_name(tree, node).first, (body.first, body.end))
+            }
+            .Local => add_initializers(mut sites, document, node),
+            .Assign => {
+                for id in children_of(tree, first_child(tree, node)) {
+                    let target = tree.nodes[id.to_u64()]
+                    if target.kind is .Member | .Index { add_store(mut sites, first_child(tree, target)) }
+                }
+            }
+            .CallStatement if table_known => {
+                if inserted_table(document, first_child(tree, node)) is .Some(table) { add_store(mut sites, table) }
+            }
+            _ => {}
+        }
+    }
+    sites
+}
+
+priv fn add_initializers(mut sites: VariableSites, document: Document, local: Node) {
+    let tree = document.tree
+    let .Some(names) = find_child(tree, local, .Bindings) else { return }
+    let .Some(values) = find_child(tree, local, .Values) else { return }
+    let bindings = children_of(tree, names)
+    let initial = children_of(tree, values)
+    for i in 0..std.num.min(bindings.len(), initial.len()) {
+        let name = first_child(tree, tree.nodes[bindings[i].to_u64()]).first
+        let value = bare_value(tree, tree.nodes[initial[i].to_u64()])
+        if value.kind == .Table {
+            let _ = sites.tables.insert(name)
+        } else if value.kind == .Call && is_global_require(document, first_child(tree, value)) {
+            let _ = sites.imports.insert(name)
+        }
+    }
+}
+
+priv fn add_store(mut sites: VariableSites, table: Node) {
+    if table.kind == .Name { let _ = sites.stores.insert(table.first) }
+}
+
+/// The first argument of a call to `table.insert`.
+priv fn inserted_table(document: Document, call: Node) -> Option<Node> {
+    let tree = document.tree
+    if call.kind != .Call { return .None }
+    let callee = first_child(tree, call)
+    if callee.kind != .Member || !names_global(document, first_child(tree, callee), b"table") { return .None }
+    if name_text(parsed_file(document), last_child(tree, callee).first) != b"insert" { return .None }
+    let arguments = last_child(tree, call)
+    if arguments.kind != .Arguments || arguments.child_count == 0 { return .None }
+    .Some(first_child(tree, arguments))
+}
+
+priv fn lint_unused(mut state: LintState, document: Document, types: LocalTypes) {
+    let file = parsed_file(document)
+    let sites = variable_sites(document, types)
+    let uses = Vec.filled(document.resolution.bindings.len(), VariableUse {})
+    for reference in document.resolution.references {
+        let id = match reference.target {
+            .Bound(id) | .Forbidden(id) => id,
+            _ => continue,
+        }
+        let i = id.raw.to_u64()
+        let declared = document.resolution.bindings[i].token
+        if reference.access == .Write {
+            uses[i].written = true
+        } else if sites.stores.contains(reference.token) && sites.tables.contains(declared) {
+            uses[i].stored = true
+        } else if sites.bodies.lookup(declared) is .Some(body) && body.0 <= reference.token && reference.token < body.1 {
+            continue
+        } else {
+            uses[i].read = true
+        }
+    }
+    for i in 0..uses.len() {
+        let binding = document.resolution.bindings[i]
+        let use = uses[i]
+        // Once another value is assigned, a store can reach a table that something else holds.
+        if use.read || use.stored && use.written || !is_variable(binding) || is_shared(binding) { continue }
+        if binding.kind == .Receiver && state.options.allow_unused_self { continue }
+        if lint_ignored(state.options.unused_ignore, binding_name(file, binding)) { continue }
+        let message = unused_message(file, binding, use, sites.imports.contains(binding.token))
+        emit_lint(mut state, "unused-variable", token_span(file, binding.token), message)
+    }
+}
+
+priv fn unused_message(file: ParsedFile, binding: Binding, use: VariableUse, import: bool) -> str {
+    if binding.kind == .Receiver { return "The method never uses 'self'." }
+    let kind = match binding.kind {
+        .Function => "Function",
+        .Parameter => "Parameter",
+        .Loop => "Loop variable",
+        _ => if import { "Import" } else { "Variable" },
+    }
+    let name = quoted_name(file, binding.token)
+    if use.written || use.stored { "$kind $name is assigned but never read." } else { "$kind $name is never used." }
+}
+
+/// Every node comes after its children, so the uses of `...` that are still open at the end of a
+/// function are its own.
+priv fn lint_unused_varargs(mut state: LintState, document: Document) {
+    if lint_ignored(state.options.unused_ignore, b"...") { return }
+    let tree = document.tree
+    let open: Vec<u32> = []
+    for node in tree.nodes {
+        if node.kind == .Vararg {
+            open.push(node.first)
+            continue
+        }
+        if node.kind != .FunctionBody { continue }
+        let count = open.len()
+        while count > 0 && open[count - 1] >= node.first { count -= 1 }
+        let found = open.len() - count
+        open.truncate(count)
+        // The declaration is itself one of those found.
+        if found != 1 { continue }
+        let .Some(parameters) = find_child(tree, node, .Parameters) else { continue }
+        if parameters.child_count == 0 { continue }
+        let last = last_child(tree, parameters)
+        if last.kind != .Vararg { continue }
+        let span = token_span(parsed_file(document), last.first)
+        emit_lint(mut state, "unused-variable", span, "Parameter '...' is never used.")
+    }
+}
+
+/// Bindings are in the order in which they become visible, so an earlier one is hidden if its scope
+/// is still open.
+priv fn lint_shadowing(mut state: LintState, document: Document) {
+    let file = parsed_file(document)
+    let result: view Resolution = document.resolution
+    let barriers = type_function_barriers(result.scopes)
+    let latest: Map<str, u32> = []
+    let hidden: Vec<Option<u32>> = Vec.filled(result.bindings.len(), Option<u32>.None)
+    for i in 0..result.bindings.len() {
+        let binding = result.bindings[i]
+        if !is_variable(binding) { continue }
+        let name = std.text.from_utf8_lossy(binding_name(file, binding))
+        let earlier = latest.lookup(name)
+        // A scope that has ended here has ended for all that follows, so nothing is passed twice.
+        while earlier is .Some(id) && !scope_open(result.scopes, result.bindings[id.to_u64()].scope, binding.scope) {
+            earlier = hidden[id.to_u64()]
+        }
+        hidden[i] = earlier
+        latest.insert(move name, i.to_u32())
+        let .Some(id) = earlier else { continue }
+        let previous = result.bindings[id.to_u64()]
+        // A type function does not see the locals outside it.
+        if previous.scope.raw < barriers[binding.scope.raw.to_u64()] { continue }
+        if lint_ignored(state.options.shadow_ignore, binding_name(file, binding)) { continue }
+        let shown = if binding.kind == .Receiver { "'self'" } else { quoted_name(file, binding.token) }
+        let related = token_span(file, previous.token)
+        emit_lint(mut state, "shadowing", token_span(file, binding.token), "$shown shadows an earlier variable.", .Some(related))
+    }
+}
+
+/// Whether `outer` still holds what is declared in `scope`, which is not an earlier scope.
+priv fn scope_open(scopes: [Scope], outer: ScopeId, scope: ScopeId) -> bool {
+    outer.raw <= scope.raw && scopes[scope.raw.to_u64()].start < scopes[outer.raw.to_u64()].end
+}
+
+/// The innermost type function around each scope, or 0. A scope comes after its parent.
+priv fn type_function_barriers(scopes: [Scope]) -> Vec<u32> {
+    let barriers: Vec<u32> = Vec.with_capacity(scopes.len())
+    for i in 0..scopes.len() {
+        let around: u32 = if scopes[i].parent is .Some(parent) { barriers[parent.raw.to_u64()] } else { 0 }
+        barriers.push(if scopes[i].kind == .TypeFunction { i.to_u32() } else { around })
+    }
+    barriers
+}
+
+/// Reports `_G`, and `shared` where the environment has it.
+priv fn lint_shared_tables(mut state: LintState, document: Document, types: LocalTypes, sites: NameSites) {
+    if !lint_enabled(state, "global-usage") { return }
+    let file = parsed_file(document)
+    let global_known = builtin_active(types, "_G")
+    let shared_known = types.environment.builtin.contains("shared")
+    for reference in document.resolution.references {
+        if reference.target != .Global { continue }
+        let name = name_text(file, reference.token)
+        if !(global_known && name == b"_G" || shared_known && name == b"shared") { continue }
+        if sites.prefixes.contains(reference.token) || in_ranges(sites.sandboxes, reference.token) { continue }
+        if field_after(file, reference.token) is .Some(field) && lint_ignored(state.options.global_ignore, name_text(file, field)) {
+            continue
+        }
+        let message = "Avoid ${quoted_name(file, reference.token)}, which every script shares. Use a module instead."
+        emit_lint(mut state, "global-usage", token_span(file, reference.token), message)
+    }
+}
+
+/// The `b` of `a.b`, where `token` is the `a`.
+priv fn field_after(file: ParsedFile, token: u32) -> Option<u32> {
+    let dot = skip_comments(file.tokens, token.to_u64() + 1)
+    if file.tokens[dot].kind != .Dot { return .None }
+    let field = skip_comments(file.tokens, dot + 1)
+    if file.tokens[field].kind == .Name { .Some(field.to_u32()) } else { .None }
+}
+
+/// Reports the first assignment to each global that is new to the environment. A `function`
+/// statement declares its global on purpose.
+priv fn lint_unscoped(mut state: LintState, document: Document, types: LocalTypes, sites: NameSites) {
+    if !lint_enabled(state, "unscoped-variables") { return }
+    if !types.environment.active || !types.reliable_globals { return }
+    let file = parsed_file(document)
+    let seen: Set<str> = []
+    for reference in document.resolution.references {
+        if reference.target != .Global || reference.access != .Write || in_ranges(sites.sandboxes, reference.token) { continue }
+        let name = token_str(file, file.tokens[reference.token.to_u64()])
+        if types.environment.values.contains(name) || !seen.insert(move name) { continue }
+        if sites.functions.contains(reference.token) { continue }
+        if lint_ignored(state.options.unscoped_ignore, name_text(file, reference.token)) { continue }
+        let message = "${quoted_name(file, reference.token)} is assigned as a global. Declare it with 'local'."
+        emit_lint(mut state, "unscoped-variables", token_span(file, reference.token), message)
+    }
+}

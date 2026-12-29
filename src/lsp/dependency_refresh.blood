@@ -1,0 +1,104 @@
+namespace luau_lsp
+
+/// What the last report of an open document took from other modules. Empty if it took nothing, or
+/// if the text has changed since.
+priv struct ReportInputs {
+    /// The generation behind each import, in the order of `typed_sites`.
+    generations: Vec<u64> = [],
+    /// What is wrong with those imports. A module can break while what it gives stays the same.
+    faults: Vec<ModuleFault> = [],
+    /// `module_key` of every module that the imports lead to, directly or not.
+    reached: Vec<u32> = [],
+    /// Whether any of this may be out of date.
+    stale: bool = false,
+}
+
+/// Two paths that share a key only cost a check that finds nothing new.
+priv fn module_key(path: str) -> u32 {
+    std.hash.crc32c(path)
+}
+
+/// To be called right after the imports behind `generations` were resolved, while the modules they
+/// led to are still the ones that `typed` touched last.
+priv fn report_inputs(typed: TypedWorkspace, move generations: Vec<u64>, move faults: Vec<ModuleFault>) -> ReportInputs {
+    if generations.is_empty() { return ReportInputs {} }
+    let reached = [module_key(entry.path) for entry in typed.entries if entry.touched == typed.request]
+    ReportInputs { generations, faults, reached }
+}
+
+/// Marks the reports that a change to the text of the module at `changed` may affect. `.None` stands
+/// for a change to which file an import finds, and that can affect every report with imports.
+priv fn doubt_reports(mut documents: std.SecureMap<str, Document>, changed: Option<str>) {
+    let key: Option<u32> = if changed is .Some(path) { .Some(module_key(path)) } else { .None }
+    let opened = documents.values_view_mut()
+    for i in 0..opened.len() {
+        if opened[i].imports.generations.is_empty() { continue }
+        if key is .Some(module) && !opened[i].imports.reached.contains(module) { continue }
+        opened[i].imports.stale = true
+    }
+}
+
+/// While a document is out of sync, imports cannot find it, so no report shows that it uses it.
+priv fn any_out_of_sync(documents: std.SecureMap<str, Document>) -> bool {
+    for document in documents.values_view() {
+        if !document.synced { return true }
+    }
+    false
+}
+
+priv fn is_open(documents: std.SecureMap<str, Document>, path: str) -> bool {
+    for document in documents.values_view() {
+        if document.path is .Some(open) && open == path { return true }
+    }
+    false
+}
+
+/// Brings the client up to date with the reports in doubt. Runs when all input has been handled, and
+/// leaves the rest for the next time once there is more: that may be an edit to the same module.
+priv fn refresh_dependents(mut server: Server, mut header: std.bytes.Bytes, input_ready: () -> bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, ConfigFiles }
+    fails { std.sys.IoError }
+{
+    if server.phase != .Running || (server.pull_diagnostics && !server.settings.refresh) { return }
+    for i in 0..server.documents.len() {
+        if !server.documents.values_view()[i].imports.stale { continue }
+        if input_ready() { return }
+        let uri = server.documents.keys_view()[i].clone()
+        if !inputs_changed(mut server, i, uri) { continue }
+        if server.pull_diagnostics {
+            request_refresh(mut server, mut header)?
+            return
+        }
+        // The user is in another document, whose types stay in `server.hover_cache`.
+        let cache: Option<HoverCache> = .None
+        publish_diagnostics(
+            mut server.documents, server.roots, mut server.typed, mut server.maps, mut cache,
+            server.encoding, server.related_information,
+            server.versioned_diagnostics, uri, true, mut server.publication,
+        ) catch {
+            error => encode_log(error.message, mut server.publication),
+        }
+        write_frame(mut header, mut server.publication)?
+    }
+}
+
+/// Whether the modules behind the report of the document at `index` now give it something else.
+/// Solves only the ones that changed, and never the document itself.
+priv fn inputs_changed(mut server: Server, index: u64, uri: str) -> bool
+    needs { std.sys.Fs, std.sys.Random, ConfigFiles }
+{
+    let checked = checked_document(mut server.documents, uri, parse_mode(uri)) catch {
+        std.sys.IoError { .. } => return true,
+    }
+    let .Some(document) = checked else { return true }
+    let sites = typed_sites(document)
+    server.typed.request += 1
+    let faults: Vec<ModuleFault> = []
+    let dependencies = resolve_inputs(mut server.typed, mut server.maps, server.roots, server.documents, uri, sites, mut faults)
+    let current = report_inputs(server.typed, input_generations(server.typed, dependencies), move faults)
+    let opened = server.documents.values_view_mut()
+    let changed = opened[index].imports.generations != current.generations || opened[index].imports.faults != current.faults
+    // Even with the same result, the imports may lead to other modules now.
+    opened[index].imports = move current
+    changed
+}

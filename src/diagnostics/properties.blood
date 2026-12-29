@@ -1,0 +1,690 @@
+namespace luau_lsp
+
+/// How many parts of one owner's type are read before the access stays unreported.
+priv const MAX_ACCESS_PARTS: u32 = 256
+
+/// How to reach a declared property that this access cannot use.
+@derive(Copy, Eq)
+priv enum DeniedAccess {
+    ReadOnly(Option<u32>),
+    WriteOnly(Option<u32>),
+    /// The engine declares it, but not for scripts of this security level.
+    Restricted,
+}
+
+/// What the alternatives of an owner's type have for one name. A `vague` one could have anything,
+/// so nothing is reported.
+@derive(Copy)
+priv struct AccessParts {
+    found: bool = false,
+    nil: bool = false,
+    vague: bool = false,
+    denied: Option<DeniedAccess> = .None,
+    /// The first alternative without the name, and how many there are.
+    missing: Option<TypeId> = .None,
+    gaps: u32 = 0,
+    fuel: u32 = MAX_ACCESS_PARTS,
+}
+
+/// Where the type of an instance comes from, which decides what its missing members mean.
+@derive(Copy, Eq)
+priv enum OwnerOrigin {
+    /// The program states the type, or creates the instance.
+    Stated,
+    /// The class is exact, but the place can add children that no type shows.
+    Placed,
+    Unclear,
+}
+
+/// Facts that only a suspicious access needs, collected from the whole file at the first one.
+priv struct AccessOrigins {
+    ready: bool = false,
+    /// The initializers of locals, by binding.
+    values: Map<u32, Node> = [],
+    /// The types and bindings of parameters without an annotation.
+    guessed: Set<u32> = [],
+    parameters: Set<u32> = [],
+}
+
+/// One access while its owner is read.
+priv struct AccessWork {
+    access: CheckedAccess,
+    name: Vec<u8>,
+    origins: AccessOrigins = AccessOrigins {},
+    /// Tables that a write should have extended, but did not. Their other fields can be missing too.
+    open: Set<u32> = [],
+}
+
+/// Reports fields that an access can never use. Call this once every type is settled, since a table
+/// can get its fields after the access. Expects strict mode.
+priv fn check_properties(mut facts: Inference, document: Document) {
+    let accesses = std.mem.take(mut facts.accesses)
+    if accesses.is_empty() || !document.tree.errors.is_empty() || !facts.types.environment.active || !facts.types.reliable_globals {
+        return
+    }
+    // Generalization and exports come later, so what this spends must not count against them.
+    let context = facts.context_left
+    let members = facts.member_left
+    let meta = facts.meta_left
+    let budget = facts.budget
+    facts.member_left = 262_144
+    let work = AccessWork { access: accesses[0], name: [] }
+    // Writes come first, because one that inference lost makes every read of its table uncertain.
+    for write in [true, false] {
+        for i in 0..accesses.len() {
+            let access = accesses[i]
+            if access.write != write { continue }
+            work.access = access
+            if access.key is .Name(token) {
+                let .Some(name) = type_field_name(facts.types.store, document, token) else { continue }
+                work.name = name
+                // `x.y += 1` reads the field first, which already reports that it is missing.
+                let repeated = write && i > 0 && !accesses[i - 1].write && accesses[i - 1].node == access.node
+                check_property(mut facts, document, mut work, repeated)
+            } else if access.key is .Index(key) {
+                check_index(mut facts, document, mut work, key)
+            }
+        }
+    }
+    facts.context_left = context
+    facts.member_left = members
+    facts.meta_left = meta
+    facts.budget = budget
+}
+
+priv fn check_property(mut facts: Inference, document: Document, mut work: AccessWork, repeated: bool) {
+    let CheckedAccess { node, owner, write, .. } = work.access
+    let parts = AccessParts {}
+    read_property(mut facts, document, mut work, owner, mut parts, 0)
+    if parts.vague || !(parts.nil || parts.missing.is_some() || parts.denied.is_some()) { return }
+    if guessed_owner(facts, document, mut work) { return }
+    let .Ok(key) = try std.text.from_utf8_slice(work.name) else { return }
+    let span = node_span(document, node)
+    if parts.denied is .Some(reason) {
+        let related: Option<u32> = if reason is .ReadOnly(token) | .WriteOnly(token) { token } else { .None }
+        let message = match reason {
+            .ReadOnly(_) => "Property '$key' is read-only.",
+            .WriteOnly(_) => "Property '$key' is write-only.",
+            .Restricted => "Property '$key' needs a higher security level than this script has.",
+        }
+        type_problem(mut facts, document, span, "property-access", move message, related)
+    }
+    if repeated { return }
+    let some = parts.found || parts.denied.is_some() || parts.missing.is_some()
+    if parts.nil && some {
+        let verb = if write { "set" } else { "read" }
+        let message = if type_description(facts.types, document, owner) is .Some(name) {
+            "Cannot $verb property '$key' of a value of type '$name' because it can be nil."
+        } else { "Cannot $verb property '$key' because this value can be nil." }
+        type_problem(mut facts, document, span, "optional-value", move message, .None)
+    }
+    if parts.missing is .Some(gap) {
+        if parts.found || parts.denied.is_some() {
+            report_partly_missing(mut facts, document, span, key, gap)
+        } else {
+            report_missing(mut facts, document, span, key, if parts.gaps == 1 { gap } else { owner })
+        }
+    } else if !some {
+        report_missing(mut facts, document, span, key, owner)
+    }
+}
+
+priv fn report_partly_missing(mut facts: Inference, document: Document, span: ByteSpan, key: str, gap: TypeId) {
+    let owner = if type_description(facts.types, document, gap) is .Some(name) { "'$name'" } else { "another" }
+    type_problem(
+        mut facts, document, span, "missing-union-property",
+        "Property '$key' does not exist on every type this value can have. It is missing from $owner.", .None,
+    )
+}
+
+priv fn report_missing(mut facts: Inference, document: Document, span: ByteSpan, key: str, owner: TypeId) {
+    let message = if type_description(facts.types, document, owner) is .Some(name) {
+        "Property '$key' does not exist on type '$name'."
+    } else { "Property '$key' does not exist on this value." }
+    type_problem(mut facts, document, span, "unknown-property", move message, .None)
+}
+
+/// Adds what each alternative of `ty` has for the name. `never` has no alternatives.
+priv fn read_property(mut facts: Inference, document: Document, mut work: AccessWork, ty: TypeId, mut parts: AccessParts, depth: u64) {
+    if parts.vague { return }
+    if depth == MAX_TYPE_DEPTH || parts.fuel == 0 || !spend_members(mut facts, 1) {
+        parts.vague = true
+        return
+    }
+    parts.fuel -= 1
+    let .Some(open) = opened_member(mut facts, document, ty) else {
+        parts.vague = true
+        return
+    }
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Table(table) => table_property(mut facts, document, mut work, ty, table, mut parts),
+        .Extern(class) => class_property(mut facts, document, mut work, ty, open, class, mut parts),
+        .Metatable(index) => object_property(mut facts, document, mut work, ty, open, index, mut parts),
+        .Primitive(.Never) => {}
+        .Primitive(.Nil) => parts.nil = true,
+        .Primitive(.Any) => parts.vague = true,
+        .Primitive(.Unknown) => {
+            // Inference also uses `unknown` for a value that it only knows little about.
+            if owner_origin(facts, document, mut work, true) == .Stated { add_gap(mut parts, ty) } else { parts.vague = true }
+        }
+        .Primitive(.String) | .StringLiteral(_) if !work.access.write => {
+            if facts.types.environment.string_lib.is_none() {
+                parts.vague = true
+                return
+            }
+            match read_member(mut facts, document, open, work.name, depth) {
+                .Found(_) => parts.found = true,
+                .Absent => add_gap(mut parts, ty),
+                _ => parts.vague = true,
+            }
+        }
+        .Primitive(.Vector) => {
+            if read_member(mut facts, document, open, work.name, depth) is .Found(_) {
+                if work.access.write { parts.denied = .Some(.ReadOnly(.None)) } else { parts.found = true }
+            } else { add_gap(mut parts, ty) }
+        }
+        .Primitive(_) | .StringLiteral(_) | .BooleanLiteral(_) | .Function(_) | .Named(_) => add_gap(mut parts, ty),
+        .Optional(inner) => {
+            parts.nil = true
+            read_property(mut facts, document, mut work, inner, mut parts, depth + 1)
+        }
+        .Union(join) => {
+            for i in 0..facts.types.store.joins[join.to_u64()].len() {
+                read_property(mut facts, document, mut work, facts.types.store.joins[join.to_u64()][i], mut parts, depth + 1)
+            }
+        }
+        .Intersection(join) => intersected_property(mut facts, document, mut work, ty, join.to_u64(), mut parts, depth),
+        _ => parts.vague = true,
+    }
+}
+
+priv fn add_gap(mut parts: AccessParts, ty: TypeId) {
+    if parts.missing.is_none() { parts.missing = .Some(ty) }
+    parts.gaps += 1
+}
+
+/// One member with the name is enough.
+priv fn intersected_property(
+    mut facts: Inference, document: Document, mut work: AccessWork, ty: TypeId, join: u64, mut parts: AccessParts, depth: u64,
+) {
+    let vague = false
+    let missing = false
+    let denied: Option<DeniedAccess> = .None
+    for i in 0..facts.types.store.joins[join].len() {
+        let member = facts.types.store.joins[join][i]
+        // A guard adds what the value is not, which says nothing about its fields.
+        if facts.types.store.nodes[unaliased(facts.types, member).raw.to_u64()] is .Negation(_) { continue }
+        let inner = AccessParts { fuel: parts.fuel }
+        read_property(mut facts, document, mut work, member, mut inner, depth + 1)
+        parts.fuel = inner.fuel
+        let certain = !inner.vague && !inner.nil
+        if certain && inner.found && inner.missing.is_none() && inner.denied.is_none() {
+            parts.found = true
+            return
+        }
+        if !certain || inner.found {
+            vague = true
+        } else if inner.denied.is_some() {
+            denied = inner.denied
+        } else if inner.missing.is_some() {
+            missing = true
+        } else {
+            // Without values, the whole intersection has none.
+            return
+        }
+    }
+    if vague || denied.is_none() && !missing {
+        parts.vague = true
+    } else if denied.is_some() {
+        parts.denied = denied
+    } else {
+        add_gap(mut parts, ty)
+    }
+}
+
+/// Whether something that inference did not follow can have added fields to the table.
+priv fn unsure_table(facts: Inference, work: AccessWork, table: u32) -> bool {
+    facts.contract_tables.contains(table) || facts.escaped_tables.contains(table) || work.open.contains(table)
+}
+
+/// Whether a write at `node` extends the table. Like Luau, only the function that made it can.
+priv fn grows_at(facts: Inference, document: Document, table: u32, node: Node) -> bool {
+    let .Some(shape) = facts.shapes.lookup(table) else { return false }
+    if shape.body == std.u32.MAX { return true }
+    let around = document.tree.nodes[shape.body.to_u64()]
+    around.first <= node.first && node.end <= around.end
+}
+
+/// Notes a write that did not extend the table although it can. Returns whether it is one.
+priv fn lost_write(facts: Inference, document: Document, mut work: AccessWork, table: u32) -> bool {
+    if !work.access.write || !grows_at(facts, document, table, work.access.node) { return false }
+    let _ = work.open.insert(table)
+    true
+}
+
+priv fn table_property(mut facts: Inference, document: Document, mut work: AccessWork, ty: TypeId, table: u32, mut parts: AccessParts) {
+    match declared_access(mut facts, document, table, work.name, work.access.write, true) {
+        .Usable => parts.found = true,
+        .Denied(reason) => parts.denied = .Some(reason),
+        .Unknown => parts.vague = true,
+        .Absent => {
+            if unsure_table(facts, work, table) || lost_write(facts, document, mut work, table) {
+                parts.vague = true
+            } else { add_gap(mut parts, ty) }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DeclaredAccess {
+    Usable,
+    Denied(DeniedAccess),
+    Absent,
+    Unknown,
+}
+
+/// What the table itself declares for `name`, including its indexer if `indexed`.
+priv fn declared_access(
+    mut facts: Inference, document: Document, table: u32, name: Vec<u8>, write: bool, indexed: bool,
+) -> DeclaredAccess {
+    if !index_members(mut facts, document, table) { return .Unknown }
+    let .Some(known) = facts.members.tables.get_view(table) else { return .Unknown }
+    let slot = known.names.lookup(name)
+    let written = known.written.contains(name)
+    let listed = if indexed && slot.is_none() && !written { listed_member(known, name) } else { MemberRead.Absent }
+    if slot is .Some(field) {
+        if !write { return .Usable }
+        let found = facts.types.store.tables[table.to_u64()].view_of()
+        if !spend_members(mut facts, found.len() / 16) { return .Unknown }
+        return if found.any({ item => item.key == .Name(field.token) && item.access == .Read }) {
+            .Denied(.ReadOnly(.Some(field.token)))
+        } else { .Usable }
+    }
+    if written {
+        if write { return .Usable }
+        if !spend_members(mut facts, facts.types.store.tables[table.to_u64()].len()) { return .Unknown }
+        for field in facts.types.store.tables[table.to_u64()] {
+            if field.access != .Write { continue }
+            let .Name(token) = field.key else { continue }
+            if type_field_name(facts.types.store, document, token) != .Some(name.clone()) { continue }
+            // This is how the engine's members say that a script cannot use them at all.
+            if facts.types.store.nodes[field.value.raw.to_u64()] == .Unavailable { return .Denied(.Restricted) }
+            return .Denied(.WriteOnly(.Some(token)))
+        }
+        return .Unknown
+    }
+    match listed {
+        .Found(_) => if write && indexer_access(facts, table) == .Some(.Read) { .Denied(.ReadOnly(.None)) } else { .Usable },
+        .Absent => if indexed && indexer_access(facts, table) == .Some(.Write) { .Unknown } else { .Absent },
+        _ => .Unknown,
+    }
+}
+
+/// What the first indexer of the table allows.
+priv fn indexer_access(facts: Inference, table: u32) -> Option<FieldAccess> {
+    for field in facts.types.store.tables[table.to_u64()] {
+        if !(field.key is .Name(_)) { return .Some(field.access) }
+    }
+    .None
+}
+
+/// `class_member`, but tells why a member cannot be used.
+priv fn class_property(
+    mut facts: Inference, document: Document, mut work: AccessWork, ty: TypeId, open: TypeId, class: u32, mut parts: AccessParts,
+) {
+    prepare_engine(mut facts, document, open)
+    let write = work.access.write
+    let at = class
+    for depth in 0..MAX_TYPE_DEPTH {
+        let .Some(table) = class_table(facts.types.store, at) else { break }
+        match declared_access(mut facts, document, table, work.name, write, false) {
+            .Usable => {
+                parts.found = true
+                return
+            }
+            .Denied(reason) => {
+                parts.denied = .Some(reason)
+                return
+            }
+            .Unknown => break,
+            .Absent => {}
+        }
+        if class_ancestor(facts.types, at) is .Some(parent) {
+            at = parent
+            continue
+        }
+        let root = class_root(facts.types, at)
+        if root == .Unknown { break }
+        if root == .Vector && vector_field(mut facts.types.store, work.name).is_some() {
+            if write { parts.denied = .Some(.ReadOnly(.None)) } else { parts.found = true }
+            return
+        }
+        // Only the indexer of the class itself counts, and never that of a parent.
+        let .Some(own) = class_table(facts.types.store, class) else { break }
+        match declared_access(mut facts, document, own, work.name, write, true) {
+            .Usable => parts.found = true,
+            .Denied(reason) => parts.denied = .Some(reason),
+            .Unknown => parts.vague = true,
+            .Absent => missing_class_member(mut facts, document, mut work, ty, class, mut parts),
+        }
+        return
+    }
+    parts.vague = true
+}
+
+priv fn missing_class_member(
+    mut facts: Inference, document: Document, mut work: AccessWork, ty: TypeId, class: u32, mut parts: AccessParts,
+) {
+    if work.access.write && class_hooks(facts.types, class) is .Some(hooks)
+        && meta_field(mut facts, document, hooks, b"__newindex") != .Absent
+    {
+        parts.vague = true
+        return
+    }
+    let engine: Option<u32> = .None
+    let instance = false
+    let next: Option<u32> = .Some(class)
+    for _ in 0..MAX_TYPE_DEPTH {
+        let .Some(at) = next else { break }
+        let entry: view ExternClass = facts.types.store.classes[at.to_u64()]
+        if entry.origin == STUDIO_BUILD {
+            if engine.is_none() { engine = .Some(at) }
+            if entry.name == "Instance" { instance = true }
+        }
+        next = class_ancestor(facts.types, at)
+    }
+    let .Some(known) = engine else {
+        add_gap(mut parts, ty)
+        return
+    }
+    let entry: view ExternClass = facts.types.store.classes[known.to_u64()]
+    if !instance {
+        // The snapshot has no members for some datatypes.
+        let bare = class_table(facts.types.store, known) is .Some(table) && facts.types.store.tables[table.to_u64()].is_empty()
+        if bare && class_row(entry.name).is_none() { parts.vague = true } else { add_gap(mut parts, ty) }
+        return
+    }
+    if (try std.text.from_utf8_slice(work.name)) is .Ok(name) && engine_declares(entry.name, name) && !disabled_member(facts, name) {
+        parts.denied = .Some(.Restricted)
+        return
+    }
+    if !facts.types.store.strict_data_model {
+        let origin = owner_origin(facts, document, mut work, false)
+        // A child can be read by its name, but not called or replaced.
+        let child = !work.access.write && work.access.node.kind != .Method
+        if origin == .Unclear || origin == .Placed && child {
+            parts.vague = true
+            return
+        }
+    }
+    add_gap(mut parts, ty)
+}
+
+/// Whether the project turned off a member with this name.
+priv fn disabled_member(facts: Inference, name: str) -> bool {
+    facts.types.environment.hidden.items_view().any({ path => path.ends_with(name) && path.len() > name.len()
+        && path.byte(path.len() - name.len() - 1) == '.' })
+}
+
+/// The fields of an object are those of its base, then what `__index` finds.
+priv fn object_property(
+    mut facts: Inference, document: Document, mut work: AccessWork, ty: TypeId, open: TypeId, index: u32, mut parts: AccessParts,
+) {
+    let write = work.access.write
+    let base = opened_context(mut facts, document, meta_base(facts.types, open))
+    let own = facts.types.store.nodes[base.raw.to_u64()]
+    if own is .Table(table) {
+        match declared_access(mut facts, document, table, work.name, write, true) {
+            .Usable => {
+                parts.found = true
+                return
+            }
+            .Denied(reason) => {
+                parts.denied = .Some(reason)
+                return
+            }
+            .Unknown => {
+                parts.vague = true
+                return
+            }
+            .Absent => {}
+        }
+    }
+    match read_member(mut facts, document, open, work.name, 0) {
+        .Found(_) => {
+            parts.found = true
+            return
+        }
+        .Absent => {}
+        _ => {
+            parts.vague = true
+            return
+        }
+    }
+    let meta = facts.types.store.metatables[index.to_u64()].meta
+    let hooks = opened_context(mut facts, document, meta_base(facts.types, meta))
+    let unsure = write && meta_field(mut facts, document, meta, b"__newindex") != .Absent
+    if own is .Table(table) && (unsure_table(facts, work, table) || lost_write(facts, document, mut work, table)) { unsure = true }
+    if facts.types.store.nodes[hooks.raw.to_u64()] is .Table(table) && unsure_table(facts, work, table) { unsure = true }
+    if unsure { parts.vague = true } else { add_gap(mut parts, ty) }
+}
+
+/// Reports a computed key that the owner does not take. Like Luau, says nothing about a union of
+/// several types.
+priv fn check_index(mut facts: Inference, document: Document, mut work: AccessWork, key: TypeId) {
+    let CheckedAccess { node, owner, write, .. } = work.access
+    let nil = false
+    let alone: Option<TypeId> = .None
+    let several = false
+    let pending: Vec<TypeId> = [owner]
+    let fuel = MAX_ACCESS_PARTS
+    while (try pending.pop()) is .Ok(ty) {
+        if fuel == 0 || !spend_members(mut facts, 1) { return }
+        fuel -= 1
+        let .Some(open) = opened_member(mut facts, document, ty) else { return }
+        match facts.types.store.nodes[open.raw.to_u64()] {
+            .Primitive(.Any) | .Suppressed(_) | .Negation(_) => return,
+            .Primitive(.Never) => {}
+            .Primitive(.Nil) => nil = true,
+            .Optional(inner) => {
+                nil = true
+                pending.push(inner)
+            }
+            .Union(join) => {
+                for member in facts.types.store.joins[join.to_u64()] { pending.push(member) }
+            }
+            _ => {
+                if alone.is_some() { several = true }
+                alone = .Some(ty)
+            }
+        }
+    }
+    if nil && alone.is_some() && !guessed_owner(facts, document, mut work) {
+        let verb = if write { "set" } else { "read" }
+        let message = if type_description(facts.types, document, owner) is .Some(name) {
+            "Cannot $verb an element of a value of type '$name' because it can be nil."
+        } else { "Cannot $verb an element of this value because it can be nil." }
+        type_problem(mut facts, document, node_span(document, node), "optional-value", move message, .None)
+    }
+    if several { return }
+    let .Some(ty) = alone else {
+        if nil && !guessed_owner(facts, document, mut work) { report_index(mut facts, document, node, owner, .None) }
+        return
+    }
+    let .Some(open) = opened_member(mut facts, document, ty) else { return }
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Table(table) => check_table_index(mut facts, document, mut work, ty, table, key),
+        .Extern(class) => {
+            let .Some(table) = class_table(facts.types.store, class) else { return }
+            prepare_engine(mut facts, document, open)
+            if indexer_access(facts, table).is_some() {
+                check_table_index(mut facts, document, mut work, ty, table, key)
+            } else if class_hooks(facts.types, class).is_none() && !takes_string(mut facts, document, key)
+                && !guessed_owner(facts, document, mut work)
+            {
+                report_index(mut facts, document, node, ty, .Some(key))
+            }
+        }
+        .Primitive(.Vector) => {
+            if !takes_string(mut facts, document, key) && !guessed_owner(facts, document, mut work) {
+                report_index(mut facts, document, node, ty, .Some(key))
+            }
+        }
+        .Primitive(.Unknown) => {
+            if owner_origin(facts, document, mut work, true) == .Stated { report_index(mut facts, document, node, ty, .None) }
+        }
+        .Primitive(_) | .StringLiteral(_) | .BooleanLiteral(_) | .Function(_) | .Named(_) => {
+            if !guessed_owner(facts, document, mut work) { report_index(mut facts, document, node, ty, .None) }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the key can be a string, or is not known. A string can name any member of a class.
+priv fn takes_string(mut facts: Inference, document: Document, key: TypeId) -> bool {
+    let .Some(open) = opened_member(mut facts, document, key) else { return true }
+    let scalars = ScalarWork {}
+    let .Some(values) = bounded_scalar(facts.types, document, open, mut facts.check_budget, mut scalars) else { return true }
+    values.suppress || values.excluded || !values.strings.is_empty() || no_values(values)
+}
+
+priv fn check_table_index(mut facts: Inference, document: Document, mut work: AccessWork, ty: TypeId, table: u32, key: TypeId) {
+    let CheckedAccess { node, write, .. } = work.access
+    let .Some(given) = opened_member(mut facts, document, key) else { return }
+    if facts.types.store.nodes[given.raw.to_u64()] is .Primitive(.Any | .Unknown | .Never) | .Suppressed(_) { return }
+    if facts.contract_tables.contains(table) { return }
+    for field in facts.types.store.tables[table.to_u64()] {
+        let wanted = match field.key {
+            .Name(_) => continue,
+            .Index(known) => known,
+            .Array => primitive_type(mut facts.types.store, .Number),
+        }
+        if guessed_owner(facts, document, mut work) { return }
+        if field.access == .Read && write || field.access == .Write && !write {
+            let allowed = if write { "read-only" } else { "write-only" }
+            type_problem(
+                mut facts, document, node_span(document, node), "property-access",
+                "The elements of this table are $allowed.", .None,
+            )
+            return
+        }
+        if opened_member(mut facts, document, wanted).is_none() || guessed_value(facts, document, mut work, last_child(document.tree, node), key) {
+            return
+        }
+        value_mismatch(mut facts, document, last_child(document.tree, node), key, wanted, .None)
+        return
+    }
+    // Any computed key gives an open table an indexer.
+    if unsure_table(facts, work, table) || grows_at(facts, document, table, node) {
+        if write { let _ = work.open.insert(table) }
+        return
+    }
+    if names_every_key(mut facts, document, table, given) || guessed_owner(facts, document, mut work) { return }
+    report_index(mut facts, document, node, ty, .Some(key))
+}
+
+/// Whether the key can only be strings that the table has fields for. Unlike Luau, this allows
+/// them, because such an access always finds its field.
+priv fn names_every_key(mut facts: Inference, document: Document, table: u32, key: TypeId) -> bool {
+    let scalars = ScalarWork {}
+    let .Some(values) = bounded_scalar(facts.types, document, key, mut facts.check_budget, mut scalars) else { return false }
+    if values.suppress { return true }
+    if values.mask != 0 || values.excluded || !index_members(mut facts, document, table) { return false }
+    let .Some(known) = facts.members.tables.get_view(table) else { return false }
+    for item in values.strings {
+        let name: Vec<u8> = Vec.with_capacity(item.value.len())
+        name.push_bytes(item.value.view_of())
+        if !known.names.contains(name) && !known.written.contains(name) { return false }
+    }
+    true
+}
+
+priv fn report_index(mut facts: Inference, document: Document, node: Node, owner: TypeId, key: Option<TypeId>) {
+    let message: str = "This value cannot be indexed."
+    if type_description(facts.types, document, owner) is .Some(name) {
+        message = "A value of type '$name' cannot be indexed."
+        if key is .Some(ty) && type_description(facts.types, document, ty) is .Some(given) {
+            message = "A value of type '$name' cannot be indexed with a key of type '$given'."
+        }
+    }
+    type_problem(mut facts, document, node_span(document, node), "invalid-index", move message, .None)
+}
+
+priv fn load_origins(facts: Inference, document: Document, mut origins: AccessOrigins) {
+    if origins.ready { return }
+    origins.ready = true
+    for variable in facts.parameters.variables {
+        let _ = origins.guessed.insert(variable.ty.raw)
+        let _ = origins.parameters.insert(variable.binding.raw)
+    }
+    let file = parsed_file(document)
+    for node in file.tree.nodes {
+        if node.kind != .Local { continue }
+        let .Some(names) = find_child(file.tree, node, .Bindings) else { continue }
+        let .Some(values) = find_child(file.tree, node, .Values) else { continue }
+        for i in 0..std.num.min(names.child_count, values.child_count) {
+            let name = first_child(file.tree, child_at(file, names, i))
+            if name_binding(facts, name) is .Some(id) { origins.values.insert(id.raw, child_at(file, values, i)) }
+        }
+    }
+}
+
+/// Whether the owner is a parameter without an annotation, or a field of one. Its type only sums up
+/// how this function uses it, and other functions can add to it.
+priv fn guessed_owner(facts: Inference, document: Document, mut work: AccessWork) -> bool {
+    guessed_value(facts, document, mut work, first_child(document.tree, work.access.node), work.access.owner)
+}
+
+priv fn guessed_value(facts: Inference, document: Document, mut work: AccessWork, expression: Node, ty: TypeId) -> bool {
+    if facts.parameters.variables.is_empty() { return false }
+    load_origins(facts, document, mut work.origins)
+    if work.origins.guessed.contains(ty.raw) { return true }
+    let value = expression
+    for _ in 0..MAX_TYPE_DEPTH {
+        value = ungrouped(document.tree, value)
+        if value.kind is .Member | .Index {
+            value = first_child(document.tree, value)
+            continue
+        }
+        if value.kind != .Name { return false }
+        let .Some(.Bound(id)) = target_at(document, value.first) else { return false }
+        if work.origins.parameters.contains(id.raw) { return true }
+        if facts.annotated[id.raw.to_u64()] { return false }
+        value = work.origins.values.lookup(id.raw) ?? return false
+    }
+    true
+}
+
+/// Where the owner's type comes from. With `fields`, a field of a stated type is stated too.
+priv fn owner_origin(facts: Inference, document: Document, mut work: AccessWork, fields: bool) -> OwnerOrigin {
+    let tree = document.tree
+    let value = first_child(tree, work.access.node)
+    for _ in 0..MAX_TYPE_DEPTH {
+        value = ungrouped(tree, value)
+        if value.kind == .Cast { return .Stated }
+        if value.kind is .Member | .Index && fields {
+            value = first_child(tree, value)
+            continue
+        }
+        if value.kind == .Call { return call_origin(document, first_child(tree, value)) }
+        if value.kind != .Name { return .Unclear }
+        let .Some(.Bound(id)) = target_at(document, value.first) else {
+            return if names_global(document, value, b"game") || names_global(document, value, b"workspace") { .Placed } else { .Unclear }
+        }
+        if facts.annotated[id.raw.to_u64()] { return .Stated }
+        if facts.written[id.raw.to_u64()] { return .Unclear }
+        load_origins(facts, document, mut work.origins)
+        value = work.origins.values.lookup(id.raw) ?? return .Unclear
+    }
+    .Unclear
+}
+
+/// `Instance.new` creates an instance of its class, and `GetService` finds the only one.
+priv fn call_origin(document: Document, callee: Node) -> OwnerOrigin {
+    if !(callee.kind is .Member | .Method) { return .Unclear }
+    let name = last_child(document.tree, callee)
+    if name.kind != .Name { return .Unclear }
+    let text = name_text(parsed_file(document), name.first)
+    if callee.kind == .Method { return if text == b"GetService" { .Placed } else { .Unclear } }
+    if text == b"new" && names_global(document, first_child(document.tree, callee), b"Instance") { .Stated } else { .Unclear }
+}

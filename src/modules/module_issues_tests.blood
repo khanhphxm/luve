@@ -1,0 +1,322 @@
+namespace luau_lsp
+
+/// The problems with imports in the document `uri`, as `code line:start-end`.
+priv fn import_problems(mut server: Server, uri: str) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let found = document_problems(
+        mut server.documents, server.roots, mut server.typed, mut server.maps, mut server.hover_cache, .Utf16, uri,
+    )?
+    let .Some(problems) = found else { assert false }
+    let shown: Vec<str> = []
+    for i in 0..problems.diagnostics.len() {
+        let code = problems.diagnostics[i].code
+        if !code.ends_with("-require") { continue }
+        let start = problems.positions[i * 2]
+        let end = problems.positions[i * 2 + 1]
+        shown.push("$code ${start.line}:${start.character}-${end.character}")
+    }
+    shown
+}
+
+/// A server for `/w` where only `Main` is open. What is on disk stays there.
+priv fn server_with_source(source: str) -> Server needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/w")?
+    let server = server_in(.Running)?
+    server.roots = ["/w"]
+    insert_document(mut server.documents, TYPE_MAIN.clone(), 1, source.clone())
+    server
+}
+
+/// The problems in a strict `Main` that is `return EXPRESSION`.
+priv fn problems_of(expression: str) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { std.sys.IoError, jsonrpc.RpcError }
+{
+    let server = server_with_source("--!strict\nreturn $expression")?
+    import_problems(mut server, TYPE_MAIN)?
+}
+
+/// The code of the one problem in `Main`, or nothing.
+priv fn code_of(expression: str) -> str
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { std.sys.IoError, jsonrpc.RpcError }
+{
+    let problems = problems_of(expression)?
+    assert problems.len() <= 1
+    if problems.is_empty() { return "" }
+    problems[0][..std.bytes.find_byte_opt(problems[0], ' ') ?? 0].clone()
+}
+
+test "a relative path that leads nowhere is unknown" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_text("/w/Ok.luau", "return 1")?
+        put_text("/w/Two.luau", "return 1")?
+        put_text("/w/Two.lua", "return 1")?
+        put_text("/w/Both.luau", "return 1")?
+        put_text("/w/Both/init.luau", "return 1")?
+        put_text("/w/Dir/x.luau", "return 1")?
+        for path in ["./Gone", "./Two", "./Both", "./Dir", "./Ok.luau", "./Ok/x", "./Gone/../Ok", "@self/x", ".\\\\Gone"] {
+            assert code_of("require('$path')")? == "unknown-require"
+        }
+        for path in ["./Ok", "./Ok/", "./Dir/x", "./Dir//x", "./Dir/../Ok", "@self"] {
+            assert code_of("require('$path')")? != "unknown-require"
+        }
+    }
+}
+
+test "the whole call is marked once, however it is written and wherever it is" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert problems_of("require('./Gone')")? == ["unknown-require 1:7-24"]
+        assert problems_of("require './Gone'")? == ["unknown-require 1:7-23"]
+        assert problems_of("(require(('./Gone')))")? == ["unknown-require 1:8-27"]
+        assert problems_of("require('./Gone').a.b")? == ["unknown-require 1:7-24"]
+        assert problems_of("require('./Gone')(1)")? == ["unknown-require 1:7-24"]
+        assert problems_of("function() return require('./Gone') end")? == ["unknown-require 1:25-42"]
+        assert problems_of("{ require('./Gone'), require('./Gone') }")? == ["unknown-require 1:9-26", "unknown-require 1:28-45"]
+    }
+}
+
+test "what cannot be proven to be missing is not reported" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_text("/other/Real.luau", "return 1")?
+        put_text("/w/.git/x.luau", "return 1")?
+        for argument in [
+            "'../other/Real'", "'../other/Gone'", "'..'", "'./'", "'Gone'", "''", "'@lune/fs'", "'@game/Gone'",
+            "'./.config'", "'./.git/Gone'", "'./a' .. 'b'", "name", "script.Parent.Gone", "12345", "'./Gone', 1",
+        ] {
+            assert problems_of("require($argument)")?.is_empty()
+        }
+        assert problems_of("pcall(require, './Gone')")?.is_empty()
+        let local_require = server_with_source("--!strict\nlocal function require(_: string) return 1 end\nreturn require('./Gone')")?
+        assert import_problems(mut local_require, TYPE_MAIN)?.is_empty()
+        let written = server_with_source("--!strict\nrequire = print\nreturn require('./Gone')")?
+        assert import_problems(mut written, TYPE_MAIN)?.is_empty()
+        let rootless = server_with_source("--!strict\nreturn require('./Gone')")?
+        rootless.roots = []
+        assert import_problems(mut rootless, TYPE_MAIN)?.is_empty()
+    }
+}
+
+test "an alias is followed only as far as the workspace says" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_text("/w/lib/x.luau", "return 1")?
+        put_text("/out/x.luau", "return 1")?
+        put_aliases("/w", r#""lib": "./lib", "full": "/w/lib", "gone": "./gone", "lost": "/w/lost",
+            "chain": "@lib/none", "deep": "@lib", "up": "../out", "out": "/out", "bare": "lib", "nowhere": "@else""#)?
+        for path in ["@lib/none", "@full/none", "@gone", "@lost", "@lost/x", "@chain", "@deep/none", "@LIB/none", "@lib"] {
+            assert code_of("require('$path')")? == "unknown-require"
+        }
+        for path in ["@lib/x", "@full/x", "@deep/x", "@up/x", "@up/none", "@out/none", "@out", "@bare/x", "@nowhere", "@else/x"] {
+            assert code_of("require('$path')")? == ""
+        }
+        // A configuration in doubt says nothing about any alias, but relative paths do not need it.
+        std.sys.write_text("/w/.luaurc", "{")?
+        assert code_of("require('@lib/none')")? == ""
+        assert code_of("require('./none')")? == "unknown-require"
+    }
+}
+
+test "nothing is guessed about instances" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert code_of("require('./Gone')")? == "unknown-require"
+        put_text("/w/default.project.json", r#"{"name":"w","tree":{"$path":"."}}"#)?
+        assert code_of("require('./Gone')")? == ""
+        put_text("/w/luau-lsp.json", r#"{"environment":"standard"}"#)?
+        assert code_of("require('./Gone')")? == "unknown-require"
+        put_text("/w/luau-lsp.json", r#"{"environment":"roblox"}"#)?
+        assert code_of("require('./Gone')")? == ""
+        put_text("/w/luau-lsp.json", "{")?
+        let server = server_with_source("--!strict\nreturn require('./Gone')")?
+        assert (try import_problems(mut server, TYPE_MAIN)).is_err()
+    }
+}
+
+test "a missing module appears and disappears with its file and its unsaved text" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_with_source("--!strict\nreturn require('./Leaf')")?
+        let missing = ["unknown-require 1:7-24"]
+        assert import_problems(mut server, TYPE_MAIN)? == missing
+        std.sys.write_text(LEAF_FILE, "return 1")?
+        assert import_problems(mut server, TYPE_MAIN)?.is_empty()
+        std.sys.write_text("/w/Leaf.lua", "return 1")?
+        assert import_problems(mut server, TYPE_MAIN)? == missing
+        std.sys.Fs.remove("/w/Leaf.lua")?
+        std.sys.Fs.remove(LEAF_FILE)?
+        assert import_problems(mut server, TYPE_MAIN)? == missing
+
+        let out = std.bytes.Bytes.new()
+        let _ = handle_message(did_open(LEAF, 1, "return 1"), mut server, mut out)
+        assert import_problems(mut server, TYPE_MAIN)?.is_empty()
+        // Out of sync, the module is there but says nothing.
+        let broken = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"$LEAF\",\"version\":2},\"contentChanges\":[{\"range\":null,\"text\":\"\"}]}}"
+        let _ = handle_message(broken, mut server, mut out)
+        assert import_problems(mut server, TYPE_MAIN)?.is_empty()
+        let _ = handle_message(did_change(LEAF, 3, "local x = 1"), mut server, mut out)
+        assert import_problems(mut server, TYPE_MAIN)? == ["illegal-require 1:7-24"]
+        let _ = handle_message(did_close(LEAF), mut server, mut out)
+        assert import_problems(mut server, TYPE_MAIN)? == missing
+    }
+}
+
+test "only strict files report unknown paths, and unchecked ones report nothing" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_text("/w/Empty.luau", "")?
+        put_text("/w/Loop.luau", "return { main = require('./Main') }")?
+        let body = "return { require('./Gone'), require('./Empty'), require('./Loop') }"
+        for (mode, want) in [
+            ("strict", "unknown-require illegal-require cyclic-require"),
+            ("nonstrict", "illegal-require cyclic-require"),
+            ("nocheck", ""),
+        ] {
+            let server = server_with_source("--!$mode\n$body")?
+            let codes = [item[..std.bytes.find_byte_opt(item, ' ') ?? 0].clone() for item in import_problems(mut server, TYPE_MAIN)?]
+            assert std.text.join(codes, " ") == want
+        }
+    }
+}
+
+test "a module without a value cannot be required" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for source in [
+            "", "local x = 1", "return", "export type T = number", "export type T = number\nreturn",
+            "local function f() return 1 end", "if math.random() > 1 then return end", "while true do end",
+            "--!nocheck\nlocal x = 1",
+        ] {
+            put_text(LEAF_FILE, source)?
+            assert problems_of("require('./Leaf')")? == ["illegal-require 1:7-24"]
+        }
+        for source in [
+            "return nil", "return 1, 2", "return ...", "return {}", "do return 1 end", "export const x = 1",
+            "export function f() return 1 end", "if math.random() > 1 then return 1 end",
+            "if math.random() > 1 then return end\nreturn 1", "error('x')",
+            // Broken, it may be about to return a value.
+            "local x =", "return {",
+        ] {
+            put_text(LEAF_FILE, source)?
+            assert problems_of("require('./Leaf')")?.is_empty()
+        }
+    }
+}
+
+test "a cycle needs every module to export" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let returns = "local other = require('./Leaf')\nreturn { other = other }"
+        let exports = "local other = require('./Leaf')\nexport function f() return other end"
+        let neither = "local other = require('./Leaf')\nprint(other)"
+        for (main, leaf, refused) in [
+            (returns.clone(), "local main = require('./Main')\nreturn main", true),
+            (exports.clone(), "local main = require('./Main')\nreturn main", true),
+            (returns.clone(), "local main = require('./Main')\nexport const x = 1", true),
+            (exports.clone(), "local main = require('./Main')\nexport const x = 1", false),
+            (exports.clone(), "local main = require('./Main')\nprint(main)", false),
+            (neither, "local main = require('./Main')\nprint(main)", false),
+            (exports.clone(), "local main = require('./Main')\ndo return main end", false),
+            (exports.clone(), "local main = require('./Main')\nreturn", true),
+            // Nothing is known about a broken member.
+            (exports.clone(), "local main = require('./Main')\nreturn {", false),
+            (returns.clone(), "local main = require('./Main')\nreturn {", false),
+            // It is a cycle even if one side only loads the other later.
+            (returns.clone(), "return { main = function() return require('./Main') end }", true),
+        ] {
+            std.sys.Fs.make_dir_all("/w")?
+            std.sys.write_text(LEAF_FILE, leaf)?
+            std.sys.write_text("/w/Main.luau", main)?
+            let server = server_with_source(main)?
+            let problems = import_problems(mut server, TYPE_MAIN)?
+            assert if refused { problems == ["cyclic-require 0:14-31"] } else { problems.is_empty() }
+        }
+    }
+}
+
+test "only imports that stay in the cycle are part of it" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_text("/w/A.luau", "return require('./B')")?
+        put_text("/w/B.luau", "return require('./C')")?
+        put_text("/w/C.luau", "return { a = require('./A') }")?
+        put_text("/w/Leaf.luau", "return 1")?
+        let outside = server_with_source("return { require('./A'), require('./Leaf') }")?
+        assert import_problems(mut outside, TYPE_MAIN)?.is_empty()
+        put_text("/w/C.luau", "return { a = require('./A'), main = require('./Main') }")?
+        assert import_problems(mut outside, TYPE_MAIN)? == ["cyclic-require 0:9-23"]
+        put_text("/w/C.luau", "return 1")?
+        assert import_problems(mut outside, TYPE_MAIN)?.is_empty()
+        let alone = server_with_source("return { require('./Main'), require('@self') }")?
+        assert import_problems(mut alone, TYPE_MAIN)? == ["cyclic-require 0:9-26", "cyclic-require 0:28-44"]
+    }
+}
+
+test "Luau does not follow an import inside a cast" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_text("/w/Empty.luau", "")?
+        for expression in [
+            "require('./Gone') :: any", "(require('./Gone')) :: any", "(require('./Gone').x) :: any",
+            "require('./Empty') :: any", "require('./Main') :: any",
+            "(function() return require('./Gone') end) :: any", "{ (require('./Gone') :: any).x }",
+        ] {
+            assert problems_of(expression)?.is_empty()
+        }
+        // Only what is inside counts, not a cast beside it or of its argument.
+        assert problems_of("{ 1 :: any, require('./Gone'), 2 :: any }")? == ["unknown-require 1:19-36"]
+        assert problems_of("require('./Gone' :: string)")? == ["unknown-require 1:7-34"]
+
+        // Neither side of a cycle that a cast breaks is told about it, open or closed.
+        let main = "--!strict\nreturn { leaf = require('./Leaf') }"
+        put_text("/w/Main.luau", main)?
+        put_text(LEAF_FILE, "return { main = require('./Main') :: any }")?
+        let server = server_with_source(main)?
+        assert import_problems(mut server, TYPE_MAIN)?.is_empty()
+        let out = std.bytes.Bytes.new()
+        let _ = handle_message(did_open(LEAF, 1, "return { main = require('./Main') :: any }"), mut server, mut out)
+        assert import_problems(mut server, TYPE_MAIN)?.is_empty()
+        assert import_problems(mut server, LEAF)?.is_empty()
+        let _ = handle_message(did_change(LEAF, 2, "return { main = require('./Main') }"), mut server, mut out)
+        assert import_problems(mut server, TYPE_MAIN)? == ["cyclic-require 1:16-33"]
+        assert import_problems(mut server, LEAF)? == ["cyclic-require 0:16-33"]
+    }
+}
+
+test "a cast import keeps its type" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_text(LEAF_FILE, "return { flag = 1 }")?
+        put_text(MIDDLE_FILE, "return { flag = (require('./Leaf') :: { flag: number }).flag }")?
+        let server = server_with_source("local seen = require('./Middle').flag")?
+        assert imported_hover(mut server, TYPE_MAIN, 0, 6)? == .Some("seen: number")
+    }
+}
+
+priv fn check_linked_modules(base: str)
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { std.sys.IoError, jsonrpc.RpcError }
+{
+    let root = "$base/w"
+    put_text("$base/out/m.luau", "return 1")?
+    put_text("$root/real.luau", "return 1")?
+    std.sys.Fs.symlink("$base/out/m.luau", "$root/link.luau")?
+    std.sys.Fs.symlink("$base/out", "$root/linked")?
+    std.sys.Fs.symlink("$base/nowhere", "$root/dangling.luau")?
+    let uri = file_uri("$root/Main.luau")
+    let source = "--!strict\nreturn { require('./link'), require('./linked/m'), require('./linked/gone'), require('./dangling'), require('./real'), require('./gone') }"
+    let server = server_in(.Running)?
+    server.roots = [root.clone()]
+    insert_document(mut server.documents, uri.clone(), 1, source)
+    assert import_problems(mut server, uri)?.len() == 1
+}
+
+test "what a link hides is not reported in memory" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        check_linked_modules("/base")?
+    }
+}
+
+test "a pulled report has the message, code and severity" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_with_source("--!strict\nreturn require('./Gone')")?
+        let items = pulled_items(mut server.documents, .Utf16, true, TYPE_MAIN, server.roots)?
+        assert items.len() == 1
+        assert items[0].code == "unknown-require" && items[0].severity == 1
+        assert items[0].message == "No module exists at this path."
+        assert items[0].relatedInformation.is_empty()
+    }
+}

@@ -1,0 +1,270 @@
+namespace luau_lsp
+
+/// The entries of a table literal that later ones can repeat, each as the index of its node.
+priv struct SeenKeys {
+    /// The list items in order, so the item for key `n` is at `n - 1`.
+    items: Vec<u32> = [],
+    names: Map<Vec<u8>, u32> = [],
+    /// By the bits of the number. Zero is always positive.
+    numbers: Map<u64, u32> = [],
+}
+
+/// A loop that only copies each entry of a table to the same key of `target`.
+@derive(Copy)
+priv struct CopyLoop {
+    target: BindingId,
+    /// The token of `target` in the loop's body.
+    token: u32,
+}
+
+/// Checks a table literal, a string, or the loops directly inside a block.
+priv fn lint_tables(mut state: LintState, document: Document, types: LocalTypes, node: Node) {
+    match node.kind {
+        .Table => {
+            lint_mixed_table(mut state, document, node)
+            lint_duplicate_keys(mut state, document, node)
+        }
+        .String => lint_escapes(mut state, document, node),
+        .Block => lint_table_clones(mut state, document, types, node),
+        _ => {}
+    }
+}
+
+/// Reports the first two neighbors of which only one has a key.
+priv fn lint_mixed_table(mut state: LintState, document: Document, table: Node) {
+    if table.child_count < 2 || !lint_enabled(state, "mixed-table") { return }
+    if !lint_step(mut state, table.child_count.to_u64()) { return }
+    let previous = first_child(document.tree, table)
+    for id in children_of(document.tree, table) {
+        let field = document.tree.nodes[id.to_u64()]
+        if field.child_count != previous.child_count {
+            let span = ByteSpan { start: node_span(document, previous).start, end: node_span(document, field).end }
+            emit_lint(mut state, "mixed-table", span, "This table mixes list items with keyed fields.")
+            return
+        }
+        previous = field
+    }
+}
+
+priv fn lint_duplicate_keys(mut state: LintState, document: Document, table: Node) {
+    if table.child_count < 2 || !lint_enabled(state, "duplicate-keys") { return }
+    if !lint_step(mut state, table.child_count.to_u64()) { return }
+    let ids = children_of(document.tree, table)
+    // Only a key can repeat an entry, so a plain list needs no more work.
+    if !ids.any({ id => document.tree.nodes[id.to_u64()].child_count == 2 }) { return }
+    let seen = SeenKeys {}
+    for i in 0..ids.len() {
+        let field = document.tree.nodes[ids[i].to_u64()]
+        if field.child_count == 1 {
+            // A last call or `...` may give no value at all.
+            if i + 1 == ids.len() && first_child(document.tree, field).kind is .Call | .Vararg { return }
+            seen.items.push(ids[i])
+            let position = seen.items.len()
+            if seen.numbers.lookup(position.to_f64().to_bits()) is .Some(first) {
+                report_duplicate(mut state, document, field, first, "$position")
+            }
+            continue
+        }
+        let key = ungrouped(document.tree, first_child(document.tree, field))
+        if key.kind == .String || key.kind == .Name && !is_bracketed(parsed_file(document), field) {
+            let .Some(name) = field_name(document, key.first) else { continue }
+            if seen.names.lookup(name) is .Some(first) {
+                report_duplicate(mut state, document, field, first, quoted_field(name))
+            } else {
+                seen.names.insert(move name, ids[i])
+            }
+        } else if number_value(document, key) is .Some(number) {
+            let keyed = seen.numbers.lookup(number.to_bits())
+            let first = if keyed.is_some() { keyed } else { item_at(seen.items, number) }
+            if first is .Some(id) {
+                report_duplicate(mut state, document, field, id, number_text(number))
+            } else {
+                seen.numbers.insert(number.to_bits(), ids[i])
+            }
+        }
+    }
+}
+
+priv fn report_duplicate(mut state: LintState, document: Document, field: Node, first: u32, key: str) {
+    let related = node_span(document, document.tree.nodes[first.to_u64()])
+    emit_lint(mut state, "duplicate-keys", node_span(document, field), "This table already has the key $key.", .Some(related))
+}
+
+priv fn item_at(items: [u32], number: f64) -> Option<u32> {
+    if number < 1.0 || number > items.len().to_f64() { return .None }
+    let position = number.to_u64()
+    if position.to_f64() == number { .Some(items[position - 1]) } else { .None }
+}
+
+priv fn number_text(number: f64) -> str {
+    if number > -1e15 && number < 1e15 && number.to_i64().to_f64() == number { "${number.to_i64()}" } else { "$number" }
+}
+
+/// The value of a number literal, which can have a minus sign.
+priv fn number_value(document: Document, node: Node) -> Option<f64> {
+    let negative = node.kind == .Unary && document.tokens[node.first.to_u64()].kind == .Minus
+    let literal = if negative { ungrouped(document.tree, first_child(document.tree, node)) } else { node }
+    if literal.kind != .Number { return .None }
+    let value = parsed_number(name_text(parsed_file(document), literal.first))?
+    .Some(if negative && value != 0.0 { -value } else { value })
+}
+
+/// `.None` if the literal is malformed, or too large for its base.
+priv fn parsed_number(text: [u8]) -> Option<f64> {
+    let digits = std.bytes.Bytes.with_capacity(text.len())
+    for byte in text {
+        if byte != '_' { digits.push_byte(byte) }
+    }
+    if digits.len() > 1 && digits.byte(0) == '0' && digits.byte(1) is 'x' | 'X' | 'b' | 'B' {
+        let whole = whole_number(digits)?
+        return if whole == std.u64.MAX { .None } else { .Some(whole.to_f64()) }
+    }
+    (try std.num.parse_f64_bytes(digits)).ok()
+}
+
+/// Reports escapes that Luau accepts but that only drop the backslash. A type or an interpolated
+/// string is not a `String` node.
+priv fn lint_escapes(mut state: LintState, document: Document, node: Node) {
+    let token = document.tokens[node.first.to_u64()]
+    if token.kind != .QuotedString || !lint_enabled(state, "bad-string-escape") { return }
+    let text = name_text(parsed_file(document), node.first)
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_byte(text, at, text.len(), '\\')
+        if at == text.len() || !lint_step(mut state, 1) { return }
+        let escaped = text[at + 1]
+        let end = at + 2
+        let message = match escaped {
+            '\'' | '"' => if escaped == text[0] { "" } else { "This quote does not need a backslash." },
+            'a' | 'b' | 'f' | 'n' | 'r' | 't' | 'v' | 'x' | 'u' | 'z' | '\\' | '\n' | '\r' => "",
+            _ => if std.text.is_ascii_digit(escaped) { "" } else { "Luau has no such escape, so it ignores the backslash." },
+        }
+        // The rest of a character that is not ASCII.
+        while text[end] & 0xC0 == 0x80 { end += 1 }
+        if !message.is_empty() {
+            let span = ByteSpan { start: token.start + at.to_u32(), end: token.start + end.to_u32() }
+            emit_lint(mut state, "bad-string-escape", span, message.clone())
+        }
+        at = end
+    }
+}
+
+/// Reports each loop in `block` that fills a new, still unused table of the same block.
+priv fn lint_table_clones(mut state: LintState, document: Document, types: LocalTypes, block: Node) {
+    if block.child_count < 2 || !lint_enabled(state, "manual-table-clone") { return }
+    if !lint_step(mut state, block.child_count.to_u64()) { return }
+    for id in children_of(document.tree, block) {
+        let statement = document.tree.nodes[id.to_u64()]
+        if statement.kind != .ForIn { continue }
+        let .Some(copy) = copy_loop(document, types, statement) else { continue }
+        let declared = document.resolution.bindings[copy.target.raw.to_u64()].token
+        if !starts_empty(document, block, declared) { continue }
+        let references = document.resolution.references.view_of()
+        let from = std.slice.partition_point(references, { reference => reference.token <= declared })
+        let to = std.slice.partition_point(references, { reference => reference.token < copy.token })
+        // The searches for hidden and assigned globals below are linear but light.
+        let work = to - from + (references.len() + document.resolution.bindings.len()) / 64
+        if !lint_step(mut state, work) { return }
+        if references[from..to].any({ reference => reference.target == .Bound(copy.target) }) { continue }
+        if !can_clone(document, types, statement) { continue }
+        let file = parsed_file(document)
+        let name = quoted_name(file, declared)
+        let related = token_span(file, declared)
+        emit_lint(mut state, "manual-table-clone", node_span(document, statement),
+            "This loop only copies a table to $name. Use 'table.clone' instead.", .Some(related))
+    }
+}
+
+priv fn copy_loop(document: Document, types: LocalTypes, statement: Node) -> Option<CopyLoop> {
+    let tree = parsed_file(document).tree
+    let names = find_child(tree, statement, .Bindings)?
+    let body = find_child(tree, statement, .Block)?
+    if names.child_count != 2 || body.child_count != 1 { return .None }
+    let assign = first_child(tree, body)
+    if assign.kind != .Assign || assign.child_count != 2 { return .None }
+    let targets = first_child(tree, assign)
+    let values = last_child(tree, assign)
+    if targets.child_count != 1 || values.child_count != 1 { return .None }
+    let place = first_child(tree, targets)
+    if place.kind != .Index { return .None }
+    let table = first_child(tree, place)
+    let target = local_named(document, table)?
+    if !names_binding(document, last_child(tree, place), first_child(tree, names).first)
+        || !names_binding(document, first_child(tree, values), last_child(tree, names).first)
+    { return .None }
+    let source = copied_table(document, find_child(tree, statement, .Values)?)?
+    if copies_differently(types, document, source) { return .None }
+    .Some(CopyLoop { target, token: table.first })
+}
+
+/// What a loop over all entries of one table goes through. A call without `pairs` can also return
+/// an iterator, and `ipairs` can leave entries out.
+priv fn copied_table(document: Document, values: Node) -> Option<Node> {
+    let first = first_child(document.tree, values)
+    if values.child_count == 1 {
+        if first.kind == .Call {
+            let arguments = last_child(document.tree, first)
+            if !names_global(document, first_child(document.tree, first), b"pairs") || arguments.child_count != 1 {
+                return .None
+            }
+            return .Some(first_child(document.tree, arguments))
+        }
+        return if bare_value(document.tree, first).kind is .Name | .Member | .Index | .Table { .Some(first) } else { .None }
+    }
+    if !names_global(document, first, b"next") { return .None }
+    let rest = children_of(document.tree, values)
+    if rest.len() > 3 || rest.len() == 3 && document.tree.nodes[rest[2].to_u64()].kind != .Nil { return .None }
+    .Some(document.tree.nodes[rest[1].to_u64()])
+}
+
+/// Whether `source` is known to be an iterator, or a value with a metatable, which `table.clone`
+/// would copy as well.
+priv fn copies_differently(types: LocalTypes, document: Document, source: Node) -> bool {
+    let value = ungrouped(document.tree, source)
+    let ty: Option<TypeId> = match value.kind {
+        .Name => if local_named(document, value) is .Some(id) && type_at_token(types, id, value.first) is .Value(ty) {
+            .Some(ty)
+        } else { .None },
+        .Member => if types.sites.lookup(last_child(document.tree, value).first) is .Some(site) { .Some(site.ty) } else { .None },
+        _ => .None,
+    }
+    let .Some(known) = ty else { return false }
+    types.store.nodes[unaliased(types, known).raw.to_u64()] is .Function(_) | .Intersection(_) | .Metatable(_) | .Extern(_)
+}
+
+priv fn local_named(document: Document, node: Node) -> Option<BindingId> {
+    if node.kind != .Name { return .None }
+    bound_target(target_at(document, node.first)?)
+}
+
+priv fn names_binding(document: Document, node: Node, declared: u32) -> bool {
+    let .Some(id) = local_named(document, node) else { return false }
+    document.resolution.bindings[id.raw.to_u64()].token == declared
+}
+
+/// Whether a statement of `block` declares the local at `token` with the value `{}`.
+priv fn starts_empty(document: Document, block: Node, token: u32) -> bool {
+    let tree = parsed_file(document).tree
+    let .Some(local) = child_over(tree, block, token) else { return false }
+    if local.kind != .Local { return false }
+    let names = first_child(tree, local)
+    let values = last_child(tree, local)
+    if names.kind != .Bindings || values.kind != .Values { return false }
+    let ids = children_of(tree, names)
+    let i = std.slice.partition_point(ids, { id => tree.nodes[id.to_u64()].first < token })
+    if i >= values.child_count.to_u64() || tree.nodes[ids[i].to_u64()].first != token { return false }
+    let value = tree.nodes[children_of(tree, values)[i].to_u64()]
+    value.kind == .Table && value.child_count == 0
+}
+
+/// Whether the loop's iterator and `table.clone` are the standard ones at `statement`.
+priv fn can_clone(document: Document, types: LocalTypes, statement: Node) -> bool {
+    let file = parsed_file(document)
+    if lookup_at(file, document.resolution, node_start(file, statement), .Value, b"table").is_some() { return false }
+    let names: Vec<str> = ["table", "pairs", "next"]
+    if names.any({ name => !builtin_active(types, name) }) { return false }
+    !document.resolution.references.any({ reference =>
+        reference.target == .Global && reference.access != .Read
+            && names.contains(token_str(file, file.tokens[reference.token.to_u64()]))
+    })
+}

@@ -1,0 +1,281 @@
+namespace luau_lsp
+
+/// The most aliases and members that can stand between an expression and what it means.
+priv const MAX_ALIAS_STEPS: u64 = 32
+
+/// What an expression always means, if one of the Roblox rules needs to know.
+@derive(Copy, Eq, Show)
+priv enum RobloxValue {
+    Other,
+    Color3,
+    NewColor3,
+    UDim2,
+    NewUDim2,
+    Roact,
+    React,
+    RoactElement,
+    ReactElement,
+    /// `Roact.Event` or `React.Event`.
+    ElementEvent,
+}
+
+priv struct RobloxNames {
+    /// The bindings and globals that the file writes to after any declaration.
+    written: Set<u32> = [],
+    written_globals: Set<str> = [],
+    /// What each local that was looked up means.
+    locals: Map<u32, RobloxValue> = [],
+}
+
+/// `kind` is the letter of `CLASS_ROWS`: `P`roperty, `F`unction, `E`vent or `C`allback.
+@derive(Copy)
+priv struct MemberFact {
+    kind: u8,
+    read: u8,
+    write: u8,
+}
+
+/// Runs once for each file, because a name only has a known meaning if nothing in the file writes to it.
+priv fn lint_roblox(mut state: LintState, document: Document, types: LocalTypes) {
+    let .Some(level) = types.store.roblox else { return }
+    let bounds = lint_enabled(state, "roblox-incorrect-color3-new-bounds")
+    let simpler = lint_enabled(state, "roblox-manual-fromscale-or-fromoffset")
+    let suspicious = lint_enabled(state, "roblox-suspicious-udim2-new")
+    let elements = lint_enabled(state, "roblox-incorrect-roact-usage")
+    if !(bounds || simpler || suspicious || elements) { return }
+    let names = roblox_names(document)
+    for node in document.tree.nodes {
+        if node.kind != .Call { continue }
+        if !lint_step(mut state, 1) { return }
+        let arguments = last_child(document.tree, node)
+        match roblox_value(mut names, document, types, first_child(document.tree, node), 0) {
+            .NewColor3 if bounds => check_color(mut state, document, arguments),
+            .NewUDim2 if simpler || suspicious => check_udim2(mut state, document, node, arguments),
+            .RoactElement if elements => check_created_element(mut state, mut names, document, types, arguments, level, false),
+            .ReactElement if elements => check_created_element(mut state, mut names, document, types, arguments, level, true),
+            _ => {}
+        }
+    }
+}
+
+priv fn roblox_names(document: Document) -> RobloxNames {
+    let file = parsed_file(document)
+    let names = RobloxNames {}
+    for reference in document.resolution.references {
+        if reference.access == .Read { continue }
+        match reference.target {
+            .Bound(id) => { let _ = names.written.insert(id.raw) }
+            .Global => { let _ = names.written_globals.insert(token_str(file, file.tokens[reference.token.to_u64()])) }
+            _ => {}
+        }
+    }
+    names
+}
+
+priv fn roblox_value(mut names: RobloxNames, document: Document, types: LocalTypes, node: Node, steps: u64) -> RobloxValue {
+    if steps == MAX_ALIAS_STEPS { return .Other }
+    let value = bare_value(document.tree, node)
+    match value.kind {
+        .Name => named_value(mut names, document, types, value.first, steps),
+        .Member | .Index => {
+            let .Some(key) = selected_name(document, value) else { return .Other }
+            if !(key == "new" || key == "createElement" || key == "Event") { return .Other }
+            let owner = roblox_value(mut names, document, types, first_child(document.tree, value), steps + 1)
+            match owner {
+                .Color3 if key == "new" => .NewColor3,
+                .UDim2 if key == "new" => .NewUDim2,
+                .Roact if key == "createElement" => .RoactElement,
+                .React if key == "createElement" => .ReactElement,
+                .Roact | .React if key == "Event" => .ElementEvent,
+                _ => .Other,
+            }
+        }
+        .Call if is_require(names, document, value) => required_library(document, value),
+        _ => .Other,
+    }
+}
+
+priv fn named_value(mut names: RobloxNames, document: Document, types: LocalTypes, token: u32, steps: u64) -> RobloxValue {
+    let file = parsed_file(document)
+    match target_at(document, token) {
+        .Some(.Global) => {
+            let name = token_str(file, file.tokens[token.to_u64()])
+            if names.written_globals.contains(name) { return .Other }
+            let engine: RobloxValue = match name {
+                "Color3" => .Color3,
+                "UDim2" => .UDim2,
+                _ => return element_library(name),
+            }
+            // Only a declaration from the user's own definitions has a location.
+            let replaced = types.environment.origins.contains("v:$name")
+            if replaced || ambient_value(types, document, token).is_none() { .Other } else { engine }
+        }
+        .Some(.Bound(id)) => {
+            if names.written.contains(id.raw) { return .Other }
+            if names.locals.lookup(id.raw) is .Some(known) { return known }
+            let .Some(source) = initializer(document, id) else { return .Other }
+            let found = roblox_value(mut names, document, types, source, steps + 1)
+            if is_require(names, document, bare_value(document.tree, source)) {
+                let library = element_library(token_str(file, file.tokens[token.to_u64()]))
+                // Packages named Roact can hand on React, which accepts more.
+                if found == .Other || library == .React { found = library }
+            }
+            names.locals.insert(id.raw, found)
+            found
+        }
+        _ => .Other,
+    }
+}
+
+priv fn element_library(name: str) -> RobloxValue {
+    match name {
+        "Roact" | "roact" => .Roact,
+        "React" | "react" => .React,
+        _ => .Other,
+    }
+}
+
+priv fn is_require(names: RobloxNames, document: Document, node: Node) -> bool {
+    node.kind == .Call && is_global_require(document, first_child(document.tree, node))
+        && !names.written_globals.contains("require")
+}
+
+/// The library that the last part of the required path names.
+priv fn required_library(document: Document, call: Node) -> RobloxValue {
+    let arguments = last_child(document.tree, call)
+    if arguments.child_count != 1 { return .Other }
+    let path = bare_value(document.tree, first_child(document.tree, arguments))
+    if path.kind == .String {
+        let .Some(text) = literal_name(document, path) else { return .Other }
+        let parts = text.split("/")
+        return element_library(parts[parts.len() - 1])
+    }
+    if instance_step(parsed_file(document), path) is .Some(.Child(name)) { element_library(name) } else { .Other }
+}
+
+/// The name that `a.name` or `a["name"]` selects.
+priv fn selected_name(document: Document, node: Node) -> Option<str> {
+    let file = parsed_file(document)
+    let key = last_child(document.tree, node)
+    if node.kind == .Index { return static_string(file, key) }
+    if key.kind == .Name { .Some(token_str(file, file.tokens[key.first.to_u64()])) } else { .None }
+}
+
+priv fn check_color(mut state: LintState, document: Document, arguments: Node) {
+    for i in 0..std.num.min(arguments.child_count, 3) {
+        let argument = child_at(parsed_file(document), arguments, i)
+        let .Some(number) = lint_number(document, argument) else { continue }
+        if number >= 0.0 && number <= 1.0 { continue }
+        let message = "Color3.new takes numbers from 0 to 1. Use Color3.fromRGB for numbers from 0 to 255."
+        emit_lint(mut state, "roblox-incorrect-color3-new-bounds", node_span(document, argument), message)
+    }
+}
+
+priv fn check_udim2(mut state: LintState, document: Document, call: Node, arguments: Node) {
+    let count = arguments.child_count
+    if count == 0 || count > 4 { return }
+    let numbers = [lint_number(document, document.tree.nodes[id.to_u64()]) for id in children_of(document.tree, arguments)]
+    if count == 4 {
+        let only_scale = literal_zero(numbers[1]) && literal_zero(numbers[3])
+        let only_offset = literal_zero(numbers[0]) && literal_zero(numbers[2])
+        if only_scale == only_offset { return }
+        let message = if only_scale {
+            "This call only sets the scale. Use UDim2.fromScale instead."
+        } else {
+            "This call only sets the offset. Use UDim2.fromOffset instead."
+        }
+        emit_lint(mut state, "roblox-manual-fromscale-or-fromoffset", node_span(document, call), message)
+        return
+    }
+    // The last argument can give all the numbers that seem to be missing.
+    if last_child(document.tree, arguments).kind is .Call | .Vararg { return }
+    let known: u32 = 0
+    let small = true
+    for number in numbers {
+        let .Some(value) = number else { continue }
+        known += 1
+        if value < -1.0 || value > 1.0 { small = false }
+    }
+    // Two values that are not literals can be the two `UDim`s of the other overload.
+    if count == 2 && known == 0 { return }
+    let message = "UDim2.new takes 4 numbers, not $count."
+    if count < 3 && known == count {
+        message.push(if small { " Did you mean UDim2.fromScale?" } else { " Did you mean UDim2.fromOffset?" })
+    }
+    emit_lint(mut state, "roblox-suspicious-udim2-new", node_span(document, call), message)
+}
+
+priv fn literal_zero(number: Option<f64>) -> bool { number is .Some(value) && value == 0.0 }
+
+priv fn check_created_element(
+    mut state: LintState,
+    mut names: RobloxNames,
+    document: Document,
+    types: LocalTypes,
+    arguments: Node,
+    level: SecurityLevel,
+    react: bool,
+) {
+    let rule = "roblox-incorrect-roact-usage"
+    let file = parsed_file(document)
+    if arguments.child_count == 0 { return }
+    let first = child_at(file, arguments, 0)
+    let .Some(class) = literal_name(document, first) else { return }
+    let shown = quoted_field(std.bytes.of_str(class))
+    if !creatable(class) {
+        let message = if class_flags(class).is_none() { "$shown is not a class." } else { "$shown is a class that scripts cannot create." }
+        emit_lint(mut state, rule, node_span(document, first), message)
+        return
+    }
+    if arguments.child_count < 2 { return }
+    let props = bare_value(document.tree, child_at(file, arguments, 1))
+    if props.kind != .Table { return }
+    for id in children_of(document.tree, props) {
+        if !lint_step(mut state, 1) { return }
+        let field = document.tree.nodes[id.to_u64()]
+        if field.child_count != 2 { continue }
+        let key = first_child(document.tree, field)
+        let problem = if entry_name(file, field) is .Some(name) {
+            property_problem(class, shown, name, level, react)
+        } else {
+            let selected = bare_value(document.tree, key)
+            if !(selected.kind is .Member | .Index) { continue }
+            if roblox_value(mut names, document, types, first_child(document.tree, selected), 0) != .ElementEvent { continue }
+            let .Some(name) = selected_name(document, selected) else { continue }
+            event_problem(class, shown, name, level)
+        }
+        if problem is .Some(message) { emit_lint(mut state, rule, node_span(document, key), message) }
+    }
+}
+
+priv fn property_problem(class: str, shown: str, name: str, level: SecurityLevel, react: bool) -> Option<str> {
+    if react && (name == "key" || name == "ref" || name == "children") { return .None }
+    if name == "Name" { return .Some("An element's key in its parent's children sets 'Name'.") }
+    let quoted = quoted_field(std.bytes.of_str(name))
+    let .Some(fact) = member_fact(class, name) else { return .Some("$quoted is not a property of $shown.") }
+    if !(fact.kind is 'P' | 'C') { return .Some("$quoted is not a property of $shown.") }
+    if allowed_security(level, fact.write) { .None } else { .Some("Scripts cannot set $quoted of $shown.") }
+}
+
+priv fn event_problem(class: str, shown: str, name: str, level: SecurityLevel) -> Option<str> {
+    let quoted = quoted_field(std.bytes.of_str(name))
+    let .Some(fact) = member_fact(class, name) else { return .Some("$quoted is not an event of $shown.") }
+    if fact.kind != 'E' { return .Some("$quoted is not an event of $shown.") }
+    if allowed_security(level, fact.read) { .None } else { .Some("Scripts cannot use the event $quoted of $shown.") }
+}
+
+/// What `class` or its nearest ancestor that declares `name` says about it.
+priv fn member_fact(class: str, name: str) -> Option<MemberFact> {
+    let row = engine_row(CLASS_ROWS, class)?
+    let at = row.find(";") ?? row.len()
+    while at < row.len() {
+        let cell = at + 1
+        at = row.find_from(";", cell) ?? row.len()
+        let head = next_cell(row, mut cell)
+        if next_cell(row[..at], mut cell) != name { continue }
+        let flags = std.num.parse_u64(head[1..]) ?? return .None
+        return .Some(MemberFact { kind: head.byte(0), read: (flags & 7).to_u8(), write: (flags >> 3 & 7).to_u8() })
+    }
+    let start = class.len() + 1
+    member_fact(next_cell(row, mut start), name)
+}

@@ -17,28 +17,39 @@ priv fn workspace_supports(capabilities: std.json.Cursor, feature: str, flag: st
     }
 }
 
+/// LSP `FileChangeType.Changed`.
+priv const FILE_CHANGED: u64 = 2
+
 /// The client may watch inherited project settings under arbitrary JSON filenames. A
-/// notification is only a hint: it never authorizes a path or supplies file contents.
-priv fn project_event(roots: [str], params: [u8]) -> bool needs { std.sys.Fs } {
+/// notification is only a hint: it never authorizes a path or supplies file contents. Another
+/// spelling of a path is as good a hint, so a changed module puts every report in doubt.
+priv fn watched_files_changed(mut server: Server, params: [u8]) needs { std.sys.Fs } {
+    let sources = false
     try {
         let changes = std.json.Cursor.new(params).field("changes")?
-        while changes.next_elem()? is .Some(event) {
+        while (!sources || !server.settings.changed) && changes.next_elem()? is .Some(event) {
             let kind = event.field("type")?.as_u64()?
-            if kind >= 1 && kind <= 3 && file_path(event.field("uri")?.as_str()?) is .Some(path)
-                && possible_settings(roots, path)
+            if kind < 1 || kind > 3 { continue }
+            let .Some(path) = file_path(event.field("uri")?.as_str()?) else { continue }
+            if possible_settings(server.roots, path) {
+                project_changed(mut server)
+            } else if !sources && source_file_name(path) && workspace_path(server.roots, path).is_some()
+                // Saving an open document changes nothing: its own text is already in use.
+                && (kind != FILE_CHANGED || !is_open(server.documents, path))
             {
-                return true
+                sources = true
+                doubt_reports(mut server.documents, .None)
             }
         }
-        false
     } catch {
-        std.json.Bad { .. } => false,
+        std.json.Bad { .. } => return,
     }
 }
 
 priv fn possible_settings(roots: [str], path: str) -> bool needs { std.sys.Fs } {
     if roots.is_empty() { return false }
     if !path.ends_with(".json") && !path.ends_with(".jsonc") && !path.ends_with(".d.luau") && !path.ends_with(".d.lua")
+        && !path.ends_with("/.luaurc") && !path.ends_with("/.config.luau")
         && !(path.ends_with(".blob") && path.contains("/.luau-lsp/cache/"))
     { return false }
     workspace_path(roots, path).is_some()
@@ -65,7 +76,7 @@ priv fn register_settings(mut server: Server) {
     w.begin_object()
     w.key("watchers")
     w.begin_array()
-    for pattern in ["**/*.jsonc", "**/*.json", "**/*.d.luau", "**/*.d.lua", "**/.luau-lsp/cache/*.blob"] {
+    for pattern in ["**/*.jsonc", "**/*.json", "**/*.luau", "**/*.lua", "**/.luau-lsp/cache/*.blob", "**/.luaurc", "**/.config.luau"] {
         w.begin_object()
         w.field_str("globPattern", pattern)
         w.end_object()
@@ -80,6 +91,24 @@ priv fn register_settings(mut server: Server) {
     server.warning = std.json.Writer.finish_bytes(move w)
 }
 
+/// Asks the client to pull every report again, if it can be asked. None of those it holds counts as
+/// current any more, so nothing is in doubt until it pulls one.
+priv fn request_refresh(mut server: Server, mut header: std.bytes.Bytes)
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    if !server.settings.refresh { return }
+    server.settings.serial += 1
+    let message = begin_notification("workspace/diagnostic/refresh", std.mem.take(mut server.publication))
+    message.null()
+    message.field_str("id", "luau-lsp:diagnostics:${server.settings.serial}")
+    message.end_object()
+    server.publication = std.json.Writer.finish_bytes(move message)
+    write_frame(mut header, mut server.publication)?
+    let opened = server.documents.values_view_mut()
+    for i in 0..opened.len() { opened[i].imports = ReportInputs {} }
+}
+
 /// Runs at the boundary of an edit batch. In push mode each frame is written immediately,
 /// not buffered alongside the reports for every other open file.
 priv fn refresh_settings(mut server: Server, mut header: std.bytes.Bytes)
@@ -89,15 +118,7 @@ priv fn refresh_settings(mut server: Server, mut header: std.bytes.Bytes)
     if !server.settings.changed || server.pending.is_some() || server.phase != .Running { return }
     server.settings.changed = false
     if server.pull_diagnostics {
-        if server.settings.refresh {
-            server.settings.serial += 1
-            let message = begin_notification("workspace/diagnostic/refresh", std.mem.take(mut server.publication))
-            message.null()
-            message.field_str("id", "luau-lsp:diagnostics:${server.settings.serial}")
-            message.end_object()
-            server.publication = std.json.Writer.finish_bytes(move message)
-            write_frame(mut header, mut server.publication)?
-        }
+        request_refresh(mut server, mut header)?
         return
     }
     let failures: std.BTreeSet<str> = std.BTreeSet.new()
@@ -107,7 +128,8 @@ priv fn refresh_settings(mut server: Server, mut header: std.bytes.Bytes)
         if !source_file_name(name) && !project_file_name(name) { continue }
         let uri = server.documents.keys_view()[i].clone()
         publish_diagnostics(
-            mut server.documents, server.roots, server.encoding, server.related_information,
+            mut server.documents, server.roots, mut server.typed, mut server.maps, mut server.hover_cache,
+            server.encoding, server.related_information,
             server.versioned_diagnostics, uri, true, mut server.publication,
         ) catch {
             error => {

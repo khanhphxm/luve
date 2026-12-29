@@ -1,0 +1,309 @@
+namespace luau_lsp
+
+/// More alternatives than this on one side of an operator are not told apart.
+priv const MAX_OPERAND_KINDS: u64 = 16
+
+@derive(Copy, Eq)
+priv enum OperandKind {
+    Nil,
+    Boolean,
+    Number,
+    String,
+    Thread,
+    Buffer,
+    Vector,
+    Unknown,
+    Function,
+    /// A table without a metatable.
+    Table,
+    /// A table with a metatable, or a class. Its operators are its own.
+    Object,
+}
+
+/// One alternative of an operand's type.
+@derive(Copy)
+priv struct OperandPart {
+    kind: OperandKind,
+    ty: TypeId,
+}
+
+/// Reports an operation that fails for some values of its operands. Stays silent if any part of an
+/// operand is not known, since that part could carry the operator.
+priv fn check_operator(mut facts: Inference, document: Document, entry: OperatorCheck) {
+    let OperatorCheck { node, op, left, right, .. } = entry
+    if facts.types.mode != .Strict || !document.tree.errors.is_empty() { return }
+    if op is .ReservedAnd | .ReservedOr | .ReservedNot || plain_numbers(facts.types.store, op, left, right) { return }
+    let lefts: Vec<OperandPart> = []
+    let rights: Vec<OperandPart> = []
+    if !operand_parts(mut facts, document, left, mut lefts, 0) || lefts.is_empty() { return }
+    if right is .Some(other) && (!operand_parts(mut facts, document, other, mut rights, 0) || rights.is_empty()) { return }
+    let equality = op is .Equal | .NotEqual
+    if equality || op is .Less | .Greater | .LessEqual | .GreaterEqual {
+        if unrelated_parts(lefts, rights) {
+            if !guessed_operands(facts, document, entry, lefts, rights) { operator_problem(mut facts, document, entry, "unrelated-comparison") }
+            return
+        }
+        if equality { return }
+    }
+    let optional = false
+    let invalid = false
+    for a in lefts {
+        let skips = a.kind == .Nil && lefts.len() > 1
+        if right.is_none() {
+            match unary_relation(mut facts, document, op, a) {
+                .Yes => {}
+                .No => if skips { optional = true } else { invalid = true },
+                .Undetermined => return,
+            }
+        }
+        for b in rights {
+            match binary_relation(mut facts, document, op, a, b) {
+                .Yes => {}
+                .No => if skips || b.kind == .Nil && rights.len() > 1 { optional = true } else { invalid = true },
+                .Undetermined => return,
+            }
+        }
+    }
+    if !(invalid || optional) || guessed_operands(facts, document, entry, lefts, rights) { return }
+    operator_problem(mut facts, document, entry, if invalid { "invalid-operation" } else { "optional-value" })
+}
+
+/// Whether the type of an operand is too weak as evidence. The type of a parameter without an
+/// annotation only sums up how the function uses it, which includes the operation itself. An
+/// `unknown` that no annotation spells can stand for a value that inference could not follow.
+priv fn guessed_operands(facts: Inference, document: Document, entry: OperatorCheck, lefts: [OperandPart], rights: [OperandPart]) -> bool {
+    let tree = document.tree
+    if guessed_operand(facts, document, first_child(tree, entry.node), entry.left, lefts) { return true }
+    entry.right is .Some(other) && guessed_operand(facts, document, last_child(tree, entry.node), other, rights)
+}
+
+priv fn guessed_operand(facts: Inference, document: Document, expression: Node, ty: TypeId, parts: [OperandPart]) -> bool {
+    let value = ungrouped(document.tree, expression)
+    if value.kind == .Name && target_at(document, value.first) is .Some(.Bound(id)) {
+        if facts.annotated[id.raw.to_u64()] { return false }
+        if facts.parameters.variables.any({ variable => variable.binding == id }) { return true }
+    }
+    if parts.any({ part => part.kind == .Unknown }) { return true }
+    facts.parameters.variables.any({ variable => variable.ty == ty || parts.any({ part => part.ty == variable.ty }) })
+}
+
+/// Most operators only see numbers.
+priv fn plain_numbers(store: TypeStore, op: TokenKind, left: TypeId, right: Option<TypeId>) -> bool {
+    let number = TypeNode.Primitive(.Number)
+    if op == .Hash || store.nodes[left.raw.to_u64()] != number { return false }
+    if right is .Some(other) { store.nodes[other.raw.to_u64()] == number } else { true }
+}
+
+/// Adds each alternative of `ty`. Returns false if one of them is not known, or could be anything.
+/// `never` has none.
+priv fn operand_parts(mut facts: Inference, document: Document, ty: TypeId, mut parts: Vec<OperandPart>, depth: u64) -> bool {
+    if depth == MAX_TYPE_DEPTH || facts.check_budget.nodes == 0 || parts.len() == MAX_OPERAND_KINDS { return false }
+    facts.check_budget.nodes -= 1
+    let .Some(open) = opened_member(mut facts, document, ty) else { return false }
+    let kind: OperandKind = match facts.types.store.nodes[open.raw.to_u64()] {
+        .Primitive(.Never) => return true,
+        .Primitive(.Any) => return false,
+        .Primitive(.Nil) => .Nil,
+        .Primitive(.Boolean) | .BooleanLiteral(_) => .Boolean,
+        .Primitive(.Number) => .Number,
+        .Primitive(.String) | .StringLiteral(_) => .String,
+        .Primitive(.Thread) => .Thread,
+        .Primitive(.Buffer) => .Buffer,
+        .Primitive(.Vector) => .Vector,
+        .Primitive(.Unknown) => .Unknown,
+        .Function(_) => .Function,
+        .Table(_) => .Table,
+        .Metatable(_) | .Extern(_) => .Object,
+        .Optional(inner) => {
+            add_part(mut parts, OperandPart { kind: .Nil, ty: primitive_type(mut facts.types.store, .Nil) })
+            return operand_parts(mut facts, document, inner, mut parts, depth + 1)
+        }
+        .Union(index) => {
+            let at = index.to_u64()
+            for i in 0..facts.types.store.joins[at].len() {
+                let member = facts.types.store.joins[at][i]
+                if !operand_parts(mut facts, document, member, mut parts, depth + 1) { return false }
+            }
+            return true
+        }
+        .Intersection(index) => return intersected_parts(mut facts, document, open, index.to_u64(), mut parts, depth),
+        _ => return false,
+    }
+    add_part(mut parts, OperandPart { kind, ty: open })
+    true
+}
+
+priv fn add_part(mut parts: Vec<OperandPart>, part: OperandPart) {
+    // Two classes can differ in their operators.
+    if !parts.any({ other => other.kind == part.kind && (part.kind != .Object || other.ty == part.ty) }) { parts.push(part) }
+}
+
+/// An intersection of scalars, of plain tables, or of functions.
+priv fn intersected_parts(
+    mut facts: Inference, document: Document, ty: TypeId, join: u64, mut parts: Vec<OperandPart>, depth: u64,
+) -> bool {
+    let work = ScalarWork {}
+    if bounded_scalar(facts.types, document, ty, mut facts.check_budget, mut work) is .Some(values) {
+        if values.suppress || values.mask & SCALAR_OTHER != 0 { return false }
+        let kinds: [(u32, Primitive, OperandKind); 6] = [
+            (SCALAR_NIL, .Nil, .Nil), (SCALAR_BOOLEAN, .Boolean, .Boolean), (SCALAR_NUMBER, .Number, .Number),
+            (SCALAR_THREAD, .Thread, .Thread), (SCALAR_BUFFER, .Buffer, .Buffer), (SCALAR_VECTOR, .Vector, .Vector),
+        ]
+        for (mask, primitive, kind) in kinds {
+            if values.mask & mask != 0 { add_part(mut parts, OperandPart { kind, ty: primitive_type(mut facts.types.store, primitive) }) }
+        }
+        if values.excluded || !values.strings.is_empty() {
+            add_part(mut parts, OperandPart { kind: .String, ty: primitive_type(mut facts.types.store, .String) })
+        }
+        return true
+    }
+    let members: Vec<OperandPart> = []
+    for i in 0..facts.types.store.joins[join].len() {
+        let member = facts.types.store.joins[join][i]
+        if !operand_parts(mut facts, document, member, mut members, depth + 1) { return false }
+    }
+    if members.len() != 1 || !(members[0].kind is .Table | .Function) { return false }
+    add_part(mut parts, OperandPart { kind: members[0].kind, ty })
+    true
+}
+
+/// Whether no value of one side can be of the same kind as a value of the other. Like Luau, does
+/// not tell strings apart, and lets nil be compared with anything.
+priv fn unrelated_parts(lefts: [OperandPart], rights: [OperandPart]) -> bool {
+    if only_nil(lefts) || only_nil(rights) { return false }
+    !lefts.any({ a => rights.any({ b => may_match(a.kind, b.kind) }) })
+}
+
+priv fn only_nil(parts: [OperandPart]) -> bool {
+    parts.len() == 1 && parts[0].kind == .Nil
+}
+
+priv fn may_match(a: OperandKind, b: OperandKind) -> bool {
+    // Like a class, a vector can have the fields that a table type asks for.
+    a == b || a == .Unknown || b == .Unknown || a is .Table | .Object | .Vector && b is .Table | .Object | .Vector
+}
+
+priv fn unary_relation(mut facts: Inference, document: Document, op: TokenKind, part: OperandPart) -> Relation {
+    if op == .Hash {
+        return match part.kind {
+            .String | .Table => .Yes,
+            .Object => length_relation(mut facts, document, part.ty),
+            _ => .No,
+        }
+    }
+    if part.kind is .Number | .Vector { return .Yes }
+    if part.kind != .Object { return .No }
+    match meta_operator(mut facts, document, op, part.ty, .None) {
+        .Found(_) => .Yes,
+        .Absent => engine_relation(mut facts, document, op, part, .None),
+        _ => .Undetermined,
+    }
+}
+
+/// Every table has a length, with or without `__len`.
+priv fn length_relation(mut facts: Inference, document: Document, ty: TypeId) -> Relation {
+    let .Extern(class) = facts.types.store.nodes[ty.raw.to_u64()] else { return .Yes }
+    match operand_method(mut facts, document, ty, "__len") {
+        .Found(_) => .Yes,
+        .Absent => if closed_class(facts.types, class) { .No } else { .Undetermined },
+        _ => .Undetermined,
+    }
+}
+
+priv fn binary_relation(mut facts: Inference, document: Document, op: TokenKind, a: OperandPart, b: OperandPart) -> Relation {
+    let order = op is .Less | .Greater | .LessEqual | .GreaterEqual
+    let numbers = a.kind == .Number && b.kind == .Number
+    let primitive = match op {
+        .Dot2 => a.kind is .Number | .String && b.kind is .Number | .String,
+        .Plus | .Minus => numbers || a.kind == .Vector && b.kind == .Vector,
+        .Star | .Slash | .FloorDiv => a.kind is .Number | .Vector && b.kind is .Number | .Vector,
+        .Percent | .Caret => numbers,
+        _ if order => numbers || a.kind == .String && b.kind == .String,
+        _ => return .Undetermined,
+    }
+    if primitive { return .Yes }
+    if a.kind != .Object && b.kind != .Object { return .No }
+    let hook = meta_operator(mut facts, document, op, a.ty, .Some(b.ty))
+    // Luau falls back from `__le` to `__lt`.
+    if hook == .Absent && op is .LessEqual | .GreaterEqual { hook = meta_operator(mut facts, document, .Less, a.ty, .Some(b.ty)) }
+    match hook {
+        .Found(_) => .Yes,
+        .Absent => engine_relation(mut facts, document, op, a, .Some(b)),
+        _ => .Undetermined,
+    }
+}
+
+/// Whether the engine gives an operator to objects that have no metamethod for it.
+priv fn engine_relation(mut facts: Inference, document: Document, op: TokenKind, a: OperandPart, b: Option<OperandPart>) -> Relation {
+    let engine = engine_part(facts.types, a)
+    let closed = closed_part(facts.types, a)
+    let vector = a.kind == .Vector
+    let other: Option<TypeId> = .None
+    if b is .Some(part) {
+        engine = engine || engine_part(facts.types, part)
+        closed = closed && closed_part(facts.types, part)
+        vector = vector || part.kind == .Vector
+        other = .Some(part.ty)
+    }
+    if !engine { return .No }
+    if datatype_operator(mut facts, document, op, a.ty, other).is_some() { return .Yes }
+    // The API dump does not list operators, so those that are missing from the table of datatypes
+    // only count where they cannot exist.
+    let arithmetic = op is .Star | .Slash | .FloorDiv
+    let scales = arithmetic && b is .Some(part) && scalable(facts.types, a) && scalable(facts.types, part)
+    if !closed || vector || scales { .Undetermined } else { .No }
+}
+
+priv fn engine_part(types: LocalTypes, part: OperandPart) -> bool {
+    types.store.nodes[part.ty.raw.to_u64()] is .Extern(class) && types.store.classes[class.to_u64()].origin == STUDIO_BUILD
+}
+
+priv fn closed_part(types: LocalTypes, part: OperandPart) -> bool {
+    if types.store.nodes[part.ty.raw.to_u64()] is .Extern(class) { closed_class(types, class) } else { true }
+}
+
+/// Whether all operators of a class are known: a declared class lists them, instances and enum items
+/// have none, and `datatype_operator` has those of the datatypes for arithmetic.
+priv fn closed_class(types: LocalTypes, class: u32) -> bool {
+    let at = class
+    for _ in 0..MAX_TYPE_DEPTH {
+        let entry: view ExternClass = types.store.classes[at.to_u64()]
+        if entry.origin != STUDIO_BUILD { return true }
+        if entry.name is "Instance" | "EnumItem" || entry.name.starts_with("Enum.") || arithmetic_datatype(entry.name) { return true }
+        let .Some(parent) = class_ancestor(types, at) else { return false }
+        at = parent
+    }
+    false
+}
+
+priv fn arithmetic_datatype(name: str) -> bool {
+    name is "CFrame" | "UDim" | "UDim2" | "Vector2" | "Vector2int16" | "Vector3" | "Vector3int16"
+}
+
+/// Whether a product or quotient with a value of this kind can exist.
+priv fn scalable(types: LocalTypes, part: OperandPart) -> bool {
+    if part.kind is .Number | .Vector { return true }
+    types.store.nodes[part.ty.raw.to_u64()] is .Extern(class)
+        && types.store.classes[class.to_u64()].name is "Vector2" | "Vector2int16" | "Vector3" | "Vector3int16"
+}
+
+priv fn operator_problem(mut facts: Inference, document: Document, entry: OperatorCheck, code: str) {
+    if facts.problem_counts.lookup(code) is .Some(count) && count > MAX_DIAGNOSTICS { return }
+    let .Some(left) = type_description(facts.types, document, entry.left) else { return }
+    let file = parsed_file(document)
+    let token = if entry.right.is_some() {
+        token_before(document.tokens, last_child(document.tree, entry.node).first)
+    } else { entry.node.first }
+    let text = std.text.from_utf8_slice(name_text(file, token)) ?? ""
+    let message = if entry.right is .Some(other) {
+        let .Some(right) = type_description(facts.types, document, other) else { return }
+        match code {
+            "unrelated-comparison" => "Cannot compare unrelated types '$left' and '$right' with '$text'.",
+            "optional-value" => "Operator '$text' cannot be applied to '$left' and '$right' because a value could be nil.",
+            _ => "Operator '$text' cannot be applied to '$left' and '$right'.",
+        }
+    } else if code == "optional-value" {
+        "Operator '$text' cannot be applied to '$left' because the value could be nil."
+    } else { "Operator '$text' cannot be applied to '$left'." }
+    type_problem(mut facts, document, node_span(document, entry.node), code, message, .None)
+}

@@ -1,0 +1,308 @@
+namespace luau_lsp
+
+/// One part of an `if` statement. `start` is its keyword, and `end` is past its last token.
+@derive(Copy)
+priv struct BranchArm {
+    start: u32,
+    end: u32,
+    /// A node index, which an `else` does not have.
+    condition: Option<u32>,
+    body: Node,
+}
+
+/// Reports the rules about blocks and the statements in them, for a whole file at once.
+priv fn lint_branches(mut state: LintState, document: Document, _types: LocalTypes) {
+    let tree: view Tree = document.tree
+    if !tree.errors.is_empty() { return }
+    let swaps = lint_enabled(state, "almost-swapped")
+    let empty_loops = lint_enabled(state, "empty-loop")
+    let complexity = lint_enabled(state, "high-cyclomatic-complexity")
+    let lines = lint_enabled(state, "multiple-statements")
+    let statements: Vec<Node> = []
+    // Children come before their parent in `nodes`, so when a function comes up, the decisions
+    // at the end of the list that start inside it are its own: inner functions took theirs.
+    let decisions: Vec<u32> = []
+    for node in tree.nodes {
+        if complexity && is_decision(document, node) { decisions.push(node.first) }
+        match node.kind {
+            .Block => {
+                if swaps { lint_swaps(mut state, document, node) }
+                if lines {
+                    for id in children_of(tree, node) { statements.push(tree.nodes[id.to_u64()]) }
+                }
+            }
+            .If => lint_arms(mut state, document, node),
+            .While | .Repeat | .For | .ForIn if empty_loops => {
+                let body = if node.kind == .Repeat { first_child(tree, node) } else { last_child(tree, node) }
+                if is_empty_body(document.tokens, body, state.options.empty_loop_comments) {
+                    emit_lint(mut state, "empty-loop", node_span(document, node), "This loop has an empty body")
+                }
+            }
+            .FunctionBody if complexity => {
+                let paths: u32 = 1
+                while !decisions.is_empty() && decisions[decisions.len() - 1] >= node.first {
+                    decisions.truncate(decisions.len() - 1)
+                    paths += 1
+                }
+                lint_complexity(mut state, document, node, paths)
+            }
+            _ => {}
+        }
+    }
+    if lines { lint_lines(mut state, document, mut statements) }
+}
+
+/// Whether running `node` can go one of two ways.
+priv fn is_decision(document: Document, node: Node) -> bool {
+    match node.kind {
+        .If | .ElseIf | .IfExpr | .While | .Repeat | .For | .ForIn => true,
+        .Binary => {
+            let left = first_child(document.tree, node)
+            let operator = skip_comments(document.tokens, left.end.to_u64())
+            document.tokens[operator].kind is .ReservedAnd | .ReservedOr
+        }
+        _ => false,
+    }
+}
+
+priv fn lint_complexity(mut state: LintState, document: Document, body: Node, paths: u32) {
+    let most = state.options.max_complexity
+    if paths <= most { return }
+    let keyword = body.first.to_u64()
+    while document.tokens[keyword].kind != .ReservedFunction { keyword -= 1 }
+    let end = body.end
+    if find_child(document.tree, body, .Parameters) is .Some(parameters) { end = parameters.end }
+    let span = ByteSpan {
+        start: document.tokens[keyword].start,
+        end: document.tokens[end.to_u64() - 1].end,
+    }
+    emit_lint(
+        mut state, "high-cyclomatic-complexity", span,
+        "This function has a cyclomatic complexity of $paths, above the limit of $most",
+    )
+}
+
+/// The `i`th part of an `if` statement, which has one fewer than it has children.
+priv fn arm_at(document: Document, node: Node, i: u64) -> BranchArm {
+    let tree: view Tree = document.tree
+    let children = children_of(tree, node)
+    let end = if i + 2 < children.len() { tree.nodes[children[i + 2].to_u64()].first } else { node.end }
+    if i == 0 {
+        return BranchArm {
+            start: node.first, end, condition: .Some(children[0]), body: tree.nodes[children[1].to_u64()],
+        }
+    }
+    let branch = tree.nodes[children[i + 1].to_u64()]
+    let condition: Option<u32> = if branch.kind == .ElseIf { .Some(children_of(tree, branch)[0]) } else { .None }
+    BranchArm { start: branch.first, end, condition, body: last_child(tree, branch) }
+}
+
+priv fn lint_arms(mut state: LintState, document: Document, node: Node) {
+    let tree: view Tree = document.tree
+    let count = node.child_count.to_u64() - 1
+    let binds = false
+    for i in 0..count {
+        let arm = arm_at(document, node, i)
+        if arm.condition is .Some(id) && tree.nodes[id.to_u64()].kind == .Local { binds = true }
+        if is_empty_body(document.tokens, arm.body, state.options.empty_if_comments) {
+            // Another arm's keyword ends this one, and comments can come before it.
+            let last = arm.end.to_u64() - 1
+            while document.tokens[last].kind is .Comment | .BlockComment { last -= 1 }
+            let span = ByteSpan {
+                start: document.tokens[arm.start.to_u64()].start,
+                end: document.tokens[last].end,
+            }
+            let keyword = document.tokens[arm.start.to_u64()].kind
+            let name = if keyword == .ReservedIf { "if" } else if keyword == .ReservedElse { "else" } else { "elseif" }
+            emit_lint(mut state, "empty-if", span, "This `$name` has an empty body")
+        }
+    }
+    // The same code can mean something else where a condition declares a variable.
+    if binds { return }
+    let conditions = lint_enabled(state, "ifs-same-cond")
+    let bodies = lint_enabled(state, "if-same-then-else")
+    for i in 1..count {
+        let arm = arm_at(document, node, i)
+        if conditions && arm.condition is .Some(id) {
+            for j in 0..i {
+                let .Some(other) = arm_at(document, node, j).condition else { break }
+                let condition = tree.nodes[id.to_u64()]
+                let earlier = tree.nodes[other.to_u64()]
+                if same_code(mut state, document, earlier, condition) {
+                    if !has_call(tree, id) {
+                        emit_lint(
+                            mut state, "ifs-same-cond", node_span(document, condition),
+                            "This condition is the same as an earlier one, so its branch never runs",
+                            .Some(node_span(document, earlier)),
+                        )
+                    }
+                    break
+                }
+            }
+        }
+        // A chain often leaves early for several reasons, which reads better than one long condition.
+        if bodies && arm.body.child_count > 0 && !is_jump(tree, arm.body) {
+            for j in 0..i {
+                let earlier = arm_at(document, node, j).body
+                if same_code(mut state, document, earlier, arm.body) {
+                    emit_lint(
+                        mut state, "if-same-then-else", node_span(document, arm.body),
+                        "This branch does the same as an earlier one",
+                        .Some(node_span(document, earlier)),
+                    )
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// An empty block sits on the token that closes it, right after any comments inside it.
+priv fn is_empty_body(tokens: [Token], body: Node, comments_count: bool) -> bool {
+    body.child_count == 0
+        && !(comments_count && tokens[body.first.to_u64() - 1].kind is .Comment | .BlockComment)
+}
+
+/// Whether two nodes have the same tokens, comments aside. False once the budget runs out.
+///
+/// Goes backwards because the conditions of a long chain tend to differ at the end.
+priv fn same_code(mut state: LintState, document: Document, a: Node, b: Node) -> bool {
+    if a.kind != b.kind || a.child_count != b.child_count { return false }
+    let file = parsed_file(document)
+    let left = a.end
+    let right = b.end
+    loop {
+        if !lint_step(mut state, 1) { return false }
+        while left > a.first && file.tokens[left.to_u64() - 1].kind is .Comment | .BlockComment { left -= 1 }
+        while right > b.first && file.tokens[right.to_u64() - 1].kind is .Comment | .BlockComment { right -= 1 }
+        if left <= a.first || right <= b.first { return left <= a.first && right <= b.first }
+        left -= 1
+        right -= 1
+        if !same_token(file, left, right) { return false }
+    }
+}
+
+priv fn same_token(file: ParsedFile, a: u32, b: u32) -> bool {
+    file.tokens[a.to_u64()].kind == file.tokens[b.to_u64()].kind && name_text(file, a) == name_text(file, b)
+}
+
+/// Whether the node at `id` calls anything. What is inside a node comes right before it in `nodes`.
+priv fn has_call(tree: Tree, id: u32) -> bool {
+    let first = tree.nodes[id.to_u64()].first
+    let at = id.to_u64() + 1
+    while at > 0 && tree.nodes[at - 1].first >= first {
+        at -= 1
+        if tree.nodes[at].kind == .Call { return true }
+    }
+    false
+}
+
+/// Reports `a = b` right before `b = a`.
+priv fn lint_swaps(mut state: LintState, document: Document, block: Node) {
+    let tree: view Tree = document.tree
+    let children = children_of(tree, block)
+    let i: u64 = 1
+    while i < children.len() {
+        let first = tree.nodes[children[i - 1].to_u64()]
+        let second = tree.nodes[children[i].to_u64()]
+        if is_swap(mut state, document, first, second) {
+            let a = first_child(tree, first_child(tree, first))
+            let b = first_child(tree, first_child(tree, second))
+            let span = ByteSpan { start: node_span(document, first).start, end: node_span(document, second).end }
+            emit_lint(mut state, "almost-swapped", span, swap_message(document, a, b))
+            i += 1
+        }
+        i += 1
+    }
+}
+
+priv fn is_swap(mut state: LintState, document: Document, first: Node, second: Node) -> bool {
+    let tree: view Tree = document.tree
+    if first.kind != .Assign || second.kind != .Assign { return false }
+    for statement in [first, second] {
+        for side in children_of(tree, statement) {
+            if tree.nodes[side.to_u64()].child_count != 1 { return false }
+        }
+    }
+    let target = children_of(tree, first_child(tree, first))[0]
+    let source = children_of(tree, last_child(tree, first))[0]
+    let a = tree.nodes[target.to_u64()]
+    let b = tree.nodes[source.to_u64()]
+    same_code(mut state, document, b, first_child(tree, first_child(tree, second)))
+        && same_code(mut state, document, a, first_child(tree, last_child(tree, second)))
+        && !has_call(tree, target)
+        && !has_call(tree, source)
+        && !depends_on(mut state, document, b, a)
+}
+
+/// Whether `node` mentions `target`, so that it names another place once `target` changes, as
+/// `node.next` does after `node = node.next`. True once the budget runs out.
+priv fn depends_on(mut state: LintState, document: Document, node: Node, target: Node) -> bool {
+    let file = parsed_file(document)
+    let length = target.end - target.first
+    let at = node.first
+    while at + length <= node.end {
+        if !lint_step(mut state, 1) { return true }
+        // A name after a dot is a field, not the variable.
+        if at == node.first || file.tokens[at.to_u64() - 1].kind != .Dot {
+            let same: u32 = 0
+            while same < length && same_token(file, at + same, target.first + same) {
+                if !lint_step(mut state, 1) { return true }
+                same += 1
+            }
+            if same == length { return true }
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn swap_message(document: Document, a: Node, b: Node) -> str {
+    let left = node_span(document, a)
+    let right = node_span(document, b)
+    let start = "This looks like a failed swap, because the first assignment overwrites the value that the second one needs"
+    if (left.end - left.start).to_u64() > MAX_QUOTED || (right.end - right.start).to_u64() > MAX_QUOTED {
+        return "$start; assign both at once"
+    }
+    let source = document.text.view_of()
+    let x = std.text.from_utf8_lossy(source[left.start.to_u64()..left.end.to_u64()])
+    let y = std.text.from_utf8_lossy(source[right.start.to_u64()..right.end.to_u64()])
+    "$start; use `$x, $y = $y, $x`"
+}
+
+/// Reports a statement that starts on a line where another one has ended or is about to.
+priv fn lint_lines(mut state: LintState, document: Document, mut statements: Vec<Node>) {
+    // Puts a statement before those inside it, since no two start at the same token.
+    std.slice.sort_by_key(mut statements, { statement => statement.first })
+    let taken = Vec.filled<bool>(document.line_starts.len(), false)
+    for statement in statements {
+        let span = node_span(document, statement)
+        let line = line_at(document.line_starts, span.start)
+        if taken[line] {
+            emit_lint(mut state, "multiple-statements", span, "Put this statement on its own line")
+        }
+        let last = line_at(document.line_starts, span.end)
+        if last != line || !may_share_line(document.tree, statement, state.options.one_line_if) {
+            taken[last] = true
+        }
+    }
+}
+
+priv fn line_at(starts: [u32], offset: u32) -> u64 {
+    std.slice.partition_point(starts, { start => start <= offset }) - 1
+}
+
+/// Whether a one-line `statement` is an `if` that `allowed` lets its body share the line with.
+priv fn may_share_line(tree: Tree, statement: Node, allowed: OneLineIf) -> bool {
+    if statement.kind != .If { return false }
+    match allowed {
+        .Allow => true,
+        .Deny => false,
+        .BreakReturnOnly => is_jump(tree, tree.nodes[children_of(tree, statement)[1].to_u64()]),
+    }
+}
+
+/// Whether all that a block does is leave the function or the loop.
+priv fn is_jump(tree: Tree, block: Node) -> bool {
+    block.child_count == 1 && first_child(tree, block).kind is .Return | .Break | .Continue
+}

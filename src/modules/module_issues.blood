@@ -1,0 +1,162 @@
+namespace luau_lsp
+
+/// What a module gives to `require`, as far as its syntax alone shows.
+@derive(Copy, Eq, Show)
+priv enum ModuleValueState {
+    /// The source is broken or cannot be used, so it may be about to give a value.
+    Unknown,
+    /// There is no value, and the file itself does not end in a `return`.
+    Nothing,
+    /// The file ends in a `return`, but nothing it returns or exports has a value.
+    EmptyReturn,
+    /// The file ends in a `return`, and there may be a value.
+    Returned,
+    /// There may be a value, but the file does not end in a `return`: it is exported, or returned
+    /// from inside another statement.
+    Open,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ModuleFaultReason {
+    Missing,
+    Ambiguous,
+    /// The path has the suffix of a file, which no path of a module has.
+    Suffix,
+    NoValue,
+    Cycle,
+}
+
+/// Something wrong with what the `require` at `token` loads. Only proven faults have one: a path or
+/// module that cannot be checked has none.
+@derive(Copy, Eq, Show)
+priv struct ModuleFault {
+    token: u32,
+    reason: ModuleFaultReason,
+}
+
+/// The document must be resolved.
+priv fn module_value_state(document: Document) -> ModuleValueState {
+    let tree = document.tree
+    if !tree.errors.is_empty() { return .Unknown }
+    let gives = returns_value(tree) || exports_value(document)
+    let block = tree.nodes[tree.root.to_u64()]
+    if block.child_count != 0 && last_child(tree, block).kind == .Return {
+        return if gives { .Returned } else { .EmptyReturn }
+    }
+    if gives { .Open } else { .Nothing }
+}
+
+/// The outermost casts of `tree`, last one first. Luau finds no `require` inside one.
+priv fn outer_casts(tree: Tree) -> Vec<Node> {
+    let casts: Vec<Node> = []
+    // Backwards, a node comes before anything inside it, as in `returns_value`.
+    let start = std.u32.MAX
+    let at = tree.nodes.len()
+    while at > 0 {
+        at -= 1
+        let node = tree.nodes[at]
+        if node.kind == .Cast && node.first < start {
+            start = node.first
+            casts.push(node)
+        }
+    }
+    casts
+}
+
+priv fn is_cast(casts: [Node], token: u32) -> bool {
+    let at = std.slice.partition_point(casts, { cast => cast.first > token })
+    at < casts.len() && token < casts[at].end
+}
+
+/// What is wrong with the imports at `sites`, in their order, once every module in `graph` is solved.
+/// `graph.errors` must have those that lead nowhere.
+priv fn module_faults(graph: InputGraph, typed: TypedWorkspace, sites: [ImportSite]) -> Vec<ModuleFault> {
+    let faults: Vec<ModuleFault> = []
+    let cycle: Vec<u32> = if graph.active is .Some(index) { import_cycle(graph, typed, index) } else { [] }
+    let refused = is_refused_cycle(typed, cycle)
+    let next: u64 = 0
+    for i in 0..sites.len() {
+        let token = sites[i].token
+        if next < graph.errors.len() && graph.errors[next].token == token {
+            faults.push(graph.errors[next])
+            next += 1
+            continue
+        }
+        let .Some(target) = graph.roots[i] else { continue }
+        if has_member(cycle, target) {
+            if refused { faults.push(ModuleFault { token, reason: .Cycle }) }
+            continue
+        }
+        // A file that always throws has no value either, but counts as one that can be anything.
+        let entry: view TypedModule = typed.entries[target.to_u64()]
+        if entry.value_state is .Nothing | .EmptyReturn && entry.public.result.is_none() {
+            faults.push(ModuleFault { token, reason: .NoValue })
+        }
+    }
+    faults
+}
+
+/// The modules of the cycle that `active` belongs to, in ascending order. Empty if there is none.
+/// Unlike when types are solved, an import inside a cast does not count.
+priv fn import_cycle(graph: InputGraph, typed: TypedWorkspace, active: u32) -> Vec<u32> {
+    let followed = InputGraph {}
+    for index in graph.nodes.keys_view() {
+        let .Some(node) = graph.nodes.get_view(index) else { assert false }
+        let sites = typed.entries[index.to_u64()].sites.view_of()
+        let deps: Vec<Option<u32>> = []
+        // A module that could not be solved has lost its sites.
+        if sites.len() == node.deps.len() {
+            for i in 0..sites.len() {
+                if !sites[i].cast { deps.push(node.deps[i]) }
+            }
+        }
+        followed.nodes.insert(index, InputNode { uri: "", deps })
+    }
+    for component in input_components(followed) {
+        if component.cyclic && has_member(component.members, active) { return component.members.clone() }
+    }
+    []
+}
+
+/// Whether Luau refuses the cycle of `members`: it does if any of them ends in a `return`. While one
+/// is unknown, so is the answer.
+priv fn is_refused_cycle(typed: TypedWorkspace, members: [u32]) -> bool {
+    let refused = false
+    for index in members {
+        match typed.entries[index.to_u64()].value_state {
+            .Unknown => return false,
+            .EmptyReturn | .Returned => { refused = true },
+            .Nothing | .Open => {},
+        }
+    }
+    refused
+}
+
+/// Reports `facts.types.faults`, unless `require` is not the function that Luau knows.
+priv fn report_module_faults(mut facts: Inference, document: Document) {
+    if facts.types.faults.is_empty() || facts.types.mode == .Nocheck || !builtin_active(facts.types, "require") {
+        return
+    }
+    let reasons: Map<u32, ModuleFaultReason> = []
+    for fault in facts.types.faults { reasons.insert(fault.token, fault.reason) }
+    let casts = outer_casts(document.tree)
+    for node in document.tree.nodes {
+        if node.kind != .Call { continue }
+        let .Some(reason) = reasons.lookup(node.first) else { continue }
+        // In `require(path)(value)`, two calls begin at the same token. With several arguments, Luau
+        // reports those instead.
+        if first_child(document.tree, node).kind != .Name || last_child(document.tree, node).child_count != 1 {
+            continue
+        }
+        if is_cast(casts, node.first) { continue }
+        let (code, message) = match reason {
+            .Missing => ("unknown-require", "No module exists at this path."),
+            .Ambiguous => ("unknown-require", "More than one file or directory matches this path."),
+            .Suffix => ("unknown-require", "The path of a module does not include '.luau' or '.lua'."),
+            .NoValue => ("illegal-require", "This module does not return a value."),
+            .Cycle => ("cyclic-require", "This module requires the current file again. Such a cycle only works if every module in it uses 'export' instead of 'return'."),
+        }
+        if code == "unknown-require" && facts.types.mode != .Strict { continue }
+        type_problem(mut facts, document, node_span(document, node), code, message.clone(), .None)
+    }
+}

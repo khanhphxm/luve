@@ -1,0 +1,157 @@
+namespace luau_lsp
+
+/// The `sites` in the document `importer` whose path certainly leads to no module, in order. `found`
+/// says which of them lead to one. Paths that leave the workspace, go through a link or depend on
+/// anything but files have no fault, and neither does an alias that no configuration in the
+/// workspace defines: one above it, or the runtime, may.
+priv fn unresolved_imports(
+    mut maps: MapCache,
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    importer: str,
+    sites: [ImportSite],
+    found: [Option<u32>],
+) -> Vec<ModuleFault> needs { std.sys.Fs, ConfigFiles } {
+    let faults: Vec<ModuleFault> = []
+    let start: Option<ModuleCursor> = .None
+    for i in 0..sites.len() {
+        if found[i].is_some() { continue }
+        let .Path(specifier) = sites[i].import else { continue }
+        if start.is_none() {
+            start = (try importing_module(mut maps, roots, documents, importer)).ok() ?? .None
+        }
+        // Without a place in the files, no other path has one either.
+        let .Some(from) = start else { return [] }
+        let reason = (try path_fault(roots, documents, from, specifier)).ok() ?? .None
+        if reason is .Some(known) { faults.push(ModuleFault { token: sites[i].token, reason: known }) }
+    }
+    faults
+}
+
+/// Where the paths in the document `importer` start, if only files decide what they lead to.
+priv fn importing_module(
+    mut maps: MapCache,
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    importer: str,
+) -> Option<ModuleCursor> needs { std.sys.Fs, ConfigFiles } fails { ConfigError, MapError } {
+    let opened_path = file_path(importer)?
+    let path = workspace_path(roots, opened_path)?
+    let root = roots[enclosing_root(roots, path)?]
+    if path == root { return .None }
+    let .Ok(project) = try load_settings(documents, root, path) else { return .None }
+    let settings = file_settings(project, path)
+    if roblox_project(mut maps, roots, documents, root, path, project, settings) != .Some(false) { return .None }
+    // A sourcemap may be older than the importer.
+    if map_location(documents, root, path)? is .Some(location) && current_map(mut maps, root, location, true)?.is_some() {
+        return .None
+    }
+    let module = module_path(path)?
+    if !reachable(root, module, true)? { return .None }
+    let located = locate(documents, root, module, true)?
+    if file_path(located?.uri?)? != opened_path { return .None }
+    .Some(ModuleCursor { root: root.clone(), module, located, strict: true })
+}
+
+/// Why `specifier`, which did not resolve, leads nowhere from the module `from`. `.None` if that is
+/// not certain. Follows it as `resolve_file` does.
+priv fn path_fault(
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    from: ModuleCursor,
+    specifier: str,
+) -> Option<ModuleFaultReason> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    if specifier.len() > MAX_SPECIFIER_BYTES || std.bytes.find_byte_opt(specifier, 0).is_some() { return .None }
+    let path = specifier.replace("\\", "/")
+    let at = ModuleCursor { root: from.root.clone(), module: from.module.clone(), located: .None, strict: true }
+    // The paths to follow, the first one last.
+    let steps: Vec<str> = [path.clone()]
+    if path.starts_with("@") {
+        let name = std.text.ascii_lower_str(alias_name(path).to_owned())
+        if name == "self" {
+            at.located = locate(documents, at.root, at.module, true)?
+        } else {
+            let .Some(target) = alias_target(documents, from, name, mut at, mut steps)? else { return .None }
+            if target.starts_with("./") || target.starts_with("../") {
+                steps.push(target)
+            } else {
+                let configured = at.module.clone()
+                if !jump(roots, documents, target, mut at)? {
+                    // The target is only entered if it lies in the workspace.
+                    return if at.module == configured { .None } else { absence(documents, at)? }
+                }
+            }
+        }
+    } else if path.starts_with("./") || path.starts_with("../") {
+        at.module = parent_module(at.root, at.module)?
+    } else {
+        return .None
+    }
+    while steps.try_pop() is .Some(step) {
+        let names = std.text.split_views(step, "/")
+        let first: u64 = if step.starts_with("@") { 1 } else { 0 }
+        for i in first..names.len() {
+            let name = names[i]
+            if name == ".config" { return .None }
+            if follow_path(documents, mut at, "./$name")? { continue }
+            if name == ".." { return .None }
+            let .Some(reason) = absence(documents, at)? else { return .None }
+            let is_last = steps.is_empty() && i + 1 == names.len()
+            let has_suffix = name.ends_with(".luau") || name.ends_with(".lua")
+            return .Some(if reason == .Missing && is_last && has_suffix { .Suffix } else { reason })
+        }
+    }
+    if at.located.is_none() { at.located = locate(documents, at.root, at.module, true)? }
+    if at.located is .Some(here) && here.uri.is_some() { return .None }
+    absence(documents, at)?
+}
+
+/// What the alias `name` stands for, relative to the configuration that `at` is moved to. Adds to
+/// `steps` the paths to follow from there. `.None` if no configuration in the workspace says.
+priv fn alias_target(
+    documents: std.SecureMap<str, Document>,
+    from: ModuleCursor,
+    name: str,
+    mut at: ModuleCursor,
+    mut steps: Vec<str>,
+) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let own_directory: Option<str> = if from.located is .Some(here) && here.is_directory {
+        .Some(from.module.clone())
+    } else {
+        .None
+    }
+    let .Some(definition) = find_alias(documents, name, own_directory, mut at)? else { return .None }
+    let budget = MAX_ALIAS_PATH_BYTES
+    loop {
+        let target = last_target(definition, [], mut steps, mut budget)?
+        if !target.starts_with("@") { return .Some(target) }
+        let .Some(above) = find_alias(documents, alias_name(target), .None, mut at)? else { return .None }
+        definition = above
+        steps.push(target)
+    }
+}
+
+/// Why no file stands for the module that `at` stopped at: either the one it is at, which has none
+/// or several, or one below it, if a file stands for it. `.None` if a link or an unsaved file may.
+priv fn absence(documents: std.SecureMap<str, Document>, at: ModuleCursor) -> Option<ModuleFaultReason>
+    needs { std.sys.Fs }
+    fails { ConfigError }
+{
+    let module = at.module
+    // What stands for a root lies outside it, and an `init` file only stands for its directory.
+    if module == at.root || module.ends_with("/init") || "$module/".contains("/.git/") || !reachable(at.root, module, true)? { return .None }
+    let is_directory = match disk_entry(module) {
+        .Directory => true,
+        .Absent | .File => false,
+        .Other | .Unknown => return .None,
+    }
+    if !is_directory && overlay_directory(documents, module) { return .None }
+    let files: u64 = 0
+    for suffix in [".luau", ".lua", "/init.luau", "/init.lua"] {
+        let path = "$module$suffix"
+        if disk_entry(path) is .Other | .Unknown { return .None }
+        if is_file(documents, path, true)? { files += 1 }
+    }
+    if at.located is .Some(here) && here.uri.is_some() { return .Some(.Missing) }
+    .Some(if files == 0 { .Missing } else { .Ambiguous })
+}

@@ -1,0 +1,225 @@
+namespace luau_lsp
+
+/// The source under each report of `code`, joined by ` | `, with that under its related span after
+/// a `<`.
+priv fn branch_reports(source: str, code: str, settings: str = "") -> str
+    fails { std.sys.IoError, jsonrpc.RpcError }
+{
+    let texts: Vec<str> = []
+    for issue in linted(source, code, settings)? {
+        let text = source[issue.span.start.to_u64()..issue.span.end.to_u64()].clone()
+        if issue.related is .Some(related) {
+            text = "$text < ${source[related.start.to_u64()..related.end.to_u64()]}"
+        }
+        texts.push(move text)
+    }
+    std.text.join(texts, " | ")
+}
+
+test "two assignments that fail to swap are reported once" {
+    for (source, expected) in [
+        ("local a, b = 1, 2\na = b\nb = a", "a = b\nb = a"),
+        ("local a, b = 1, 2\na = b; --[[ swap ]] b = a", "a = b; --[[ swap ]] b = a"),
+        ("local a, b = 1, 2\na = b\nb = a\na = b", "a = b\nb = a"),
+        ("local t = { x = 1, y = 2 }\nt.x = t.y\nt.y = t . x", "t.x = t.y\nt.y = t . x"),
+        ("local t = { a = 1 }\nlocal a = 2\na = t.a\nt.a = a", "a = t.a\nt.a = a"),
+    ] {
+        assert branch_reports(source, "almost-swapped")? == expected
+    }
+    let issue = linted("local a, b = 1, 2\na = b\nb = a", "almost-swapped")?
+    assert issue[0].message.ends_with("use `a, b = b, a`")
+}
+
+test "assignments that are not a swap are left alone" {
+    for source in [
+        "local a, b = 1, 2\na, b = b, a",
+        "local a, b = 1, 2\na = b\nprint(a)\nb = a",
+        "local a, b = 1, 2\na = b\nlocal c = a",
+        "local a = 1\na = a\na = a",
+        "local a, b, c = 1, 2, 3\na, c = b, 1\nb = a",
+        "local a, b = 1, 2\na = b\nb = -a",
+        "local a, b = 1, 2\na += b\nb += a",
+        // The first assignment changes which field or element the second one writes.
+        "local node: any = {}\nnode = node.next\nnode.next = node",
+        "local t: any, i: any = {}, 1\ni = t[i]\nt[i] = i",
+        "local t: any, b: any = {}, 1\nlocal function f() return 1 end\nt[f()] = b\nb = t[f()]",
+    ] {
+        assert branch_reports(source, "almost-swapped")?.is_empty()
+    }
+}
+
+test "a branch that repeats an earlier one points at the first" {
+    for (body, expected) in [
+        ("if a then f(1) else f(1) end", "f(1) < f(1)"),
+        ("if a then f(1) elseif b then f(2) else f( 1 --[[ same ]]) end", "f( 1 --[[ same ]]) < f(1)"),
+        ("if a then\n-- one\nf(1)\nelseif b then\n-- two\nf(1)\nend", "f(1) < f(1)"),
+        ("if a then f(1) elseif b then f(1) else f(1) end", "f(1) < f(1) | f(1) < f(1)"),
+    ] {
+        assert branch_reports("local a, b, f: any = ...\n$body", "if-same-then-else")? == expected
+    }
+    let source = "local a, b, f: any = ...\nif a then f(1) elseif b then f(1) else f(1) end"
+    let issues = linted(source, "if-same-then-else")?
+    assert issues[1].related == issues[0].related
+}
+
+test "branches that differ are left alone" {
+    for body in [
+        "if a then f(1) else f(2) end",
+        "if a then f('x ') else f('x') end",
+        "if a then f(1) else f(1) f(1) end",
+        "if a then else end",
+        "if a then return false elseif b then return false end",
+        "if a then f(1) else if b then f(1) end end",
+        "if a then f(1) end\nif b then f(1) end",
+    ] {
+        assert branch_reports("local a, b, f: any = ...\n$body", "if-same-then-else")?.is_empty()
+    }
+}
+
+test "a condition that was already checked is reported" {
+    for (conditions, expected) in [
+        ("a, b, a", "a < a"),
+        ("a, a, a", "a < a | a < a"),
+        ("a.b == 1, a . b==1", "a . b==1 < a.b == 1"),
+        ("a, not a, not a", "not a < not a"),
+    ] {
+        let chain = conditions.replace(", ", " then print(1) elseif ")
+        let source = "local a: any, b: any = ...\nif $chain then print(2) end"
+        assert branch_reports(source, "ifs-same-cond")? == expected
+    }
+}
+
+test "conditions that can change or differ are left alone" {
+    for (first, second) in [
+        ("f()", "f()"),
+        ("a[f()]", "a[f()]"),
+        ("a:f()", "a:f()"),
+        ("f'x'", "f'x'"),
+        ("a == 'x'", "a == 'y'"),
+        ("a", "not a"),
+        ("a.b", "a.c"),
+    ] {
+        let source = "local a: any, f: any = ...\nif $first then print(1) elseif $second then print(2) end"
+        assert branch_reports(source, "ifs-same-cond")?.is_empty()
+    }
+    let nested = "local a: any = ...\nif a then if a then print(1) end end"
+    assert branch_reports(nested, "ifs-same-cond")?.is_empty()
+}
+
+test "each empty branch is reported on its own" {
+    for (body, expected) in [
+        ("if a then end", "if a then end"),
+        ("if a then else print(1) end", "if a then"),
+        ("if a then print(1) elseif b then --[[ c ]] else end", "elseif b then | else end"),
+        ("if a then -- todo\nend", "if a then -- todo\nend"),
+    ] {
+        assert branch_reports("local a, b = ...\n$body", "empty-if")? == expected
+    }
+    assert branch_reports("local a = ...\nif a then print(1) else print(2) end", "empty-if")?.is_empty()
+}
+
+test "a comment can fill an empty branch, but only from inside it" {
+    let settings = "{\"commentsCount\":true}"
+    for (body, expected) in [
+        ("if a then -- todo\nend", ""),
+        ("if a then print(1) else --[[ todo ]] end", ""),
+        ("if a then --[[ todo ]] else end", "else end"),
+        ("if a --[[ todo ]] then end", "if a --[[ todo ]] then end"),
+        ("if a then end -- todo", "if a then end"),
+    ] {
+        assert branch_reports("local a = ...\n$body", "empty-if", settings)? == expected
+    }
+}
+
+test "every kind of empty loop is reported" {
+    for loop_text in [
+        "while a do end",
+        "repeat until a",
+        "for i = 1, 2 do end",
+        "for _ in a do end",
+        "repeat -- wait\nuntil a",
+    ] {
+        assert branch_reports("local a: any = ...\n$loop_text", "empty-loop")? == loop_text
+    }
+    for loop_text in ["while a do a = nil end", "repeat a = 1 until a", "for i = 1, 2 do print(i) end"] {
+        assert branch_reports("local a: any = ...\n$loop_text", "empty-loop")?.is_empty()
+    }
+}
+
+test "a comment can fill an empty loop, but only from inside it" {
+    let settings = "{\"commentsCount\":true}"
+    for (loop_text, reported) in [
+        ("while a do -- wait\nend", false),
+        ("repeat -- wait\nuntil a", false),
+        ("while a --[[ wait ]] do end", true),
+        ("repeat until --[[ wait ]] a", true),
+    ] {
+        assert branch_reports("local a: any = ...\n$loop_text", "empty-loop", settings)?.is_empty() != reported
+    }
+}
+
+test "every decision in a function counts toward its complexity" {
+    let cases: Vec<(str, u64)> = [
+        ("if a then end", 2),
+        ("if a then elseif b then else end", 3),
+        ("while a do end repeat until b", 3),
+        ("for i = 1, 2 do end for _ in a do end", 3),
+        ("return if a then 1 elseif b then 2 else 3", 3),
+        ("return a and b or not (a --[[ c ]] or b)", 4),
+        ("return `{a and b}`, a + b", 2),
+    ]
+    for (body, paths) in cases {
+        let source = "local function f(a: any, b: any): any $body end"
+        let over = linted(source, "high-cyclomatic-complexity", "{\"maximumComplexity\":${paths - 1}}")?
+        assert over.len() == 1
+        assert over[0].message.contains("complexity of $paths,")
+        assert linted(source, "high-cyclomatic-complexity", "{\"maximumComplexity\":$paths}")?.is_empty()
+    }
+}
+
+test "a function does not count the decisions of those inside it" {
+    let source = "local function outer(a)\nif a then end\nlocal inner = function(b) if b then end if b then end end\nif a then end\nend"
+    let settings = "{\"maximumComplexity\":2}"
+    assert branch_reports(source, "high-cyclomatic-complexity", settings)? == "function outer(a) | function(b)"
+    let shallow = "local function outer(a)\nif a then end\nreturn function(b) if b then end end\nend\nif outer then end"
+    assert branch_reports(shallow, "high-cyclomatic-complexity", settings)?.is_empty()
+}
+
+test "a second statement on a line is reported" {
+    for (body, expected) in [
+        ("f() g()", "g()"),
+        ("f(); g()", "g()"),
+        ("f() g(\n1)", "g(\n1)"),
+        ("f(\n1) g()", "g()"),
+        ("while a do\nf() end g()", "f() | g()"),
+        ("f(function() g() end)", "g()"),
+        ("while a do if a then break end end", "if a then break end | break"),
+        ("f()\ng()", ""),
+        ("f(function()\ng()\nend)", ""),
+        ("local s = [[\n]]\nf()", ""),
+    ] {
+        assert branch_reports("local a: any, f: any, g: any = ...\n$body", "multiple-statements")? == expected
+    }
+}
+
+test "the setting decides which one-line `if` can hold its body" {
+    for (style, body, expected) in [
+        ("break-return-only", "if a then return end", ""),
+        ("break-return-only", "if a then f() end", "f()"),
+        ("break-return-only", "if a then return end f()", "f()"),
+        ("allow", "if a then return end", ""),
+        ("allow", "if a then f() end", ""),
+        ("allow", "if a then f() f() end", "f()"),
+        ("allow", "while a do f() end", "f()"),
+        ("deny", "if a then return end", "return"),
+        ("deny", "if a then f() end", "f()"),
+    ] {
+        let source = "local a: any, f: any = ...\n$body"
+        assert branch_reports(source, "multiple-statements", "{\"oneLineIf\":\"$style\"}")? == expected
+    }
+    assert branch_reports("local a: any, f: any = ...\nif a then f() end", "multiple-statements")? == "f()"
+}
+
+test "a file with a syntax error gets no reports about its blocks" {
+    assert branch_reports("local a = ...\nif a then end\nif a the", "empty-if")?.is_empty()
+}

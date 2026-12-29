@@ -5,10 +5,11 @@ priv fn flow_local(mut facts: Inference, document: Document, node: Node) {
     let file = parsed_file(document)
     let .Some(names) = find_child(file.tree, node, .Bindings) else { return }
     resolve_typeofs(mut facts, document, names.first, names.end)
-    if find_child(file.tree, node, .Values) is .Some(list) {
-        expect_locals(mut facts, document, names, list)
-    }
-    let values = adjusted_values(mut facts, document, node, names.child_count)
+    let list = find_child(file.tree, node, .Values)
+    if list is .Some(given) { expect_locals(mut facts, document, names, given) }
+    let source: Option<PackId> = .None
+    let values = adjusted_values(mut facts, document, node, names.child_count, mut source)
+    if source is .Some(pack) && list is .Some(given) { check_value_count(mut facts, names, given, pack) }
     for i in 0..names.child_count {
         let .Some(id) = name_binding(facts, first_child(file.tree, child_at(file, names, i))) else { continue }
         let at = id.raw.to_u64()
@@ -16,6 +17,10 @@ priv fn flow_local(mut facts: Inference, document: Document, node: Node) {
         if facts.annotated[at] {
             let expected = known ?? unavailable_type(mut facts.types.store)
             expect_value(mut facts, document, node, i, values[i.to_u64()], expected)
+            if known.is_some() && list is .Some(given) && written_value(facts, document, given, i, source, true) is .Some(value) {
+                let related = document.resolution.bindings[at].token
+                require_written(mut facts, document, value, values[i.to_u64()], expected, .Some(related))
+            }
         }
         let value = if facts.annotated[at] { known } else { values[i.to_u64()] }
         facts.types.bindings[at] = if value is .Some(ty) { .Value(ty) } else { .Unavailable }
@@ -30,11 +35,23 @@ priv fn flow_assignment(mut facts: Inference, document: Document, node: Node) {
     let first = first_child(file.tree, node)
     if node.kind == .CompoundAssign {
         // Luau gives the variable no new type here, and reads it after the value.
-        let _ = flow_expression(mut facts, document, last_child(file.tree, node))
-        let _ = flow_expression(mut facts, document, first)
+        let value = flow_expression(mut facts, document, last_child(file.tree, node))
+        let held = flow_expression(mut facts, document, first)
+        // The read of a field was recorded last. The same field is also written.
+        if facts.types.mode == .Strict && first.kind is .Member | .Index && facts.accesses.len() > 0 {
+            let read = facts.accesses[facts.accesses.len() - 1]
+            if read.node == first {
+                facts.accesses.push(CheckedAccess { node: read.node, owner: read.owner, key: read.key, write: true })
+            }
+        }
+        if held is .Some(left) && value is .Some(right) && compound_operator(operator_kind(document, node)) is .Some(op) {
+            record_operator(mut facts, document, node, op, left, .Some(right), .None)
+        }
         return
     }
-    let values = adjusted_values(mut facts, document, node, first.child_count)
+    let source: Option<PackId> = .None
+    let values = adjusted_values(mut facts, document, node, first.child_count, mut source)
+    let list = last_child(file.tree, node)
     for i in 0..first.child_count {
         let target = child_at(file, first, i)
         let value = values[i.to_u64()]
@@ -43,16 +60,31 @@ priv fn flow_assignment(mut facts: Inference, document: Document, node: Node) {
                 let expected = unavailable_type(mut facts.types.store)
                 expect_value(mut facts, document, node, i, value, expected)
             }
+            if written_value(facts, document, list, i, source, false) is .Some(written) {
+                require_assigned(mut facts, document, target.first, written, value)
+            }
             assign_binding(mut facts, document, target.first, value, .Value)
         } else if target.kind is .Member | .Index {
-            let values_node = last_child(file.tree, node)
-            let expression: Option<Node> = if i < values_node.child_count { .Some(child_at(file, values_node, i)) } else { .None }
-            flow_field_write(mut facts, document, target, value, expression)
+            flow_field_write(mut facts, document, target, value, written_value(facts, document, list, i, source, false))
         } else {
             let _ = flow_expression(mut facts, document, target)
             if value is .Some(ty) { unsupported_parameter(mut facts, ty) }
         }
     }
+}
+
+/// What an ordinary assignment to the variable at `token` has to fit. A write to a constant is
+/// already an error of its own.
+priv fn require_assigned(mut facts: Inference, document: Document, token: u32, written: WrittenValue, value: Option<TypeId>) {
+    let .Some(.Bound(id)) = target_at(document, token) else { return }
+    let at = id.raw.to_u64()
+    let binding = document.resolution.bindings[at]
+    if binding.constant || !facts.annotated[at] && binding.kind != .Loop { return }
+    let .Value(expected) = facts.types.bindings[at] else { return }
+    let related: Option<u32> = if facts.annotated[at] && binding.kind is .Local | .Parameter | .Loop {
+        .Some(binding.token)
+    } else { .None }
+    require_written(mut facts, document, written, value, expected, related)
 }
 
 /// The value at `i` of a `Local` or an `Assign`, of type `value`, has to fit `expected`.
@@ -174,8 +206,10 @@ priv fn admits_error(mut facts: Inference, document: Document, ty: TypeId, depth
 }
 
 /// Evaluates every value of a `Local` or an `Assign` in order, even one that no variable takes,
-/// and returns what each of its `count` variables gets.
-priv fn adjusted_values(mut facts: Inference, document: Document, node: Node, count: u32) -> Vec<Option<TypeId>> {
+/// and returns what each of its `count` variables gets. Sets `source` like `adjusted_slots`.
+priv fn adjusted_values(
+    mut facts: Inference, document: Document, node: Node, count: u32, mut source: Option<PackId>,
+) -> Vec<Option<TypeId>> {
     let file = parsed_file(document)
     let .Some(list) = find_child(file.tree, node, .Values) else {
         // Anything but the names stands for a missing `=`.
@@ -186,5 +220,5 @@ priv fn adjusted_values(mut facts: Inference, document: Document, node: Node, co
         }
         return Vec.filled(count.to_u64(), unset)
     }
-    adjusted_list(mut facts, document, list, count)
+    adjusted_slots(mut facts, document, list, count, mut source)
 }

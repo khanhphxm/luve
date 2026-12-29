@@ -1,0 +1,472 @@
+namespace luau_lsp
+
+/// The table types that an expected type offers to a table literal. A literal has to fit every
+/// part of one candidate.
+priv struct LiteralTargets {
+    candidates: Vec<LiteralTarget> = [],
+    /// Another member of the expected type may hold the literal, but is not known well enough.
+    open: bool = false,
+}
+
+priv struct LiteralTarget {
+    ty: TypeId,
+    /// The union that `ty` is a member of.
+    union: Option<TypeId> = .None,
+    parts: Vec<u64> = [],
+}
+
+/// What one table type asks of a literal.
+priv struct WantedTable {
+    /// In declaration order. `.None` can only be written, which a literal does not have to match.
+    names: Map<Vec<u8>, Option<TypeId>> = [],
+    indexer: Option<TypeField> = .None,
+    /// Has no indexer at all, not even one that can only be written.
+    closed: bool = true,
+}
+
+/// The issues before a literal is tried against one member of a union.
+priv struct IssueMark {
+    count: u64,
+    problems: Map<str, u64>,
+}
+
+/// The most missing fields that one message names.
+priv const MAX_MISSING_NAMES: u64 = 5
+
+/// How far to look for what holds a literal, past the values listed after it.
+priv const MAX_HOLDER_DISTANCE: u64 = 4096
+
+/// Compares the table literal `expression` with `expected` field by field, so that each issue is at
+/// the value that causes it. Recursion follows the syntax, so a recursive type cannot repeat it.
+priv fn constructor_mismatch(
+    mut facts: Inference,
+    document: Document,
+    expression: Node,
+    actual: TypeId,
+    expected: TypeId,
+    related: Option<u32>,
+) {
+    let targets = literal_targets(mut facts, document, expected)
+    if targets.open { return }
+    if targets.candidates.len() == 1 && targets.candidates[0].union.is_none() {
+        check_table_literal(mut facts, document, expression, targets.candidates[0], related)
+        return
+    }
+    let mark = IssueMark { count: facts.types.issues.len(), problems: facts.problem_counts.clone() }
+    let nearest: Option<u64> = .None
+    let near: u64 = 0
+    for i in 0..targets.candidates.len() {
+        check_table_literal(mut facts, document, expression, targets.candidates[i], related)
+        // An answer that is not certain also leaves no issue.
+        if facts.types.issues.len() == mark.count { return }
+        let close = if targets.candidates.len() == 1 {
+            !blames_named_field(facts, document, expression, mark.count)
+        } else {
+            only_lacks_fields(facts, document, expression, mark.count)
+        }
+        if close {
+            nearest = .Some(i)
+            near += 1
+        }
+        forget_issues(mut facts, mark)
+    }
+    if near == 1 && nearest is .Some(i) {
+        check_table_literal(mut facts, document, expression, targets.candidates[i], related)
+        return
+    }
+    let .Some(want) = type_description(facts.types, document, expected) else { return }
+    let .Some(got) = type_description(facts.types, document, actual) else { return }
+    type_problem(mut facts, document, node_span(document, expression), "type-mismatch", "Expected '$want', got '$got'.", related)
+}
+
+priv fn literal_targets(mut facts: Inference, document: Document, expected: TypeId) -> LiteralTargets {
+    let found = LiteralTargets {}
+    let .Some(open) = opened_expected(mut facts, document, expected) else {
+        found.open = true
+        return found
+    }
+    let union = facts.types.store.nodes[open.raw.to_u64()] is .Optional(_) | .Union(_)
+    let members: Vec<TypeId> = []
+    if !union {
+        members.push(open)
+    } else if !union_members(mut facts, document, open, mut members, 0) {
+        found.open = true
+        return found
+    }
+    for member in members {
+        let target = if union { LiteralTarget { ty: member, union: .Some(open) } } else { LiteralTarget { ty: expected } }
+        match literal_parts(mut facts, document, member, mut target.parts) {
+            .Yes => found.candidates.push(move target),
+            .No => {}
+            .Undetermined => {
+                found.open = true
+                return found
+            }
+        }
+    }
+    found
+}
+
+/// Whether `ty` is made only of tables, which it adds to `parts`. `.No` means that it cannot hold a
+/// table literal.
+priv fn literal_parts(mut facts: Inference, document: Document, ty: TypeId, mut parts: Vec<u64>) -> Relation {
+    let node = facts.types.store.nodes[ty.raw.to_u64()]
+    if refuses_literal(node) { return .No }
+    if only_tables(mut facts, document, ty, mut parts, 0) { return .Yes }
+    let .Intersection(join) = node else { return .Undetermined }
+    let count = facts.types.store.joins[join.to_u64()].len()
+    if !spend_shape(mut facts, count) { return .Undetermined }
+    for i in 0..count {
+        let part = facts.types.store.joins[join.to_u64()][i]
+        let .Some(open) = opened_expected(mut facts, document, part) else { continue }
+        if refuses_literal(facts.types.store.nodes[open.raw.to_u64()]) { return .No }
+    }
+    .Undetermined
+}
+
+/// A new table is not an instance of a class and has no metatable.
+priv fn refuses_literal(node: TypeNode) -> bool {
+    match node {
+        .Primitive(kind) => kind != .Any && kind != .Unknown,
+        .StringLiteral(_) | .BooleanLiteral(_) | .Function(_) | .Extern(_) | .Metatable(_) => true,
+        _ => false,
+    }
+}
+
+priv fn wanted_table(mut facts: Inference, document: Document, table: u64) -> Option<WantedTable> {
+    let count = facts.types.store.tables[table].len()
+    if !spend_shape(mut facts, count) { return .None }
+    let wanted = WantedTable {}
+    for i in 0..count {
+        let field = facts.types.store.tables[table][i]
+        let readable = field.access != .Write
+        let .Name(token) = field.key else {
+            wanted.closed = false
+            if readable { wanted.indexer = .Some(field) }
+            continue
+        }
+        let name = type_field_name(facts.types.store, document, token)?
+        // The other half of a field that is declared apart for reads and writes.
+        if !readable && wanted.names.contains(name) { continue }
+        wanted.names.insert(move name, if readable { .Some(field.value) } else { .None })
+    }
+    .Some(wanted)
+}
+
+/// Checks each entry of `literal` against every part of `target`, then looks for the fields that
+/// the literal leaves out.
+priv fn check_table_literal(mut facts: Inference, document: Document, literal: Node, target: LiteralTarget, related: Option<u32>) {
+    if !spend_shape(mut facts, literal.child_count.to_u64()) { return }
+    let parts: Vec<WantedTable> = Vec.with_capacity(target.parts.len())
+    for table in target.parts {
+        let .Some(part) = wanted_table(mut facts, document, table) else { return }
+        parts.push(move part)
+    }
+    // Luau does not hold a literal to an indexer that is only one part of an intersection, or a
+    // name to the indexer of an optional table.
+    let whole = parts.len() == 1
+    let strict = whole && target.union.is_none() && checks_each_entry(document, literal)
+    let items_fit = strict && parts[0].closed && has_item(document, literal) && in_inferred_return(mut facts, document, literal)
+    let given: Set<Vec<u8>> = Set.new()
+    let complete = true
+    for child in children_of(document.tree, literal) {
+        let field = document.tree.nodes[child.to_u64()]
+        if field.kind != .Field { return }
+        let value = last_child(document.tree, field)
+        if field.child_count == 1 {
+            if whole { check_element(mut facts, document, value, parts[0], strict && !items_fit, related) }
+            continue
+        }
+        let key = first_child(document.tree, field)
+        if !names_field(document, field) {
+            if whole && parts[0].indexer is .Some(indexer) {
+                check_key(mut facts, document, key, indexer.key, related)
+                check_entry(mut facts, document, value, indexer.value, related)
+            }
+            continue
+        }
+        let .Some(name) = field_name(document, key.first) else {
+            complete = false
+            continue
+        }
+        let before = facts.types.issues.len()
+        for i in 0..parts.len() {
+            if parts[i].names.lookup(name) is .Some(slot) {
+                if slot is .Some(ty) { check_entry(mut facts, document, value, ty, related) }
+            } else if whole && target.union.is_none() && parts[i].indexer is .Some(indexer) {
+                if check_name(mut facts, document, key, name, indexer.key, strict, related) {
+                    check_entry(mut facts, document, value, indexer.value, related)
+                }
+            }
+            if facts.types.issues.len() != before { break }
+        }
+        let _ = given.insert(move name)
+    }
+    if complete { check_missing(mut facts, document, literal, parts, given, target, related) }
+}
+
+priv fn has_item(document: Document, literal: Node) -> bool {
+    for child in children_of(document.tree, literal) {
+        if document.tree.nodes[child.to_u64()].child_count == 1 { return true }
+    }
+    false
+}
+
+/// Whether `literal` is in a `return` that is only held to the first `return` of its function. A
+/// table in that one still takes list items, because nobody wrote its type. Also returns true if
+/// the function is too far away to tell.
+priv fn in_inferred_return(mut facts: Inference, document: Document, literal: Node) -> bool {
+    let nodes = document.tree.nodes.view_of()
+    let start = std.slice.partition_point(nodes, { node => node.end < literal.end })
+    let end = std.num.min(nodes.len(), start + MAX_HOLDER_DISTANCE)
+    let returned = false
+    for i in start..end {
+        if !spend_shape(mut facts, 1) { return true }
+        if nodes[i].first > literal.first { continue }
+        match nodes[i].kind {
+            .Local | .Assign | .CompoundAssign | .Call => if !returned { return false },
+            .Return => returned = true,
+            .FunctionBody => {
+                let body = i.to_u32()
+                return returned && return_annotation(document, body).is_none() && !facts.expected_returns.contains(body)
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether Luau checks `literal` entry by entry, as it does in another literal and in the value of
+/// an annotated variable. Anywhere else it first accepts a literal that fits as a whole, where a
+/// list item or a name that the type does not mention is only extra.
+priv fn checks_each_entry(document: Document, literal: Node) -> bool {
+    let nodes = document.tree.nodes.view_of()
+    // Every node comes after its children, so what holds the literal is further on.
+    let start = std.slice.partition_point(nodes, { node => node.end < literal.end })
+    for i in start..std.num.min(nodes.len(), start + MAX_HOLDER_DISTANCE) {
+        let node = nodes[i]
+        if node.first > literal.first || node.first == literal.first && node.end == literal.end && node.kind == .Table { continue }
+        match node.kind {
+            .Group | .IfExpr | .ElseIf | .Else | .Values => {}
+            .Field | .Local => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether the entry `field` spells its name, unlike a list item or a computed key.
+priv fn names_field(document: Document, field: Node) -> bool {
+    if field.child_count != 2 { return false }
+    let key = first_child(document.tree, field)
+    key.kind == .String || key.kind == .Name && document.tokens[field.first.to_u64()].kind != .LBracket
+}
+
+/// A value without a recorded type can still be a table literal, which has issues of its own.
+priv fn check_entry(mut facts: Inference, document: Document, value: Node, expected: TypeId, related: Option<u32>) {
+    if facts.typed_fields.lookup(value.first) is .Some(actual) {
+        value_mismatch(mut facts, document, value, actual, expected, related)
+    } else if ungrouped(document.tree, value).kind == .Table {
+        let unknown = unavailable_type(mut facts.types.store)
+        value_mismatch(mut facts, document, value, unknown, expected, related)
+    }
+}
+
+priv fn check_element(mut facts: Inference, document: Document, value: Node, wanted: WantedTable, strict: bool, related: Option<u32>) {
+    if wanted.indexer is .Some(indexer) {
+        let numbered: Relation = match indexer.key {
+            .Index(ty) => takes_number(mut facts, document, ty),
+            .Array | .Name(_) => .Yes,
+        }
+        if numbered == .Yes { check_entry(mut facts, document, value, indexer.value, related) }
+        if numbered != .No { return }
+    } else if !wanted.closed || !strict {
+        return
+    }
+    let span = node_span(document, value)
+    type_problem(mut facts, document, span, "unexpected-element", "Unexpected list item: this table type has no number keys.", related)
+}
+
+priv fn takes_number(mut facts: Inference, document: Document, key: TypeId) -> Relation {
+    let work = ScalarWork {}
+    let .Some(set) = bounded_scalar(facts.types, document, key, mut facts.check_budget, mut work) else { return .Undetermined }
+    if set.mask & SCALAR_NUMBER != 0 { .Yes } else if set.suppress { .Undetermined } else { .No }
+}
+
+/// The type of a computed key is only known if inference recorded it.
+priv fn check_key(mut facts: Inference, document: Document, key: Node, expected: FieldKey, related: Option<u32>) {
+    let .Some(actual) = facts.typed_fields.lookup(key.first) else { return }
+    let ty = match expected {
+        .Index(ty) => ty,
+        .Array => primitive_type(mut facts.types.store, .Number),
+        .Name(_) => return,
+    }
+    value_mismatch(mut facts, document, key, actual, ty, related)
+}
+
+/// A name is a string key, so an indexer has to accept that one string. Returns whether the value
+/// still has to fit the indexer.
+priv fn check_name(
+    mut facts: Inference,
+    document: Document,
+    key: Node,
+    name: [u8],
+    expected: FieldKey,
+    strict: bool,
+    related: Option<u32>,
+) -> bool {
+    let want = "number"
+    if expected is .Index(ty) {
+        let work = ScalarWork {}
+        let .Some(set) = bounded_scalar(facts.types, document, ty, mut facts.check_budget, mut work) else { return strict }
+        let listed = set.strings.any({ item => item.value.view_of() == name })
+        if set.suppress || listed != set.excluded { return true }
+        if !strict { return false }
+        let .Some(text) = type_description(facts.types, document, ty) else { return true }
+        want = move text
+    }
+    if !strict { return false }
+    let got = quoted_field(name)
+    type_problem(mut facts, document, node_span(document, key), "type-mismatch", "Expected a key of type '$want', got $got.", related)
+    true
+}
+
+priv fn check_missing(
+    mut facts: Inference,
+    document: Document,
+    literal: Node,
+    parts: [WantedTable],
+    given: Set<Vec<u8>>,
+    target: LiteralTarget,
+    related: Option<u32>,
+) {
+    let missing: Set<Vec<u8>> = Set.new()
+    for i in 0..parts.len() {
+        for name in parts[i].names.keys_view() {
+            if given.contains(name) || missing.contains(name) { continue }
+            let .Some(slot) = parts[i].names.lookup(name) else { continue }
+            if slot is .Some(ty) && needs_value(mut facts, document, ty) { let _ = missing.insert(name.clone()) }
+        }
+    }
+    let count = missing.len()
+    if count == 0 { return }
+    let message = if count == 1 { "Missing field " } else { "Missing fields " }
+    let shown = std.num.min(count, MAX_MISSING_NAMES)
+    for i in 0..shown {
+        if i != 0 { message.push(if i + 1 == count { " and " } else { ", " }) }
+        message.push(quoted_field(missing.items_view()[i]))
+    }
+    if shown < count { message.push(" and ${count - shown} more") }
+    let written = if target.union is .Some(union) { written_member(mut facts, document, union, target.ty) } else { target.ty }
+    if type_description(facts.types, document, written) is .Some(want) { message.push(" required by '$want'") }
+    message.push(".")
+    type_problem(mut facts, document, node_span(document, literal), "missing-field", message, related)
+}
+
+/// The spelling in `union` of its member `ty`, which can be an alias.
+priv fn written_member(mut facts: Inference, document: Document, union: TypeId, ty: TypeId) -> TypeId {
+    if facts.types.store.nodes[union.raw.to_u64()] is .Optional(inner) {
+        return if opened_expected(mut facts, document, inner) == .Some(ty) { inner } else { ty }
+    }
+    let .Union(join) = facts.types.store.nodes[union.raw.to_u64()] else { return ty }
+    for i in 0..facts.types.store.joins[join.to_u64()].len() {
+        let member = facts.types.store.joins[join.to_u64()][i]
+        if opened_expected(mut facts, document, member) == .Some(ty) { return member }
+    }
+    ty
+}
+
+/// Whether a field of type `ty` cannot be left out. A type that is not fully known can also be nil.
+priv fn needs_value(mut facts: Inference, document: Document, ty: TypeId) -> bool {
+    let members: Vec<TypeId> = []
+    if !union_members(mut facts, document, ty, mut members, 0) { return false }
+    members.all({ member =>
+        match facts.types.store.nodes[member.raw.to_u64()] {
+            .Primitive(kind) => !(kind is .Nil | .Any | .Unknown),
+            .StringLiteral(_) | .BooleanLiteral(_) | .Table(_) | .Function(_) | .Extern(_) | .Metatable(_) => true,
+            _ => false,
+        }
+    })
+}
+
+/// Whether every issue since `start` is that `literal` itself leaves out a field.
+priv fn only_lacks_fields(facts: Inference, document: Document, literal: Node, start: u64) -> bool {
+    let whole = node_span(document, literal)
+    for i in start..facts.types.issues.len() {
+        if facts.types.issues[i].code != "missing-field" || facts.types.issues[i].span != whole { return false }
+    }
+    true
+}
+
+/// Whether a mismatch since `start` is in the value of a named field. Luau then blames the whole
+/// literal for not fitting an optional type, but still points into any other entry.
+priv fn blames_named_field(facts: Inference, document: Document, literal: Node, start: u64) -> bool {
+    for child in children_of(document.tree, literal) {
+        let field = document.tree.nodes[child.to_u64()]
+        if !names_field(document, field) { continue }
+        let span = node_span(document, field)
+        for i in start..facts.types.issues.len() {
+            let at = facts.types.issues[i].span
+            if facts.types.issues[i].code == "type-mismatch" && at.start >= span.start && at.end <= span.end { return true }
+        }
+    }
+    false
+}
+
+priv fn forget_issues(mut facts: Inference, mark: IssueMark) {
+    facts.types.issues.truncate(mark.count)
+    facts.problem_counts = mark.problems.clone()
+}
+
+/// A field name from a string can hold any bytes.
+priv fn quoted_field(name: [u8]) -> str {
+    if name.len() <= MAX_QUOTED { return "'${std.text.from_utf8_lossy(name)}'" }
+    "'${std.text.from_utf8_lossy(name[..MAX_QUOTED])}...'"
+}
+
+/// Whether `actual` only fails to fit because inference made a literal wider when it stored it.
+/// `local s = 'a'` reads as `string`, but Luau still lets `s` fit `'a'`.
+priv fn may_hold_literal(mut facts: Inference, document: Document, value: Node, actual: TypeId, expected: TypeId) -> bool {
+    if !reads_inferred_place(facts, document, value) { return false }
+    let work = ScalarWork {}
+    let .Some(got) = bounded_scalar(facts.types, document, actual, mut facts.check_budget, mut work) else { return false }
+    let wide_string = got.excluded && got.strings.is_empty()
+    let wide_boolean = got.mask & SCALAR_BOOLEAN == SCALAR_BOOLEAN
+    if !wide_string && !wide_boolean { return false }
+    let wanted = ScalarWork {}
+    let .Some(want) = bounded_scalar(facts.types, document, expected, mut facts.check_budget, mut wanted) else {
+        let members: Vec<TypeId> = []
+        if !union_members(mut facts, document, expected, mut members, 0) { return true }
+        return members.any({ member =>
+            match facts.types.store.nodes[member.raw.to_u64()] {
+                .StringLiteral(_) => wide_string,
+                .BooleanLiteral(_) => wide_boolean,
+                _ => false,
+            }
+        })
+    }
+    if wide_string && wanted.string_literal { got.excluded = false }
+    if wide_boolean && wanted.boolean_literal { got.mask ^= SCALAR_BOOLEAN }
+    scalar_subset(got, want)
+}
+
+/// Whether `value` can come from a variable or a field whose type nobody wrote.
+priv fn reads_inferred_place(facts: Inference, document: Document, value: Node) -> bool {
+    let place = ungrouped(document.tree, value)
+    while place.kind == .Binary && operator_kind(document, place) is .ReservedAnd | .ReservedOr {
+        if reads_inferred_place(facts, document, last_child(document.tree, place)) { return true }
+        // The left side of `and` only adds `false` or `nil`.
+        if operator_kind(document, place) == .ReservedAnd { return false }
+        place = ungrouped(document.tree, first_child(document.tree, place))
+    }
+    let nested = false
+    while place.kind is .Member | .Index {
+        nested = true
+        place = ungrouped(document.tree, first_child(document.tree, place))
+    }
+    if place.kind != .Name { return nested }
+    let .Some(target) = target_at(document, place.first) else { return false }
+    let .Some(id) = bound_target(target) else { return nested }
+    let kind = document.resolution.bindings[id.raw.to_u64()].kind
+    !facts.annotated[id.raw.to_u64()] && (nested || kind == .Local) && kind != .Declared
+}

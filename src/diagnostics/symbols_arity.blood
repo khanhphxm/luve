@@ -1,0 +1,148 @@
+namespace luau_lsp
+
+/// How many types and type packs an alias or type function takes. The last `default_types` of the
+/// types and `default_packs` of the packs can be left out.
+@derive(Copy)
+priv struct TypeArity {
+    types: u64 = 0,
+    packs: u64 = 0,
+    default_types: u64 = 0,
+    default_packs: u64 = 0,
+}
+
+/// A use of a type by its name. `list` is its `TypeArguments`, and `declared` the name of its
+/// declaration if that is in the same file.
+@derive(Copy)
+priv struct NamedUse {
+    node: Node,
+    list: Option<Node>,
+    declared: Option<u32> = .None,
+    /// Whether it is a type function of the file, which always needs a list.
+    computed: bool = false,
+}
+
+/// `node` is a `TypeAlias` or a `TypeFunction`.
+priv fn declared_arity(tree: Tree, node: Node) -> TypeArity {
+    let arity = TypeArity {}
+    if node.kind == .TypeFunction {
+        let .Some(parameters) = find_child(tree, last_child(tree, node), .Parameters) else { return arity }
+        for id in children_of(tree, parameters) {
+            // Luau does not count a `...`, and so refuses arguments for it.
+            if tree.nodes[id.to_u64()].kind == .Binding { arity.types += 1 }
+        }
+        return arity
+    }
+    let .Some(generics) = find_child(tree, node, .TypeParameters) else { return arity }
+    for id in children_of(tree, generics) {
+        let parameter = tree.nodes[id.to_u64()]
+        add_parameter(mut arity, parameter.kind == .TypeGenericPack, parameter.child_count > 1)
+    }
+    arity
+}
+
+/// The same for an alias that another file or the environment declares, if its type is known.
+priv fn alias_arity(types: LocalTypes, document: Document, id: BindingId) -> Option<TypeArity> {
+    let .Alias(index) = types.bindings[id.raw.to_u64()] else { return .None }
+    let arity = TypeArity {}
+    for parameter in types.store.aliases[index.to_u64()].generics {
+        let pack = type_symbol(types.store, document.resolution.bindings, parameter.binding).kind == .GenericPack
+        add_parameter(mut arity, pack, parameter.default.is_some())
+    }
+    .Some(arity)
+}
+
+priv fn add_parameter(mut arity: TypeArity, pack: bool, optional: bool) {
+    if pack {
+        arity.packs += 1
+        if optional { arity.default_packs += 1 }
+    } else {
+        arity.types += 1
+        if optional { arity.default_types += 1 }
+    }
+}
+
+/// `.None` if the environment has no type `name`, and `.Some(.None)` if what it takes is not known.
+priv fn ambient_arity(types: LocalTypes, document: Document, name: str) -> Option<Option<TypeArity>> {
+    if types.store.ambient_types.lookup(name) is .Some(id) { return .Some(alias_arity(types, document, id)) }
+    if primitive_named(name).is_some() || types.store.roblox.is_some() && (class_row(name).is_some() || engine_datatype(name)) {
+        return .Some(.Some(TypeArity {}))
+    }
+    for known in TYPE_FUNCTIONS {
+        if known != name { continue }
+        return .Some(.Some(match name {
+            "getmetatable" | "keyof" | "rawkeyof" | "len" | "unm" => TypeArity { types: 1 },
+            "setmetatable" | "index" | "rawget" => TypeArity { types: 2 },
+            // The operators take one type for both sides.
+            _ => TypeArity { types: 2, default_types: 1 },
+        }))
+    }
+    .None
+}
+
+/// Counts as Luau 0.751 does in TypeChecker2::visit(AstTypeReference*). A pack of one type can stand
+/// for a type, and types that are left over form a pack.
+priv fn check_arity(mut facts: Inference, document: Document, use: NamedUse, arity: TypeArity) {
+    if enough_problems(facts, "type-argument-count") { return }
+    let tree = document.tree
+    let types: u64 = 0
+    let extra: u64 = 0
+    let packs: u64 = 0
+    let misplaced = false
+    if use.list is .Some(list) {
+        for id in children_of(tree, list) {
+            let argument = tree.nodes[id.to_u64()]
+            if !(argument.kind is .TypePack | .TypeVariadic | .TypeGenericPack) {
+                if packs > 0 {
+                    misplaced = true
+                } else if types < arity.types {
+                    types += 1
+                } else {
+                    extra += 1
+                }
+            } else if types < arity.types && single_type(tree, argument) {
+                types += 1
+            } else {
+                packs += 1
+            }
+        }
+    }
+    if extra > 0 && packs == 0 {
+        if arity.packs > 0 { packs = 1 } else { types += extra }
+    }
+    let name = type_name_text(document, use.node)
+    // An explicit list can leave out the last pack, which is then empty.
+    let least_packs = arity.packs - arity.default_packs
+    let implied: u64 = if use.list.is_some() && extra == 0 && packs + 1 == least_packs { 1 } else { 0 }
+    let message = if misplaced {
+        "The types that $name takes must come before its type packs."
+    } else if types > arity.types || types < arity.types - arity.default_types {
+        "Type $name expects ${argument_count(arity.types, arity.default_types, types, "type argument")}."
+    } else if packs > arity.packs || packs + implied < least_packs {
+        "Type $name expects ${argument_count(arity.packs, arity.default_packs, packs, "type pack argument")}."
+    } else if use.computed && use.list.is_none() {
+        "Type function $name needs '<>' after its name."
+    } else if facts.types.mode == .Strict && arity.types > 0 && types == 0 && packs > 0 {
+        "The types that $name takes must come before its type packs."
+    } else {
+        return
+    }
+    type_problem(mut facts, document, node_span(document, use.node), "type-argument-count", message, use.declared)
+}
+
+/// Whether `node` is a pack of exactly one type, such as `(number)`.
+priv fn single_type(tree: Tree, node: Node) -> bool {
+    node.kind == .TypePack && node.child_count == 1 && !(first_child(tree, node).kind is .TypeVariadic | .TypeGenericPack)
+}
+
+priv fn argument_count(most: u64, optional: u64, given: u64, noun: str) -> str {
+    let (bound, wanted) = if optional == 0 {
+        ("", most)
+    } else if given > most {
+        ("at most ", most)
+    } else {
+        ("at least ", most - optional)
+    }
+    let plural = if wanted == 1 { "" } else { "s" }
+    let got = if given == 0 { "none" } else { "$given" }
+    "$bound$wanted $noun$plural, got $got"
+}

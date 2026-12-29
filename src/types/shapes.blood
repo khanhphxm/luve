@@ -20,6 +20,15 @@ priv struct ShapeWrite {
     token: u32,
     value: TypeId,
     body: u32,
+    written: Option<WrittenValue>,
+}
+
+/// What a write to a field has to fit. `indexer` is the key of the indexer that supplied `ty`,
+/// which also takes nil, because that removes the entry.
+@derive(Copy)
+priv struct FieldContract {
+    ty: TypeId,
+    indexer: Option<FieldKey> = .None,
 }
 
 priv fn new_shape(mut facts: Inference, move fields: Vec<TypeField>) -> TypeId {
@@ -50,7 +59,7 @@ priv fn awaiting_write(facts: Inference, owner: TypeId) -> bool {
     }
 }
 
-priv fn flow_field_write(mut facts: Inference, document: Document, target: Node, value: Option<TypeId>, expression: Option<Node>) {
+priv fn flow_field_write(mut facts: Inference, document: Document, target: Node, value: Option<TypeId>, written: Option<WrittenValue>) {
     let owner = flow_expression(mut facts, document, first_child(document.tree, target))
     record_receiver(mut facts, document, target, owner)
     let name = last_child(document.tree, target)
@@ -67,15 +76,31 @@ priv fn flow_field_write(mut facts: Inference, document: Document, target: Node,
         if value is .Some(rhs) { unsupported_parameter(mut facts, rhs) }
         return
     }
-    if expression is .Some(rhs) && ungrouped(document.tree, rhs).kind == .FunctionExpr
+    if facts.types.mode == .Strict {
+        facts.accesses.push(CheckedAccess { node: target, owner: ty, key, write: true })
+    }
+    if written is .Some(rhs) && ungrouped(document.tree, rhs.expression).kind == .FunctionExpr
         && class_index(facts.types, ty).is_some() && field_contract(mut facts, document, ty, key) is .Some(contract)
     {
-        expect_expression(mut facts, document, rhs, contract, .Annotation, .None)
+        expect_expression(mut facts, document, rhs.expression, contract.ty, .Annotation, .None)
     }
-    record_write(mut facts, document, ty, key, name.first, value)
+    assign_field(mut facts, document, ty, key, name.first, value, written)
 }
 
+/// For a write that has no expression of its own to check, such as a named function.
 priv fn record_write(mut facts: Inference, document: Document, receiver: TypeId, key: FieldKey, token: u32, value: Option<TypeId>) {
+    assign_field(mut facts, document, receiver, key, token, value, .None)
+}
+
+priv fn assign_field(
+    mut facts: Inference,
+    document: Document,
+    receiver: TypeId,
+    key: FieldKey,
+    token: u32,
+    value: Option<TypeId>,
+    written: Option<WrittenValue>,
+) {
     let owner = meta_base(facts.types, receiver)
     let actual = value ?? unavailable_type(mut facts.types.store)
     if record_owner(facts, owner) is .Some(root) {
@@ -89,22 +114,51 @@ priv fn record_write(mut facts: Inference, document: Document, receiver: TypeId,
         if key is .Index(_) && facts.types.store.nodes[owner.raw.to_u64()] is .Table(index) {
             let _ = facts.shapes.modify(index, { shape => shape.indexed = true })
         }
-        facts.writes.push(ShapeWrite { owner, key, token, value: actual, body: facts.returns.body })
+        facts.writes.push(ShapeWrite { owner, key, token, value: actual, body: facts.returns.body, written })
         return
     }
     let .Some(contract) = field_contract(mut facts, document, owner, key) else {
+        if written is .Some(source) && object_contract(mut facts, document, owner, key) is .Some(own) {
+            require_field_value(mut facts, document, source, key, actual, own)
+        }
         unsupported_parameter(mut facts, owner)
         unsupported_parameter(mut facts, actual)
         return
     }
-    expect_parameter(mut facts, document, actual, contract)
+    expect_parameter(mut facts, document, actual, contract.ty)
     if key is .Name(_) && document.tokens[token.to_u64()].kind == .Name {
-        record_member(mut facts.types, token, contract)
+        record_member(mut facts.types, token, contract.ty)
     }
+    if written is .Some(source) { require_field_value(mut facts, document, source, key, actual, contract) }
+}
+
+/// The fields of an object with a metatable are those of its base. Inference does not use this.
+priv fn object_contract(mut facts: Inference, document: Document, owner: TypeId, key: FieldKey) -> Option<FieldContract> {
+    if facts.types.mode != .Strict { return .None }
+    let open = opened_context(mut facts, document, owner)
+    if !(facts.types.store.nodes[open.raw.to_u64()] is .Metatable(_)) { return .None }
+    let base = meta_base(facts.types, open)
+    field_contract(mut facts, document, base, key)
+}
+
+priv fn require_field_value(
+    mut facts: Inference, document: Document, written: WrittenValue, key: FieldKey, actual: TypeId, contract: FieldContract,
+) {
+    if facts.types.mode != .Strict || actual == contract.ty { return }
+    if contract.indexer is .Some(index) && key is .Name(token) {
+        // An indexer with other keys cannot hold this name at all.
+        let .Index(keys) = index else { return }
+        let .Some(name) = field_name(document, token) else { return }
+        if takes_name(mut facts, document, keys, name) != .Some(true) { return }
+    }
+    let expected = if contract.indexer.is_some() && !(facts.types.store.nodes[contract.ty.raw.to_u64()] is .Optional(_)) {
+        add_type(mut facts.types.store, .Optional(contract.ty))
+    } else { contract.ty }
+    require_written(mut facts, document, written, .Some(actual), expected, .None)
 }
 
 /// A refinement can give a property a narrower read type without restricting its writes.
-priv fn field_contract(mut facts: Inference, document: Document, owner: TypeId, key: FieldKey) -> Option<TypeId> {
+priv fn field_contract(mut facts: Inference, document: Document, owner: TypeId, key: FieldKey) -> Option<FieldContract> {
     let open = opened_context(mut facts, document, owner)
     if facts.types.store.nodes[open.raw.to_u64()] is .Extern(i) {
         prepare_engine(mut facts, document, open)
@@ -118,13 +172,15 @@ priv fn field_contract(mut facts: Inference, document: Document, owner: TypeId, 
     }
     let .Table(index) = facts.types.store.nodes[open.raw.to_u64()] else { return .None }
     let fields = facts.types.store.tables[index.to_u64()].view_of()
-    let indexer: Option<TypeId> = .None
+    let indexer: Option<FieldContract> = .None
     for field in fields {
         if !spend_shape(mut facts, 1) { return .None }
         if field.access == .Read { continue }
         if field.key is .Name(name) {
-            if key is .Name(token) && same_type_field(facts.types.store, document, name, token) { return .Some(field.value) }
-        } else { indexer = .Some(field.value) }
+            if key is .Name(token) && same_type_field(facts.types.store, document, name, token) {
+                return .Some(FieldContract { ty: field.value })
+            }
+        } else { indexer = .Some(FieldContract { ty: field.value, indexer: .Some(field.key) }) }
     }
     indexer
 }
@@ -148,13 +204,40 @@ priv fn close_shapes(mut facts: Inference, document: Document) {
 /// that call settles, so do not use the (possibly narrower) result of a read as a substitute.
 priv fn publish_writes(mut facts: Inference, document: Document) {
     let writes = std.mem.take(mut facts.writes)
+    let strict = facts.types.mode == .Strict
     for write in writes {
-        if !(write.key is .Name(_)) || document.tokens[write.token.to_u64()].kind != .Name { continue }
-        let target = if facts.types.store.nodes[write.owner.raw.to_u64()] is .Table(index) && facts.shapes.contains(index) {
-            annotated_member(mut facts, document, write.owner, write.token) ?? continue
+        let named = write.key is .Name(_) && document.tokens[write.token.to_u64()].kind == .Name
+        if !named && (!strict || write.written.is_none()) { continue }
+        let found = if facts.types.store.nodes[write.owner.raw.to_u64()] is .Table(index) && facts.shapes.contains(index) {
+            shape_contract(mut facts, document, index, write)
         } else {
-            field_contract(mut facts, document, write.owner, write.key) ?? continue
+            field_contract(mut facts, document, write.owner, write.key)
         }
-        record_member(mut facts.types, write.token, target)
+        if named && found is .Some(target) { record_member(mut facts.types, write.token, target.ty) }
+        if write.written is .Some(source) {
+            let target = found ?? object_contract(mut facts, document, write.owner, write.key) ?? continue
+            require_field_value(mut facts, document, source, write.key, write.value, target)
+        }
     }
+}
+
+/// `field_contract` for an open table, which can have too many fields to search for each write.
+priv fn shape_contract(mut facts: Inference, document: Document, table: u32, write: ShapeWrite) -> Option<FieldContract> {
+    if write.key is .Name(_) {
+        let ty = annotated_member(mut facts, document, write.owner, write.token)?
+        if facts.types.mode != .Strict || write.written.is_none() || ty == write.value {
+            return .Some(FieldContract { ty })
+        }
+        let name = field_name(document, write.token)?
+        if facts.members.tables.get_view(table) is .Some(known) && known.names.contains(name) {
+            return .Some(FieldContract { ty })
+        }
+        let string = primitive_type(mut facts.types.store, .String)
+        return .Some(FieldContract { ty, indexer: .Some(.Index(string)) })
+    }
+    if !index_members(mut facts, document, table) { return .None }
+    let known = facts.members.tables.get_view(table)?
+    let .Some(indexer) = known.indexer else { return .None }
+    if indexer.pending.is_some() { return .None }
+    .Some(FieldContract { ty: indexer.value, indexer: .Some(write.key) })
 }

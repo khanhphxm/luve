@@ -1,0 +1,130 @@
+namespace luau_lsp
+
+/// The expression that gives an assignment target its value. `results` is set if the target only
+/// gets a value when the call in `expression` returns more than `slot` results.
+@derive(Copy)
+priv struct WrittenValue {
+    expression: Node,
+    results: Option<PackId> = .None,
+    slot: u32 = 0,
+}
+
+/// What has to wait until the results of a call are settled.
+@derive(Copy)
+priv enum SlotCheck {
+    Value { written: WrittenValue, actual: TypeId, expected: TypeId, related: Option<u32> },
+    /// `names` is a `Bindings`, and `values` its `Values`.
+    Count { names: Node, values: Node, results: PackId },
+}
+
+/// Finds what the target at `i` gets from `list`. A target past the last value gets nil, which
+/// Luau allows for any type, unless a last call or `...` could still supply more.
+priv fn written_value(
+    facts: Inference, document: Document, list: Node, i: u32, source: Option<PackId>, declares: bool,
+) -> Option<WrittenValue> {
+    if list.kind != .Values || list.child_count == 0 { return .None }
+    let last = list.child_count - 1
+    let expression = child_at(parsed_file(document), list, std.num.min(i, last))
+    if i < last { return .Some(WrittenValue { expression }) }
+    // An assignment of a call without results to its first target does write nil.
+    if expression.kind == .Call && source.is_some() && (i > last || declares) {
+        return .Some(WrittenValue { expression, results: source, slot: i - last })
+    }
+    if expression.kind == .Vararg {
+        // A generic pack reads as nil, but the caller decides what is in it.
+        return if body_varargs(facts) is .Some(.Variadic(_) | .HiddenAny(_)) { .Some(WrittenValue { expression }) } else { .None }
+    }
+    if i == last { .Some(WrittenValue { expression }) } else { .None }
+}
+
+priv fn require_written(
+    mut facts: Inference, document: Document, written: WrittenValue, actual: Option<TypeId>, expected: TypeId, related: Option<u32>,
+) {
+    if written.results.is_none() {
+        require_type(mut facts, document, written.expression, actual, expected, related)
+    } else if facts.types.mode == .Strict && actual is .Some(ty) {
+        facts.slots.push(.Value { written, actual: ty, expected, related })
+    }
+}
+
+/// Checks the count of results that a last call gives to `names`, once it is known.
+priv fn check_value_count(mut facts: Inference, names: Node, values: Node, results: PackId) {
+    if facts.types.mode == .Strict { facts.slots.push(.Count { names, values, results }) }
+}
+
+/// The plain operator of `x += y`.
+priv fn compound_operator(token: TokenKind) -> Option<TokenKind> {
+    match token {
+        .AddAssign => .Some(.Plus),
+        .SubAssign => .Some(.Minus),
+        .MulAssign => .Some(.Star),
+        .DivAssign => .Some(.Slash),
+        .FloorDivAssign => .Some(.FloorDiv),
+        .ModAssign => .Some(.Percent),
+        .PowAssign => .Some(.Caret),
+        .ConcatAssign => .Some(.Dot2),
+        _ => .None,
+    }
+}
+
+/// Turns what the flow pass recorded about writes into obligations. Call this after every pending
+/// type is settled, and before `check_obligations`.
+priv fn check_writes(mut facts: Inference, document: Document) {
+    if facts.types.mode != .Strict || !document.tree.errors.is_empty() { return }
+    let slots = std.mem.take(mut facts.slots)
+    for check in slots {
+        match check {
+            .Value { written, actual, expected, related } => {
+                if written.results is .Some(pack) && supplies(facts.types.store, pack, written.slot.to_u64()) {
+                    require_type(mut facts, document, written.expression, .Some(actual), expected, related)
+                }
+            }
+            .Count { names, values, results } => report_missing_values(mut facts, document, names, values, results),
+        }
+    }
+    for i in 0..facts.operators.len() {
+        let entry = facts.operators[i]
+        if entry.node.kind == .CompoundAssign { check_compound(mut facts, document, entry) }
+    }
+}
+
+priv fn supplies(store: TypeStore, pack: PackId, slot: u64) -> bool {
+    let results: view TypePack = store.packs[pack.raw.to_u64()]
+    slot < results.head.len() || results.tail is .Variadic(_) | .HiddenAny(_)
+}
+
+/// Like Luau, this points at the first name without a value.
+priv fn report_missing_values(mut facts: Inference, document: Document, names: Node, values: Node, results: PackId) {
+    let at = results.raw.to_u64()
+    if !(facts.types.store.packs[at].tail is .Closed) { return }
+    let count = facts.types.store.packs[at].head.len()
+    let needed = (names.child_count - values.child_count + 1).to_u64()
+    if count >= needed { return }
+    let missing = child_at(parsed_file(document), names, values.child_count - 1 + count.to_u32())
+    let given = if count == 1 { "1 value" } else { "$count values" }
+    let wanted = if needed == 1 { "1 is needed" } else { "$needed are needed" }
+    type_problem(
+        mut facts, document, node_span(document, first_child(document.tree, missing)), "value-count",
+        "This call returns $given, but $wanted.", .None,
+    )
+}
+
+/// `x ..= y` has to leave `x` with a value that it can hold. Operands that do not fit the operator
+/// have no result, and `check_operator` reports them.
+priv fn check_compound(mut facts: Inference, document: Document, entry: OperatorCheck) {
+    let .Some(right) = entry.right else { return }
+    let store = facts.types.store
+    if blocked(store, entry.left).is_some() || blocked(store, right).is_some() || symbolic(store, entry.left)
+        || symbolic(store, right) || uses_meta_operator(facts.types, entry.op, entry.left, right)
+    {
+        return
+    }
+    let target = ungrouped(document.tree, first_child(document.tree, entry.node))
+    if target.kind == .Name && target_at(document, target.first) is .Some(.Bound(id))
+        && document.resolution.bindings[id.raw.to_u64()].constant
+    {
+        return
+    }
+    let result = binary_primitive(mut facts, document, entry.op, entry.left, right)
+    require_type(mut facts, document, entry.node, result, entry.left, .None)
+}

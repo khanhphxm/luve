@@ -1,0 +1,184 @@
+namespace luau_lsp
+
+priv fn property_issues(source: str, settings: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.RpcError } {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        server.roots = ["/w"]
+        std.sys.Fs.make_dir_all("/w")?
+        if !settings.is_empty() { std.sys.write_text("/w/luau-lsp.json", settings)? }
+        insert_document(mut server.documents, TYPE_MAIN.clone(), 1, source.clone())
+        let .Some(report) = document_problems(
+            mut server.documents, server.roots, mut server.typed, mut server.maps, mut server.hover_cache, server.encoding, TYPE_MAIN,
+        )? else { assert false }
+        [
+            "${issue.code}: ${source[issue.span.start.to_u64()..issue.span.end.to_u64()]}" for issue in report.diagnostics
+        ]
+    }
+}
+
+priv fn strict_issues(source: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.RpcError } {
+    property_issues("--!strict\n$source", "")?
+}
+
+priv fn roblox_issues(source: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.RpcError } {
+    property_issues("--!strict\n$source", r#"{"environment":"roblox"}"#)?
+}
+
+test "a missing property covers the object and the name" {
+    let source = "type Point = {x: number}
+local function test(p: Point, both: Point & {y: number}, s: string, n: number)
+    print(p.x, p.gone, p['lost'], both.y, both.z, s:len(), s:nope(), n.foo)
+    p.added = 1
+end
+print(math.pi, math.nope)"
+    assert strict_issues(source)? == [
+        "unknown-property: p.gone", "unknown-property: p['lost']", "unknown-property: both.z", "unknown-property: s:nope",
+        "unknown-property: n.foo", "unknown-property: p.added", "unknown-property: math.nope",
+    ]
+}
+
+test "only strict mode reports properties" {
+    let source = "local function test(p: {x: number}?) return p.y end\nprint(math.nope)"
+    assert property_issues("--!nonstrict\n$source", "")? == []
+    assert property_issues("--!nocheck\n$source", "")? == []
+}
+
+test "only the first missing link of a chain is reported" {
+    assert strict_issues("local t = {a = 1}\nprint(t.b.c.d)")? == ["unknown-property: t.b"]
+}
+
+test "a property has to allow the access" {
+    let source = "type Box = {read size: number, write sink: string, both: number}
+local function test(box: Box, map: {read [string]: number})
+    print(box.size, box.sink, box.both)
+    box.size = 1
+    box.sink = 's'
+    box.both = 2
+    map.name = 1
+end"
+    assert strict_issues(source)? == ["property-access: box.sink", "property-access: box.size", "property-access: map.name"]
+}
+
+test "a compound assignment also writes the property" {
+    let source = "local function test(box: {read size: number, both: number})
+    box.size += 1
+    box.both += 1
+    box.gone += 1
+end"
+    assert strict_issues(source)? == ["property-access: box.size", "unknown-property: box.gone"]
+}
+
+test "nil and the other members of a union are told apart" {
+    let source = "type A = {x: number}
+type B = {y: number}
+local function test(o: A?, u: A | B, m: (A | B)?)
+    print(o.x, u.x, u.z, m.x)
+    if o then print(o.x) end
+    print(o and o.x)
+    o.x = 1
+end"
+    assert strict_issues(source)? == [
+        "optional-value: o.x", "missing-union-property: u.x", "unknown-property: u.z", "optional-value: m.x",
+        "missing-union-property: m.x", "optional-value: o.x",
+    ]
+}
+
+test "a guard on a tag leaves only the matching member" {
+    let source = "type Shape = {kind: 'a', a: number} | {kind: 'b', b: string}
+local function test(s: Shape)
+    if s.kind == 'a' then print(s.a, s.b) else print(s.b) end
+end"
+    assert strict_issues(source)? == ["unknown-property: s.b"]
+}
+
+test "a table can get its properties after they are read" {
+    let source = "local t = {}
+print(t.later, t.never)
+local function fill() t.later = 1 end
+local alias = t
+alias.other = 2
+print(t.other)
+local keyed = {}
+local name: string = 'x'
+keyed[name] = 1
+print(keyed.anything)"
+    assert strict_issues(source)? == ["unknown-property: t.never"]
+}
+
+test "a table is complete once its function has returned it" {
+    let source = "local function make() return {a = 1} end
+local made = make()
+made.b = 2
+print(made.a, made.c)"
+    assert strict_issues(source)? == ["unknown-property: made.b", "unknown-property: made.c"]
+}
+
+test "rawset can add any property" {
+    assert strict_issues("local t = {a = 1}\nrawset(t, 'b', 2)\nprint(t.b)")? == []
+}
+
+test "an object finds properties through its metatable" {
+    let source = "local Class = {}
+Class.__index = Class
+function Class.new() return setmetatable({x = 1}, Class) end
+function Class:get() return self.x, self.unknown end
+local object = Class.new()
+print(object.x, object:get(), object.gone)
+object.more = 1
+print(Class.gone)
+local open = setmetatable({x = 1}, {__index = function(t, k) return 1 end})
+print(open.anything)"
+    assert strict_issues(source)? == ["unknown-property: object.gone", "unknown-property: object.more", "unknown-property: Class.gone"]
+}
+
+test "another method can add to a field of self" {
+    let source = "local Class = {}
+function Class:start()
+    self.data = {a = 1}
+    local data = self.data
+    print(self.data.b, data.b)
+end
+function Class:fill() self.data.b = 2 end"
+    assert strict_issues(source)? == []
+}
+
+test "values without a known type have every property" {
+    let source = "local function test(a: any, p, n: never)
+    print(a.x.y, p.x.y, n.x)
+    a.z = 1
+end"
+    assert strict_issues(source)? == []
+}
+
+test "a computed key has to fit the table" {
+    let source = "type A = {x: number}
+local function test(a: A, list: {number}, maybe: {number}?, n: number, key: string, known: 'x')
+    print(a[1], a[key], a[known], list[1], maybe[1], n[1])
+    print(list[key])
+    a[key] = 1
+end"
+    assert strict_issues(source)? == [
+        "invalid-index: a[1]", "invalid-index: a[key]", "optional-value: maybe[1]", "invalid-index: n[1]", "type-mismatch: key",
+        "invalid-index: a[key]",
+    ]
+}
+
+test "a disabled library function is a missing property" {
+    let settings = r#"{"types":{"disabledGlobals":["math.floor"]}}"#
+    assert property_issues("--!strict\nprint(math.floor(1.5), math.ceil(1.5))", settings)? == ["unknown-property: math.floor"]
+}
+
+test "a child of a placed instance can have any name" {
+    let source = "local Players = game:GetService('Players')
+print(workspace.Map, workspace.Map.Door, Players.Someone, script.Parent.Config)
+Players:Nope()
+local part = Instance.new('Part')
+print(part.Size, part.Nope)
+local function test(given: Part, v: Vector3)
+    print(given.Position.X, given.Missing, v.Q, Enum.KeyCode.Nope)
+end"
+    assert roblox_issues(source)? == [
+        "unknown-property: Players:Nope", "unknown-property: part.Nope", "unknown-property: given.Missing", "unknown-property: v.Q",
+        "unknown-property: Enum.KeyCode.Nope",
+    ]
+}

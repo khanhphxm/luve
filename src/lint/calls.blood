@@ -1,0 +1,229 @@
+namespace luau_lsp
+
+/// What the file itself gives one of its variables, or a global that it writes to.
+@derive(Copy)
+priv struct CalledVariable {
+    /// Whether it can hold something other than nil and the functions seen here.
+    dynamic: bool = false,
+    variadic: bool = false,
+    /// The parameters of the function that takes the most.
+    parameters: Option<Node> = .None,
+}
+
+/// How a name or a path of names is used.
+@derive(Copy, Eq, Show)
+priv enum PathRole {
+    Read,
+    /// The part before a `.`, `:` or `[`.
+    Owner,
+    /// What an assignment or a `function` statement writes to.
+    Place,
+}
+
+/// What a file says about its names, gathered once so that no call has to look for it.
+priv struct CallFacts {
+    /// By binding, and then the globals that the file writes to.
+    variables: Vec<CalledVariable> = [],
+    /// The index in `variables` of each global that the file writes to.
+    globals: Map<str, u32> = [],
+    /// By node.
+    roles: Vec<PathRole> = [],
+    /// By `function_key`.
+    deprecated: Map<str, DeprecatedFunction> = [],
+}
+
+/// Runs the rules about calls and about the names that they reach.
+priv fn lint_calls(mut state: LintState, document: Document, types: LocalTypes) {
+    let arity = lint_enabled(state, "mismatched-arg-count")
+    let library = lint_enabled(state, "incorrect-standard-library-use")
+    let deprecated = lint_enabled(state, "deprecated")
+    let unused = lint_enabled(state, "must-use")
+    let restricted = lint_enabled(state, "restricted-module-paths") && !state.options.restricted_paths.is_empty()
+    if !(arity || library || deprecated || unused || restricted) { return }
+    if !lint_step(mut state, document.tree.nodes.len()) { return }
+    let facts = call_facts(document)
+    for i in 0..document.tree.nodes.len() {
+        let node = document.tree.nodes[i]
+        match node.kind {
+            .Name | .Member | .Method => {
+                // The name of a field or of a declaration is not a reference.
+                if node.kind == .Name && reference_at(document.resolution, node.first).is_none() { continue }
+                let role = facts.roles[i]
+                if restricted && role == .Read { lint_restricted(mut state, document, node) }
+                if deprecated { lint_deprecated(mut state, document, types, facts, node, role) }
+                if library && node.kind != .Name { lint_library_member(mut state, document, types, facts, node, role) }
+            }
+            .Call => {
+                if arity { lint_arity(mut state, document, facts, node) }
+                if library { lint_library_call(mut state, document, types, facts, node) }
+                if deprecated { lint_deprecated_call(mut state, document, types, facts, node) }
+            }
+            .CallStatement if unused => lint_unused_result(mut state, document, types, facts, first_child(document.tree, node)),
+            _ => {}
+        }
+    }
+}
+
+priv fn call_facts(document: Document) -> CallFacts {
+    let file = parsed_file(document)
+    let tree = document.tree
+    let facts = CallFacts { roles: Vec.filled(tree.nodes.len(), PathRole.Read) }
+    let declared: Map<u32, u32> = []
+    for i in 0..document.resolution.bindings.len() {
+        let binding = document.resolution.bindings[i]
+        let own = binding.space == .Value && binding.kind is .Local | .Function
+        facts.variables.push(CalledVariable { dynamic: !own })
+        if own { declared.insert(binding.token, i.to_u32()) }
+    }
+    for reference in document.resolution.references {
+        if reference.target != .Global || reference.access == .Read { continue }
+        let name = token_str(file, file.tokens[reference.token.to_u64()])
+        if facts.globals.contains(name) { continue }
+        facts.globals.insert(move name, facts.variables.len().to_u32())
+        facts.variables.push(CalledVariable {})
+    }
+    for node in tree.nodes {
+        match node.kind {
+            .Member | .Method | .Index => facts.roles[children_of(tree, node)[0].to_u64()] = .Owner,
+            .Local | .Assign => note_values(mut facts, document, declared, node),
+            .CompoundAssign => {
+                facts.roles[children_of(tree, node)[0].to_u64()] = .Place
+                if variable_at(facts, document, first_child(tree, node)) is .Some(at) { facts.variables[at].dynamic = true }
+            }
+            .LocalFunction => {
+                let .Some(at) = declared.lookup(declared_name(tree, node).first) else { continue }
+                note_function(mut facts, document, at.to_u64(), last_child(tree, node))
+                note_deprecated(mut facts, document, "#$at", declared_name(tree, node), node)
+            }
+            .Function => {
+                let list = first_child(tree, node).kind == .AttributeList
+                facts.roles[children_of(tree, node)[if list { 1 } else { 0 }].to_u64()] = .Place
+                let target = declared_name(tree, node)
+                if variable_at(facts, document, target) is .Some(at) {
+                    note_function(mut facts, document, at, last_child(tree, node))
+                }
+                if list && function_key(document, target) is .Some(key) { note_deprecated(mut facts, document, key, target, node) }
+            }
+            _ => {}
+        }
+    }
+    facts
+}
+
+/// Notes what a `Local` or an `Assign` gives to each of its targets.
+priv fn note_values(mut facts: CallFacts, document: Document, declared: Map<u32, u32>, node: Node) {
+    let tree = document.tree
+    let file = parsed_file(document)
+    let .Some(targets) = find_child(tree, node, .Bindings) else { return }
+    let values = find_child(tree, node, .Values)
+    let count = if values is .Some(list) { list.child_count } else { 0 }
+    for i in 0..targets.child_count {
+        let target = child_at(file, targets, i)
+        let variable: Option<u64> = .None
+        if node.kind == .Local {
+            if declared.lookup(target.first) is .Some(at) { variable = .Some(at.to_u64()) }
+        } else {
+            facts.roles[children_of(tree, targets)[i.to_u64()].to_u64()] = .Place
+            variable = variable_at(facts, document, target)
+        }
+        let .Some(at) = variable else { continue }
+        let .Some(list) = values else { continue }
+        if i >= count {
+            // Without a value it is nil, unless the last value can give several.
+            if count > 0 && last_child(tree, list).kind is .Call | .Vararg { facts.variables[at].dynamic = true }
+            continue
+        }
+        let value = ungrouped(tree, child_at(file, list, i))
+        match value.kind {
+            .FunctionExpr => {
+                note_function(mut facts, document, at, last_child(tree, value))
+                if node.kind == .Local { note_deprecated(mut facts, document, "#$at", target, value) }
+            }
+            .Nil => {}
+            _ => facts.variables[at].dynamic = true,
+        }
+    }
+}
+
+priv fn note_function(mut facts: CallFacts, document: Document, at: u64, body: Node) {
+    let .Some(parameters) = find_child(document.tree, body, .Parameters) else {
+        facts.variables[at].dynamic = true
+        return
+    }
+    let count = parameters.child_count
+    if count > 0 && last_child(document.tree, parameters).kind == .Vararg { facts.variables[at].variadic = true }
+    if facts.variables[at].parameters is .Some(known) && known.child_count >= count { return }
+    facts.variables[at].parameters = .Some(parameters)
+}
+
+/// The index in `facts.variables` of what the name `node` refers to.
+priv fn variable_at(facts: CallFacts, document: Document, node: Node) -> Option<u64> {
+    if node.kind != .Name { return .None }
+    match target_at(document, node.first)? {
+        .Bound(id) => .Some(id.raw.to_u64()),
+        .Global => {
+            let file = parsed_file(document)
+            .Some(facts.globals.lookup(token_str(file, file.tokens[node.first.to_u64()]))?.to_u64())
+        }
+        _ => .None,
+    }
+}
+
+/// What a call calls, without type arguments and parentheses.
+priv fn plain_callee(tree: Tree, call: Node) -> Node {
+    let callee = first_child(tree, call)
+    ungrouped(tree, if callee.kind == .Instantiate { first_child(tree, callee) } else { callee })
+}
+
+/// Whether the last argument can stand for any number of values.
+priv fn open_arguments(tree: Tree, list: Node) -> bool {
+    list.child_count > 0 && last_child(tree, list).kind is .Call | .Vararg
+}
+
+/// Reports arguments that no function the variable can hold has a parameter for. Leaving out
+/// arguments is fine, since they are nil then.
+priv fn lint_arity(mut state: LintState, document: Document, facts: CallFacts, call: Node) {
+    let tree = document.tree
+    let .Some(at) = variable_at(facts, document, plain_callee(tree, call)) else { return }
+    let variable = facts.variables[at]
+    if variable.dynamic || variable.variadic { return }
+    let .Some(parameters) = variable.parameters else { return }
+    let list = last_child(tree, call)
+    if list.child_count <= parameters.child_count { return }
+    let taken = match parameters.child_count {
+        0 => "no arguments",
+        1 => "1 argument",
+        n => "$n arguments",
+    }
+    let more = if open_arguments(tree, list) { "at least " } else { "" }
+    emit_lint(
+        mut state, "mismatched-arg-count", callee_span(document, call),
+        "This function takes $taken, but this call passes $more${list.child_count}.", .Some(node_span(document, parameters)),
+    )
+}
+
+/// The names of a path such as `a.b:c`, joined by dots, or `.None` for any other expression.
+priv fn dotted_path(document: Document, node: Node) -> Option<str> {
+    let file = parsed_file(document)
+    let path = ""
+    for i in node.first..node.end {
+        let token = file.tokens[i.to_u64()]
+        match token.kind {
+            .Name => path.push(token_str(file, token)),
+            .Dot | .Colon => path.push("."),
+            .Comment | .BlockComment => {}
+            _ => return .None,
+        }
+    }
+    .Some(path)
+}
+
+/// The names are compared as they are written. A module is usually reached through a local, so a
+/// local does not hide a path.
+priv fn lint_restricted(mut state: LintState, document: Document, node: Node) {
+    let .Some(path) = dotted_path(document, node) else { return }
+    let .Some(reason) = state.options.restricted_paths.lookup(path) else { return }
+    let message = "The path '$path' is restricted."
+    if !reason.is_empty() { message.push(" $reason") }
+    emit_lint(mut state, "restricted-module-paths", node_span(document, node), message)
+}

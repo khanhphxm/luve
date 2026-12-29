@@ -1,0 +1,201 @@
+namespace luau_lsp
+
+/// Library members that the declared types do not mark, with what to do instead.
+priv const DEPRECATED_LIBRARY: [(str, str); 7] = [
+    ("table.getn", "Use '#' instead."),
+    ("table.foreach", "Use a 'for' loop instead."),
+    ("table.foreachi", "Use a 'for' loop instead."),
+    ("wait", "Use 'task.wait' instead."),
+    ("delay", "Use 'task.delay' instead."),
+    ("spawn", "Use 'task.spawn' or 'task.defer' instead."),
+    ("ypcall", "Use 'pcall' instead."),
+]
+
+/// A function of the file with a `deprecated` attribute.
+priv struct DeprecatedFunction {
+    /// The first token of the declaration and the one after its last. The function can use itself.
+    first: u32,
+    end: u32,
+    name: str,
+    /// The attribute's advice, with a space before it. Empty if it has none.
+    note: str,
+}
+
+/// Identifies the variable or the field of one that a function is declared as.
+priv fn function_key(document: Document, node: Node) -> Option<str> {
+    let file = parsed_file(document)
+    match node.kind {
+        .Name => match target_at(document, node.first)? {
+            .Bound(id) => .Some("#${id.raw}"),
+            .Global => .Some(token_str(file, file.tokens[node.first.to_u64()])),
+            _ => .None,
+        },
+        .Member | .Method => {
+            let owner = first_child(document.tree, node)
+            let name = last_child(document.tree, node)
+            if owner.kind != .Name || name.kind != .Name { return .None }
+            let key = function_key(document, owner)?
+            .Some("$key.${token_str(file, file.tokens[name.first.to_u64()])}")
+        }
+        _ => .None,
+    }
+}
+
+/// `node` is what the attributes belong to, and `name` what it declares.
+priv fn note_deprecated(mut facts: CallFacts, document: Document, key: str, name: Node, node: Node) {
+    let list = first_child(document.tree, node)
+    if list.kind != .AttributeList { return }
+    let .Some(note) = deprecation_note(document, list) else { return }
+    let file = parsed_file(document)
+    let last = if name.kind is .Member | .Method { last_child(document.tree, name).first } else { name.first }
+    let shown = token_str(file, file.tokens[last.to_u64()])
+    facts.deprecated.insert(key.clone(), DeprecatedFunction { first: node.first, end: node.end, name: shown, note })
+}
+
+/// What the `deprecated` attribute in `list` advises, or `.None` without that attribute.
+priv fn deprecation_note(document: Document, list: Node) -> Option<str> {
+    let file = parsed_file(document)
+    let tree = document.tree
+    for id in children_of(tree, list) {
+        let attribute = tree.nodes[id.to_u64()]
+        let name = name_text(file, attribute.first)
+        if name == b"@deprecated" { return .Some("") }
+        if name != b"deprecated" { continue }
+        let instead = ""
+        let reason = ""
+        let arguments = last_child(tree, attribute)
+        if arguments.kind == .Arguments && arguments.child_count > 0 {
+            // The parser has checked that this is a table of strings with these keys.
+            for field_id in children_of(tree, first_child(tree, arguments)) {
+                let field = tree.nodes[field_id.to_u64()]
+                let .Some(text) = string_value(file.source, file.tokens[last_child(tree, field).first.to_u64()]) else { continue }
+                if name_text(file, field.first) == b"use" { instead = " Use '$text' instead." } else { reason = " $text" }
+            }
+        }
+        return .Some("$instead$reason")
+    }
+    .None
+}
+
+priv fn lint_deprecated(
+    mut state: LintState, document: Document, types: LocalTypes, facts: CallFacts, node: Node, role: PathRole,
+) {
+    if role != .Place {
+        if !facts.deprecated.is_empty() && function_key(document, node) is .Some(key)
+            && facts.deprecated.get_view(key) is .Some(function)
+        {
+            if node.first >= function.first && node.first < function.end { return }
+            let message = "'${function.name}' is deprecated.${function.note}"
+            emit_deprecated(mut state, function.name, token_span(parsed_file(document), node.end - 1), message)
+            return
+        }
+        if library_value(document, types, facts, node) is .Some(.Found(_)) && dotted_path(document, node) is .Some(path) {
+            for (known, advice) in DEPRECATED_LIBRARY {
+                if known != path { continue }
+                emit_deprecated(mut state, path, node_span(document, node), "'$path' is deprecated. $advice")
+                return
+            }
+        }
+    }
+    if node.kind == .Name || last_child(document.tree, node).kind != .Name { return }
+    let file = parsed_file(document)
+    let token = node.end - 1
+    let .Some(receiver) = types.receivers.lookup(token_before(file.tokens, token)) else { return }
+    let ty = unaliased(types, receiver)
+    if types.store.nodes[ty.raw.to_u64()] is .Optional(inner) { ty = inner }
+    let .Some(class) = class_index(types, ty) else { return }
+    let name = token_str(file, file.tokens[token.to_u64()])
+    let .Some((path, instead)) = deprecated_member(types, class, name) else { return }
+    let message = "'$path' is deprecated."
+    if !instead.is_empty() { message.push(" Use '$instead' instead.") }
+    emit_deprecated(mut state, path, token_span(file, token), message)
+}
+
+/// The class that declares the deprecated member `name` with that name, and the member that
+/// replaces it, which is empty if the API does not tell.
+priv fn deprecated_member(types: LocalTypes, class: u32, name: str) -> Option<(str, str)> {
+    let at = class
+    // An instance of the project has its own class, below the one that the engine declares.
+    loop {
+        let entry: view ExternClass = types.store.classes[at.to_u64()]
+        if entry.origin != STUDIO_BUILD { return .None }
+        if entry.name == "RBXScriptSignal" || entry.name == "RBXScriptConnection" {
+            let instead = match name {
+                "connect" => "Connect",
+                "wait" => "Wait",
+                "disconnect" => "Disconnect",
+                _ => return .None,
+            }
+            if (name == "disconnect") != (entry.name == "RBXScriptConnection") { return .None }
+            return .Some(("${entry.name}.$name", instead))
+        }
+        if engine_row(CLASS_ROWS, entry.name).is_some() { return deprecated_api(entry.name, name) }
+        at = class_ancestor(types, at)?
+    }
+}
+
+/// The nearest class that declares the member decides, as when the engine looks it up.
+priv fn deprecated_api(class: str, name: str) -> Option<(str, str)> {
+    let row = engine_row(CLASS_ROWS, class)?
+    let at = row.find(";") ?? row.len()
+    while at < row.len() {
+        let cell = at + 1
+        at = row.find_from(";", cell) ?? row.len()
+        let head = next_cell(row, mut cell)
+        if next_cell(row, mut cell) != name { continue }
+        let flags = std.num.parse_u64(head[1..]) ?? return .None
+        if flags & 64 == 0 { return .None }
+        // Most old members differ from the new ones only in the case of their first letter.
+        let renamed = std.bytes.of_str(name)
+        let instead = ""
+        if renamed[0] >= 'a' && renamed[0] <= 'z' {
+            renamed[0] -= 'a' - 'A'
+            let other = std.text.from_utf8(renamed) ?? ""
+            if declares_member(class, other) { instead = move other }
+        }
+        return .Some(("$class.$name", instead))
+    }
+    let start = class.len() + 1
+    deprecated_api(next_cell(row, mut start), name)
+}
+
+/// Reports what is only deprecated with certain arguments.
+priv fn lint_deprecated_call(mut state: LintState, document: Document, types: LocalTypes, facts: CallFacts, call: Node) {
+    let tree = document.tree
+    let callee = plain_callee(tree, call)
+    let arguments = last_child(tree, call)
+    if arguments.child_count == 0 || !(library_value(document, types, facts, callee) is .Some(.Found(_))) { return }
+    let .Some(path) = dotted_path(document, callee) else { return }
+    if path == "Instance.new" && arguments.child_count > 1 {
+        let parent = child_at(parsed_file(document), arguments, 1)
+        emit_deprecated(
+            mut state, path, node_span(document, parent),
+            "The parent argument of 'Instance.new' is deprecated. Set 'Parent' after the other properties instead.",
+        )
+        return
+    }
+    // Luau accepts these for a function, but not for a level of the call stack.
+    if ungrouped(tree, first_child(tree, arguments)).kind != .Number { return }
+    if path == "getfenv" {
+        emit_deprecated(mut state, path, callee_span(document, call), "'getfenv' is deprecated. Use 'debug.info' instead.")
+    } else if path == "setfenv" {
+        emit_deprecated(mut state, path, callee_span(document, call), "'setfenv' is deprecated.")
+    }
+}
+
+priv fn emit_deprecated(mut state: LintState, path: str, span: ByteSpan, move message: str) {
+    let names = path.split(".")
+    for pattern in state.options.deprecated_allow {
+        if allows_path(pattern.split("."), names) { return }
+    }
+    emit_lint(mut state, "deprecated", span, move message)
+}
+
+/// Whether `pattern` covers the start of a path. Its `*` stands for any one name.
+priv fn allows_path(pattern: [str], names: [str]) -> bool {
+    if pattern.len() > names.len() { return false }
+    for i in 0..pattern.len() {
+        if pattern[i] != "*" && pattern[i] != names[i] { return false }
+    }
+    true
+}

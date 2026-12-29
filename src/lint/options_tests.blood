@@ -1,0 +1,111 @@
+namespace luau_lsp
+
+/// The options of `path` under a root configuration and one in `src`.
+priv fn lint_options_at(path: str, root: str, below: str = "{}") -> LintOptions fails { SettingsError } {
+    let project = ProjectSettings {
+        layers: [settings_layer("/workspace", root, false)?, settings_layer("/workspace/src", below, false)?],
+    }
+    let file = file_settings(project, path)
+    lint_options(ReportPolicy { project, file })
+}
+
+priv fn lint_refusal(rules: str) -> str {
+    parse_settings("{\"diagnostics\":{\"lint\":$rules}}", false) catch { error => return settings_message(error) }
+    "ok"
+}
+
+test "each rule option changes what its rule reports" {
+    let cases: [(str, str, str, u64, u64)] = [
+        ("empty-if", "local x = 1\nif x then\n-- later\nend", r#"{"commentsCount":true}"#, 1, 0),
+        ("empty-loop", "while true do\n-- wait\nend", r#"{"commentsCount":true}"#, 1, 0),
+        (
+            "high-cyclomatic-complexity",
+            "local function pick(a)\n\tif a then\n\t\treturn 1\n\tend\n\treturn 2\nend\nreturn pick",
+            r#"{"maximumComplexity":1}"#, 0, 1,
+        ),
+        ("multiple-statements", "local x = 1\nif x then print(x) end", r#"{"oneLineIf":"allow"}"#, 1, 0),
+        ("multiple-statements", "local x = 1\nif x then return end", r#"{"oneLineIf":"deny"}"#, 0, 1),
+        ("unused-variable", "local foo = 1", r#"{"ignorePattern":"^foo$"}"#, 1, 0),
+        ("unused-variable", "local _foo = 1", r#"{"ignorePattern":""}"#, 0, 1),
+        ("unused-variable", "local t = {}\nfunction t:run() end\nreturn t", r#"{"allowUnusedSelf":false}"#, 0, 1),
+        ("shadowing", "local x = 1\ndo\n\tlocal x = 2\n\tprint(x)\nend\nprint(x)", r#"{"ignorePattern":"x"}"#, 1, 0),
+        ("global-usage", "_G.foo = 1", r#"{"ignorePattern":"^foo$"}"#, 1, 0),
+        ("unscoped-variables", "score_total = 3", r#"{"ignorePattern":"_total$"}"#, 1, 0),
+        ("restricted-module-paths", "local f = Old.Utils.fn\nreturn f", r#"{"restrictedPaths":{"Old.Utils.fn":"Use New."}}"#, 0, 1),
+        ("deprecated", "local n = table.getn({})\nreturn n", r#"{"allow":["table.getn"]}"#, 1, 0),
+    ]
+    for (code, source, settings, before, after) in cases {
+        let plain = linted(source, code)?.len()
+        let changed = linted(source, code, settings)?.len()
+        assert "$code $settings $plain $changed" == "$code $settings $before $after"
+    }
+}
+
+test "a file keeps every inherited option its own patches leave out" {
+    let root = r#"{
+        "diagnostics": {"lint": {
+            "unused-variable": {"ignorePattern": "^unused", "allowUnusedSelf": false},
+            "high-cyclomatic-complexity": {"maximumComplexity": 10},
+            "restricted-module-paths": {"restrictedPaths": {"Old.Utils": "Use New.Utils."}},
+            "deprecated": {"allow": ["table.*"]}
+        }},
+        "overrides": [
+            {"files": ["src/**"], "diagnostics": {"lint": {"high-cyclomatic-complexity": {"maximumComplexity": 20}}}},
+            {"files": ["tools/**"], "diagnostics": {"lint": {"empty-if": {"commentsCount": true}}}}
+        ]
+    }"#
+    let below = r#"{
+        "diagnostics": {"lint": {
+            "unused-variable": {"allowUnusedSelf": true},
+            "restricted-module-paths": {"restrictedPaths": {"Old.Signal": "Use New.Signal."}},
+            "deprecated": {"allow": []}
+        }},
+        "overrides": [{"files": ["*.spec.luau"], "diagnostics": {"lint": {"unused-variable": {"ignorePattern": ""}}}}]
+    }"#
+    let main = lint_options_at("/workspace/src/main.luau", root, below)?
+    assert main.unused_ignore == "^unused"
+    assert main.allow_unused_self
+    assert main.max_complexity == 20
+    assert !main.empty_if_comments
+    assert main.shadow_ignore == "^_"
+    assert main.restricted_paths.len() == 1 && main.restricted_paths.contains("Old.Signal")
+    assert main.deprecated_allow.is_empty()
+    let spec = lint_options_at("/workspace/src/main.spec.luau", root, below)?
+    assert spec.unused_ignore == "" && spec.allow_unused_self && spec.max_complexity == 20
+    let tool = lint_options_at("/workspace/tools/run.luau", root)?
+    assert tool.empty_if_comments && tool.max_complexity == 10 && !tool.allow_unused_self
+    assert tool.restricted_paths.contains("Old.Utils") && tool.deprecated_allow == ["table.*"]
+}
+
+test "an ignore pattern is tied to the ends it names" {
+    let cases: [(str, str, bool)] = [
+        ("^_", "_", true), ("^_", "_foo", true), ("^_", "foo_", false),
+        (r"^foo$", "foo", true), (r"^foo$", "food", false), (r"^foo$", "a_foo", false),
+        (r"_t$", "row_t", true), (r"_t$", "row_total", false),
+        ("mid", "amidst", true), ("mid", "mi", false), ("mid", "", false),
+        ("", "foo", false), ("", "", false), ("^", "foo", true), (r"$", "foo", true), (r"^$", "foo", false),
+    ]
+    for (pattern, name, ignored) in cases {
+        assert "$pattern on $name: ${lint_ignored(pattern, name)}" == "$pattern on $name: $ignored"
+    }
+}
+
+test "a rule option that cannot be used is refused by name" {
+    for pattern in [r"^(_|self)$", "_.*", "a|b", "foo^", r"$foo", "[a-z]", " "] {
+        for rule in ["unused-variable", "shadowing", "global-usage", "unscoped-variables"] {
+            assert lint_refusal("{\"$rule\":{\"ignorePattern\":\"$pattern\"}}").starts_with("`diagnostics.lint.$rule.ignorePattern` must be")
+        }
+    }
+    assert lint_refusal(r#"{"multiple-statements":{"oneLineIf":"never"}}"#)
+        == r#"`diagnostics.lint.multiple-statements.oneLineIf` must be "break-return-only", "allow" or "deny""#
+    assert lint_refusal(r#"{"deprecated":{"allow":["a",""]}}"#) == "`diagnostics.lint.deprecated.allow[1]` must not be empty"
+    assert lint_refusal(r#"{"restricted-module-paths":{"restrictedPaths":{"":"x"}}}"#)
+        == "`diagnostics.lint.restricted-module-paths.restrictedPaths` has an empty path"
+    assert lint_refusal(r#"{"unused_variable":{}}"#).starts_with("unknown setting `unused_variable`")
+    assert lint_refusal(r#"{"compare-nan":{}}"#).starts_with("unknown setting `compare-nan`")
+    assert lint_refusal(r#"{"empty-if":{"comments_count":true}}"#).starts_with("unknown setting `comments_count`")
+    for value in ["-1", "1.5", "4294967296", "\"40\""] {
+        assert lint_refusal("{\"high-cyclomatic-complexity\":{\"maximumComplexity\":$value}}")
+            .starts_with("expected a whole number from 0 to 4294967295 in `maximumComplexity`")
+    }
+}

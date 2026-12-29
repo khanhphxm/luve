@@ -1,0 +1,227 @@
+namespace luau_lsp
+
+/// What a function gives back in one place, to compare once every call has settled.
+priv struct ReturnCheck {
+    /// The index of the `FunctionBody`.
+    body: u32,
+    /// What the function returns: its annotation, its context or its first `return`.
+    expected: PackId,
+    /// A `Return`, or the `FunctionBody` itself where control might reach its end.
+    site: Node,
+    given: TypePack,
+}
+
+priv fn checks_returns(facts: Inference, document: Document) -> bool {
+    facts.types.mode == .Strict && facts.returns.expected.is_some() && document.tree.errors.is_empty()
+}
+
+priv fn record_return_check(mut facts: Inference, site: Node, move given: TypePack) {
+    let .Some(expected) = facts.returns.expected else { return }
+    facts.return_checks.push(ReturnCheck { body: facts.returns.body, expected, site, given })
+}
+
+/// Call this after `solve_calls`.
+priv fn check_returns(mut facts: Inference, document: Document) {
+    if facts.return_checks.is_empty() { return }
+    // The lists below are only for the report, and must not use up what inference has left.
+    let items = facts.solver.remaining_items
+    let work = std.mem.take(mut facts.return_checks)
+    for check in move work {
+        let ReturnCheck { body, expected, site, given } = move check
+        if site.kind != .Return {
+            check_body_end(mut facts, document, body, expected)
+            continue
+        }
+        if given.tail is .Pending(task) {
+            let source = produced_pack(facts.solver, task)
+            extend_list(mut facts, mut given, source)
+        }
+        check_return(mut facts, document, body, expected, site, given)
+    }
+    facts.solver.remaining_items = items
+}
+
+/// As in Luau, each value is compared at its own place first. Only if all of them fit do their
+/// number and the results of a last call count, and those belong to the whole statement.
+priv fn check_return(mut facts: Inference, document: Document, body: u32, expected: PackId, node: Node, given: TypePack) {
+    let related = return_annotation(document, body)
+    let before = facts.types.issues.len()
+    let found = given.head.len()
+    // How many of `given` have an expression of their own.
+    let own: u64 = 0
+    let forwards = false
+    if node.child_count > 0 {
+        let values = first_child(document.tree, node)
+        let last = last_child(document.tree, values).kind
+        forwards = last == .Call
+        own = values.child_count.to_u64()
+        if last is .Call | .Vararg { own -= 1 }
+        for i in 0..own {
+            let .Some(ty) = expected_item(facts.types.store, expected, i) else { break }
+            value_mismatch(mut facts, document, child_node(document.tree, values, i.to_u32()), given.head[i].ty, ty, related)
+        }
+    }
+    if before < facts.types.issues.len() { return }
+    let at = expected.raw.to_u64()
+    let count = facts.types.store.packs[at].head.len()
+    let tail = facts.types.store.packs[at].tail
+    if tail is .Generic(_) {
+        // Only the function's own annotation can name a pack that its body has to pass on. A call
+        // can leave the pack of its callee behind, which says nothing about how many values it has.
+        if related.is_none() || forwards && given.tail != tail { return }
+    }
+    if forwards && given.tail is .Generic(_) && given.tail != tail { return }
+    let fits = match given.tail {
+        .Closed => found >= count && !(tail is .Generic(_)) && (found == count || tail != .Closed),
+        .Generic(_) => found == count && given.tail == tail || found >= count && tail is .Variadic(_),
+        _ => found >= count && tail is .Variadic(_),
+    }
+    if fits && found == own && !(given.tail is .Variadic(_)) { return }
+    if open_return(facts, document, given) || open_return(facts, document, facts.types.store.packs[at]) { return }
+    if !fits {
+        let got = pack_size(found, given.tail)
+        let message = if tail is .Generic(id) {
+            let symbol = type_symbol(facts.types.store, document.resolution.bindings, id)
+            let name = std.text.from_utf8_lossy(type_word(facts.types.store, parsed_file(document), symbol.token))
+            "Expected the return values of '$name...', got $got."
+        } else {
+            "Expected ${value_count(count, tail)}, got $got."
+        }
+        type_problem(mut facts, document, node_span(document, node), "return-count", message, related)
+        return
+    }
+    for i in own..found {
+        let .Some(ty) = expected_item(facts.types.store, expected, i) else { return }
+        value_mismatch(mut facts, document, node, given.head[i].ty, ty, related)
+        if before < facts.types.issues.len() {
+            if found > 1 {
+                let message = "Return value ${i + 1}: ${facts.types.issues[before].message}"
+                facts.types.issues[before].message = message
+            }
+            return
+        }
+    }
+    if given.tail is .Variadic(rest) && tail is .Variadic(ty) {
+        value_mismatch(mut facts, document, node, rest, ty, related)
+    }
+}
+
+/// Where control reaches the end of a function that has to return a value. As in Luau, not even
+/// `nil` or `any` lets it leave out the `return`.
+priv fn check_body_end(mut facts: Inference, document: Document, body: u32, expected: PackId) {
+    let related = return_annotation(document, body)
+    let declared = related.is_some() || facts.expected_returns.contains(body)
+    let at = expected.raw.to_u64()
+    let count = facts.types.store.packs[at].head.len()
+    let known = false
+    for i in 0..count {
+        let ty = facts.types.store.packs[at].head[i].ty
+        if available_type(facts.types.store, ty).is_none() { continue }
+        // The generics in a context are those of its callee, which the body itself can decide.
+        if related.is_none() && declared && symbolic(facts.types.store, ty) { return }
+        if declared || !open_value(facts, document, ty) { known = true }
+    }
+    if !known { return }
+    let node = document.tree.nodes[body.to_u64()]
+    let .Some(block) = find_child(document.tree, node, .Block) else { return }
+    if never_ends(facts.types, document, block) { return }
+    let tail = facts.types.store.packs[at].tail
+    let size = pack_size(count, tail)
+    let wanted = if count == 1 { "$size value" } else { "$size values" }
+    if count == 1 && tail == .Closed
+        && type_description(facts.types, document, facts.types.store.packs[at].head[0].ty) is .Some(text)
+    {
+        wanted = "'$text'"
+    }
+    // A node comes right after its last child, so this is the whole function.
+    let span = node_span(document, document.tree.nodes[body.to_u64() + 1])
+    if std.bytes.find_any2(document.text.view_of()[span.start.to_u64()..span.end.to_u64()], '\r', '\n').is_some() {
+        span = token_span(parsed_file(document), node.end - 1)
+    }
+    type_problem(mut facts, document, span, "missing-return", "Not every path returns $wanted.", related)
+}
+
+/// The first token of the annotation that says what a function returns, without its colon.
+priv fn return_annotation(document: Document, body: u32) -> Option<u32> {
+    let written = find_child(document.tree, document.tree.nodes[body.to_u64()], .TypeReturn)?
+    .Some(first_child(document.tree, written).first)
+}
+
+/// Whether some part of `pack` could stand for any values, or for none because control never comes
+/// back. Then neither a count nor a type is certain to be wrong.
+priv fn open_return(facts: Inference, document: Document, pack: TypePack) -> bool {
+    match pack.tail {
+        .Pending(_) | .Unavailable | .Inferred(_) | .HiddenAny(_) => return true,
+        .Variadic(ty) if open_value(facts, document, ty) => return true,
+        _ => {}
+    }
+    pack.head.any({ item => open_value(facts, document, item.ty) })
+}
+
+priv fn open_value(facts: Inference, document: Document, ty: TypeId) -> bool {
+    if available_type(facts.types.store, ty).is_none() { return true }
+    let budget = ScalarBudget {}
+    let work = ScalarWork {}
+    let .Some(set) = bounded_scalar(facts.types, document, ty, mut budget, mut work) else { return false }
+    set.suppress || set.mask == 0 && !set.excluded && set.strings.is_empty()
+}
+
+priv fn value_count(count: u64, tail: PackTail) -> str {
+    let size = pack_size(count, tail)
+    if count == 1 { "$size return value" } else { "$size return values" }
+}
+
+priv fn pack_size(count: u64, tail: PackTail) -> str {
+    if tail == .Closed { "$count" } else if count == 0 { "any number" } else { "at least $count" }
+}
+
+/// Whether control never gets past `node`. The walk of the body only leaves out endless loops, so
+/// this runs just for a function that would otherwise be reported.
+priv fn never_ends(types: LocalTypes, document: Document, node: Node) -> bool {
+    let tree = document.tree
+    match node.kind {
+        .Return => true,
+        .Block => {
+            for id in children_of(tree, node) {
+                if never_ends(types, document, tree.nodes[id.to_u64()]) { return true }
+            }
+            false
+        }
+        .Do | .ElseIf | .Else => find_child(tree, node, .Block) is .Some(block) && never_ends(types, document, block),
+        .CallStatement => terminating_call(types, document, first_child(tree, node)),
+        .If => {
+            if last_child(tree, node).kind != .Else { return false }
+            for id in children_of(tree, node) {
+                let part = tree.nodes[id.to_u64()]
+                if part.kind is .Block | .ElseIf | .Else && !never_ends(types, document, part) { return false }
+            }
+            true
+        }
+        .While => constant_condition(document, first_child(tree, node), .ReservedTrue) && !breaks_out(tree, last_child(tree, node)),
+        .Repeat => {
+            let block = first_child(tree, node)
+            never_ends(types, document, block)
+                || constant_condition(document, last_child(tree, node), .ReservedFalse) && !breaks_out(tree, block)
+        }
+        _ => false,
+    }
+}
+
+priv fn constant_condition(document: Document, condition: Node, value: TokenKind) -> bool {
+    let bare = ungrouped(document.tree, condition)
+    bare.kind == .Boolean && document.tokens[bare.first.to_u64()].kind == value
+}
+
+/// Whether a `break` in `node` leaves the loop around it.
+priv fn breaks_out(tree: Tree, node: Node) -> bool {
+    match node.kind {
+        .Break => true,
+        .Block | .Do | .If | .ElseIf | .Else => {
+            for id in children_of(tree, node) {
+                if breaks_out(tree, tree.nodes[id.to_u64()]) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}

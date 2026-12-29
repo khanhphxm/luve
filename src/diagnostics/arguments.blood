@@ -1,0 +1,155 @@
+namespace luau_lsp
+
+/// How many arguments a function takes. `most` is `.None` if there is no limit.
+@derive(Copy)
+priv struct ArgumentLimits {
+    least: u64,
+    most: Option<u64>,
+}
+
+/// Reports a wrong number of arguments and each argument that does not fit `site.selected`. Outside
+/// strict mode, Luau reports only calls of checked functions that are certain to fail.
+priv fn check_call(mut facts: Inference, document: Document, site: CheckedCall, args: TypePack) {
+    if facts.types.mode == .Nocheck || !document.tree.errors.is_empty() { return }
+    let .Some(selected) = site.selected else { return }
+    let .Some(function) = signature_of(facts.types.store, selected) else { return }
+    if facts.types.mode == .Nonstrict && !facts.types.store.functions[function].checked { return }
+    check_count(mut facts, document, site, function, args)
+    let params = facts.types.store.functions[function].parameters
+    let syntax = last_child(document.tree, site.call)
+    let generic = facts.types.mode == .Strict && polymorphic(facts.types.store.functions[function])
+    for i in 0..args.head.len() {
+        let .Some(expected) = expected_item(facts.types.store, params, i) else { break }
+        let .Some(value) = argument_node(document, site, i) else { continue }
+        let actual = args.head[i].ty
+        if generic && !refuses_argument(mut facts, document, function, i, actual) { continue }
+        if facts.types.mode == .Strict {
+            // A receiver has no parameter that the reader wrote for it.
+            let related = if i < site.offset { Option<u32>.None } else { parameter_label(facts.types.store, params, i) }
+            value_mismatch(mut facts, document, value, actual, expected, related)
+        } else if i < site.offset + syntax.child_count.to_u64() {
+            // Luau tests one value for each expression here.
+            check_certain_failure(mut facts, document, value, actual, expected)
+        }
+    }
+    if facts.types.mode != .Strict { return }
+    let .Variadic(rest) = args.tail else { return }
+    let .Some(value) = argument_node(document, site, args.head.len()) else { return }
+    // The same values go to every remaining parameter, so one mismatch is enough.
+    let issues = facts.types.issues.len()
+    for i in args.head.len()..facts.types.store.packs[params.raw.to_u64()].head.len() + 1 {
+        let .Some(expected) = expected_item(facts.types.store, params, i) else { return }
+        if generic && !refuses_argument(mut facts, document, function, i, rest) { continue }
+        let related = parameter_label(facts.types.store, params, i)
+        value_mismatch(mut facts, document, value, rest, expected, related)
+        if facts.types.issues.len() != issues { return }
+    }
+}
+
+/// Whether no choice of its generics lets `function` take `actual` at `index`. A plain comparison
+/// would hold the parameter to the generics themselves, which nothing but they would fit.
+priv fn refuses_argument(mut facts: Inference, document: Document, function: u64, index: u64, actual: TypeId) -> bool {
+    let params = facts.types.store.functions[function].parameters.raw.to_u64()
+    let count = std.num.max(facts.types.store.packs[params].head.len(), index + 1)
+    let never = primitive_type(mut facts.types.store, .Never)
+    let any = primitive_type(mut facts.types.store, .Any)
+    // The other arguments fit every parameter, so only this one can fail.
+    let given = OverloadArguments { head: Vec.filled(count, PackItem { label: .None, ty: never }), evidence: [], never, any }
+    given.head[index].ty = actual
+    // What a generic pack stands for depends on the other arguments, as in `pcall(f, ...)`.
+    let rest: PackTail = if facts.types.store.packs[params].tail is .Generic(_) | .Inferred(_) { .Unavailable } else { .Closed }
+    compare_arguments(mut facts, document, function, given, rest) == .No
+}
+
+/// The expression that gives argument `index`. The last one can give several. A callable table that
+/// is its own first argument has none, since `__call` declares what it takes.
+priv fn argument_node(document: Document, site: CheckedCall, index: u64) -> Option<Node> {
+    if index >= site.offset {
+        let list = last_child(document.tree, site.call)
+        if list.child_count == 0 { return .None }
+        let at = std.num.min(index - site.offset, list.child_count.to_u64() - 1)
+        return .Some(child_at(parsed_file(document), list, at.to_u32()))
+    }
+    if site.receiver.is_none() || index + 1 != site.offset { return .None }
+    let target = first_child(document.tree, site.call)
+    let method = if target.kind == .Instantiate { first_child(document.tree, target) } else { target }
+    if method.kind == .Method { .Some(first_child(document.tree, method)) } else { .None }
+}
+
+priv fn parameter_label(store: TypeStore, params: PackId, index: u64) -> Option<u32> {
+    let head = store.packs[params.raw.to_u64()].head.view_of()
+    if index < head.len() { head[index].label } else { .None }
+}
+
+priv fn check_count(mut facts: Inference, document: Document, site: CheckedCall, function: u64, args: TypePack) {
+    let params = facts.types.store.functions[function].parameters.raw.to_u64()
+    let wanted = facts.types.store.packs[params].head.len()
+    let given = args.head.len()
+    let closed = facts.types.store.packs[params].tail == .Closed
+    let wrong = if given > wanted {
+        // A body ignores extra arguments.
+        closed && !facts.types.store.functions[function].has_body
+    } else {
+        args.tail == .Closed && needs_argument(mut facts, document, params, given)
+    }
+    if !wrong { return }
+    let least = wanted
+    while least > 0 && !needs_argument(mut facts, document, params, least - 1) { least -= 1 }
+    let limits = ArgumentLimits { least, most: if closed { .Some(wanted) } else { .None } }
+    let message = count_message(limits, given, args.tail != .Closed, site.offset)
+    if facts.types.mode == .Strict {
+        type_problem(mut facts, document, callee_span(document, site.call), "argument-count", message, .None)
+    } else {
+        type_problem(mut facts, document, node_span(document, site.call), "checked-call", "This call fails at runtime. $message", .None)
+    }
+}
+
+/// Whether a call cannot leave out every parameter from `start` on.
+priv fn needs_argument(mut facts: Inference, document: Document, params: u64, start: u64) -> bool {
+    for i in start..facts.types.store.packs[params].head.len() {
+        let ty = facts.types.store.packs[params].head[i].ty
+        if takes_nil(mut facts, document, ty, 0) != .No { continue }
+        // A parameter that is still inferred might end up `unknown`. A declared generic cannot.
+        let open = opened_context(mut facts, document, ty)
+        if facts.types.store.nodes[open.raw.to_u64()] is .Named(_) || !symbolic(facts.types.store, open) { return true }
+    }
+    false
+}
+
+/// Leaves out the arguments that the call does not spell, unless they are the ones too many.
+priv fn count_message(limits: ArgumentLimits, given: u64, more: bool, hidden: u64) -> str {
+    let implied = if limits.most is .Some(most) && most < hidden { 0 } else { std.num.min(hidden, given) }
+    let least = limits.least - std.num.min(implied, limits.least)
+    let wanted = "at least $least"
+    let last = least
+    if limits.most is .Some(most) {
+        last = most - implied
+        wanted = if least == last { "$last" } else { "$least to $last" }
+    }
+    let noun = if last == 1 { "argument" } else { "arguments" }
+    let count = if more { "at least ${given - implied}" } else { "${given - implied}" }
+    let note = if implied < hidden { " with the receiver" } else { "" }
+    "Expected $wanted $noun, got $count$note."
+}
+
+/// Reports an argument that has no value in common with what a checked function takes.
+priv fn check_certain_failure(mut facts: Inference, document: Document, value: Node, actual: TypeId, expected: TypeId) {
+    if symbolic(facts.types.store, actual) || symbolic(facts.types.store, expected) { return }
+    let .Some(given) = argument_values(mut facts, document, actual) else { return }
+    let .Some(taken) = argument_values(mut facts, document, expected) else { return }
+    if given.suppress || taken.suppress || holds_nothing(given) { return }
+    if !holds_nothing(combine_scalars(move given, move taken, .Intersection)) { return }
+    let .Some(want) = type_description(facts.types, document, expected) else { return }
+    let .Some(got) = type_description(facts.types, document, actual) else { return }
+    let span = node_span(document, ungrouped(document.tree, value))
+    type_problem(mut facts, document, span, "checked-call", "This call fails at runtime. Expected '$want', got '$got'.", .None)
+}
+
+priv fn argument_values(mut facts: Inference, document: Document, ty: TypeId) -> Option<Scalar> {
+    let work = ScalarWork {}
+    bounded_scalar(facts.types, document, ty, mut facts.check_budget, mut work)
+}
+
+priv fn holds_nothing(set: Scalar) -> bool {
+    set.mask == 0 && !set.excluded && set.strings.is_empty()
+}
