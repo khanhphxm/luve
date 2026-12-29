@@ -8,6 +8,7 @@ priv struct CallSolver {
     prefixes: Vec<Vec<PackItem>> = [],
     guards: Vec<Scalar> = [],
     arguments: Vec<TypePack> = [],
+    sites: Map<u32, CallSite> = [],
     applications: Vec<Vec<TypeArgument>> = [],
     alternatives: Vec<ReturnEvidence> = [],
     return_steps: u64 = 65_536,
@@ -32,6 +33,7 @@ priv enum CallWork {
 @derive(Copy)
 priv enum ValueWork {
     Item(PackId, u64),
+    Member(TypeId, u32),
     Apply(TypeId, u32),
     Iterator(TypeId, IteratorKind, u32),
     Unary(TokenKind, TypeId),
@@ -101,8 +103,9 @@ priv fn needs_call_edge(facts: Inference, results: PackId) -> bool {
     false
 }
 
-priv fn pending_invocation(mut facts: Inference, callee: TypeId, move args: TypePack) -> PackId {
+priv fn pending_invocation(mut facts: Inference, callee: TypeId, move args: TypePack, site: Option<CallSite>) -> PackId {
     let arguments = facts.solver.arguments.len().to_u32()
+    if site is .Some(syntax) { facts.solver.sites.insert(arguments, syntax) }
     facts.solver.arguments.push(move args)
     let task = facts.solver.tasks.len()
     let target = provisional_pack(mut facts)
@@ -152,17 +155,23 @@ priv fn pending_input(facts: Inference, work: CallWork) -> Option<u32> {
         .Forward { source, .. } => pending_pack(store, source),
         .Invoke { callee, arguments, .. } => {
             if blocked(store, callee) is .Some(task) { return .Some(task) }
-            let function = optional_function(types, callee) ?? callee
-            let index = signature_of(store, unaliased(types, function))?
-            let signature: view Signature = store.functions[index]
-            if !polymorphic(signature) { return pending_pack(store, signature.returns) }
+            let source = unaliased(types, callee)
+            let function = if store.nodes[source.raw.to_u64()] is .Optional(inner) { unaliased(types, inner) } else { source }
             let vars = ResultVariables {}
-            inspect_results(store, signature.returns, mut vars, 0)
+            let inspect_arguments = true
+            if signature_of(store, function) is .Some(index) {
+                let signature: view Signature = store.functions[index]
+                if !polymorphic(signature) { return pending_pack(store, signature.returns) }
+                inspect_results(store, signature.returns, mut vars, 0)
+                inspect_arguments = !signature.generics.is_empty()
+            } else if store.nodes[function.raw.to_u64()] is .Intersection(_) {
+                inspect_type(store, function, mut vars, 0)
+            }
             if vars.blocked.is_some() { return vars.blocked }
             let args: view TypePack = facts.solver.arguments[arguments.to_u64()]
             for item in args.head {
                 if blocked(store, item.ty) is .Some(task) { return .Some(task) }
-                if !signature.generics.is_empty() {
+                if inspect_arguments {
                     inspect_type(store, item.ty, mut vars, 0)
                     if vars.blocked.is_some() { return vars.blocked }
                 }
@@ -191,7 +200,7 @@ priv fn pending_input(facts: Inference, work: CallWork) -> Option<u32> {
                 if pending_pack(store, pack) is .Some(task) { return .Some(task) }
                 blocked(store, expected_item(store, pack, i.to_u64())?)
             }
-            .Unary(_, ty) | .Narrow(ty, _) => blocked(store, ty),
+            .Unary(_, ty) | .Narrow(ty, _) | .Member(ty, _) => blocked(store, ty),
             .Join(a, b) | .Binary(_, a, b) => if blocked(store, a) is .Some(task) { .Some(task) } else { blocked(store, b) },
         },
     }
@@ -265,29 +274,34 @@ priv fn finish_call(mut facts: Inference, document: Document, work: CallWork) {
             append_pack(mut facts, target, source, move head)
         }
         .Invoke { target, callee, arguments, .. } => {
-            let ty = optional_function(facts.types, callee) ?? callee
-            let function = callable_alias(mut facts, document, ty)
-            let .Some(index) = signature_of(facts.types.store, function) else {
-                facts.types.store.packs[target.raw.to_u64()].tail = .Unavailable
+            let function = invoked_type(mut facts, document, callee)
+            let index = signature_of(facts.types.store, function)
+            if index is .Some(i) && !polymorphic(facts.types.store.functions[i]) {
+                let source = facts.types.store.functions[i].returns
+                append_pack(mut facts, target, source, [])
                 return
             }
-            if !polymorphic(facts.types.store.functions[index]) {
-                let source = facts.types.store.functions[index].returns
-                append_pack(mut facts, target, source, [])
-            } else {
-                let empty = TypePack { head: [], tail: .Closed }
-                let args = std.mem.replace(mut facts.solver.arguments[arguments.to_u64()], move empty)
-                if args.tail is .Pending(task) {
-                    let pack = produced_pack(facts.solver, task)
-                    extend_list(mut facts, mut args, pack)
-                }
-                let result = instantiate_returns(mut facts, document, index, args)
+            let empty = TypePack { head: [], tail: .Closed }
+            let args = std.mem.replace(mut facts.solver.arguments[arguments.to_u64()], move empty)
+            if args.tail is .Pending(task) {
+                let pack = produced_pack(facts.solver, task)
+                extend_list(mut facts, mut args, pack)
+            }
+            if index is .Some(i) {
+                let result = instantiate_returns(mut facts, document, i, args)
                 facts.types.store.packs[target.raw.to_u64()] = move result
+            } else if facts.types.store.nodes[function.raw.to_u64()] is .Intersection(_)
+                && facts.solver.sites.lookup(arguments) is .Some(site)
+            {
+                resolve_overload(mut facts, document, target, function, args, site)
+            } else {
+                facts.types.store.packs[target.raw.to_u64()].tail = .Unavailable
             }
         }
         .Value { target, operation } => {
             let ty = match operation {
                 .Item(pack, i) => returned_type(mut facts.types.store, pack, i),
+                .Member(owner, token) => annotated_member(mut facts, document, owner, token),
                 .Apply(source, i) => {
                     let args = std.mem.take(mut facts.solver.applications[i.to_u64()])
                     let ty = callable_alias(mut facts, document, source)

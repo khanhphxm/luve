@@ -1,0 +1,388 @@
+namespace luau_lsp
+
+/// What a call of an intersection picks. `Unique` holds the function with its generics replaced.
+@derive(Copy, Eq)
+priv enum OverloadChoice {
+    Unique(TypeId),
+    Ambiguous,
+    NoMatch,
+    /// Some part is not known, so another overload could be the right one.
+    Unknown,
+}
+
+/// Whether Luau has settled the type of an argument when it picks an overload.
+@derive(Copy, Eq)
+priv enum Evidence {
+    Settled,
+    /// A literal can still become a singleton or its primitive type.
+    Free,
+    /// An unknown type, or a `string` or `boolean` that can come from such a literal.
+    Soft,
+}
+
+priv struct OverloadArguments {
+    head: Vec<PackItem>,
+    /// By position in `head`.
+    evidence: Vec<Evidence>,
+    never: TypeId,
+    any: TypeId,
+    /// Some argument is a parameter whose type is still open.
+    unsolved: bool = false,
+}
+
+/// How one overload takes the arguments, in the way of Luau 0.751's `OverloadResolver`.
+@derive(Copy, Eq)
+priv enum OverloadFit {
+    Fits,
+    /// Only if a free argument gets a type that fits.
+    Assumes,
+    /// One of the two above.
+    Loose,
+    Mismatch,
+    WrongCount,
+    Unsure,
+}
+
+@derive(Copy)
+priv struct OverloadMember {
+    /// The type as written, to tell whether two members apply one alias alike.
+    source: TypeId,
+    ty: TypeId,
+    function: u64,
+}
+
+priv struct OverloadMembers {
+    functions: Vec<OverloadMember> = [],
+    /// Whether another member cannot be called.
+    mixed: bool = false,
+    complete: bool = true,
+}
+
+/// The overload of the intersection `source` that a call with `args` selects. `syntax` is its
+/// `Arguments`, and `offset` is 1 if `args` starts with a receiver that is not in there. The
+/// choice does not prefer the most specific overload, because Luau does not.
+priv fn choose_overload(
+    mut facts: Inference,
+    document: Document,
+    source: TypeId,
+    args: TypePack,
+    syntax: Node,
+    offset: u64,
+) -> OverloadChoice {
+    let members = overload_members(mut facts, document, source)
+    if members.functions.is_empty() { return .Unknown }
+    let given = overload_arguments(mut facts, document, args, syntax, offset)
+    if members.complete && !members.mixed && one_function(facts.types.store, members.functions) {
+        return selected_overload(mut facts, document, members.functions[0], args, given.unsolved)
+    }
+    let fits: Option<OverloadMember> = .None
+    let assumed: Option<OverloadMember> = .None
+    let loose: Option<OverloadMember> = .None
+    let mismatch: Option<OverloadMember> = .None
+    let loose_count: u64 = 0
+    let mismatches: u64 = 0
+    let unsure = !members.complete
+    for member in members.functions {
+        match overload_fit(mut facts, document, member.function, mut given, args.tail) {
+            .Fits => {
+                // Nothing that is still unknown can undo this.
+                if fits.is_some() { return .Ambiguous }
+                fits = .Some(member)
+            }
+            .Assumes => if assumed.is_none() { assumed = .Some(member) },
+            .Loose => {
+                loose = .Some(member)
+                loose_count += 1
+            }
+            .Mismatch => {
+                mismatch = .Some(member)
+                mismatches += 1
+            }
+            .WrongCount => {}
+            .Unsure => unsure = true,
+        }
+    }
+    if unsure { return .Unknown }
+    if loose_count > 0 && (loose_count > 1 || fits.is_some() || assumed.is_some()) { return .Unknown }
+    let chosen = if fits.is_some() { fits } else if assumed.is_some() { assumed } else { loose }
+    // Luau reports the arguments of the only overload with the right count, but still uses it.
+    if chosen.is_none() && mismatches == 1 { chosen = mismatch }
+    let .Some(member) = chosen else { return .NoMatch }
+    selected_overload(mut facts, document, member, args, given.unsolved)
+}
+
+priv fn spend_overload(mut facts: Inference, count: u64) -> bool {
+    let enough = count <= facts.overload_left
+    facts.overload_left -= std.num.min(count, facts.overload_left)
+    enough
+}
+
+/// The functions in an intersection, in written order. Like Luau, visits each nested intersection
+/// once, but keeps a function that is there twice.
+priv fn overload_members(mut facts: Inference, document: Document, root: TypeId) -> OverloadMembers {
+    let found = OverloadMembers {}
+    let seen: Set<u32> = Set.new()
+    let next: Vec<TypeId> = [root]
+    while next.try_pop() is .Some(source) {
+        if !spend_overload(mut facts, 1) {
+            found.complete = false
+            return found
+        }
+        let ty = opened_context(mut facts, document, source)
+        match facts.types.store.nodes[ty.raw.to_u64()] {
+            .Function(i) => found.functions.push(OverloadMember { source: unaliased(facts.types, source), ty, function: i.to_u64() }),
+            .Suppressed(inner) => next.push(inner),
+            .Intersection(i) => {
+                if !seen.insert(i) { continue }
+                let count = facts.types.store.joins[i.to_u64()].len()
+                if !spend_overload(mut facts, count) {
+                    found.complete = false
+                    return found
+                }
+                for j in 0..count { next.push(facts.types.store.joins[i.to_u64()][count - 1 - j]) }
+            }
+            .Table(_) | .StringLiteral(_) | .BooleanLiteral(_) => found.mixed = true,
+            .Primitive(kind) if kind != .Never => found.mixed = true,
+            _ => found.complete = false,
+        }
+    }
+    found
+}
+
+/// Luau calls an intersection of one function with itself like that function. Two functions that
+/// are only written alike are two overloads.
+priv fn one_function(store: TypeStore, members: [OverloadMember]) -> bool {
+    let first = members[0]
+    for member in members {
+        if member.ty != first.ty && !same_application(store, member.source, first.source) { return false }
+    }
+    true
+}
+
+priv fn same_application(store: TypeStore, a: TypeId, b: TypeId) -> bool {
+    let .Applied(i) = store.nodes[a.raw.to_u64()] else { return false }
+    let .Applied(j) = store.nodes[b.raw.to_u64()] else { return false }
+    let first: view AppliedType = store.applications[i.to_u64()]
+    let second: view AppliedType = store.applications[j.to_u64()]
+    if first.alias != second.alias || first.arguments.len() != second.arguments.len() { return false }
+    for at in 0..first.arguments.len() {
+        let .Type(x) = first.arguments[at] else { return false }
+        let .Type(y) = second.arguments[at] else { return false }
+        let fuel = MAX_TYPE_DEPTH
+        if !same_type(store, x, y, mut fuel) { return false }
+    }
+    true
+}
+
+/// Narrows literals for the comparison only. What a generic stands for comes from `args`.
+priv fn overload_arguments(mut facts: Inference, document: Document, args: TypePack, syntax: Node, offset: u64) -> OverloadArguments {
+    let file = parsed_file(document)
+    let never = primitive_type(mut facts.types.store, .Never)
+    let any = primitive_type(mut facts.types.store, .Any)
+    let count = args.head.len()
+    let given = OverloadArguments { head: args.head.clone(), evidence: Vec.filled(count, Evidence.Settled), never, any }
+    for i in 0..count {
+        let ty = args.head[i].ty
+        match facts.types.store.nodes[unaliased(facts.types, ty).raw.to_u64()] {
+            // Inside its own function, Luau lets a generic fit everything.
+            .Named(id) if document.resolution.bindings[id.raw.to_u64()].kind == .Generic => {
+                given.head[i].ty = never
+                continue
+            }
+            .Inferred(_) if !facts.parameters_settled => {
+                given.head[i].ty = never
+                given.evidence[i] = .Free
+                given.unsolved = true
+                continue
+            }
+            // This too can be a literal.
+            .Pending(_) | .Unavailable => {
+                given.evidence[i] = .Soft
+                continue
+            }
+            _ => {}
+        }
+        if i < offset || syntax.child_count == 0 { continue }
+        // The last expression can give more than one argument.
+        let at = std.num.min(i - offset, syntax.child_count.to_u64() - 1)
+        let value = child_at(file, syntax, at.to_u32())
+        if at == i - offset && overload_literal(facts, document, value) is .Some(token) {
+            if singleton_type(mut facts.types.store, file, token) is .Some(literal) {
+                given.head[i].ty = literal
+                given.evidence[i] = .Free
+                continue
+            }
+        }
+        if can_hide_literal(facts, document, value) && scalar_values(mut facts, document, ty) is .Some(set) {
+            let literal = set.mask & SCALAR_BOOLEAN != 0 || set.excluded || !set.strings.is_empty()
+            if literal && set.mask & SCALAR_OTHER == 0 { given.evidence[i] = .Soft }
+        }
+    }
+    given
+}
+
+/// Whether Luau can still see a literal behind the type of an expression.
+priv fn can_hide_literal(facts: Inference, document: Document, expr: Node) -> bool {
+    let value = ungrouped(document.tree, expr)
+    match value.kind {
+        .Name => if target_at(document, value.first) is .Some(.Bound(id)) { !facts.annotated[id.raw.to_u64()] } else { true },
+        .Call | .IfExpr => true,
+        .Binary => operator_kind(document, value) is .ReservedAnd | .ReservedOr,
+        _ => false,
+    }
+}
+
+priv fn scalar_values(mut facts: Inference, document: Document, ty: TypeId) -> Option<Scalar> {
+    let work = ScalarWork {}
+    bounded_scalar(facts.types, document, ty, mut facts.budget, mut work)
+}
+
+/// Leaves `given` as it was.
+priv fn overload_fit(
+    mut facts: Inference,
+    document: Document,
+    function: u64,
+    mut given: OverloadArguments,
+    rest: PackTail,
+) -> OverloadFit {
+    let pack = facts.types.store.functions[function].parameters
+    let tail = facts.types.store.packs[pack.raw.to_u64()].tail
+    let ignores = facts.types.store.functions[function].has_body && tail == .Closed
+    let wanted = facts.types.store.packs[pack.raw.to_u64()].head.len()
+    let count = given.head.len()
+    if count > wanted && tail == .Closed && !ignores { return .WrongCount }
+    if !spend_overload(mut facts, 1 + count / STEPS_PER_ITEM) { return .Unsure }
+    let omitted = count < wanted && rest == .Closed
+    if omitted {
+        for i in count..wanted {
+            let ty = facts.types.store.packs[pack.raw.to_u64()].head[i].ty
+            match takes_nil(mut facts, document, ty, 0) {
+                .Yes => {}
+                .No => return .WrongCount,
+                .Undetermined => return .Unsure,
+            }
+        }
+    }
+    let assumes = false
+    let loose = false
+    let doubtful: Vec<(u64, TypeId)> = []
+    for i in 0..count {
+        let evidence = given.evidence[i]
+        if evidence == .Settled { continue }
+        // A generic pack absorbs the remaining values without constraining a literal.
+        if i >= wanted && tail is .Generic(_) { continue }
+        let formal = expected_item(facts.types.store, pack, i)
+        if formal is .Some(ty) {
+            let open = opened_context(mut facts, document, ty)
+            if facts.types.store.nodes[open.raw.to_u64()] == TypeNode.Primitive(.Unknown) { continue }
+        }
+        if evidence == .Free && (formal.is_some() || ignores) {
+            // Luau accepts an omitted optional suffix as a match, not a potential match.
+            assumes = !omitted
+        } else { loose = true }
+        if evidence == .Soft && formal is .Some(ty) && takes_some_literal(mut facts, document, given.head[i].ty, ty) {
+            doubtful.push((i, given.head[i].ty))
+            given.head[i].ty = given.never
+        }
+    }
+    // An omitted argument says nothing about a generic.
+    if rest == .Closed && count < wanted {
+        given.head.reserve(wanted - count)
+        for _ in count..wanted { given.head.push(PackItem { label: .None, ty: given.never }) }
+    }
+    let relation = compare_arguments(mut facts, document, function, given, rest)
+    given.head.truncate(count)
+    for entry in doubtful { given.head[entry.0].ty = entry.1 }
+    match relation {
+        .Undetermined => .Unsure,
+        .No => .Mismatch,
+        .Yes => if !doubtful.is_empty() { .Unsure } else if assumes { .Assumes } else if loose { .Loose } else { .Fits },
+    }
+}
+
+/// Whether a call can leave out a parameter of this type.
+priv fn takes_nil(mut facts: Inference, document: Document, ty: TypeId, depth: u64) -> Relation {
+    if depth >= MAX_TYPE_DEPTH || !spend_overload(mut facts, 1) { return .Undetermined }
+    let open = opened_context(mut facts, document, ty)
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Optional(_) | .Primitive(.Nil | .Any | .Unknown) => .Yes,
+        .Suppressed(inner) => takes_nil(mut facts, document, inner, depth + 1),
+        .Union(i) => {
+            let all: Relation = .No
+            for j in 0..facts.types.store.joins[i.to_u64()].len() {
+                let member = facts.types.store.joins[i.to_u64()][j]
+                match takes_nil(mut facts, document, member, depth + 1) {
+                    .Yes => return .Yes,
+                    .No => {}
+                    .Undetermined => all = .Undetermined,
+                }
+            }
+            all
+        }
+        .Named(id) => if document.resolution.bindings[id.raw.to_u64()].kind == .Generic { .No } else { .Undetermined },
+        .Applied(_) | .Operation(_) | .Pending(_) | .Unavailable => .Undetermined,
+        _ => .No,
+    }
+}
+
+/// Whether `formal` takes only some of the literals that `actual` can stand for.
+priv fn takes_some_literal(mut facts: Inference, document: Document, actual: TypeId, formal: TypeId) -> bool {
+    let .Some(a) = scalar_values(mut facts, document, actual) else { return false }
+    let .Some(b) = scalar_values(mut facts, document, formal) else { return false }
+    if scalar_subset(a, b) { return false }
+    let shared = combine_scalars(move a, move b, .Intersection)
+    let boolean = shared.mask & SCALAR_BOOLEAN
+    boolean == SCALAR_TRUE || boolean == SCALAR_FALSE || !shared.excluded && !shared.strings.is_empty()
+}
+
+/// Compares only what the function takes. Luau ignores its results here.
+priv fn compare_arguments(mut facts: Inference, document: Document, function: u64, given: OverloadArguments, rest: PackTail) -> Relation {
+    let work = new_match(0, given.head, rest, given.any)
+    let steps = std.num.min(RELATION_STEPS, (facts.overload_left + 1) * STEPS_PER_ITEM)
+    work.steps = steps
+    let state = RelationWork { first_type: work.types.len(), first_pack: work.packs.len(), budget: facts.budget }
+    let generic = polymorphic(facts.types.store.functions[function])
+    let scope: u32 = 0
+    if generic {
+        state.frames = 1
+        scope = signature_scope(facts.types.store, document, mut work, function, 0)
+        for _ in 0..work.types.len() { state.types.push(SlotBounds { frame: 0 }) }
+        for _ in 0..work.packs.len() { state.packs.push(.None) }
+    }
+    let passed = PackView { part: PackPart { source: .Arguments } }
+    let taken = PackView { part: signature_part(facts.types.store, facts.types.store.functions[function], scope) }
+    let answer = compare_packs(facts.types, document, mut work, mut state, passed, taken, 1)
+    if generic && answer.relation == .Yes {
+        answer = settle_bounds(facts.types, document, mut work, mut state, 0, 1)
+    }
+    facts.budget = state.budget
+    let _ = spend_overload(mut facts, (steps - work.steps) / STEPS_PER_ITEM)
+    if state.blurred { .Undetermined } else { answer.relation }
+}
+
+/// The function of `member` for this call only.
+priv fn selected_overload(
+    mut facts: Inference,
+    document: Document,
+    member: OverloadMember,
+    args: TypePack,
+    unsolved: bool,
+) -> OverloadChoice {
+    if !polymorphic(facts.types.store.functions[member.function]) { return .Unique(member.ty) }
+    if unsolved { return .Unknown }
+    let bindings = ExplicitBindings { inferred: bind_arguments(mut facts, document, member.function, args) }
+    if !facts.types.store.functions[member.function].generics.is_empty() {
+        bindings.named = infer_named(mut facts, document, member.function, args)
+    }
+    for entry in bindings.inferred {
+        if available_type(facts.types.store, entry.ty).is_none() { return .Unknown }
+    }
+    for entry in bindings.named {
+        let known = match entry.value {
+            .Type(ty) => available_type(facts.types.store, ty).is_some(),
+            .Pack(pack) => !(facts.types.store.packs[pack.raw.to_u64()].tail is .Unavailable | .Pending(_)),
+        }
+        if !known { return .Unknown }
+    }
+    if specialize_signature(mut facts, document, member.function, move bindings) is .Some(ty) { .Unique(ty) } else { .Unknown }
+}

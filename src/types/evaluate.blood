@@ -45,24 +45,9 @@ priv fn flow_expression(mut facts: Inference, document: Document, node: Node) ->
         }
         .Instantiate => {
             let callee = flow_expression(mut facts, document, first_child(tree, node))?
-            if facts.types.store.nodes[callee.raw.to_u64()] is .Inferred(_) {
-                unsupported_parameter(mut facts, callee)
-                return .None
-            }
-            if facts.applications.lookup(node.end) is .Some(ty) { return .Some(ty) }
-            let supplied = read_application(mut facts.types.store, document, node)?
-            let ty = callable_alias(mut facts, document, callee)
-            .Some(pending_application(mut facts, ty, move supplied))
+            flow_application(mut facts, document, node, callee)
         }
-        .Member | .Method | .Index => {
-            if flow_expression(mut facts, document, first_child(tree, node)) is .Some(owner) {
-                unsupported_parameter(mut facts, owner)
-            }
-            if node.kind == .Index {
-                let _ = flow_expression(mut facts, document, last_child(tree, node))
-            }
-            .None
-        }
+        .Member | .Method | .Index => flow_member(mut facts, document, node).1,
         .Block => {
             let _ = flow_block(mut facts, document, node)
             .None
@@ -103,7 +88,8 @@ priv fn flow_read(mut facts: Inference, document: Document, token: u32) -> Optio
 }
 
 priv fn flow_call(mut facts: Inference, document: Document, node: Node) -> Option<PackId> {
-    let callee = flow_expression(mut facts, document, first_child(document.tree, node))
+    let target = first_child(document.tree, node)
+    let (receiver, callee) = flow_callee(mut facts, document, target)
     let arguments = last_child(document.tree, node)
     if asserted_condition(document, node) is .Some(condition) {
         let args = expression_list(mut facts, document, arguments)
@@ -140,12 +126,29 @@ priv fn flow_call(mut facts: Inference, document: Document, node: Node) -> Optio
         }
         return .None
     }
-    let callable = optional_function(facts.types, fn_type) ?? fn_type
-    let fn_id = callable_alias(mut facts, document, callable)
+    let fn_id = invoked_type(mut facts, document, fn_type)
     let store = facts.types.store
-    if blocked(store, fn_id).is_some() {
-        let args = delayed_arguments(mut facts, document, fn_id, arguments)
-        return .Some(pending_invocation(mut facts, fn_id, move args))
+    if store.nodes[fn_id.raw.to_u64()] is .Pending(_) | .Intersection(_) {
+        let args = delayed_arguments(mut facts, document, fn_id, arguments, receiver)
+        let site = CallSite {
+            token: callee_token(document.tree, target),
+            arguments: last_child_index(document.tree, node),
+            offset: receiver_offset(receiver),
+        }
+        // A free parameter can take its upper bound from an overload. Once generalized,
+        // it is no longer a variable that the call can constrain.
+        if facts.types.store.nodes[fn_id.raw.to_u64()] is .Intersection(_)
+            && args.head.any({ item => facts.types.store.nodes[item.ty.raw.to_u64()] is .Inferred(_) })
+            && !has_syntax_error(parsed_file(document), arguments.first, arguments.end)
+        {
+            let choice = choose_overload(mut facts, document, fn_id, args, arguments, site.offset)
+            if choice is .Unique(selected) && signature_of(facts.types.store, selected) is .Some(index) {
+                if site.token is .Some(token) { record_choice(mut facts.types, token, fn_id, choice) }
+                constrain_arguments(mut facts, document, index, args)
+                return .Some(facts.types.store.functions[index].returns)
+            }
+        }
+        return .Some(pending_invocation(mut facts, fn_id, move args, .Some(site)))
     }
     let .Some(index) = signature_of(store, fn_id) else {
         unsupported_parameter(mut facts, fn_id)
@@ -156,15 +159,26 @@ priv fn flow_call(mut facts: Inference, document: Document, node: Node) -> Optio
     let returns = store.functions[index].returns
     let generic = polymorphic(store.functions[index])
     let args = if !store.functions[index].inferred.is_empty() {
-        delayed_arguments(mut facts, document, fn_id, arguments)
+        delayed_arguments(mut facts, document, fn_id, arguments, receiver)
     } else {
-        expect_list(mut facts, document, arguments, params, .Argument, .Some(index))
+        expect_list(mut facts, document, arguments, params, receiver_offset(receiver), .Argument, .Some(index))
         if !generic && facts.parameters.variables.is_empty() {
             visit_values(mut facts, document, arguments)
             return .Some(returns)
         }
-        expression_list(mut facts, document, arguments)
+        argument_list(mut facts, document, arguments, receiver)
     }
+    constrain_arguments(mut facts, document, index, args)
+    // A sibling body can have run already, but its captures still belong to the sibling's
+    // generalization scope. Keep the call edge when forwarding an unresolved capture.
+    if generic || needs_call_edge(facts, returns) {
+        return .Some(pending_invocation(mut facts, fn_id, move args, .None))
+    }
+    .Some(returns)
+}
+
+priv fn constrain_arguments(mut facts: Inference, document: Document, index: u64, args: TypePack) {
+    let params = facts.types.store.functions[index].parameters
     for i in 0..args.head.len() {
         if expected_item(facts.types.store, params, i) is .Some(expected)
             && !mentions_formal(mut facts, index, expected)
@@ -172,12 +186,6 @@ priv fn flow_call(mut facts: Inference, document: Document, node: Node) -> Optio
             expect_parameter(mut facts, document, args.head[i].ty, expected)
         }
     }
-    // A sibling body can have run already, but its captures still belong to the sibling's
-    // generalization scope. Keep the call edge when forwarding an unresolved capture.
-    if generic || needs_call_edge(facts, returns) {
-        return .Some(pending_invocation(mut facts, fn_id, move args))
-    }
-    .Some(returns)
 }
 
 priv fn flow_statement(mut facts: Inference, document: Document, node: Node) -> FlowExit {
@@ -199,6 +207,9 @@ priv fn flow_statement(mut facts: Inference, document: Document, node: Node) -> 
                 if target.kind == .Name {
                     let signature = body_signature(facts, document, node)
                     assign_binding(mut facts, document, target.first, signature, .Function)
+                } else if target.kind is .Member | .Method {
+                    let (_, member) = flow_member(mut facts, document, target)
+                    context_method(mut facts, document, target, last_child_index(tree, node), member)
                 } else {
                     let _ = flow_expression(mut facts, document, target)
                 }
