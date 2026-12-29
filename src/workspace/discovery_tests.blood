@@ -1,9 +1,21 @@
 namespace luau_lsp
 
 /// The paths found below `roots`, sorted and without `base`, or the error's name.
-priv fn sources_in(base: str, roots: [str]) -> str needs { std.sys.Fs, ConfigFiles } {
-    let paths = try { workspace_sources(roots)? } catch {
-        e => return std.text.show(e).replace("ConfigError.", ""),
+priv fn sources_in(base: str, roots: [str]) -> str needs { std.sys.Fs, ConfigFiles } fails { std.sys.IoError } {
+    sources_with(no_documents()?, base, roots)
+}
+
+/// `sources_in` while `documents` are open. A fault in the settings gives its message.
+priv fn sources_with(
+    documents: std.SecureMap<str, Document>,
+    base: str,
+    roots: [str],
+) -> str needs { std.sys.Fs, ConfigFiles } {
+    let paths = try { workspace_sources(documents, roots)? } catch {
+        ConfigError.Limit => return "Limit",
+        ConfigError.Unavailable => return "Unavailable",
+        ConfigError.Invalid | ConfigError.Unsupported | ConfigError.Ambiguous | ConfigError.Cycle => return "unexpected",
+        error => return settings_message(error),
     }
     paths.sort()
     std.text.join(paths, " ").replace("$base/", "")
@@ -25,16 +37,16 @@ priv fn check_sources(base: str) needs { std.sys.Fs, ConfigFiles } fails { std.s
     std.sys.Fs.symlink(root, "$base/alias")?
 
     let below = "w/.hidden/.h.luau w/Packages/_Index/p.lua w/a.luau w/dir.luau/in.luau"
-    assert sources_in(base, [root.clone()]) == below
-    assert sources_in(base, ["$base/alias"]) == below.replace("w/", "alias/")
-    assert sources_in(base, ["$root/Packages", root.clone(), root.clone(), "$root/Packages/_Index"]) == below
+    assert sources_in(base, [root.clone()])? == below
+    assert sources_in(base, ["$base/alias"])? == below.replace("w/", "alias/")
+    assert sources_in(base, ["$root/Packages", root.clone(), root.clone(), "$root/Packages/_Index"])? == below
     // Neither root reaches the other here, though one lies inside the other.
-    assert sources_in(base, [root.clone(), "$root/linked"]) == "$below w/linked/secret.luau"
-    assert sources_in(base, [root.clone(), "$root/.git"]) == "w/.git/hooks/x.lua $below"
+    assert sources_in(base, [root.clone(), "$root/linked"])? == "$below w/linked/secret.luau"
+    assert sources_in(base, [root.clone(), "$root/.git"])? == "w/.git/hooks/x.lua $below"
 
-    assert sources_in(base, ["$base/none"]) == ""
-    assert sources_in(base, ["$base/none", "$root/Packages"]) == "w/Packages/_Index/p.lua"
-    assert sources_in(base, [root.clone(), "$root/a.luau"]) == "Unavailable"
+    assert sources_in(base, ["$base/none"])? == ""
+    assert sources_in(base, ["$base/none", "$root/Packages"])? == "w/Packages/_Index/p.lua"
+    assert sources_in(base, [root.clone(), "$root/a.luau"])? == "Unavailable"
 }
 
 /// How many entries `directory` holds, or the error's name.
@@ -48,7 +60,7 @@ priv fn listing_size(directory: std.os.Fd, path: str, max_entries: u64) -> str n
 test "sources are found in memory" {
     provide { std.sys.MemFs, ConfigFiles.Memory } {
         check_sources("/base")?
-        assert sources_in("/base", ["/", "/base/out"]).starts_with("out/secret.luau w/.hidden")
+        assert sources_in("/base", ["/", "/base/out"])?.starts_with("out/secret.luau w/.hidden")
     }
 }
 
@@ -61,13 +73,139 @@ test "sources are found on disk" {
     }
 }
 
+priv fn check_policies(base: str) needs { std.sys.Fs, ConfigFiles } fails { std.sys.IoError } {
+    let root = "$base/w"
+    put_text("$root/luau-lsp.jsonc", r#"{
+        "extends": "./configs/base.json",
+        "exclude": ["vendor/**", "src/*.spec.luau"],
+    }"#)?
+    // Excludes nothing outside its own directory.
+    put_text("$root/configs/base.json", r#"{"exclude":["**"]}"#)?
+    put_text("$root/configs/c.luau", "")?
+    put_text("$root/src/a.luau", "")?
+    put_text("$root/src/a.spec.luau", "")?
+    put_text("$root/src/deep/b.spec.luau", "")?
+    put_text("$root/vendor/v.luau", "")?
+    put_text("$root/vendor/own/luau-lsp.json", "{")?
+    put_text("$root/vendor/own/o.luau", "")?
+    put_text("$root/game/luau-lsp.json", r#"{"include":["src/**"]}"#)?
+    put_text("$root/game/g.luau", "")?
+    put_text("$root/game/src/vendor/h.luau", "")?
+    put_text("$root/game/tools/t.luau", "")?
+    put_text("$root/game/tools/own/luau-lsp.jsonc", "{}")?
+    put_text("$root/game/tools/own/u.luau", "")?
+
+    let found = "w/configs/c.luau w/game/src/vendor/h.luau w/game/tools/own/u.luau w/src/a.luau w/src/deep/b.spec.luau"
+    assert sources_in(base, [root.clone()])? == found
+    // A root keeps to the settings inside it, though the directory around it is excluded.
+    put_text("$root/vendor/own/luau-lsp.json", "{}")?
+    assert sources_in(base, [root.clone(), "$root/vendor"])? == "$found w/vendor/own/o.luau w/vendor/v.luau"
+    assert sources_in(base, [root.clone(), "$root/game/tools"])? ==
+        "w/configs/c.luau w/game/src/vendor/h.luau w/game/tools/own/u.luau w/game/tools/t.luau w/src/a.luau w/src/deep/b.spec.luau"
+}
+
+test "each project settles which of its files are found, in memory" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        check_policies("/base")?
+    }
+}
+
+test "each project settles which of its files are found, on disk" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        let temp = std.r#test.TempDir.with_prefix("discovery")?
+        let checked = try check_policies(temp.path())
+        temp.close()?
+        checked?
+    }
+}
+
+test "an override brings files back from an excluded directory, whatever unrelated ones do" {
+    let cases = [
+        (r#""exclude":["v/**"]"#, "a.luau"),
+        (r#""exclude":["v/"]"#, "a.luau"),
+        (r#""exclude":["v/**/*"]"#, "a.luau"),
+        (r#""exclude":["v/x.luau"]"#, "a.luau v/in/y.luau v/in/z.spec.luau"),
+        (r#""exclude":["v/*"]"#, "a.luau v/in/y.luau v/in/z.spec.luau"),
+        (r#""exclude":["v/**"],"overrides":[{"files":["**/*.spec.luau"],"exclude":[]}]"#, "a.luau v/in/z.spec.luau"),
+        (r#""exclude":["v/**"],"overrides":[{"files":["v/in/**"],"exclude":["v/in/y.luau"]}]"#, "a.luau v/in/z.spec.luau"),
+        (r#""exclude":["v/**"],"overrides":[{"files":["tools/**"],"exclude":[]}]"#, "a.luau"),
+        (r#""overrides":[{"files":["v/in/**"],"exclude":["v/**"]}]"#, "a.luau v/x.luau"),
+        (r#""overrides":[{"files":["**/y.luau"],"exclude":["v/**"]}]"#, "a.luau v/in/z.spec.luau v/x.luau"),
+    ]
+    for (settings, found) in cases {
+        provide { std.sys.MemFs, ConfigFiles.Memory } {
+            put_text("/w/luau-lsp.json", "{$settings}")?
+            for name in ["a", "v/x", "v/in/y", "v/in/z.spec"] {
+                put_text("/w/$name.luau", "")?
+            }
+            assert sources_in("/w", ["/w"])? == found
+        }
+    }
+}
+
+test "an excluded directory may be nested deeper than the limit" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        // The override cannot reach into the directory, so it must not cause a visit.
+        put_text("/w/luau-lsp.json", r#"{"exclude":["d/**"],"overrides":[{"files":["tools/**"],"exclude":[]}]}"#)?
+        put_text("/w/a.luau", "")?
+        put_text("/w${std.text.repeat("/d", MAX_SOURCE_DEPTH + 1)}/x.luau", "")?
+        assert sources_in("/w", ["/w"])? == "a.luau"
+    }
+}
+
+test "open configurations decide in place of those on disk, however they are spelled" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        let documents = no_documents()?
+        put_text("/w/a.luau", "")?
+        put_text("/w/src/b.luau", "")?
+        put_text("/w/luau-lsp.json", r#"{"exclude":["a.luau"]}"#)?
+        std.sys.Fs.symlink("/w", "/alias")?
+        assert sources_with(documents, "/w", ["/w"]) == "src/b.luau"
+        open_as(mut documents, "file:///w/luau-lsp.json", 1, "{}")
+        assert sources_with(documents, "/w", ["/w"]) == "a.luau src/b.luau"
+        // Not on disk, and reached by another path.
+        let unsaved = "file:///alias/src/luau-lsp.jsonc"
+        open_as(mut documents, unsaved, 1, r#"{\"exclude\":[\"b.luau\"]}"#)
+        assert sources_with(documents, "/w", ["/w"]) == "a.luau"
+        close_as(mut documents, unsaved)
+        assert sources_with(documents, "/w", ["/w"]) == "a.luau src/b.luau"
+    }
+}
+
+test "the settings of a root inside another cannot extend a file outside it" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        put_text("/w/base.json", "{}")?
+        put_text("/w/in/luau-lsp.json", r#"{"extends":"../base.json"}"#)?
+        put_text("/w/in/a.luau", "")?
+        assert sources_in("/w", ["/w"])? == "in/a.luau"
+        assert sources_in("/w", ["/w", "/w/in"])? == "configuration paths must stay inside the workspace root"
+    }
+}
+
+test "settings in doubt fail discovery and name the file at fault" {
+    let cases = [
+        ("src/luau-lsp.json", "{", "src/luau-lsp.json: "),
+        ("src/luau-lsp.json", r#"{"extends":"./none.json"}"#, "inherited project configuration was not found"),
+        ("src/luau-lsp.jsonc", "{}", "src/luau-lsp.jsonc: both luau-lsp.jsonc and luau-lsp.json exist"),
+    ]
+    for (path, text, message) in cases {
+        provide { std.sys.MemFs, ConfigFiles.Memory } {
+            put_text("/w/a.luau", "")?
+            put_text("/w/src/luau-lsp.json", "{}")?
+            assert sources_in("/w", ["/w"])? == "a.luau"
+            put_text("/w/$path", text)?
+            assert sources_in("/w", ["/w"])?.starts_with(message)
+        }
+    }
+}
+
 test "directories nested too deep are refused, not left out" {
     provide { std.sys.MemFs, ConfigFiles.Memory } {
         let deepest = "/w${std.text.repeat("/d", MAX_SOURCE_DEPTH)}"
         put_text("$deepest/x.luau", "")?
-        assert sources_in("/w", ["/w"]).ends_with("d/x.luau")
+        assert sources_in("/w", ["/w"])?.ends_with("d/x.luau")
         std.sys.Fs.make_dir_all("$deepest/d")?
-        assert sources_in("/w", ["/w"]) == "Limit"
+        assert sources_in("/w", ["/w"])? == "Limit"
     }
 }
 

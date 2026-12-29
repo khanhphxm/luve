@@ -4,10 +4,11 @@ namespace luau_lsp
 priv const MAX_DIAGNOSTICS: u64 = 100
 
 /// `related` is the declaration that the diagnosed name conflicts with. `help` is a sentence that
-/// says how to fix the error, and is only there when that is clear.
+/// says how to fix the error, and is only there when that is clear. `severity` is never `.Off`.
 priv struct Diagnostic {
     span: ByteSpan,
     code: str,
+    severity: Severity = .Error,
     message: str,
     related: Option<ByteSpan>,
     help: Option<str> = .None,
@@ -15,26 +16,35 @@ priv struct Diagnostic {
 
 /// The errors of a file in source order. While its syntax is broken, those of its names would only
 /// be noise, so `resolution` is not read and can be empty.
-priv fn diagnostic_report(file: ParsedFile, resolution: Resolution) -> Vec<Diagnostic> {
-    if file.tree.errors.is_empty() {
-        binding_report(file, resolution)
+priv fn diagnostic_report(file: ParsedFile, resolution: Resolution, policy: ReportPolicy) -> Vec<Diagnostic> {
+    if policy.file.ignored {
+        []
+    } else if file.tree.errors.is_empty() {
+        binding_report(file, resolution, policy)
     } else {
-        syntax_report(file.tree.errors)
+        syntax_report(file.tree.errors, policy)
     }
 }
 
-priv fn syntax_report(errors: [ParseError]) -> Vec<Diagnostic> {
+priv fn syntax_report(errors: [ParseError], policy: ReportPolicy) -> Vec<Diagnostic> {
+    let severity = reported_severity(policy, "syntax-error", .Error)
+    if severity == .Off {
+        return []
+    }
     // The parser puts its own marker in the last slot.
     let shown = std.num.min(errors.len(), MAX_ERRORS - 1)
-    let report = [syntax_diagnostic(error, "syntax-error") for error in errors[..shown]]
+    let report = [syntax_diagnostic(error, "syntax-error", severity) for error in errors[..shown]]
     std.slice.sort_by_key(mut report, { diagnostic => diagnostic.span.start })
     if shown < errors.len() {
-        report.push(syntax_diagnostic(errors[shown], "too-many-errors"))
+        let limit = reported_severity(policy, "too-many-errors", severity)
+        if limit != .Off {
+            report.push(syntax_diagnostic(errors[shown], "too-many-errors", limit))
+        }
     }
     report
 }
 
-priv fn syntax_diagnostic(error: ParseError, code: str) -> Diagnostic {
+priv fn syntax_diagnostic(error: ParseError, code: str, severity: Severity) -> Diagnostic {
     let message = error.message.clone()
     if !(message.ends_with(".") || message.ends_with("?") || message.ends_with("!")) {
         message.push(".")
@@ -42,66 +52,78 @@ priv fn syntax_diagnostic(error: ParseError, code: str) -> Diagnostic {
     Diagnostic {
         span: ByteSpan { start: error.start, end: error.end },
         code: code.clone(),
+        severity,
         message,
         related: .None,
         help: error.help.clone(),
     }
 }
 
-priv fn binding_report(file: ParsedFile, resolution: Resolution) -> Vec<Diagnostic> {
+priv fn binding_report(file: ParsedFile, resolution: Resolution, policy: ReportPolicy) -> Vec<Diagnostic> {
     if resolution.errors.is_empty() {
         return []
     }
-    let checked = !is_nocheck(file)
-    let errors = [error for error in resolution.errors if checked || error.kind != .DuplicateType]
+    let severities = [reported_severity(policy, binding_code(kind), .Error) for kind in BINDING_ERROR_KINDS]
+    if is_nocheck(file) {
+        severities[kind_index(.DuplicateType)] = .Off
+    }
+    let errors = [error for error in resolution.errors if severities[kind_index(error.kind)] != .Off]
     std.slice.sort_by_key(mut errors, { error => error.token })
-    let truncated = resolution.errors_truncated
-        || checked && resolution.duplicate_types_truncated
-        || errors.len() > MAX_DIAGNOSTICS
+    // A kind that is off must not make it look as if others were left out.
+    let hidden = Severity.Off
+    for kind in BINDING_ERROR_KINDS {
+        if has_more_errors(resolution, kind) {
+            hidden = std.num.max(hidden, severities[kind_index(kind)])
+        }
+    }
+    let truncated = hidden != .Off || errors.len() > MAX_DIAGNOSTICS
     let shown = if truncated { MAX_DIAGNOSTICS - 1 } else { errors.len() }
-    let report = [binding_diagnostic(file, error) for error in errors[..shown]]
+    let report = [
+        binding_diagnostic(file, error, severities[kind_index(error.kind)]) for error in errors[..shown]
+    ]
     if truncated {
-        report.push(Diagnostic {
-            span: token_span(file, errors[shown].token),
-            code: "too-many-errors",
-            message: "Too many errors; the rest are not shown.",
-            related: .None,
-        })
+        for error in errors[shown..] {
+            hidden = std.num.max(hidden, severities[kind_index(error.kind)])
+        }
+        let severity = reported_severity(policy, "too-many-errors", hidden)
+        if severity != .Off {
+            report.push(Diagnostic {
+                span: token_span(file, errors[shown].token),
+                code: "too-many-errors",
+                severity,
+                message: "Too many errors; the rest are not shown.",
+                related: .None,
+            })
+        }
     }
     report
 }
 
-priv fn binding_diagnostic(file: ParsedFile, error: BindingError) -> Diagnostic {
+priv fn binding_code(kind: BindingErrorKind) -> str {
+    match kind {
+        .ConstWrite => "const-write",
+        .DuplicateExport => "duplicate-export",
+        .OuterCapture => "outer-capture",
+        .DuplicateType => "duplicate-type",
+    }
+}
+
+priv fn binding_diagnostic(file: ParsedFile, error: BindingError, severity: Severity) -> Diagnostic {
     let name = quoted_name(file, error.token)
-    let (code, message, help): (str, str, Option<str>) = match error.kind {
+    let (message, help): (str, Option<str>) = match error.kind {
         .ConstWrite => if is_exported_function(file, error.related) {
-            ("const-write", "Cannot reassign exported function $name.", .None)
+            ("Cannot reassign exported function $name.", .None)
         } else {
-            (
-                "const-write",
-                "Cannot reassign constant $name.",
-                .Some("Use 'local' to allow reassignment."),
-            )
+            ("Cannot reassign constant $name.", .Some("Use 'local' to allow reassignment."))
         },
-        .DuplicateExport => (
-            "duplicate-export",
-            "$name is already exported.",
-            .Some("Rename or remove one of the exports."),
-        ),
-        .OuterCapture => (
-            "outer-capture",
-            "Type functions cannot capture outer local $name.",
-            .None,
-        ),
-        .DuplicateType => (
-            "duplicate-type",
-            "Type $name is already declared.",
-            .Some("Rename or remove one of the declarations."),
-        ),
+        .DuplicateExport => ("$name is already exported.", .Some("Rename or remove one of the exports.")),
+        .OuterCapture => ("Type functions cannot capture outer local $name.", .None),
+        .DuplicateType => ("Type $name is already declared.", .Some("Rename or remove one of the declarations.")),
     }
     Diagnostic {
         span: token_span(file, error.token),
-        code,
+        code: binding_code(error.kind),
+        severity,
         message,
         related: .Some(token_span(file, error.related)),
         help,

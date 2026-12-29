@@ -13,13 +13,20 @@ priv struct SourceSearch {
     entries: u64,
     /// Which of the roots were scanned, on their own or as part of another.
     reached: Vec<bool>,
+    /// See `open_project_directories`.
+    open_projects: Vec<Option<std.sys.FileId>>,
 }
 
-/// Every Luau file on disk below `roots`, which are normalized, in no particular order. Hidden and
-/// ignored files count, but `.git` directories do not. A root may be a symbolic link, but links below
-/// it are not followed. A root that is not on disk holds nothing. Fails rather than leave out what it
-/// could not read. A directory that several roots reach by different paths is listed under each.
-priv fn workspace_sources(roots: [str]) -> Vec<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+/// Every Luau file on disk below `roots`, which are normalized, in no particular order, except those
+/// that the project configurations, on disk or open, leave out. Hidden files and those that Git
+/// ignores count, but `.git` directories do not. A root may be a symbolic link, but links below it are
+/// not followed. A root that is not on disk holds nothing, and one that lies in an excluded directory
+/// is still scanned. Fails rather than leave out what it could not read or settle. A directory that
+/// several roots reach by different paths is listed under each.
+priv fn workspace_sources(
+    documents: std.SecureMap<str, Document>,
+    roots: [str],
+) -> Vec<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError, SettingsError } {
     let ordered: Vec<str> = []
     for root in roots {
         add_root(mut ordered, root.clone())
@@ -31,6 +38,7 @@ priv fn workspace_sources(roots: [str]) -> Vec<str> needs { std.sys.Fs, ConfigFi
         path_bytes: 0,
         entries: 0,
         reached: Vec.filled(ordered.len(), false),
+        open_projects: open_project_directories(documents),
     }
     for i in 0..ordered.len() {
         if search.reached[i] {
@@ -40,11 +48,65 @@ priv fn workspace_sources(roots: [str]) -> Vec<str> needs { std.sys.Fs, ConfigFi
             .Some(opened) => move opened,
             .None => continue,
         }
-        let found = try find_sources(mut search, ordered, directory, ordered[i], 0)
-        std.sys.Fs.close_quiet(move directory)
-        found?
+        defer std.sys.Fs.close_quiet(move directory)
+        let policy = SourcePolicy { root: ordered[i].clone(), project: ProjectSettings {} }
+        find_sources(mut search, documents, ordered, policy, directory, ordered[i], 0)?
     }
     search.paths
+}
+
+/// `path`, a source file below one of `roots`, as the directories that hold it spell it, even if it is
+/// excluded. `.None` if they do not list it, or only below a link or a `.git` directory.
+priv fn listed_source(roots: [str], path: str) -> Option<str>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let root = roots[enclosing_root(roots, path)?]
+    let found = root.clone()
+    let from: u64 = if root == "/" { 1 } else { root.len() + 1 }
+    while from < path.len() {
+        let end = glob_segment_end(path, from)
+        let name = listed_name(list_below(root, found)?, path[from..end], end < path.len())?
+        found = if found == "/" { "/$name" } else { "$found/$name" }
+        from = end + 1
+    }
+    .Some(found)
+}
+
+priv fn list_below(root: str, directory: str) -> Vec<std.sys.DirEntry>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let opened = match move open_directory(root, directory)? {
+        .Some(fd) => move fd,
+        .None => return [],
+    }
+    defer std.sys.Fs.close_quiet(move opened)
+    list_directory(opened, directory, MAX_SOURCE_ENTRIES)?
+}
+
+/// The entry called `name`, or else the only one that differs from it in case.
+priv fn listed_name(entries: [std.sys.DirEntry], name: str, is_directory: bool) -> Option<str> {
+    let folded: Option<str> = .None
+    let ambiguous = false
+    for entry in entries {
+        let fits = if is_directory {
+            entry.kind == .Dir && entry.name != ".git"
+        } else {
+            entry.kind == .File && source_file_name(entry.name)
+        }
+        if !fits {
+            continue
+        }
+        if entry.name == name {
+            return .Some(entry.name.clone())
+        }
+        if std.text.eq_fold(entry.name, name) {
+            ambiguous = folded.is_some()
+            folded = .Some(entry.name.clone())
+        }
+    }
+    if ambiguous { .None } else { folded }
 }
 
 /// Whether a file named `name` holds Luau source.
@@ -59,41 +121,53 @@ priv fn count_path(mut search: SourceSearch, path: str) fails { ConfigError } {
     }
 }
 
-/// Adds the files below `directory`, which is open from `path`, `depth` levels below its root.
+/// Adds the files below `directory`, which is open from `path`, `depth` levels below its root. `above`
+/// is the policy of the directory that holds it.
 priv fn find_sources(
     mut search: SourceSearch,
+    documents: std.SecureMap<str, Document>,
     roots: [str],
+    above: SourcePolicy,
     directory: std.os.Fd,
     path: str,
     depth: u64,
-) needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+) needs { std.sys.Fs, ConfigFiles } fails { ConfigError, SettingsError } {
+    let is_root = false
     for i in 0..roots.len() {
         if roots[i] == path {
             search.reached[i] = true
+            is_root = true
         }
     }
     let entries = list_directory(directory, path, MAX_SOURCE_ENTRIES - search.entries)?
     search.entries += entries.len()
+    let own = policy_at(documents, search.open_projects, above, is_root, directory, path, entries)?
+    let policy: view SourcePolicy = if own is .Some(started) { started } else { above }
     let prefix = if path == "/" { "" } else { path }
     for entry in entries {
         if entry.kind == .File && source_file_name(entry.name) {
             let source = "$prefix/${entry.name}"
+            if !discovers_file(policy.project, source) {
+                continue
+            }
             count_path(mut search, source)?
             search.paths.push(source)
         } else if entry.kind == .Dir && entry.name != ".git" {
-            if depth == MAX_SOURCE_DEPTH {
-                fail .Limit
-            }
             let below = "$prefix/${entry.name}"
+            if excludes_directory(policy.project, below) {
+                continue
+            }
+            if depth == MAX_SOURCE_DEPTH {
+                fail ConfigError.Limit
+            }
             count_path(mut search, below)?
             let child = match move open_below(directory, below, true)? {
                 .Some(opened) => require_directory(move opened)?,
                 // Deleted since it was listed.
                 .None => continue,
             }
-            let found = try find_sources(mut search, roots, child, below, depth + 1)
-            std.sys.Fs.close_quiet(move child)
-            found?
+            defer std.sys.Fs.close_quiet(move child)
+            find_sources(mut search, documents, roots, policy, child, below, depth + 1)?
         }
     }
 }

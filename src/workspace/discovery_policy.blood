@@ -1,0 +1,150 @@
+namespace luau_lsp
+
+/// The settings for the files from one directory down, until a directory below has its own.
+priv struct SourcePolicy {
+    /// The innermost workspace root, which the settings may not reach out of.
+    root: str,
+    project: ProjectSettings,
+}
+
+/// The directories on disk that open project configurations lie in, whichever way their clients
+/// spelled them. `.None` stands for one that could not be identified, so it may be any.
+priv fn open_project_directories(documents: std.SecureMap<str, Document>) -> Vec<Option<std.sys.FileId>>
+    needs { std.sys.Fs }
+{
+    let found: Vec<Option<std.sys.FileId>> = []
+    for document in documents.values_view() {
+        let .Some(path) = document.path else { continue }
+        let .Some(slash) = std.bytes.rfind_byte(path, '/') else { continue }
+        if !project_file_name(path[slash + 1..]) {
+            continue
+        }
+        match try directory_stat(path[..slash]) {
+            .Ok(.Some(stat)) => found.push(stat.file_id()),
+            // No file on disk lies there either.
+            .Ok(.None) => {},
+            .Err(_) => found.push(.None),
+        }
+    }
+    found
+}
+
+/// The policy that starts at `path`, open as `directory` with `entries` in it. `.None` if the one
+/// `above` goes on. A workspace root never takes over the settings of a directory outside it.
+priv fn policy_at(
+    documents: std.SecureMap<str, Document>,
+    open_projects: [Option<std.sys.FileId>],
+    above: SourcePolicy,
+    is_root: bool,
+    directory: std.os.Fd,
+    path: str,
+    entries: [std.sys.DirEntry],
+) -> Option<SourcePolicy> needs { std.sys.Fs, ConfigFiles } fails { SettingsError } {
+    let root = if is_root { path.clone() } else { above.root.clone() }
+    if may_hold_settings(open_projects, directory, entries) {
+        let found = try { project_in(documents, root, path)? } catch {
+            e => fail in_project(settings_error(e), root, "${if path == "/" { "" } else { path }}/$PROJECT_JSONC"),
+        }
+        if found is .Some(config) {
+            let project = load_project(documents, root, config)?
+            return .Some(SourcePolicy { root, project })
+        }
+    }
+    if is_root { .Some(SourcePolicy { root, project: ProjectSettings {} }) } else { .None }
+}
+
+/// Spares most directories the lookups that settle whether they hold a configuration.
+priv fn may_hold_settings(
+    open_projects: [Option<std.sys.FileId>],
+    directory: std.os.Fd,
+    entries: [std.sys.DirEntry],
+) -> bool needs { std.sys.Fs } {
+    if entries.any({ entry => entry.kind != .Dir && project_file_name(entry.name) }) {
+        return true
+    }
+    if open_projects.is_empty() {
+        return false
+    }
+    let id = try { std.sys.Fs.stat_fd(directory)?.file_id() } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    id.is_none() || open_projects.any({ open => open.is_none() || open == id })
+}
+
+/// Ignores case, as the disk may.
+priv fn project_file_name(name: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(name, 0, name.len(), PROJECT_JSONC)
+        || std.bytes.eq_ignore_ascii_case(name, 0, name.len(), PROJECT_JSON)
+}
+
+/// Whether `project` leaves the source file at `path` in the workspace.
+priv fn discovers_file(project: ProjectSettings, path: str) -> bool {
+    if project.layers.is_empty() {
+        return true
+    }
+    let settings = file_settings(project, path)
+    settings.included && !settings.excluded
+}
+
+/// Whether `project` excludes whatever may lie below `directory`. Such a directory is not entered,
+/// so a configuration in it cannot bring files back. One that `include` only leaves out is entered,
+/// as it may hold a project of its own. This follows the order of `file_settings`.
+priv fn excludes_directory(project: ProjectSettings, directory: str) -> bool {
+    let excluded = false
+    for i in 0..project.layers.len() {
+        let layer: view ProjectLayer = project.layers[i]
+        for j in 0..=layer.file.overrides.len() {
+            let patch: view SettingsPatch = if j == 0 {
+                layer.file.settings
+            } else {
+                let rule: view ProjectOverride = layer.file.overrides[j - 1]
+                rule.settings
+            }
+            let .Some(list) = patch.exclude else { continue }
+            if !is_below(directory, layer.directory) {
+                excluded = false
+                continue
+            }
+            let name = directory[if layer.directory == "/" { 1 } else { layer.directory.len() + 1 }..]
+            let applies = true
+            if j > 0 {
+                let rule: view ProjectOverride = layer.file.overrides[j - 1]
+                if !rule.files.any({ pattern => glob_reaches_below(pattern, name) }) {
+                    continue
+                }
+                applies = rule.files.any({ pattern => glob_covers(pattern, name) })
+            }
+            // Where a rule may miss some of the files, those keep what came before it.
+            excluded = (excluded || applies) && list.any({ pattern => glob_covers(pattern, name) })
+        }
+    }
+    excluded
+}
+
+/// Whether a valid `pattern` matches every path below `directory`, by ending in `**` or `**/*`.
+priv fn glob_covers(pattern: str, directory: str) -> bool {
+    let whole = if pattern.ends_with("**/*") { pattern[..pattern.len() - 2] } else { pattern }
+    (whole == "**" || whole.ends_with("/**") || whole.ends_with("/")) && glob_matches(whole, directory)
+}
+
+/// Whether a valid `pattern` can match any path below `directory`.
+priv fn glob_reaches_below(pattern: str, directory: str) -> bool {
+    let p = glob_start(pattern)
+    let s: u64 = 0
+    while s < directory.len() {
+        if p > pattern.len() {
+            return false
+        }
+        let p_end = glob_segment_end(pattern, p)
+        if is_globstar(pattern, p, p_end) {
+            return true
+        }
+        let s_end = glob_segment_end(directory, s)
+        if !glob_segment_matches(pattern, p, p_end, directory, s, s_end) {
+            return false
+        }
+        p = p_end + 1
+        s = s_end + 1
+    }
+    p <= pattern.len()
+}

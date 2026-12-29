@@ -3,6 +3,9 @@ namespace luau_lsp
 /// The largest `sourcemap.json` that is read.
 priv const MAX_SOURCEMAP_BYTES: u64 = 8 * 1024 * 1024
 
+/// Config overrides can name many unrelated maps in one workspace. Keep a bounded working set.
+priv const MAX_MAP_SNAPSHOTS: u64 = 32
+
 priv enum MapState {
     Current(SourceMap),
     /// The last good map, kept while the file holds something else, as in the middle of a write.
@@ -10,16 +13,28 @@ priv enum MapState {
     Failed(MapError),
 }
 
+/// Where the sourcemap for a file lies, and what its relative paths are relative to.
+@derive(Eq)
+priv struct MapLocation {
+    /// Below the workspace root.
+    path: str,
+    /// The directory of the Rojo project, relative to the workspace root and empty for the root itself.
+    base: str,
+}
+
 priv struct MapSnapshot {
     root: str,
+    location: MapLocation,
     /// Tells `root` from another directory put in its place.
+    root_directory: std.sys.FileId,
+    /// The same for the directory that holds the file, which can be `root` itself.
     directory: std.sys.FileId,
     /// The file as it was just before it was last read, whatever came of that.
     file: std.sys.Stat,
     state: MapState,
 }
 
-/// What the `sourcemap.json` in each workspace root last held.
+/// What the sourcemaps of the workspace roots last held.
 priv struct MapCache {
     snapshots: Vec<MapSnapshot>,
 }
@@ -33,20 +48,101 @@ priv fn retain_maps(mut maps: MapCache, roots: Vec<str>) {
     maps.snapshots.retain() { snapshot => roots.contains(snapshot.root) }
 }
 
-/// The map in `root`, or `.None` if it has no `sourcemap.json`. `root` is normalized, and may be a
-/// symbolic link, but the file may not. With `strict`, a stale map is an error.
-priv fn current_map(mut maps: MapCache, root: str, strict: bool) -> Option<view SourceMap> from { maps }
-    needs { std.sys.Fs, ConfigFiles }
-    fails { MapError }
+priv fn default_location(root: str) -> MapLocation {
+    let prefix = if root == "/" { "" } else { root }
+    MapLocation { path: "$prefix/sourcemap.json", base: "" }
+}
+
+/// Where the project configuration puts the map for the file at `path`, which is spelled below
+/// `root`. `.None` if the file is outside Roblox, and so has no instances.
+priv fn map_location(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+) -> Option<MapLocation> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let location = default_location(root)
+    if !may_have_project(documents, root, path) {
+        return .Some(location)
+    }
+    let project = try { load_settings(documents, root, path)? } catch { e => fail location_error(e) }
+    let settings = file_settings(project, path)
+    if settings.environment == .Standard {
+        return .None
+    }
+    if settings.output is .Some(at) && source_patch(project, at).output is .Some(item) {
+        let output = item.clone()
+        location.path = project_path(project.layers[at.layer.to_u64()].directory, output)
+    }
+    if settings.project is .Some(at) && source_patch(project, at).project is .Some(item) {
+        let name = item.clone()
+        let directory = std.path.parent(project_path(project.layers[at.layer.to_u64()].directory, name)) ?? "/"
+        if directory != root {
+            let start = if root == "/" { 1 } else { root.len() + 1 }
+            location.base = directory[start..].clone()
+        }
+    }
+    .Some(location)
+}
+
+/// Whether a project configuration could apply to the file at `path`. Most files have none, and this
+/// finds that out without opening the directories above them, as `load_settings` does.
+priv fn may_have_project(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+) -> bool needs { std.sys.Fs } {
+    let directory = std.path.parent(path) ?? "/"
+    loop {
+        if may_hold_project(documents, directory) {
+            return true
+        }
+        if directory == root || directory == "/" {
+            return false
+        }
+        directory = std.path.parent(directory) ?? "/"
+    }
+}
+
+/// True if a lookup fails, so that loading the configuration reports why.
+priv fn may_hold_project(documents: std.SecureMap<str, Document>, directory: str) -> bool
+    needs { std.sys.Fs }
 {
-    let refreshed = try { refresh_map(mut maps, root)? } catch {
+    let prefix = if directory == "/" { "" } else { directory }
+    for name in [PROJECT_JSONC, PROJECT_JSON] {
+        let path = "$prefix/$name"
+        if !(file_overlay(documents, path) is .Absent) {
+            return true
+        }
+        let status = try has_entry(path)
+        if !(status is .Ok(false)) { return true }
+    }
+    false
+}
+
+priv fn location_error(error: SettingsError) -> ConfigError {
+    match error {
+        .Invalid { .. } | .Outside | .Cycle => .Invalid,
+        .Unavailable | .Missing => .Unavailable,
+        .Limit => .Limit,
+    }
+}
+
+/// The map of `root` at `location`, or `.None` if no file is there. `root` is normalized, and may be a
+/// symbolic link, but nothing below it may be one. With `strict`, a stale map is an error.
+priv fn current_map(
+    mut maps: MapCache,
+    root: str,
+    location: MapLocation,
+    strict: bool,
+) -> Option<view SourceMap> from { maps } needs { std.sys.Fs, ConfigFiles } fails { MapError } {
+    let refreshed = try { refresh_map(mut maps, root, location)? } catch {
         _ => {
-            let _ = take_snapshot(mut maps, root)
+            let _ = take_snapshot(mut maps, root, location)
             fail .Unavailable
         },
     }
     let .Some(index) = refreshed else {
-        let _ = take_snapshot(mut maps, root)
+        let _ = take_snapshot(mut maps, root, location)
         return .None
     }
     match maps.snapshots[index].state {
@@ -59,48 +155,62 @@ priv fn current_map(mut maps: MapCache, root: str, strict: bool) -> Option<view 
     }
 }
 
-/// The index of the snapshot of `root`, which is read again if the file changed. Fails only if the
-/// file cannot be read safely, and then no earlier map may be used either.
-priv fn refresh_map(mut maps: MapCache, root: str) -> Option<u64>
+/// The index of the snapshot of `location` in `root`, which is read again if the file changed. Fails
+/// only if the file cannot be read safely, and then no earlier map may be used either.
+priv fn refresh_map(mut maps: MapCache, root: str, location: MapLocation) -> Option<u64>
     needs { std.sys.Fs, ConfigFiles }
     fails { ConfigError }
 {
-    let prefix = if root == "/" { "" } else { root }
-    let path = "$prefix/sourcemap.json"
     // Most roots have no map, and finding that out this way is much cheaper than opening them.
-    if !has_entry(path)? {
+    if !has_entry(location.path)? {
         return .None
     }
-    let .Some(parent) = open_directory(root, root)? else { return .None }
+    let holder = std.path.parent(location.path) ?? "/"
+    // Looked up before the file is opened, so `load_map` notices if `root` is replaced in between.
+    let above: Option<std.sys.FileId> = if holder == root { .None } else { directory_id(root) }
+    let .Some(parent) = open_directory(root, holder)? else { return .None }
     defer std.sys.Fs.close_quiet(move parent)
-    let .Some(fd) = open_below(parent, path, false)? else { return .None }
+    let .Some(fd) = open_below(parent, location.path, false)? else { return .None }
     defer std.sys.Fs.close_quiet(move fd)
 
     let .Some(directory) = opened_stat(parent)?.file_id() else { fail .Unavailable }
+    let root_directory = if holder == root { directory } else { above ?? fail .Unavailable }
     let file = opened_stat(fd)?
     if file.kind != .File {
         fail .Unavailable
     }
-    if snapshot_index(maps, root) is .Some(index) {
-        if maps.snapshots[index].directory == directory && maps.snapshots[index].file == file {
+    if snapshot_index(maps, root, location) is .Some(index) {
+        if maps.snapshots[index].root_directory == root_directory &&
+            maps.snapshots[index].directory == directory &&
+            maps.snapshots[index].file == file {
             return .Some(index)
         }
     }
 
-    let loaded = load_map(root, directory, fd, file)?
-    let previous = take_snapshot(mut maps, root)
+    let loaded = load_map(root, root_directory, location.base, fd, file)?
+    let previous = take_snapshot(mut maps, root, location)
     let state = match move loaded {
         .Ok(map) => MapState.Current(move map),
-        .Err(error) => failed_state(move previous, directory, error),
+        .Err(error) => failed_state(move previous, root_directory, directory, error),
     }
-    maps.snapshots.push(MapSnapshot { root: root.clone(), directory, file, state })
+    if maps.snapshots.len() == MAX_MAP_SNAPSHOTS { let _ = maps.snapshots.try_remove(0) }
+    maps.snapshots.push(MapSnapshot {
+        root: root.clone(),
+        location: location.clone(),
+        root_directory,
+        directory,
+        file,
+        state,
+    })
     .Some(maps.snapshots.len() - 1)
 }
 
-/// Reads the map open as `fd`, which was `file` just before, in `root`, which is open as `directory`.
+/// Reads the map open as `fd`, which was `file` just before. Its relative paths start from `base` in
+/// `root`, which must still be `directory`.
 priv fn load_map(
     root: str,
     directory: std.sys.FileId,
+    base: str,
     fd: std.os.Fd,
     file: std.sys.Stat,
 ) -> Result<SourceMap, MapError> needs { std.sys.Fs } fails { ConfigError } {
@@ -115,7 +225,7 @@ priv fn load_map(
         return .Err(.Unavailable)
     }
     let physical_root = resolve_root(root, directory)?
-    try parse_sourcemap(root, physical_root, bytes)
+    try parse_sourcemap(root, physical_root, base, bytes)
 }
 
 /// `root` without symbolic links, as Rojo writes it in absolute paths. Refused if it no longer leads
@@ -148,10 +258,12 @@ priv fn has_entry(path: str) -> bool needs { std.sys.Fs } fails { ConfigError } 
 /// Waiting for a write to end cannot bring a map back under the limits, so `.Limit` keeps nothing.
 priv fn failed_state(
     move previous: Option<MapSnapshot>,
+    root_directory: std.sys.FileId,
     directory: std.sys.FileId,
     error: MapError,
 ) -> MapState {
-    if !(error is .Limit) && move previous is .Some(snapshot) && snapshot.directory == directory {
+    if !(error is .Limit) && move previous is .Some(snapshot) &&
+        snapshot.root_directory == root_directory && snapshot.directory == directory {
         match move snapshot.state {
             .Current(map) | .Stale(map) => return .Stale(move map),
             .Failed(_) => {},
@@ -160,13 +272,13 @@ priv fn failed_state(
     .Failed(error)
 }
 
-priv fn take_snapshot(mut maps: MapCache, root: str) -> Option<MapSnapshot> {
-    let .Some(index) = snapshot_index(maps, root) else { return .None }
+priv fn take_snapshot(mut maps: MapCache, root: str, location: MapLocation) -> Option<MapSnapshot> {
+    let .Some(index) = snapshot_index(maps, root, location) else { return .None }
     maps.snapshots.try_remove(index)
 }
 
-priv fn snapshot_index(maps: MapCache, root: str) -> Option<u64> {
-    maps.snapshots.find_index { snapshot => snapshot.root == root }
+priv fn snapshot_index(maps: MapCache, root: str, location: MapLocation) -> Option<u64> {
+    maps.snapshots.find_index { snapshot => snapshot.root == root && snapshot.location == location }
 }
 
 priv fn opened_stat(fd: std.os.Fd) -> std.sys.Stat needs { std.sys.Fs } fails { ConfigError } {

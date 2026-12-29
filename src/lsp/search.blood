@@ -38,7 +38,7 @@ priv fn start_workspace_search(
 ) -> Option<WorkspaceSearch> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
     let graph = empty_graph()
     let .Some(target) = reference_target(mut server, mut graph, request.uri, offset)? else { return .None }
-    let uris = search_uris(server.roots, server.documents)?
+    let uris = search_uris(server.roots, server.documents, target)?
     .Some(WorkspaceSearch { target, include_declaration: request.include_declaration, uris, graph })
 }
 
@@ -89,6 +89,22 @@ priv fn advance_search(mut search: WorkspaceSearch, mut server: Server, mut w: s
     false
 }
 
+/// The URI of the declaring file when discovery left it out. Excluding a file does not take away what
+/// it declares.
+priv fn excluded_owner(
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    target: ReferenceTarget,
+) -> str needs { std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let listed = listed_source(roots, target.path) catch {
+        _ => fail incomplete_search("the declaring file is inaccessible"),
+    }
+    if listed is .Some(path) && target_path(target, path)? {
+        return source_uri(documents, path)?
+    }
+    fail incomplete_search("the declaring file is no longer available")
+}
+
 priv fn incomplete_search(reason: str) -> jsonrpc.RpcError {
     jsonrpc.RpcError.new(REQUEST_FAILED, "Cannot complete the reference search: $reason")
 }
@@ -134,10 +150,14 @@ priv fn destination(
     }
 }
 
-/// A closed file may be required under different casing from the directory entry. Inode alone
-/// would also merge separate hard links, whose relative imports can differ.
 priv fn target_file(target: ReferenceTarget, uri: str) -> bool needs { std.sys.Fs } fails { jsonrpc.RpcError } {
     let .Some(path) = file_path(uri) else { return false }
+    target_path(target, path)?
+}
+
+/// A closed file may be required under different casing from the directory entry. Inode alone
+/// would also merge separate hard links, whose relative imports can differ.
+priv fn target_path(target: ReferenceTarget, path: str) -> bool needs { std.sys.Fs } fails { jsonrpc.RpcError } {
     if target.path == path {
         return true
     }
@@ -149,24 +169,39 @@ priv fn target_file(target: ReferenceTarget, uri: str) -> bool needs { std.sys.F
     try {
         shares_parent(mut parent, target.path, path)? && same_entry(target.path, path)?
     } catch {
-        _ => fail incomplete_search("the identity of $uri is ambiguous"),
+        _ => fail incomplete_search("the identity of $path is ambiguous"),
     }
 }
 
-priv fn search_uris(roots: [str], documents: std.SecureMap<str, Document>) -> Vec<str>
-    needs { std.sys.Fs, ConfigFiles }
+/// The URI of a file on disk, as the client spelled it if it is open.
+priv fn source_uri(documents: std.SecureMap<str, Document>, path: str) -> str
+    needs { std.sys.Fs }
     fails { jsonrpc.RpcError }
 {
-    let uris = workspace_sources(roots) catch {
-        ConfigError.Limit => fail incomplete_search("workspace discovery exceeded its limit"),
-        _ => fail incomplete_search("a workspace directory cannot be read"),
+    match file_overlay(documents, path) {
+        .Absent => file_uri(path),
+        .Open(uri) => uri,
+        .Unavailable => fail incomplete_search("$path has conflicting or out-of-sync buffers"),
     }
+}
+
+/// The files to search, sorted, in which one may repeat. Settings only leave out closed files other
+/// than the one that declares `target`.
+priv fn search_uris(
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    target: ReferenceTarget,
+) -> Vec<str> needs { std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let uris = workspace_sources(documents, roots) catch {
+        ConfigError.Limit => fail incomplete_search("workspace discovery exceeded its limit"),
+        ConfigError.Invalid | ConfigError.Unsupported | ConfigError.Ambiguous | ConfigError.Cycle | ConfigError.Unavailable =>
+            fail incomplete_search("a workspace directory cannot be read"),
+        error => fail incomplete_search(settings_message(error)),
+    }
+    let has_owner = false
     for i in 0..uris.len() {
-        uris[i] = match file_overlay(documents, uris[i]) {
-            .Absent => file_uri(uris[i]),
-            .Open(uri) => uri,
-            .Unavailable => fail incomplete_search("${uris[i]} has conflicting or out-of-sync buffers"),
-        }
+        has_owner = has_owner || target_path(target, uris[i])?
+        uris[i] = source_uri(documents, uris[i])?
     }
     let open = documents.values_view()
     for i in 0..open.len() {
@@ -188,6 +223,10 @@ priv fn search_uris(roots: [str], documents: std.SecureMap<str, Document>) -> Ve
             .Open(uri) => uris.push(move uri),
             _ => fail incomplete_search("$logical has conflicting or out-of-sync buffers"),
         }
+        has_owner = has_owner || target_path(target, path)?
+    }
+    if !has_owner {
+        uris.push(excluded_owner(roots, documents, target)?)
     }
     uris.sort()
     uris

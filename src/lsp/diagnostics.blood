@@ -1,15 +1,16 @@
 namespace luau_lsp
 
-/// LSP `DiagnosticSeverity.Error` and `MessageType.Error`.
-priv const SEVERITY_ERROR: u64 = 1
+/// LSP `MessageType.Error`.
 priv const MESSAGE_ERROR: u64 = 1
 
 priv const RELATED_NOTE: str = "note: Declared here."
 
 /// The problems of one document. `positions` holds the start and end of each span, in order,
-/// followed by those of each related span. `version` is the document's.
+/// followed by those of each related span. `version` is the document's. `source` names what found
+/// them to the user.
 priv struct Problems {
     version: Option<i32>,
+    source: str = "Luau",
     diagnostics: Vec<Diagnostic>,
     positions: Vec<Position>,
 }
@@ -19,11 +20,12 @@ priv struct Problems {
 priv fn respond_diagnostics(
     id: jsonrpc.Id,
     mut documents: std.SecureMap<str, Document>,
+    roots: [str],
     encoding: Encoding,
     related: bool,
     params: [u8],
     mut out: std.bytes.Bytes,
-) needs { std.sys.Random } {
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
     try {
         let uri = diagnostic_uri(params) catch {
             std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid diagnostic params"),
@@ -31,7 +33,7 @@ priv fn respond_diagnostics(
         if uri.is_empty() {
             fail jsonrpc.RpcError.invalid_params("textDocument.uri must be a non-empty string")
         }
-        let .Some(problems) = document_problems(mut documents, encoding, uri)? else {
+        let .Some(problems) = document_problems(mut documents, roots, encoding, uri)? else {
             fail jsonrpc.RpcError.new(REQUEST_FAILED, "document is not open or is out of sync")
         }
         encode_problems(problems, uri, related, { move buffer => begin_report(id, move buffer) }, mut out)?
@@ -46,14 +48,15 @@ priv fn respond_diagnostics(
 /// `window/logMessage` instead, because an empty list would mean there are none.
 priv fn publish_diagnostics(
     mut documents: std.SecureMap<str, Document>,
+    roots: [str],
     encoding: Encoding,
     related: bool,
     versioned: bool,
     uri: str,
     mut out: std.bytes.Bytes,
-) needs { std.sys.Random } {
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
     try {
-        let problems = document_problems(mut documents, encoding, uri)?
+        let problems = document_problems(mut documents, roots, encoding, uri)?
             ?? Problems { version: .None, diagnostics: [], positions: [] }
         let version: Option<i32> = if versioned { problems.version } else { .None }
         encode_problems(problems, uri, related, { move buffer => begin_publish(uri, version, move buffer) }, mut out)?
@@ -62,17 +65,67 @@ priv fn publish_diagnostics(
     }
 }
 
-/// `.None` if the document is closed or out of sync.
+/// `.None` if the document is closed or out of sync. Fails if the settings that apply to it cannot
+/// be used, as it may be ignored.
 priv fn document_problems(
     mut documents: std.SecureMap<str, Document>,
+    roots: [str],
     encoding: Encoding,
     uri: str,
-) -> Option<Problems> needs { std.sys.Random } fails { jsonrpc.RpcError } {
+) -> Option<Problems> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Some(open) = documents.get_view_str(uri) else { return .None }
+    if !open.synced {
+        return .None
+    }
+    let path = open.path.clone()
+    let name = path ?? (if std.bytes.find_any2(uri, '?', '#') is .Some(end) { uri[..end].clone() } else { uri.clone() })
+    if name.ends_with(".json") || name.ends_with(".jsonc") {
+        return .Some(config_problems(documents, roots, encoding, open, name)?)
+    }
+    let policy = if path is .Some(at) {
+        report_policy(documents, roots, at) catch {
+            error => fail jsonrpc.RpcError.new(REQUEST_FAILED, settings_message(error)),
+        }
+    } else {
+        ReportPolicy {}
+    }
     let checked = checked_document(mut documents, uri, parse_mode(uri)) catch {
         std.sys.IoError { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "system random source failed"),
     }
     let .Some(document) = checked else { return .None }
-    let diagnostics = diagnostic_report(parsed_file(document), document.resolution)
+    let diagnostics = diagnostic_report(parsed_file(document), document.resolution, policy)
+    let positions = report_positions(document.text, document.line_starts, diagnostics, encoding)?
+    .Some(Problems { version: .Some(document.version), diagnostics, positions })
+}
+
+/// The problems of an open JSON document, which is never Luau. Only a project configuration has
+/// any: another file may be one that it extends, but nothing says so.
+priv fn config_problems(
+    documents: std.SecureMap<str, Document>,
+    roots: [str],
+    encoding: Encoding,
+    document: Document,
+    name: str,
+) -> Problems needs { std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let file = std.path.file_name_view(name) ?? ""
+    let diagnostics = if file == PROJECT_JSONC || file == PROJECT_JSON {
+        config_report(documents, roots, document.path, document.text, file == PROJECT_JSONC)
+    } else {
+        []
+    }
+    let line_starts: Vec<u32> = []
+    ensure_line_starts(document.text, mut line_starts)
+    let positions = report_positions(document.text, line_starts, diagnostics, encoding)?
+    Problems { version: .Some(document.version), source: "luau-lsp", diagnostics, positions }
+}
+
+/// The positions that `Problems` holds for `diagnostics`.
+priv fn report_positions(
+    text: [u8],
+    line_starts: [u32],
+    diagnostics: [Diagnostic],
+    encoding: Encoding,
+) -> Vec<Position> fails { jsonrpc.RpcError } {
     let offsets: Vec<u32> = Vec.with_capacity(diagnostics.len() * 4)
     for diagnostic in diagnostics {
         offsets.push(diagnostic.span.start)
@@ -84,10 +137,19 @@ priv fn document_problems(
             offsets.push(span.end)
         }
     }
-    let positions = positions_at(document.text.view_of(), document.line_starts, offsets, encoding) catch {
+    positions_at(text, line_starts, offsets, encoding) catch {
         std.Malformed { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "diagnostics have no valid positions"),
     }
-    .Some(Problems { version: .Some(document.version), diagnostics, positions })
+}
+
+/// LSP `DiagnosticSeverity`. No report holds a problem that is off.
+priv fn severity_number(severity: Severity) -> u64 {
+    match severity {
+        .Error | .Off => 1,
+        .Warning => 2,
+        .Information => 3,
+        .Hint => 4,
+    }
 }
 
 /// Writes `problems` as the array that `begin` leaves its message ready for, two objects deep.
@@ -130,9 +192,9 @@ priv fn write_problems(
         let diagnostic = problems.diagnostics[i]
         w.begin_object()
         w.field("range", Range { start: positions[i * 2], end: positions[i * 2 + 1] })
-        w.field_u64("severity", SEVERITY_ERROR)
+        w.field_u64("severity", severity_number(diagnostic.severity))
         w.field_str("code", diagnostic.code)
-        w.field_str("source", "Luau")
+        w.field_str("source", problems.source)
         let note = ""
         if diagnostic.related.is_some() {
             let start = positions[next_related]
