@@ -95,7 +95,13 @@ priv fn collect_members(
     let part = opened_part(types, ty)
     if !found.seen.insert(part.raw) { return }
     match types.store.nodes[part.raw.to_u64()] {
-        .Table(table) => collect_fields(document, types, prefix, mut search, mut found, table.to_u64()),
+        .Table(table) => {
+            let hidden: Set<str> = []
+            if collect_fields(document, types, prefix, mut search, mut found, mut hidden, table.to_u64()) is .Some(indexer) {
+                collect_listed(document, types, prefix, mut search, mut found, hidden, indexer)
+            }
+        }
+        .Extern(class) => collect_class(document, types, prefix, mut search, mut found, class),
         .Metatable(index) => {
             let parts = types.store.metatables[index.to_u64()]
             collect_members(document, types, prefix, mut search, mut found, parts.base, depth + 1)
@@ -107,10 +113,8 @@ priv fn collect_members(
             }
         }
         .Primitive(.Vector) if search.dot => {
-            let values = vector_suggestions(prefix)
-            for item in move values.entries {
-                if !found.names.contains(item.name) { found.names.insert(item.name, item.ty) }
-            }
+            let hidden: Set<str> = []
+            collect_vector(prefix, mut found, hidden)
         }
         .Optional(_) | .Suppressed(_) | .Union(_) => {
             collect_shared(document, types, prefix, mut search, mut found, part, depth + 1)
@@ -119,58 +123,122 @@ priv fn collect_members(
     }
 }
 
+priv fn collect_vector(prefix: [u8], mut found: FoundMembers, hidden: Set<str>) {
+    let values = vector_suggestions(prefix)
+    for item in move values.entries {
+        if !found.names.contains(item.name) && !hidden.contains(item.name) { found.names.insert(item.name, item.ty) }
+    }
+}
+
+/// Adds the names of a class and its parents. A name that a class only lets be written hides that
+/// of a parent.
+priv fn collect_class(
+    document: Document,
+    types: LocalTypes,
+    prefix: [u8],
+    mut search: MemberSearch,
+    mut found: FoundMembers,
+    class: u32,
+) {
+    let hidden: Set<str> = []
+    let indexer: Option<TypeField> = .None
+    let at = class
+    for _ in 0..MAX_TYPE_DEPTH {
+        let .Some(table) = class_table(types.store, at) else { return }
+        let entry = collect_fields(document, types, prefix, mut search, mut found, mut hidden, table.to_u64())
+        if search.left == 0 {
+            search.cut = true
+            return
+        }
+        if at == class { indexer = entry }
+        if class_ancestor(types, at) is .Some(parent) {
+            at = parent
+            continue
+        }
+        let root = class_root(types, at)
+        if root == .Unknown { return }
+        if root == .Vector && search.dot { collect_vector(prefix, mut found, hidden) }
+        if indexer is .Some(own) { collect_listed(document, types, prefix, mut search, mut found, hidden, own) }
+        return
+    }
+    search.cut = true
+}
+
+/// Adds the fields that can be read and are not in `hidden`, then adds those that can only be
+/// written to `hidden`. Returns the indexer, if it can be read.
 priv fn collect_fields(
     document: Document,
     types: LocalTypes,
     prefix: [u8],
     mut search: MemberSearch,
     mut found: FoundMembers,
+    mut hidden: Set<str>,
     table: u64,
-) {
+) -> Option<TypeField> {
     let fields: view Vec<TypeField> = types.store.tables[table]
     if fields.len() > search.left {
-        // Without these names, those of a prototype could have the wrong types.
+        // Without these names, those of a prototype or parent could have the wrong types.
         search.left = 0
         search.cut = true
-        return
+        return .None
     }
     search.left -= fields.len()
     let file = parsed_file(document)
     let indexer: Option<TypeField> = .None
+    let written: Vec<str> = []
     let i = fields.len()
     // The last field with a name wins, but the first indexer does.
     while i > 0 {
         i -= 1
         let field = fields[i]
-        if field.access == .Write { continue }
         let .Name(token) = field.key else {
-            indexer = .Some(field)
+            if field.access != .Write { indexer = .Some(field) }
             continue
         }
         if token == search.typed { continue }
-        if type_word_kind(types.store, file, token) == .Name {
-            collect_name(mut found.names, prefix, type_word(types.store, file, token), field.value)
+        if field.access == .Write {
+            if type_field_name(types.store, document, token) is .Some(name) && prefix_matches(name, prefix)
+                && (try std.text.from_utf8_slice(name)).ok() is .Some(text)
+            {
+                written.push(move text)
+            }
+        } else if type_word_kind(types.store, file, token) == .Name {
+            collect_name(mut found.names, hidden, prefix, type_word(types.store, file, token), field.value)
         } else if type_field_name(types.store, document, token) is .Some(name) {
-            collect_name(mut found.names, prefix, name, field.value)
+            collect_name(mut found.names, hidden, prefix, name, field.value)
         }
     }
+    for name in move written { let _ = hidden.insert(name) }
+    indexer
+}
+
+/// Adds the strings that `indexer` lists.
+priv fn collect_listed(
+    document: Document,
+    types: LocalTypes,
+    prefix: [u8],
+    mut search: MemberSearch,
+    mut found: FoundMembers,
+    hidden: Set<str>,
+    indexer: TypeField,
+) {
     if !search.dot { return }
-    let .Some(TypeField { key: .Index(key), value, .. }) = indexer else { return }
+    let TypeField { key: .Index(key), value, .. } = indexer else { return }
     let work = ScalarWork {}
     let keys = bounded_scalar(types, document, key, mut search.budget, mut work)
     if work.remaining == 0 { search.cut = true }
     let .Some(listed) = keys else { return }
     if listed.excluded { return }
     for item in listed.strings {
-        collect_name(mut found.names, prefix, item.value.view_of(), value)
+        collect_name(mut found.names, hidden, prefix, item.value.view_of(), value)
     }
 }
 
-priv fn collect_name(mut names: Map<str, SuggestionType>, prefix: [u8], name: [u8], ty: TypeId) {
+priv fn collect_name(mut names: Map<str, SuggestionType>, hidden: Set<str>, prefix: [u8], name: [u8], ty: TypeId) {
     if !prefix_matches(name, prefix) { return }
     // A client cannot be sent any other name.
     let .Some(text) = (try std.text.from_utf8_slice(name)).ok() else { return }
-    if !names.contains(text) { names.insert(move text, .Value(ty)) }
+    if !names.contains(text) && !hidden.contains(text) { names.insert(move text, .Value(ty)) }
 }
 
 /// Adds the names that `__index` of the metatable `meta` supplies.
@@ -313,12 +381,17 @@ priv fn member_kind(document: Document, types: LocalTypes, receiver: TypeId, ite
     kind
 }
 
-/// Whether `ty` is a function whose first parameter is called `self` or has the type `receiver`.
+/// Whether `ty` is a function whose first parameter is called `self` or has the type `receiver`,
+/// or a class that `receiver` extends.
 priv fn takes_receiver(document: Document, types: LocalTypes, receiver: TypeId, ty: TypeId) -> bool {
     let .Some(function) = signature_of(types.store, ty) else { return false }
     let parameters = types.store.functions[function].parameters
     let head: view Vec<PackItem> = types.store.packs[parameters.raw.to_u64()].head
     if head.is_empty() { return false }
     if head[0].label is .Some(label) && type_label(types.store, parsed_file(document), label) == b"self" { return true }
-    present_part(types, head[0].ty) == receiver
+    let first = present_part(types, head[0].ty)
+    if first == receiver { return true }
+    let .Some(child) = class_index(types, receiver) else { return false }
+    let .Some(ancestor) = class_index(types, first) else { return false }
+    class_extends(types, child, ancestor)
 }

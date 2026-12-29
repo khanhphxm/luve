@@ -21,6 +21,8 @@ priv struct MemberSlot {
 priv struct TableMembers {
     /// Without fields that are only written.
     names: Map<Vec<u8>, MemberSlot>,
+    /// Fields that are written. In a class, one that cannot be read still hides that of a parent.
+    written: Set<Vec<u8>>,
     /// Like Luau, keeps only the first one.
     indexer: Option<MemberIndexer>,
 }
@@ -74,7 +76,10 @@ priv fn annotated_member(mut facts: Inference, document: Document, owner: TypeId
 
 priv fn named_read(mut facts: Inference, document: Document, owner: TypeId, token: u32) -> MemberRead {
     let .Some(name) = type_field_name(facts.types.store, document, token) else { return .Unknown }
-    if !facts.added_names.is_empty() && meta_parts(facts.types, owner) is .Some(parts) {
+    // Like Luau, a read from a class never uses its `__index`.
+    if !facts.added_names.is_empty() && class_index(facts.types, owner).is_none()
+        && meta_parts(facts.types, owner) is .Some(parts)
+    {
         return meta_member_at(mut facts, document, parts, name, 0, token)
     }
     read_member(mut facts, document, owner, name, 0)
@@ -114,6 +119,7 @@ priv fn read_member(mut facts: Inference, document: Document, owner: TypeId, nam
     }
     match facts.types.store.nodes[open.raw.to_u64()] {
         .Table(i) => table_member(mut facts, document, i, name),
+        .Extern(i) => class_member(mut facts, document, i, name),
         .Primitive(.Vector) => if vector_field(mut facts.types.store, name) is .Some(ty) { .Found(ty) } else { .Absent },
         .StringLiteral(_) | .Primitive(.String) if facts.types.environment.string_lib.is_some() => {
             let .Some(library) = facts.types.environment.string_lib else { return .Unknown }
@@ -136,6 +142,54 @@ priv fn table_member(mut facts: Inference, document: Document, table: u32, name:
     if !index_members(mut facts, document, table) { return .Unknown }
     let .Some(known) = facts.members.tables.get_view(table) else { return .Unknown }
     if known.names.lookup(name) is .Some(slot) { return .Found(slot.value) }
+    listed_member(known, name)
+}
+
+/// The table of what the class itself declares, by index into `store.tables`.
+priv fn class_table(store: TypeStore, class: u32) -> Option<u32> {
+    let .Table(table) = store.nodes[store.classes[class.to_u64()].fields.raw.to_u64()] else { return .None }
+    .Some(table)
+}
+
+/// What a class extends that has no parent class.
+@derive(Copy, Eq)
+priv enum ClassRoot {
+    Nothing,
+    Vector,
+    Unknown,
+}
+
+priv fn class_root(types: LocalTypes, class: u32) -> ClassRoot {
+    let .Some(parent) = types.store.classes[class.to_u64()].parent else { return .Nothing }
+    if types.store.nodes[unaliased(types, parent).raw.to_u64()] == .Primitive(.Vector) { .Vector } else { .Unknown }
+}
+
+/// Like Luau 0.751, the nearest class that declares `name` decides, even if it can only be written
+/// there. Only then does the indexer of `class` count, and never that of a parent.
+priv fn class_member(mut facts: Inference, document: Document, class: u32, name: Vec<u8>) -> MemberRead {
+    let at = class
+    for _ in 0..MAX_TYPE_DEPTH {
+        let .Some(table) = class_table(facts.types.store, at) else { return .Unknown }
+        if !index_members(mut facts, document, table) { return .Unknown }
+        let .Some(known) = facts.members.tables.get_view(table) else { return .Unknown }
+        if known.names.lookup(name) is .Some(slot) { return .Found(slot.value) }
+        if known.written.contains(name) { return .Absent }
+        if class_ancestor(facts.types, at) is .Some(parent) {
+            at = parent
+            continue
+        }
+        let root = class_root(facts.types, at)
+        if root == .Unknown { return .Unknown }
+        if root == .Vector && vector_field(mut facts.types.store, name) is .Some(ty) { return .Found(ty) }
+        let .Some(own) = class_table(facts.types.store, class) else { return .Unknown }
+        let .Some(first) = facts.members.tables.get_view(own) else { return .Unknown }
+        return listed_member(first, name)
+    }
+    .Unknown
+}
+
+/// What the indexer gives for a name that no field has.
+priv fn listed_member(known: TableMembers, name: Vec<u8>) -> MemberRead {
     let .Some(indexer) = known.indexer else { return .Absent }
     if indexer.pending is .Some(ty) { return .Waiting(ty) }
     let .Some(keys) = indexer.keys else { return .Unknown }
@@ -153,11 +207,15 @@ priv fn index_members(mut facts: Inference, document: Document, table: u32) -> b
     let count = facts.types.store.tables[table.to_u64()].len()
     if !spend_members(mut facts, count + 1) { return false }
     let names: Map<Vec<u8>, MemberSlot> = Map.new()
+    let written: Set<Vec<u8>> = []
     let indexer: Option<MemberIndexer> = .None
     for i in 0..count {
         let field = facts.types.store.tables[table.to_u64()][i]
         if field.key is .Name(token) {
-            if field.access != .Write && type_field_name(facts.types.store, document, token) is .Some(name) {
+            let .Some(name) = type_field_name(facts.types.store, document, token) else { continue }
+            if field.access == .Write {
+                let _ = written.insert(move name)
+            } else {
                 names.insert(move name, MemberSlot { token, value: field.value })
             }
             continue
@@ -175,7 +233,7 @@ priv fn index_members(mut facts: Inference, document: Document, table: u32) -> b
         }
         indexer = .Some(MemberIndexer { keys, value: field.value })
     }
-    facts.members.tables.insert(table, TableMembers { names, indexer })
+    facts.members.tables.insert(table, TableMembers { names, written, indexer })
     true
 }
 
@@ -267,7 +325,7 @@ priv fn add_member_part(mut facts: Inference, document: Document, mut parts: Mem
     for i in 0..parts.types.len() {
         let other = parts.opens[i]
         let fuel = MAX_TYPE_DEPTH
-        if same_type(facts.types.store, other, open, mut fuel) { return true }
+        if same_type(facts.types.store, other, open, mut fuel) || same_class(facts.types, other, open) { return true }
         if !(node is .Table(_)) || !(facts.types.store.nodes[other.raw.to_u64()] is .Table(_)) { continue }
         tables += 1
         if tables <= MAX_MEMBER_TABLES && equal_types(mut facts, document, other, open) == .Yes { return true }
@@ -275,6 +333,13 @@ priv fn add_member_part(mut facts: Inference, document: Document, mut parts: Mem
     parts.types.push(some)
     parts.opens.push(open)
     true
+}
+
+/// Whether both are one class, which each import can add to the store again.
+priv fn same_class(types: LocalTypes, a: TypeId, b: TypeId) -> bool {
+    let .Some(left) = class_index(types, a) else { return false }
+    let .Some(right) = class_index(types, b) else { return false }
+    class_extends(types, left, right) && class_extends(types, right, left)
 }
 
 /// Whether two types that are spelled apart hold the same values.

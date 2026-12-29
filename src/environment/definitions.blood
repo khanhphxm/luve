@@ -11,7 +11,7 @@ priv struct DefinitionLayer {
     types: LocalTypes,
     values: Map<str, TypeId> = [],
     aliases: Map<str, BindingId> = [],
-    /// Types that later files can name but that have no alias to copy, such as extern types.
+    /// Types that later files can name but that have no alias to copy, such as type functions.
     opaque: Set<str> = [],
     locations: Map<str, Location> = [],
     items: u64 = 0,
@@ -45,6 +45,7 @@ priv fn declare_source(mut layer: DefinitionLayer, move source: DefinitionSource
         return .Some(located_message(document, path, offset, message))
     }
     let types = local_arena(document)
+    types.store.class_path = path.clone()
     if !use_earlier(mut types, layer, document) { return .Some("$path: definitions are too large") }
     types = infer_types(document, move types, true)
     if !publish_definitions(mut layer, document, types, path) { return .Some("$path: definitions are too large") }
@@ -79,6 +80,9 @@ priv fn definition_error(layer: DefinitionLayer, document: Document) -> Option<(
             let start = file.tokens[reference.token.to_u64()].start
             return .Some((start, "Unknown type ${quoted_name(file, reference.token)}."))
         }
+    }
+    for node in document.tree.nodes {
+        if node.kind == .DeclareExtern && class_problem(layer, document, node) is .Some(problem) { return .Some(problem) }
     }
     .None
 }
@@ -124,30 +128,35 @@ priv fn use_earlier(mut types: LocalTypes, layer: DefinitionLayer, document: Doc
     work.complete
 }
 
-/// Adds the globals and exported types of `document` to `layer`, or none of them if they pass the
-/// limits. Returns false then.
+/// Adds the globals, classes and exported types of `document` to `layer`, or none of them if they
+/// pass the limits. Returns false then.
 priv fn publish_definitions(mut layer: DefinitionLayer, document: Document, types: LocalTypes, path: str) -> bool {
     let file = parsed_file(document)
     let globals: Map<str, u32> = []
+    let aliases: Vec<PublicType> = []
     let opaque: Vec<str> = []
     for i in 0..document.resolution.bindings.len() {
         let binding = document.resolution.bindings[i]
-        let foreign = binding.kind == .Extern && binding.scope.raw == 0
-        let exported = binding.exported && binding.kind is .Alias | .TypeFunction
         if binding.kind == .Declared {
             globals.insert(token_str(file, file.tokens[binding.token.to_u64()]), i.to_u32())
-        } else if foreign || exported && !(types.bindings[i] is .Alias(_)) {
-            opaque.push(token_str(file, file.tokens[binding.token.to_u64()]))
+            continue
+        }
+        // Every file can name a class, exported or not.
+        let public = binding.kind == .Extern || binding.exported && binding.kind is .Alias | .TypeFunction
+        if !public || binding.scope.raw != 0 { continue }
+        let name = token_str(file, file.tokens[binding.token.to_u64()])
+        if types.bindings[i] is .Alias(_) {
+            aliases.push(PublicType { name, binding: BindingId { raw: i.to_u32() } })
+        } else {
+            opaque.push(move name)
         }
     }
     let work = TypeTransfer { word_base: 0, binding_base: 0, items: layer.items, bytes: layer.bytes }
-    let aliases = module_aliases(document)
     let names = globals.keys_view()
     let ids = globals.values_view()
     let types_copied: Vec<BindingId> = []
     let values_copied: Vec<TypeId> = []
     for alias in aliases {
-        if !(types.bindings[alias.binding.raw.to_u64()] is .Alias(_)) { continue }
         let _ = charge_bytes(mut work, alias.name.len() + EXPORT_BYTES)
         types_copied.push(transfer_binding(mut work, types, document, mut layer.types, alias.binding))
     }
@@ -159,6 +168,7 @@ priv fn publish_definitions(mut layer: DefinitionLayer, document: Document, type
             unavailable_type(mut layer.types.store)
         })
     }
+    let members = member_locations(mut work, document, types.store, path)
     if !work.complete { return false }
     layer.items = work.items
     layer.bytes = work.bytes
@@ -169,21 +179,50 @@ priv fn publish_definitions(mut layer: DefinitionLayer, document: Document, type
     }
     // Both lists are in the order of the file, so a long line is counted once.
     let cursor = TEXT_START
-    let next: u64 = 0
-    for alias in aliases {
-        if !(types.bindings[alias.binding.raw.to_u64()] is .Alias(_)) { continue }
+    for i in 0..aliases.len() {
+        let alias: view PublicType = aliases[i]
         let token = document.resolution.bindings[alias.binding.raw.to_u64()].token
         add_location(mut layer.locations, document, path, "t:${alias.name}", token, mut cursor)
         let _ = layer.opaque.remove(alias.name)
-        layer.aliases.insert(alias.name.clone(), types_copied[next])
-        next += 1
+        layer.aliases.insert(alias.name.clone(), types_copied[i])
     }
     for i in 0..names.len() {
         let token = document.resolution.bindings[ids[i].to_u64()].token
         add_location(mut layer.locations, document, path, "v:${names[i]}", token, mut cursor)
         layer.values.insert(names[i].clone(), values_copied[i])
     }
+    let keys = members.keys_view()
+    let places = members.values_view()
+    for i in 0..keys.len() { layer.locations.insert(keys[i].clone(), places[i].clone()) }
     true
+}
+
+/// The key of the location of a class member. Classes in different files can share a name, and
+/// `origin` is the path of the file that declares this one.
+priv fn member_key(origin: str, class: str, member: str) -> str { "m:$origin:$class.$member" }
+
+/// Where each class of `document` first declares each of its own members.
+priv fn member_locations(mut work: TypeTransfer, document: Document, store: TypeStore, path: str) -> Map<str, Location> {
+    let found: Map<str, Location> = []
+    if !path.starts_with("/") { return found }
+    let file = parsed_file(document)
+    let cursor = TEXT_START
+    for node in document.tree.nodes {
+        if node.kind != .DeclareExtern { continue }
+        let class = token_str(file, file.tokens[declared_name(document.tree, node).first.to_u64()])
+        for id in children_of(document.tree, node) {
+            let child = document.tree.nodes[id.to_u64()]
+            if !(child.kind is .TypeProperty | .DeclareMethod) { continue }
+            let token = declared_name(document.tree, child).first
+            let .Some(name) = type_field_name(store, document, token) else { continue }
+            let .Some(member) = (try std.text.from_utf8_slice(name)).ok() else { continue }
+            let key = member_key(path, class, member)
+            if found.contains(key) { continue }
+            if !charge_bytes(mut work, key.len() + path.len() + EXPORT_BYTES) { return found }
+            add_location(mut found, document, path, move key, token, mut cursor)
+        }
+    }
+    found
 }
 
 /// Only a real file has a place to go to.

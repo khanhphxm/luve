@@ -3,6 +3,9 @@ namespace luau_lsp
 /// What each copied type, field, name or list item is taken to occupy.
 priv const TRANSFER_ITEM_BYTES: u64 = 32
 
+/// What a class adds to that of its type, besides its text and its members.
+priv const CLASS_BYTES: u64 = 64
+
 /// A longer list of names is not repeated for each use of a shared type.
 priv const MAX_SHARED_MENTIONS: u64 = 8
 
@@ -18,6 +21,10 @@ priv struct TypeTransfer {
     bytes: u64 = 0,
     /// The latest entry of each part of the source.
     memo: Map<TransferKey, u32> = [],
+    /// By class in the source, the first one reached that is the same.
+    classes: Map<u32, u32> = [],
+    /// By origin and name, the classes in the source that differ.
+    variants: Map<str, Vec<u32>> = [],
     entries: Vec<TransferEntry> = [],
     /// The parts being copied, each inside the one before it. The depth of a large class graph is
     /// not limited by its text, so this cannot use the call stack.
@@ -55,6 +62,9 @@ priv enum TransferKey {
     Metatable(u32),
     Pack(u32),
     Alias(u32),
+    Class(u32),
+    /// The name that a class declares for itself.
+    ClassName(u32),
 }
 
 /// A copy, and where it can be used again. A type that mentions a generic has a different copy in
@@ -147,7 +157,7 @@ priv fn charge_bytes(mut work: TypeTransfer, count: u64) -> bool {
 priv fn visit_part(mut work: TypeTransfer, source: LocalTypes, origin: Document, mut dest: LocalTypes, at: u64) {
     let part = work.parts[at]
     if part.kind == .Type && visit_leaf(mut work, source, origin, mut dest, at) { return }
-    let key = transfer_key(source.store, part)
+    let key = transfer_key(mut work, source, origin, part)
     if work.memo.lookup(key) is .Some(entry) && reuse_entry(mut work, entry) {
         let copy = work.entries[entry.to_u64()].copy
         work.parts[at].raw = copy
@@ -187,17 +197,89 @@ priv fn visit_part(mut work: TypeTransfer, source: LocalTypes, origin: Document,
     }
 }
 
-priv fn transfer_key(store: TypeStore, part: TypePart) -> TransferKey {
+priv fn transfer_key(mut work: TypeTransfer, source: LocalTypes, origin: Document, part: TypePart) -> TransferKey {
     match part.kind {
         .Pack => .Pack(part.raw),
-        .Alias => .Alias(part.raw),
-        .Type => match store.nodes[part.raw.to_u64()] {
+        .Alias => if named_class(source, origin, BindingId { raw: part.raw }) is .Some(index) {
+            .ClassName(shared_class(mut work, source, origin, index))
+        } else { .Alias(part.raw) },
+        .Type => match source.store.nodes[part.raw.to_u64()] {
             .Function(index) => .Function(index),
             .Table(index) => .Table(index),
             .Metatable(index) => .Metatable(index),
+            .Extern(index) => .Class(shared_class(mut work, source, origin, index)),
             _ => .Type(part.raw),
         },
     }
+}
+
+/// The class that declares `id`, unlike an alias that only refers to one.
+priv fn named_class(source: LocalTypes, origin: Document, id: BindingId) -> Option<u32> {
+    let store: view TypeStore = source.store
+    let .Alias(at) = source.bindings[id.raw.to_u64()] else { return .None }
+    let .Extern(index) = store.nodes[store.aliases[at.to_u64()].body.raw.to_u64()] else { return .None }
+    let token = type_symbol(store, origin.resolution.bindings, id).token
+    let name: [u8] = store.classes[index.to_u64()].name
+    if type_word(store, parsed_file(origin), token) == name { .Some(index) } else { .None }
+}
+
+/// The source has a class once for each import that uses it. This gives the same one for all that
+/// have the same members, so that the destination has it once.
+priv fn shared_class(mut work: TypeTransfer, source: LocalTypes, origin: Document, index: u32) -> u32 {
+    if work.classes.lookup(index) is .Some(same) { return same }
+    let class: view ExternClass = source.store.classes[index.to_u64()]
+    let key = "${class.profile}:${class.origin}:${class.name}"
+    let known = work.variants.lookup(key) ?? []
+    let same = for other in known {
+        if same_class_copy(source, origin, other, index) { break other }
+    } else { index }
+    if same == index {
+        known.push(index)
+        work.variants.insert(move key, move known)
+    }
+    work.classes.insert(index, same)
+    same
+}
+
+/// Whether two classes are one declaration with the same members. Files can disable different
+/// fields of a class or of those that it extends.
+priv fn same_class_copy(source: LocalTypes, origin: Document, a: u32, b: u32) -> bool {
+    let left = a
+    let right = b
+    for _ in 0..MAX_TYPE_DEPTH {
+        if left == right { return true }
+        let one: view ExternClass = source.store.classes[left.to_u64()]
+        let two: view ExternClass = source.store.classes[right.to_u64()]
+        if one.name != two.name || one.origin != two.origin || one.hooks.is_some() != two.hooks.is_some() { return false }
+        if !same_class_fields(source.store, origin, one.fields, two.fields) { return false }
+        if one.hooks is .Some(first) && two.hooks is .Some(second) && !same_class_fields(source.store, origin, first, second) {
+            return false
+        }
+        let .Some(above) = class_ancestor(source, left) else { return class_ancestor(source, right).is_none() }
+        let .Some(other) = class_ancestor(source, right) else { return false }
+        left = above
+        right = other
+    }
+    false
+}
+
+/// Whether two tables declare the same fields in the same order. This does not compare their types.
+priv fn same_class_fields(store: TypeStore, origin: Document, a: TypeId, b: TypeId) -> bool {
+    let .Table(first) = store.nodes[a.raw.to_u64()] else { return false }
+    let .Table(second) = store.nodes[b.raw.to_u64()] else { return false }
+    let left = store.tables[first.to_u64()].view_of()
+    let right = store.tables[second.to_u64()].view_of()
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if left[i].access != right[i].access { return false }
+        let same = match left[i].key {
+            .Name(token) => if right[i].key is .Name(other) { same_type_field(store, origin, token, other) } else { false },
+            .Index(_) => right[i].key is .Index(_),
+            .Array => right[i].key == .Array,
+        }
+        if !same { return false }
+    }
+    true
 }
 
 /// Copies a type that has no parts and is not worth an entry. False if `ty` is not one.
@@ -223,9 +305,11 @@ priv fn visit_leaf(mut work: TypeTransfer, source: LocalTypes, origin: Document,
     true
 }
 
-/// An alias without a valid body has nothing to copy, so its uses are not known either.
+/// An alias without a valid body has nothing to copy, so its uses are not known either. The copy of
+/// a class's name is an alias too.
 priv fn copied_alias(source: LocalTypes, origin: Document, id: BindingId) -> bool {
-    type_symbol(source.store, origin.resolution.bindings, id).kind == .Alias && source.bindings[id.raw.to_u64()] is .Alias(_)
+    type_symbol(source.store, origin.resolution.bindings, id).kind is .Alias | .Extern
+        && source.bindings[id.raw.to_u64()] is .Alias(_)
 }
 
 /// Uses what an earlier copy needs on behalf of the innermost open part. False if a name in the
@@ -313,6 +397,14 @@ priv fn open_type(mut work: TypeTransfer, source: LocalTypes, origin: Document, 
             push_type(mut work, pair.base)
             push_type(mut work, pair.meta)
         }
+        .Extern(index) => {
+            let class: view ExternClass = store.classes[index.to_u64()]
+            // Each class has its own copy of its name and path, which can be long.
+            if !charge_bytes(mut work, class.name.len() + class.origin.len() + CLASS_BYTES) { return }
+            if class.parent is .Some(parent) { push_type(mut work, parent) }
+            push_type(mut work, class.fields)
+            if class.hooks is .Some(hooks) { push_type(mut work, hooks) }
+        }
         .Function(index) => {
             let signature: view Signature = store.functions[index.to_u64()]
             open_binder(mut work, source, origin, mut dest, signature.generics, signature.inferred, signature.packs)
@@ -373,9 +465,10 @@ priv fn close_part(mut work: TypeTransfer, source: LocalTypes, origin: Document,
     entry.done = true
     entry.missing = item.missing
     entry.needs = item.needs
-    // The text of an alias is only its name, which is mentioned where it is used.
+    // The text of an alias or a class is only its name, which is mentioned where it is used.
     let named = part.kind == .Type && source.store.nodes[part.raw.to_u64()] is .Named(_)
-    entry.to = if part.kind == .Alias { entry.from } else if named { entry.from + 1 } else { work.binders.mentions.len() }
+    let closed = part.kind == .Alias || part.kind == .Type && source.store.nodes[part.raw.to_u64()] is .Extern(_)
+    entry.to = if closed { entry.from } else if named { entry.from + 1 } else { work.binders.mentions.len() }
     if item.targets != 0 {
         entry.cyclic = true
         entry.parent = work.open[work.heaps[item.targets.to_u64() - 1].place].entry
@@ -459,6 +552,25 @@ priv fn close_type(mut work: TypeTransfer, store: TypeStore, origin: Document, m
             let at = dest.metatables.len().to_u32()
             dest.metatables.push(Metatable { base: type_copy(work, next), meta })
             .Metatable(at)
+        }
+        .Extern(index) => {
+            let class: view ExternClass = store.classes[index.to_u64()]
+            let parent: Option<TypeId> = .None
+            if class.parent.is_some() {
+                parent = .Some(type_copy(work, next))
+                next += 1
+            }
+            let hooks: Option<TypeId> = if class.hooks.is_some() { .Some(type_copy(work, next + 1)) } else { .None }
+            let at = dest.classes.len().to_u32()
+            dest.classes.push(ExternClass {
+                name: class.name.clone(),
+                origin: class.origin.clone(),
+                profile: class.profile,
+                parent,
+                fields: type_copy(work, next),
+                hooks,
+            })
+            .Extern(at)
         }
         .Function(index) => {
             let generics = close_generics(work, mut next)

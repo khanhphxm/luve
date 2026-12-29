@@ -1,0 +1,231 @@
+namespace luau_lsp
+
+/// What a module with these definitions gives the files that require it.
+priv fn class_interface(path: str, defs: str, source: str) -> ModuleInterface fails { std.sys.IoError } {
+    provide { std.sys.Random.Fixed } {
+        let custom = definitions([DefinitionSource { path: path.clone(), text: std.bytes.Bytes.from_vec(std.bytes.of_str(defs)) }])
+        assert custom.issue.is_none()
+        let document = resolved_text(source)?
+        let types = local_arena(document)
+        install_environment(mut types, document, empty_bundle(), custom, [])
+        module_interface(document, infer_types(document, move types, true))
+    }
+}
+
+priv fn empty_bundle() -> DefinitionBundle {
+    DefinitionBundle { public: empty_interface() }
+}
+
+/// The interface of `source`, which can require each of `modules` by its name.
+priv fn class_consumer(modules: [(str, ModuleInterface)], source: str) -> (Document, LocalTypes) fails { std.sys.IoError } {
+    let document = resolved_text(source)?
+    let types = local_arena(document)
+    for (path, public) in modules {
+        let index = add_interface(mut types, document, public)
+        for site in typed_sites(document) {
+            if site.import is .Path(found) && found == path { types.imports.sites.insert(site.token, index) }
+        }
+    }
+    let known = infer_types(document, move types, true)
+    (document, known)
+}
+
+test "a class keeps its members, its parent and itself in a module that does not declare it" {
+    let defs = "declare extern type Base with
+    Name: string
+    Parent: Base?
+    function Clone(self): Base
+end
+declare extern type Button extends Base with
+    Text: string
+    Next: Button
+end
+declare button: Button"
+    let api = class_interface("/w/a.d.luau", defs, "return { button = button }")?
+    let source = "local button = require('./Api').button
+local text = button.Text
+local name = button.Name
+local next = button.Next.Next.Next.Text
+local copy = button:Clone()
+local again = button:Clone():Clone().Name
+local missing = copy.Text"
+    let (document, types) = class_consumer([("./Api", api)], source)?
+    assert inferred_facts(document, types, [
+        "button: Button", "text: string", "name: string", "next: string", "copy: Base", "again: string", "missing",
+    ])
+}
+
+test "a generic member binds its own type for each call after an import" {
+    let defs = "declare extern type Box with
+    pick: <T>(value: T) -> T
+end
+declare box: Box"
+    let source = "local function keep<T>(value: T, box: Box): (T, Box) return value, box end
+return { box = box, keep = keep }"
+    let api = class_interface("/w/a.d.luau", defs, source)?
+    let consumer = "local api = require('./Api')
+local a = api.box.pick(1)
+local b = api.box.pick('x')
+local kept, box = api.keep(true, api.box)
+local c = box.pick(2)
+local d = box.pick(kept)"
+    let (document, types) = class_consumer([("./Api", api)], consumer)?
+    assert inferred_facts(document, types, ["a: number", "b: string", "kept: boolean", "box: Box", "c: number", "d: boolean"])
+}
+
+test "an exported alias of a class is a type that an importer can name" {
+    let defs = "declare extern type Item with
+    value: number
+end"
+    let api = class_interface("/w/a.d.luau", defs, "export type Handle = Item\nreturn nil")?
+    let source = "local api = require('./Api')
+local function read(item: api.Handle) return item.value end
+local result = read(nil :: any)"
+    let (document, types) = class_consumer([("./Api", api)], source)?
+    assert inferred_facts(document, types, ["result: number"])
+}
+
+test "classes with one name from two files stay apart when a module returns both" {
+    let first = class_interface("/w/a.d.luau", "declare extern type Item with
+    value: number
+end
+declare item: Item", "return item")?
+    let second = class_interface("/w/b.d.luau", "declare extern type Item with
+    value: string
+end
+declare item: Item", "return item")?
+    let (document, types) = class_consumer(
+        [("./A", first), ("./B", second)],
+        "return { a = require('./A'), b = require('./B') }",
+    )?
+    let both = module_interface(document, types)
+    let source = "local both = require('./Both')
+local a = both.a.value
+local b = both.b.value"
+    let (last, known) = class_consumer([("./Both", both)], source)?
+    assert inferred_facts(last, known, ["a: number", "b: string"])
+}
+
+test "a class that inherits one member less stays apart from the whole class" {
+    let whole = class_interface("/w/a.d.luau", "declare extern type Base with
+    extra: string
+end
+declare extern type Item extends Base with
+    value: number
+end
+declare item: Item", "return item")?
+    let less = class_interface("/w/a.d.luau", "declare extern type Base with
+end
+declare extern type Item extends Base with
+    value: number
+end
+declare item: Item", "return item")?
+    let (document, types) = class_consumer(
+        [("./A", whole), ("./B", less)],
+        "return { a = require('./A'), b = require('./B') }",
+    )?
+    let both = module_interface(document, types)
+    let source = "local both = require('./Both')
+local a = both.a.extra
+local b = both.b.extra
+local c = both.b.value"
+    let (last, known) = class_consumer([("./Both", both)], source)?
+    assert inferred_facts(last, known, ["a: string", "b", "c: number"])
+}
+
+test "a large class from two modules counts once toward the limit of a third" {
+    let defs = std.bytes.Bytes.new()
+    defs.push_str("declare extern type Large with\n")
+    // One copy of the fields fits in an interface, but two do not.
+    for i in 0..7_000 { defs.push_str("p$i:{{number}}\n") }
+    defs.push_str("end\ndeclare large: Large")
+    let api = class_interface("/w/a.d.luau", defs.to_str() ?? "", "return large")?
+    let (document, types) = class_consumer(
+        [("./A", api.clone()), ("./B", api)],
+        "return { a = require('./A'), b = require('./B') }",
+    )?
+    let both = module_interface(document, types)
+    let source = "local both = require('./Both')
+local a = both.a.p0[1][1]
+local b = both.b.p6999[1][1]"
+    let (last, known) = class_consumer([("./Both", both)], source)?
+    assert inferred_facts(last, known, ["a: number", "b: number"])
+}
+
+test "a module has a new interface if the class behind it changes" {
+    let defs = "declare extern type Left with
+    value: number
+end
+declare extern type Right with
+    value: number
+end
+declare extern type Item extends Left with
+    function add(self, other: Item): Item
+    function __add(self, other: Item): Item
+end
+declare item: Item"
+    let source = "return item"
+    let base = class_interface("/w/a.d.luau", defs, source)?
+    assert same_interface(base, class_interface("/w/a.d.luau", defs, source)?)
+    assert !same_interface(base, class_interface("/w/b.d.luau", defs, source)?)
+    for (old, new) in [
+        ("extends Left", "extends Right"),
+        ("Item extends Left", "Item"),
+        ("function __add", "function __sub"),
+        ("add(self, other: Item): Item", "add(self, other: Item): Left"),
+    ] {
+        assert !same_interface(base, class_interface("/w/a.d.luau", defs.replace(old, new), source)?)
+    }
+    // Nothing that the module returns uses this part of the file.
+    let unused = "$defs\ndeclare extern type Other with\n    value: Item\nend"
+    assert same_interface(base, class_interface("/w/a.d.luau", unused, source)?)
+}
+
+test "a module that returns an imported class has the interface that it imported" {
+    let defs = "declare extern type Base with
+    child: Item?
+end
+declare extern type Item extends Base with
+    function get(self): Item
+end
+declare item: Item"
+    let api = class_interface("/w/a.d.luau", defs, "return item")?
+    assert api.result.is_some()
+    let (document, types) = class_consumer([("./Api", api.clone())], "return require('./Api')")?
+    assert same_interface(module_interface(document, types), api)
+}
+
+test "the path of the file counts toward the size of each class in it" {
+    provide { std.sys.Random.Fixed } {
+        let path = std.bytes.Bytes.new()
+        path.push_str("/w/")
+        path.resize(MAX_INTERFACE_BYTES / 2, 'x')
+        let name = path.to_str() ?? ""
+        let one = "declare extern type A with\nend\n"
+        let two = "$one declare extern type B with\nend"
+        for (text, fits) in [(one, true), (two, false)] {
+            let read = definitions([DefinitionSource { path: name.clone(), text: std.bytes.Bytes.from_vec(std.bytes.of_str(text)) }])
+            assert read.issue.is_none() == fits
+        }
+    }
+}
+
+test "an edit to a class reaches a file that gets it through two modules" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        server.roots = ["/w"]
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/luau-lsp.json", r#"{"types":{"definitions":["game.d.luau"]}}"#)?
+        std.sys.write_text("/w/game.d.luau", "declare extern type Item with\n    value: number\nend\ndeclare item: Item")?
+        std.sys.write_text("/w/Api.luau", "return { item = item }")?
+        std.sys.write_text("/w/Mid.luau", "return { api = require('./Api') }")?
+        insert_document(mut server.documents, TYPE_MAIN.clone(), 1, "local item = require('./Mid').api.item
+local result = item.value")
+        assert imported_hover(mut server, TYPE_MAIN, 0, 6)? == .Some("item: Item")
+        assert imported_hover(mut server, TYPE_MAIN, 1, 6)? == .Some("result: number")
+        let out = std.bytes.Bytes.new()
+        let text = "declare extern type Item with value: string end declare item: Item"
+        let _ = handle_message(did_open("file:///w/game.d.luau", 1, text), mut server, mut out)
+        assert imported_hover(mut server, TYPE_MAIN, 1, 6)? == .Some("result: string")
+    }
+}
