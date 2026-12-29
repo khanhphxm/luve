@@ -1,0 +1,202 @@
+namespace studio_api
+
+/// Keep the snapshot reproducible without downloading an API or executing a project at build time.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 3 {
+            std.sys.Stdio.eprintln("usage: studio-api version-GUID version-number API-Dump.json")
+            return 2
+        }
+        try {
+            let text = std.sys.Fs.read(args[2])?
+            let result = snapshot(args[0], args[1], text)?
+            std.sys.Stdio.write_out(result)?
+            0
+        } catch {
+            BadSnapshot { .. } => {
+                std.sys.Stdio.eprintln("invalid or unsupported Studio snapshot")
+                1
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("invalid Studio JSON or missing field")
+                1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("could not read or write $path")
+                1
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct BadSnapshot {}
+
+@derive(std.Json)
+priv struct ApiType {
+    @std.Json(rename: "Name")
+    name: str,
+    @std.Json(rename: "Category")
+    category: str,
+}
+
+priv fn snapshot(build: str, version: str, bytes: [u8]) -> str fails { std.json.Bad, BadSnapshot } {
+    if !build.starts_with("version-") || build.len() != 24 || version.is_empty() { fail BadSnapshot {} }
+    for i in 8..build.len() {
+        let c = build.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { fail BadSnapshot {} }
+    }
+    for i in 0..version.len() {
+        let c = version.byte(i)
+        if !(c >= '0' && c <= '9' || c == '.') { fail BadSnapshot {} }
+    }
+    let root = std.json.Cursor.new(bytes)
+    let classes = root.field("Classes")?
+    let rows: Vec<str> = []
+    while classes.next_elem()? is .Some(class) {
+        let name = column(class, "Name")?
+        let base = column(class, "Superclass")?
+        let tags = tag_list(class)?
+        let bits: u64 = 0
+        if tags.contains("Service") { bits += 1 }
+        if tags.contains("NotCreatable") { bits += 2 }
+        if tags.contains("Deprecated") { bits += 4 }
+        let parent = if base == "<<<ROOT>>>" { "" } else { base }
+        let row = "$name|$parent|$bits"
+        let members = class.field("Members")?
+        while members.next_elem()? is .Some(member) { append_member(mut row, member)? }
+        rows.push(move row)
+    }
+    let enums = root.field("Enums")?
+    let items: Vec<str> = []
+    while enums.next_elem()? is .Some(entry) {
+        let row = column(entry, "Name")?
+        let list = entry.field("Items")?
+        row.push("|")
+        let more = false
+        while list.next_elem()? is .Some(item) {
+            if more { row.push("|") }
+            more = true
+            row.push(column(item, "Name")?)
+        }
+        items.push(move row)
+    }
+    let text = "namespace luau_lsp\n\n// Studio API facts: https://setup.rbxcdn.com/$build-API-Dump.json\n\n"
+    text.push("priv const STUDIO_BUILD: str = \"$build\"\npriv const STUDIO_VERSION: str = \"$version\"\n")
+    emit(mut text, "CLASS", move rows)?
+    emit(mut text, "ENUM", move items)?
+    text
+}
+
+priv fn emit(mut out: str, group: str, move rows: Vec<str>) fails { BadSnapshot } {
+    if rows.is_empty() { fail BadSnapshot {} }
+    rows.sort_by({ a, b =>
+        let x = a.find("|") ?? a.len()
+        let y = b.find("|") ?? b.len()
+        std.text.cmp(a[..x], b[..y])
+    })
+    out.push("\npriv const ${group}_ROWS: [str; ${rows.len()}] = [\n")
+    for row in rows { out.push("    r##\"$row\"##,\n") }
+    out.push("]\n")
+}
+
+priv fn column(obj: std.json.Cursor, key: str) -> str fails { std.json.Bad, BadSnapshot } {
+    let text = obj.field(key)?.as_str()?
+    safe_column(text)?
+    text
+}
+
+priv fn safe_column(text: str) fails { BadSnapshot } {
+    if text.is_empty() || text.contains("|") || text.contains(";") || text.contains("\"##") { fail BadSnapshot {} }
+    for i in 0..text.len() { if text.byte(i) < 32 { fail BadSnapshot {} } }
+}
+
+priv fn tag_list(obj: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    if obj.opt_field("Tags")? is .Some(tags) { tags.decode<Vec<str>>()? } else { [] }
+}
+
+priv fn level(value: str) -> u64 fails { BadSnapshot } {
+    match value {
+        "None" => 0,
+        "LocalUserSecurity" => 1,
+        "PluginSecurity" => 2,
+        "RobloxScriptSecurity" => 3,
+        "RobloxSecurity" => 4,
+        "NotAccessibleSecurity" => 5,
+        _ => fail BadSnapshot {},
+    }
+}
+
+priv fn append_member(mut row: str, member: std.json.Cursor) fails { std.json.Bad, BadSnapshot } {
+    let security = member.field("Security")?
+    let tags = tag_list(member)?
+    if tags.contains("NotScriptable") { return }
+    let (read, write) = if security.kind()? is .Object {
+        (level(security.field("Read")?.as_str()?)?, level(security.field("Write")?.as_str()?)?)
+    } else {
+        let required = level(security.as_str()?)?
+        (required, required)
+    }
+    if read >= 4 && write >= 4 { return }
+    let flags = read + (if tags.contains("ReadOnly") { 7 } else { write }) * 8
+    if tags.contains("Deprecated") { flags += 64 }
+    if tags.contains("Hidden") { flags += 128 }
+    let label = match member.field("MemberType")?.as_str()? {
+        "Property" => "P",
+        "Event" => "E",
+        "Function" => "F",
+        "Callback" => "C",
+        _ => fail BadSnapshot {},
+    }
+    let name = column(member, "Name")?
+    row.push(";$label$flags|$name|")
+    if label == "P" {
+        row.push(type_name(member.field("ValueType")?.decode<ApiType>()?)?)
+        return
+    }
+    if member.opt_field("ReturnType")? is .Some(result) {
+        if result.kind()? is .Array {
+            row.push("(")
+            let list = result
+            let comma = false
+            while list.next_elem()? is .Some(item) {
+                if comma { row.push(",") }
+                row.push(type_name(item.decode<ApiType>()?)?)
+                comma = true
+            }
+            row.push(")")
+        } else { row.push(type_name(result.decode<ApiType>()?)?) }
+    } else { row.push("()") }
+    let params = member.field("Parameters")?
+    while params.next_elem()? is .Some(param) {
+        let key = column(param, "Name")?
+        let ty = type_name(param.field("Type")?.decode<ApiType>()?)?
+        row.push("|$key|$ty")
+        if !ty.ends_with("?") && !ty.starts_with("...") && ty != "any" && param.opt_field("Default")?.is_some() { row.push("?") }
+    }
+}
+
+priv fn type_name(ty: ApiType) -> str fails { BadSnapshot } {
+    safe_column(ty.name)?
+    let optional = ty.name.ends_with("?")
+    let name = if optional { ty.name[..ty.name.len() - 1].clone() } else { ty.name.clone() }
+    let text = if ty.category == "Enum" { "Enum.$name" } else {
+        match name {
+            "int" | "int64" | "float" | "double" => "number",
+            "bool" => "boolean",
+            "null" => "()",
+            "ContentId" | "BinaryString" => "string",
+            "CoordinateFrame" => "CFrame",
+            "Function" => "(...any) -> ...any",
+            "Array" => "{any}",
+            "Map" => "{[any]:any}",
+            "Dictionary" => "{[string]:any}",
+            "Variant" => "any",
+            "Tuple" => "...any",
+            _ => name,
+        }
+    }
+    if optional && text != "any" { text.push("?") }
+    text
+}

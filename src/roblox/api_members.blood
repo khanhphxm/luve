@@ -1,0 +1,232 @@
+namespace luau_lsp
+
+/// The members that the class in `row` itself declares, without those that `level` cannot use.
+priv fn api_members(mut store: TypeStore, document: Document, owner: TypeId, row: str, level: SecurityLevel) -> Vec<TypeField> {
+    let at: u64 = 0
+    let class = next_cell(row, mut at)
+    let parent = next_cell(row, mut at)
+    let refined: view str = engine_row(API_REFINEMENTS, class) ?? ""
+    let fields: Vec<TypeField> = []
+    at = row.find(";") ?? row.len()
+    while at < row.len() {
+        let start = at + 1
+        at = row.find_from(";", start) ?? row.len()
+        if api_member(mut store, document, owner, parent, refined, row[start..at], level) is .Some(field) {
+            fields.push(field)
+        }
+    }
+    fields
+}
+
+/// The text from `at` up to the next `|`, which `at` then follows.
+priv fn next_cell(text: str, mut at: u64) -> view str from { text } {
+    let start = at
+    let end = text.find_from("|", start) ?? text.len()
+    at = end + 1
+    text[start..end]
+}
+
+priv fn api_member(
+    mut store: TypeStore,
+    document: Document,
+    owner: TypeId,
+    parent: str,
+    refined: str,
+    record: str,
+    level: SecurityLevel,
+) -> Option<TypeField> {
+    let at: u64 = 0
+    let head = next_cell(record, mut at)
+    let name = next_cell(record, mut at)
+    let result = next_cell(record, mut at)
+    let kind = head.byte(0)
+    let flags = std.num.parse_u64(head[1..]) ?? return .None
+    let write = (flags >> 3 & 7).to_u8()
+    let readable = kind != 'C' && allowed_security(level, (flags & 7).to_u8())
+    let writable = (kind == 'P' || kind == 'C') && allowed_security(level, write)
+    if !readable && !writable {
+        if !declares_member(parent, name) { return .None }
+        // The engine still finds this member first. One that cannot be read hides that of a parent.
+        let unavailable = unavailable_type(mut store)
+        return .Some(engine_field(mut store, document, name, unavailable, .Write))
+    }
+    let token = member_token(mut store, document, name)
+    if flags & 64 != 0 { let _ = store.deprecated_members.insert(token) }
+    if flags & 128 != 0 { let _ = store.hidden_members.insert(token) }
+    let known = refined_type(refined, name, "")
+    let spelling = (known ?? result).to_owned()
+    let value = if kind == 'P' {
+        let ty = spelled_type(mut store, document, spelling)
+        // Assigning nil clears any reference to an instance. No other engine type has a parent.
+        if known.is_none() && write != 7 && store.nodes[ty.raw.to_u64()] is .Extern(index)
+            && store.classes[index.to_u64()].parent.is_some()
+        {
+            ty = add_type(mut store, .Optional(ty))
+        }
+        ty
+    } else {
+        let given = api_parameters(mut store, document, refined, name, record, at, kind == 'F')
+        if kind == 'E' {
+            api_signal_tail(mut store, document, given.head, given.tail)
+        } else {
+            let receiver: Option<TypeId> = if kind == 'F' { .Some(owner) } else { .None }
+            let returns = spelled_pack(mut store, document, spelling)
+            let function = api_function(mut store, document, receiver, given, move returns)
+            if kind == 'C' { function = add_type(mut store, .Optional(function)) }
+            function
+        }
+    }
+    let access: FieldAccess = if !writable { .Read } else if readable { .Both } else { .Write }
+    .Some(TypeField { key: .Name(token), access, value })
+}
+
+/// Whether `class` or any of its ancestors declares `name`, at any security level.
+priv fn declares_member(class: str, name: str) -> bool {
+    let .Some(row) = engine_row(CLASS_ROWS, class) else { return false }
+    let at = row.find(";") ?? row.len()
+    while at < row.len() {
+        let cell = row.find_from("|", at) ?? return false
+        let start = cell + 1
+        if next_cell(row, mut start) == name { return true }
+        at = row.find_from(";", start) ?? row.len()
+    }
+    let start = class.len() + 1
+    declares_member(next_cell(row, mut start), name)
+}
+
+/// Studio settings have names such as `Active Color`, which only a string in brackets can spell.
+priv fn member_token(mut store: TypeStore, document: Document, name: str) -> u32 {
+    if is_identifier(name) { return engine_token(mut store, document, name) }
+    let token = (document.tokens.len() + store.words.len()).to_u32()
+    let quote = if name.contains("\"") { "'" } else { "\"" }
+    store.words.push(TypeWord { kind: .QuotedString, spelling: std.bytes.of_str("${quote}${name}${quote}") })
+    token
+}
+
+priv struct ApiParameters {
+    head: Vec<(str, TypeId)> = [],
+    tail: Option<TypeId> = .None,
+}
+
+/// Reads the pairs of a name and a type from `start` to the end of `record`.
+priv fn api_parameters(
+    mut store: TypeStore,
+    document: Document,
+    refined: str,
+    member: str,
+    record: str,
+    start: u64,
+    method: bool,
+) -> ApiParameters {
+    let given = ApiParameters {}
+    let at = start
+    while at < record.len() {
+        let name = next_cell(record, mut at)
+        let text = next_cell(record, mut at).to_owned()
+        if text.starts_with("...") {
+            given.tail = .Some(spelled_type(mut store, document, text[3..].clone()))
+            break
+        }
+        if refined_type(refined, member, name) is .Some(known) { text = known.to_owned() }
+        let ty = if method {
+            argument_type(mut store, document, text)
+        } else {
+            spelled_type(mut store, document, text)
+        }
+        given.head.push((name.to_owned(), ty))
+    }
+    given
+}
+
+/// Methods that take a `User` also take the number that identifies one.
+priv fn argument_type(mut store: TypeStore, document: Document, text: str) -> TypeId {
+    let ty = spelled_type(mut store, document, text)
+    if text != "User" && text != "User?" { return ty }
+    let number = primitive_type(mut store, .Number)
+    let at = add_join(mut store, [ty, number])
+    add_type(mut store, .Union(at))
+}
+
+priv fn api_function(
+    mut store: TypeStore,
+    document: Document,
+    receiver: Option<TypeId>,
+    given: ApiParameters,
+    move returns: TypePack,
+) -> TypeId {
+    let rest: PackTail = if given.tail is .Some(ty) { .Variadic(ty) } else { .Closed }
+    let pack = TypePack { head: Vec.with_capacity(given.head.len() + 1), tail: rest }
+    if receiver is .Some(ty) {
+        pack.head.push(PackItem { label: .Some(engine_token(mut store, document, "self")), ty })
+    }
+    for (name, ty) in given.head {
+        pack.head.push(PackItem { label: .Some(engine_token(mut store, document, name)), ty })
+    }
+    let parameters = add_pack(mut store, move pack)
+    let results = add_pack(mut store, move returns)
+    plain_function(mut store, parameters, results)
+}
+
+/// What `API_REFINEMENTS` says about a member, or about one of its parameters.
+priv fn refined_type(refined: str, member: str, parameter: str) -> Option<view str> from { refined } {
+    let at = (refined.find("|") ?? return .None) + 1
+    while at < refined.len() {
+        let key = next_cell(refined, mut at)
+        let ty = next_cell(refined, mut at)
+        let found = if parameter.is_empty() {
+            key == member
+        } else {
+            key.len() == member.len() + 1 + parameter.len()
+                && key.starts_with(member) && key.byte(member.len()) == '.' && key.ends_with(parameter)
+        }
+        if found { return .Some(ty) }
+    }
+    .None
+}
+
+/// The results that `text` lists: `()`, `T`, `(A,B)` or `...T`.
+priv fn spelled_pack(mut store: TypeStore, document: Document, text: str) -> TypePack {
+    let pack = TypePack { head: [], tail: .Closed }
+    let grouped = text.starts_with("(") && text.ends_with(")")
+    let at: u64 = if grouped { 1 } else { 0 }
+    let end = if grouped { text.len() - 1 } else { text.len() }
+    while at < end {
+        let next = std.num.min(text.find_from(",", at) ?? end, end)
+        if text[at..next].starts_with("...") {
+            pack.tail = .Variadic(spelled_type(mut store, document, text[at + 3..next].clone()))
+        } else {
+            pack.head.push(PackItem { label: .None, ty: spelled_type(mut store, document, text[at..next].clone()) })
+        }
+        at = next + 1
+    }
+    pack
+}
+
+/// The type that `text` spells, or an unavailable one if the engine has no type with that name.
+priv fn spelled_type(mut store: TypeStore, document: Document, text: str) -> TypeId {
+    if text.ends_with("?") {
+        let inner = spelled_type(mut store, document, text[..text.len() - 1].clone())
+        if store.nodes[inner.raw.to_u64()] == .Unavailable { return inner }
+        return add_type(mut store, .Optional(inner))
+    }
+    if text == "(...any) -> ...any" {
+        let any = primitive_type(mut store, .Any)
+        let pack = add_pack(mut store, TypePack { head: [], tail: .Variadic(any) })
+        return plain_function(mut store, pack, pack)
+    }
+    if text.starts_with("{") && text.ends_with("}") {
+        let end = text.len() - 1
+        if !text.starts_with("{[") {
+            let item = spelled_type(mut store, document, text[1..end].clone())
+            return engine_list(mut store, item)
+        }
+        let close = text.find("]:") ?? return unavailable_type(mut store)
+        let key = spelled_type(mut store, document, text[2..close].clone())
+        let value = spelled_type(mut store, document, text[close + 2..end].clone())
+        return engine_table(mut store, [TypeField { key: .Index(key), access: .Both, value }])
+    }
+    if text == "Instances" { return spelled_type(mut store, document, "{Instance}") }
+    if text == "OptionalCoordinateFrame" { return spelled_type(mut store, document, "CFrame?") }
+    if text == "ProtectedString" { return primitive_type(mut store, .String) }
+    engine_value(mut store, text)
+}

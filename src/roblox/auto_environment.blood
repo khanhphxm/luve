@@ -1,0 +1,181 @@
+namespace luau_lsp
+
+priv const DEFAULT_ROJO_PROJECT: str = "default.project.json"
+
+/// How many projects that others name with `$path` may be read to place one file.
+priv const MAX_NESTED_PROJECTS: u64 = 64
+
+/// Whether the file at `path`, spelled below `root`, gets the Roblox environment. An explicit setting
+/// decides. Otherwise the file must be in its sourcemap, or below a `$path` of its registered Rojo
+/// project or of a default one in a directory above it. A project that cannot be read places nothing.
+priv fn roblox_project(
+    mut maps: MapCache,
+    _roots: [str],
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+    project: ProjectSettings,
+    settings: FileSettings,
+) -> bool needs { std.sys.Fs, ConfigFiles } {
+    match settings.environment {
+        .Standard => return false,
+        .Roblox => return true,
+        .Auto => {},
+    }
+    if !is_below(path, root) {
+        return false
+    }
+    if in_sourcemap(mut maps, documents, root, path) ?? false {
+        return true
+    }
+    let projects = candidate_projects(root, path, project, settings)
+    let limit = projects.len() + MAX_NESTED_PROJECTS
+    let next: u64 = 0
+    while next < projects.len() {
+        let current = projects[next].clone()
+        next += 1
+        let directory = std.path.parent(current) ?? "/"
+        for item in rojo_paths(documents, root, current) ?? [] {
+            let .Ok(target) = try settings_path(root, directory, item) else { continue }
+            if path == target || is_below(path, target) {
+                return true
+            }
+            if target.ends_with(".project.json") && projects.len() < limit && !projects.contains(target) {
+                projects.push(target)
+            }
+        }
+    }
+    false
+}
+
+priv fn in_sourcemap(
+    mut maps: MapCache,
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+) -> bool needs { std.sys.Fs, ConfigFiles } fails { ConfigError, MapError } {
+    let .Some(location) = map_location(documents, root, path)? else { return false }
+    let .Some(map) = current_map(mut maps, root, location, false)? else { return false }
+    let relative = path_below(root, path).to_owned()
+    // Fails only for a file that the map lists more than once, or beside others for one script.
+    match try mapped_script(map, relative) {
+        .Ok(script) => script.is_some(),
+        .Err(_) => true,
+    }
+}
+
+/// The registered project, then the default ones from the directory of `path` up to `root`.
+priv fn candidate_projects(root: str, path: str, project: ProjectSettings, settings: FileSettings) -> Vec<str> {
+    let found: Vec<str> = []
+    if settings.project is .Some(at) && source_patch(project, at).project is .Some(item) {
+        let layer: view ProjectLayer = project.layers[at.layer.to_u64()]
+        let name = item.clone()
+        if (try settings_path(root, layer.directory, name)) is .Ok(registered) {
+            found.push(registered)
+        }
+    }
+    let directory = std.path.parent(path) ?? "/"
+    loop {
+        let candidate = child_path(directory, DEFAULT_ROJO_PROJECT)
+        if !found.contains(candidate) {
+            found.push(candidate)
+        }
+        if directory == root || directory == "/" {
+            return found
+        }
+        directory = std.path.parent(directory) ?? "/"
+    }
+}
+
+/// Every `$path` in the Rojo project at `path`, on disk or open. Empty if there is no such file.
+priv fn rojo_paths(documents: std.SecureMap<str, Document>, root: str, path: str) -> Vec<str>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    // Most directories have no project, and this finds that out without opening them.
+    if file_overlay(documents, path) is .Absent && !has_entry(path)? {
+        return []
+    }
+    let on_disk = open_directory(root, std.path.parent(path) ?? "/")?
+    defer close_opened(move on_disk)
+    let source = find_config(documents, on_disk, path)?
+    defer close_source(move source)
+    read_rojo_paths(documents, source)?
+}
+
+priv fn read_rojo_paths(documents: std.SecureMap<str, Document>, source: ConfigSource) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { ConfigError }
+{
+    match source {
+        .Missing => [],
+        .Document(uri) => {
+            let .Some(text) = document_text(documents, uri) else { fail .Unavailable }
+            parse_rojo_paths(text)?
+        },
+        .File(fd) => parse_rojo_paths(read_config(fd)?)?,
+    }
+}
+
+/// Rojo allows comments and trailing commas in its projects.
+priv fn parse_rojo_paths(text: [u8]) -> Vec<str> fails { ConfigError } {
+    let json = std.bytes.Bytes.with_capacity(text.len())
+    json.push_bytes(text)
+    let paths: Vec<str> = []
+    let has_tree = false
+    try {
+        blank_jsonc(text, mut json)?
+        let p = std.json.Pull.with_surrogates(json, .Reject)
+        p.enter_object()?
+        loop {
+            let .Some(key) = p.next_field_key()? else { break }
+            if !std.json.key_eq(key, "tree") {
+                p.skip_value()?
+                continue
+            }
+            if has_tree {
+                fail ConfigError.Invalid
+            }
+            has_tree = true
+            read_rojo_node(mut p, mut paths)?
+        }
+        if !has_tree || !p.at_end() {
+            fail ConfigError.Invalid
+        }
+    } catch {
+        _ => fail .Invalid,
+    }
+    paths
+}
+
+priv fn read_rojo_node(mut p: std.json.Pull, mut paths: Vec<str>) fails { std.json.Bad } {
+    p.enter_object()?
+    loop {
+        let .Some(raw) = p.next_field_key()? else { break }
+        let key = std.json.key_str(raw)?
+        if key == "$$path" {
+            read_rojo_path(mut p, mut paths)?
+        } else if key.starts_with("$$") {
+            p.skip_value()?
+        } else {
+            read_rojo_node(mut p, mut paths)?
+        }
+    }
+}
+
+/// Either a path or `{"optional": path}`.
+priv fn read_rojo_path(mut p: std.json.Pull, mut paths: Vec<str>) fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Object) {
+        paths.push(p.read_str()?)
+        return
+    }
+    p.enter_object()?
+    loop {
+        let .Some(key) = p.next_field_key()? else { break }
+        if std.json.key_eq(key, "optional") {
+            paths.push(p.read_str()?)
+        } else {
+            p.skip_value()?
+        }
+    }
+}
