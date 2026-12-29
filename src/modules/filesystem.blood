@@ -9,6 +9,15 @@ priv struct Module {
     is_directory: bool,
 }
 
+/// How far the navigation of one path has come.
+priv struct ModuleCursor {
+    /// The workspace root that the path may not leave.
+    root: str,
+    module: str,
+    /// `.None` until `module` is looked up.
+    located: Option<Module>,
+}
+
 @derive(Copy)
 priv enum Entry {
     Absent,
@@ -21,20 +30,20 @@ priv enum Entry {
 }
 
 /// The URI of the file that `require(specifier)` loads. Never leaves the workspace root that holds
-/// `importer`. That root may be a symbolic link, but links below it are not followed.
+/// `importer`, unless an alias names an absolute path in another one. A root may be a symbolic link,
+/// but links below it are not followed. Fails only if a configuration file prevents an answer.
 priv fn resolve_file(
     roots: [str],
     documents: std.SecureMap<str, Document>,
     importer: str,
     specifier: str,
-) -> Option<str> needs { std.sys.Fs } {
+) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
     if specifier.len() > MAX_SPECIFIER_BYTES || std.bytes.find_byte_opt(specifier, 0).is_some() {
         return .None
     }
     let path = specifier.replace("\\", "/")
-    let from_self = path.len() >= 5 && std.bytes.eq_ignore_ascii_case(path, 0, 5, "@self") &&
-        (path.len() == 5 || path.byte(5) == '/')
-    if !from_self && !path.starts_with("./") && !path.starts_with("../") {
+    let is_alias = path.starts_with("@")
+    if !is_alias && !path.starts_with("./") && !path.starts_with("../") {
         return .None
     }
     let importer_path = file_path(importer)?
@@ -50,15 +59,38 @@ priv fn resolve_file(
     // The runtime refuses an ambiguous importer. If the importer is a link, another file may have
     // been found in its place.
     let located = locate(documents, root, module)
-    if file_path(located?.uri?) != .Some(importer_path) {
+    if file_path(located?.uri?)? != importer_path {
         return .None
     }
-    if !from_self {
-        module = parent_module(root, module)?
-        located = .None
+    let at = ModuleCursor { root: root.clone(), module, located }
+    if !is_alias {
+        at.module = parent_module(at.root, at.module)?
+        at.located = .None
+    } else {
+        // No configuration can redefine `@self` for a specifier.
+        let name = std.text.ascii_lower_str(alias_name(path).to_owned())
+        if name != "self" && !enter_alias(roots, documents, importer_path, name, mut at)? {
+            return .None
+        }
     }
+    if !follow_path(documents, mut at, path) {
+        return .None
+    }
+    if at.located.is_none() {
+        at.located = locate(documents, at.root, at.module)
+    }
+    at.located?.uri
+}
+
+/// Follows the components of `path` from `at`, except for a leading alias, which `at` must already
+/// stand for. False if Luau cannot.
+priv fn follow_path(
+    documents: std.SecureMap<str, Document>,
+    mut at: ModuleCursor,
+    path: str,
+) -> bool needs { std.sys.Fs } {
     let names = std.text.split_views(path, "/")
-    let first: u64 = if from_self { 1 } else { 0 }
+    let first: u64 = if path.starts_with("@") { 1 } else { 0 }
     for i in first..names.len() {
         let name = names[i]
         if name == "" || name == "." {
@@ -67,26 +99,26 @@ priv fn resolve_file(
         if name == ".." {
             // The directory above a module that was found exists and is not a link, and passing
             // through it is allowed even if it is ambiguous. It is looked up if the path ends there.
-            module = parent_module(root, module)?
-            located = .None
+            let .Some(parent) = parent_module(at.root, at.module) else {
+                return false
+            }
+            at.module = parent
+            at.located = .None
             continue
         }
         if name == ".config" {
-            return .None
+            return false
         }
-        if located is .Some(here) && !here.is_directory {
-            return .None
+        if at.located is .Some(here) && !here.is_directory {
+            return false
         }
-        module = "$module/$name"
-        located = locate(documents, root, module)
-        if located.is_none() {
-            return .None
+        at.module = "${at.module}/$name"
+        at.located = locate(documents, at.root, at.module)
+        if at.located.is_none() {
+            return false
         }
     }
-    if located.is_none() {
-        located = locate(documents, root, module)
-    }
-    located?.uri
+    true
 }
 
 /// `path` without the suffix that makes it a module. An `init` file stands for its directory.

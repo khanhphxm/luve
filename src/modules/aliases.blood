@@ -1,0 +1,171 @@
+namespace luau_lsp
+
+/// The longest total length of the targets that one alias leads through.
+priv const MAX_ALIAS_PATH_BYTES: u64 = 4096
+
+/// The aliases of the nearest configuration that defines the wanted one, which is at `index`.
+priv struct Definition {
+    aliases: Vec<Alias>,
+    index: u64,
+}
+
+/// Moves `at` from the module of the file `importer` to the one that the alias `name` stands for.
+/// `name` must be in lowercase. False if there is no such alias or Luau cannot reach its target.
+priv fn enter_alias(
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    importer: str,
+    name: str,
+    mut at: ModuleCursor,
+) -> bool needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let own_directory: Option<str> = if is_below(importer, at.module) {
+        .Some(at.module.clone())
+    } else {
+        .None
+    }
+    let .Some(definition) = find_alias(documents, name, own_directory, mut at)? else {
+        return false
+    }
+    // Targets that begin with an alias. What follows the alias is navigated once it is resolved.
+    let pending: Vec<str> = []
+    let seen = Vec.filled<bool>(definition.aliases.len(), false)
+    let budget = MAX_ALIAS_PATH_BYTES
+    loop {
+        let index = definition.index
+        if seen[index] {
+            fail .Cycle
+        }
+        seen[index] = true
+        let target = definition.aliases[index].target.clone()
+        if target.len() > budget {
+            fail .Limit
+        }
+        budget -= target.len()
+        if !target.starts_with("@") {
+            let entered = if target.starts_with("./") || target.starts_with("../") {
+                follow_path(documents, mut at, target)
+            } else {
+                jump(roots, documents, target, mut at)
+            }
+            if !entered {
+                return false
+            }
+            break
+        }
+        // Luau compares this name as written with names in lowercase, and `@self` is not special.
+        let next = alias_name(target)
+        if alias_index(definition.aliases, next) is .Some(found) {
+            definition.index = found
+        } else {
+            // The search only moves up, so separate configurations cannot form a cycle.
+            let .Some(above) = find_alias(documents, next, .None, mut at)? else {
+                return false
+            }
+            definition = above
+            seen = Vec.filled<bool>(definition.aliases.len(), false)
+        }
+        pending.push(target)
+    }
+    while pending.len() > 0 {
+        let target = pending.pop() ?? ""
+        if !follow_path(documents, mut at, target) {
+            return false
+        }
+    }
+    true
+}
+
+/// Moves `at` up, by at least one directory, to the nearest one whose configuration defines `name`.
+///
+/// Luau does not read the configuration of an ambiguous directory. It reads that of the module it
+/// came from again, which only matters for an `init` file: `own_directory` is the directory of one.
+priv fn find_alias(
+    documents: std.SecureMap<str, Document>,
+    name: str,
+    move own_directory: Option<str>,
+    mut at: ModuleCursor,
+) -> Option<Definition> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let unread = own_directory
+    at.located = .None
+    loop {
+        at.module = parent_module(at.root, at.module)?
+        let directory: Option<str> = if is_ambiguous(documents, at.root, at.module) {
+            unread
+        } else {
+            .Some(at.module.clone())
+        }
+        unread = .None
+        if directory is .Some(path) {
+            let aliases = directory_aliases(documents, at.root, path)?
+            if alias_index(aliases, name) is .Some(index) {
+                return .Some(Definition { aliases, index })
+            }
+        }
+    }
+}
+
+priv fn alias_index(aliases: [Alias], name: str) -> Option<u64> {
+    for i in 0..aliases.len() {
+        if aliases[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The name in `path`, which starts with `@`.
+priv fn alias_name(path: str) -> view str from { path } {
+    let end = std.bytes.find_byte_opt(path, '/') ?? path.len()
+    path[1..end]
+}
+
+/// Moves `at` to the module at the absolute path `target`, which must lie in a workspace root.
+priv fn jump(
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    target: str,
+    mut at: ModuleCursor,
+) -> bool needs { std.sys.Fs } {
+    if !target.starts_with("/") {
+        return false
+    }
+    let path = std.path.normalize(target.replace("\\", "/"))
+    let .Some(index) = enclosing_root(roots, path) else {
+        return false
+    }
+    let root = roots[index]
+    // Unlike a component of a relative path, an absolute path may include the suffix.
+    let module = module_path(path) ?? path
+    if module == "/" || module != root && !is_below(module, root) || !reachable(root, module) {
+        return false
+    }
+    at.located = locate(documents, root, module)
+    at.root = root.clone()
+    at.module = module
+    at.located.is_some()
+}
+
+/// Whether several files stand for `directory`.
+priv fn is_ambiguous(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    directory: str,
+) -> bool needs { std.sys.Fs } {
+    // As in `locate`, the files beside a root are outside it.
+    if directory != root && !directory.ends_with("/init") &&
+        (is_file(documents, "$directory.luau") || is_file(documents, "$directory.lua")) {
+        return true
+    }
+    is_file(documents, "$directory/init.luau") && is_file(documents, "$directory/init.lua")
+}
+
+priv fn is_file(documents: std.SecureMap<str, Document>, path: str) -> bool needs { std.sys.Fs } {
+    match disk_entry(path) {
+        .File => true,
+        .Absent => match overlay_for(documents, path) {
+            .Absent => false,
+            .Open(_) | .Unavailable => true,
+        },
+        .Directory | .Other | .Unknown => false,
+    }
+}
