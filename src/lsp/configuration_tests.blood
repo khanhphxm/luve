@@ -1,0 +1,293 @@
+namespace luau_lsp
+
+priv const BOTH_FOLDERS: str = r#"[{"uri":"file:///w/a","name":"a"},{"uri":"file:///w/b","name":"b"}]"#
+priv const INITIALIZED: str = r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#
+priv const ASK_AGAIN: str = r#"{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":null}}"#
+priv const HIDDEN: str = r#"{"inlayHints":{"variableTypes":false}}"#
+
+priv fn folders_init(folders: str, workspace: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"workspaceFolders\":$folders,\"capabilities\":{\"workspace\":$workspace}}}"
+}
+
+/// What a client that can be asked for its settings sends first.
+priv fn asked_client(folders: str) -> Vec<str> {
+    [folders_init(folders, r#"{"configuration":true,"inlayHint":{"refreshSupport":true}}"#), INITIALIZED.clone()]
+}
+
+/// The messages called `method` that the server sends after `input`.
+priv fn sent_as(input: [str], method: str) -> Vec<str> fails { FrameError, std.Malformed, std.json.Bad } {
+    let found: Vec<str> = []
+    for body in served(framed(input))? {
+        let name = std.json.Cursor.new(std.bytes.of_str(body)).get_field("method")?
+        if name is .Some(name) && std.json.key_eq(name.as_str_raw()?, method) { found.push(body.clone()) }
+    }
+    found
+}
+
+priv fn refreshes(input: [str]) -> u64 fails { FrameError, std.Malformed, std.json.Bad } {
+    sent_as(input, "workspace/inlayHint/refresh")?.len()
+}
+
+/// The id of each request for settings.
+priv fn asks(input: [str]) -> Vec<str> fails { FrameError, std.Malformed, std.json.Bad } {
+    [std.json.Cursor.new(std.bytes.of_str(body)).field("id")?.as_str()? for body in sent_as(input, "workspace/configuration")?]
+}
+
+/// The folder that each part of the last request for settings is about, or `*` for all files.
+priv fn asked_scopes(input: [str]) -> Vec<str> fails { FrameError, std.Malformed, std.json.Bad } {
+    let requests = sent_as(input, "workspace/configuration")?
+    assert !requests.is_empty()
+    let items = std.json.Cursor.new(std.bytes.of_str(requests[requests.len() - 1])).field("params")?.field("items")?
+    let scopes: Vec<str> = []
+    while items.next_elem()? is .Some(item) {
+        assert item.field("section")?.as_str()? == "luau-lsp"
+        scopes.push(item.opt_str("scopeUri")? ?? "*")
+    }
+    scopes
+}
+
+priv fn folder_event(added: str, removed: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{\"event\":{\"added\":$added,\"removed\":$removed}}}"
+}
+
+priv fn answer(mut input: Vec<str>, id: str, outcome: str) {
+    input.push("{\"jsonrpc\":\"2.0\",\"id\":\"$id\",$outcome}")
+}
+
+/// Answers the last request for settings.
+priv fn answer_last(mut input: Vec<str>, outcome: str) fails { FrameError, std.Malformed, std.json.Bad } {
+    let ids = asks(input)?
+    assert !ids.is_empty()
+    answer(mut input, ids[ids.len() - 1], outcome)
+}
+
+/// The folders among `a`, `b` and one that is not open whose files get type hints after `input`.
+priv fn hinted_folders(input: [str]) -> str fails { FrameError, std.Malformed, std.json.Bad } {
+    let hinted: Vec<str> = []
+    for (folder, uri) in [("a", "file:///w/a/x.luau"), ("b", "file:///w/b/x.luau"), ("other", "file:///other/x.luau")] {
+        let messages = [message.clone() for message in input]
+        messages.push(did_open(uri, 1, "local n = 1\\nlocal same = n"))
+        messages.push("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"range\":$WHOLE_FILE}}")
+        let answered = false
+        for body in served(framed(messages))? {
+            let message = std.json.Cursor.new(std.bytes.of_str(body))
+            if message.get_field("id")? is .Some(id) && id.raw()? == b"99" {
+                answered = true
+                let hints = message.field("result")?
+                if hints.next_elem()?.is_some() { hinted.push(folder.clone()) }
+            }
+        }
+        assert answered
+    }
+    std.text.join(hinted, " ")
+}
+
+test "a file follows the settings that the client gives for its folder" {
+    let input = asked_client(BOTH_FOLDERS)
+    assert asked_scopes(input)? == ["*", "file:///w/a", "file:///w/b"]
+    // Nothing waits for the answer.
+    assert hinted_folders(input)? == "a b other"
+    let first = input.clone()
+    answer_last(mut first, "\"result\":[{},$HIDDEN,{}]")?
+    assert hinted_folders(first)? == "b other"
+    let second = input.clone()
+    answer_last(mut second, "\"result\":[$HIDDEN,null,{}]")?
+    assert hinted_folders(second)? == "b"
+}
+
+test "the innermost folder decides, and one without an answer defers to the folder around it" {
+    let nested = r#"[{"uri":"file:///w","name":"w"},{"uri":"file:///w/a","name":"a"}]"#
+    for (answers, hinted) in [
+        ("[{},$HIDDEN,{}]", "a other"),
+        ("[{},{},$HIDDEN]", "b other"),
+        ("[{},$HIDDEN,null]", "other"),
+    ] {
+        let input = asked_client(nested)
+        answer_last(mut input, "\"result\":$answers")?
+        assert hinted_folders(input)? == hinted
+    }
+}
+
+test "a changed setting is asked for again, and only the last answer counts" {
+    let input = asked_client(BOTH_FOLDERS)
+    input.push(ASK_AGAIN.clone())
+    let ids = asks(input)?
+    assert ids.len() == 2 && ids[0] != ids[1]
+    answer(mut input, ids[1], "\"result\":[$HIDDEN,$HIDDEN,{}]")
+    answer(mut input, ids[0], r#""result":[{},{},{}]"#)
+    answer(mut input, ids[1], r#""result":[{},{},{}]"#)
+    assert hinted_folders(input)? == "b"
+    input.push(ASK_AGAIN.clone())
+    answer_last(mut input, r#""result":[{},{},{}]"#)?
+    assert hinted_folders(input)? == "a b other"
+}
+
+test "an answer that cannot be used changes nothing" {
+    let input = asked_client(BOTH_FOLDERS)
+    answer_last(mut input, "\"result\":[{},$HIDDEN,{}]")?
+    input.push(ASK_AGAIN.clone())
+    for outcome in [
+        r#""error":{"code":-32800,"message":"cancelled"}"#,
+        r#""error":{"code":-32601,"message":"unknown"}"#,
+        r#""result":null"#,
+        r#""result":{}"#,
+        r#""result":[]"#,
+        r#""result":[{},{}]"#,
+        r#""result":[{},{},{},{}]"#,
+        r#""result":[{},{},{}],"error":{"code":1,"message":"both"}"#,
+        r#""result":[3,true,{"inlayHints":{"variableTypes":"no"}}]"#,
+    ] {
+        let next = input.clone()
+        answer_last(mut next, outcome)?
+        assert hinted_folders(next)? == "b other"
+    }
+    // One broken part does not spoil the others.
+    answer_last(mut input, "\"result\":[$HIDDEN,[],$HIDDEN]")?
+    assert hinted_folders(input)?.is_empty()
+}
+
+test "a folder that is closed takes its settings along" {
+    let folder = r#"[{"uri":"file:///w/a","name":"a"}]"#
+    let input = asked_client(BOTH_FOLDERS)
+    answer_last(mut input, "\"result\":[{},$HIDDEN,{}]")?
+    let before = refreshes(input)?
+    let pending = input.clone()
+    input.push(folder_event("[]", folder))
+    assert hinted_folders(input)? == "a b other"
+    assert refreshes(input)? == before + 1
+    assert asked_scopes(input)? == ["*", "file:///w/b"]
+    // The parts of an answer to an earlier request belong to the folders of that time.
+    pending.push(ASK_AGAIN.clone())
+    let ids = asks(pending)?
+    pending.push(folder_event("[]", folder))
+    answer(mut pending, ids[ids.len() - 1], "\"result\":[{},{},$HIDDEN]")
+    assert hinted_folders(pending)? == "a b other"
+    pending.push(folder_event(folder, "[]"))
+    assert asked_scopes(pending)? == ["*", "file:///w/b", "file:///w/a"]
+    answer_last(mut pending, "\"result\":[{},$HIDDEN,{}]")?
+    assert hinted_folders(pending)? == "a other"
+}
+
+test "hints are asked for again only when an answer changes them" {
+    let input = asked_client(BOTH_FOLDERS)
+    answer_last(mut input, r#""result":[{},{"completion":{"enabled":false}},{}]"#)?
+    assert refreshes(input)? == 0
+    for _ in 0..2 {
+        input.push(ASK_AGAIN.clone())
+        answer_last(mut input, "\"result\":[{},{},$HIDDEN]")?
+        assert refreshes(input)? == 1
+    }
+}
+
+test "pushed settings hold until the client answers, and after it if the answer has none" {
+    let nested = "{\"luau-lsp\":$HIDDEN}"
+    for settings in [nested, HIDDEN.clone()] {
+        let input = asked_client(BOTH_FOLDERS)
+        input.push(ASK_AGAIN.replace("null", settings))
+        assert hinted_folders(input)?.is_empty()
+        for (outcome, hinted) in [
+            (r#""result":[null,null,null]"#, false),
+            (r#""error":{"code":-32601,"message":"unknown"}"#, false),
+            (r#""result":[{},null,null]"#, true),
+        ] {
+            let next = input.clone()
+            answer_last(mut next, outcome)?
+            assert hinted_folders(next)?.is_empty() != hinted
+        }
+        // Without any of these settings, the message only says that something changed.
+        answer_last(mut input, r#""result":[null,null,null]"#)?
+        input.push(ASK_AGAIN.replace("null", "{}"))
+        assert hinted_folders(input)?.is_empty()
+        answer_last(mut input, r#""result":[null,null,null]"#)?
+        assert hinted_folders(input)? == "a b other"
+    }
+}
+
+test "settings are asked for only from a client that offers them, while the session runs" {
+    let silent = [folders_init(BOTH_FOLDERS, r#"{"configuration":false}"#), INITIALIZED.clone(), ASK_AGAIN.clone()]
+    assert asks(silent)?.is_empty()
+    let input = asked_client(BOTH_FOLDERS)
+    assert asks([input[0].clone(), ASK_AGAIN.clone()])?.is_empty()
+    input.push(INITIALIZED.clone())
+    assert asks(input)?.len() == 1
+    input.push(r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#)
+    let ended = input.clone()
+    answer_last(mut ended, "\"result\":[$HIDDEN,{},{}]")?
+    ended.push(ASK_AGAIN.clone())
+    assert asks(ended)?.len() == 1 && refreshes(ended)? == 0
+}
+
+test "a client that registers for changes is asked once, along with watched files" {
+    for (workspace, methods, section) in [
+        (r#"{"didChangeConfiguration":{"dynamicRegistration":true}}"#, "workspace/didChangeConfiguration", true),
+        (r#"{"configuration":true,"didChangeConfiguration":{"dynamicRegistration":true}}"#, "workspace/didChangeConfiguration", false),
+        (
+            r#"{"didChangeWatchedFiles":{"dynamicRegistration":true},"didChangeConfiguration":{"dynamicRegistration":true}}"#,
+            "workspace/didChangeWatchedFiles workspace/didChangeConfiguration", true,
+        ),
+        (r#"{"didChangeConfiguration":{"dynamicRegistration":false}}"#, "", false),
+    ] {
+        let requests = sent_as([folders_init("[]", workspace), INITIALIZED.clone(), INITIALIZED.clone()], "client/registerCapability")?
+        let registered: Vec<str> = []
+        let sections = false
+        for request in requests {
+            let registrations = std.json.Cursor.new(std.bytes.of_str(request)).field("params")?.field("registrations")?
+            while registrations.next_elem()? is .Some(registration) {
+                registered.push(registration.field("method")?.as_str()?)
+                if registration.get_field("registerOptions")? is .Some(options) && options.get_field("section")? is .Some(name) {
+                    sections = name.as_str()? == "luau-lsp"
+                }
+            }
+        }
+        assert requests.len() <= 1 && std.text.join(registered, " ") == methods && sections == section
+    }
+}
+
+test "edits made while typing follow the settings of their folder" {
+    let server = server_in(.Running)?
+    server.configuration.scoped.insert("/w/a", EditorPreferences { autocomplete_end: false })
+    server.configuration.scoped.insert("/w/b", EditorPreferences { autocomplete_interpolation: false })
+    for (uri, ended, quoted) in [
+        ("file:///w/a/x.luau", "null", "f(`{^`)"),
+        ("file:///w/b/x.luau", "do\n^\nend\n", "null"),
+        ("file:///w/ab/x.luau", "do\n^\nend\n", "f(`{^`)"),
+        ("untitled:x", "do\n^\nend\n", "f(`{^`)"),
+    ] {
+        assert typing_in(mut server, uri, "do\n^\n", "\n")? == ended
+        assert typing_in(mut server, uri, "f('{^')", "{")? == quoted
+    }
+}
+
+test "imports are suggested by the settings of the folder of the file" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([("/w/a/Sibling.luau", "return {}"), ("/w/b/Sibling.luau", "return {}")])?
+        server.roots = ["/w/a", "/w/b"]
+        server.configuration.scoped.insert("/w/a", EditorPreferences { imports: false })
+        assert imported_texts(mut server, "file:///w/a/Main.luau", "print(Sibl^)", "Sibling")?.is_empty()
+        assert !imported_texts(mut server, "file:///w/b/Main.luau", "print(Sibl^)", "Sibling")?.is_empty()
+    }
+}
+
+test "hover and method call settings are read for each folder, and from pushed settings" {
+    let chosen = r#"{"completion":{"showPropertiesOnMethodCall":true},"hover":{"enabled":false,"includeStringLength":false}}"#
+    let server = server_in(.Fresh)?
+    let out = std.bytes.Bytes.new()
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert lifecycle_send(initialize_with(r#"{"workspace":{"configuration":true}}"#), mut server, mut out).is_none()
+        server.roots = ["/w/a", "/w/b"]
+        server.configuration.awaited = .Some("asked")
+        assert lifecycle_send("{\"jsonrpc\":\"2.0\",\"id\":\"asked\",\"result\":[{},$chosen,{\"hover\":{\"enabled\":true}}]}", mut server, mut out).is_none()
+    }
+    let pushed = server_in(.Running)?
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        configure(mut pushed, r#"{"hover":{"includeStringLength":false}}"#)
+    }
+    let own = preferences_for(server, "file:///w/a/x.luau")
+    assert own.show_properties_on_method_call && !own.hover && !own.include_string_length
+    for uri in ["file:///w/b/x.luau", "file:///other/x.luau"] {
+        let kept = preferences_for(server, uri)
+        assert !kept.show_properties_on_method_call && kept.hover && kept.include_string_length
+    }
+    let direct = preferences_for(pushed, "file:///w/a/x.luau")
+    assert direct.hover && !direct.include_string_length
+}

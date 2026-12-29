@@ -4,6 +4,27 @@ namespace luau_lsp
 priv const MAX_HEAD_ITEMS: u64 = 256
 priv const MAX_HEAD_TYPES: u64 = 1024
 
+/// A direct call of `assert`, which narrows its argument without the solver. These types can still
+/// be pending.
+@derive(Copy)
+priv struct Assertion {
+    function: u64,
+    token: u32,
+    given: TypeId,
+    result: TypeId,
+    /// Where `given` comes from if no argument before the tail gives it.
+    tail: PackTail,
+}
+
+/// A call of `pairs` or `ipairs` in the header of a loop, which reads `table` without the solver.
+@derive(Copy)
+priv struct LoopCall {
+    function: u64,
+    token: u32,
+    arguments: u32,
+    table: TypeId,
+}
+
 /// Gives the name of a called generic function the types that this call puts in it. `work` has made
 /// `results` from its returns. Only the reader sees this type, so inference must not pay for it.
 priv fn record_call_head(
@@ -23,43 +44,193 @@ priv fn record_call_head(
         scope.inferred.retain { entry => used.contains(entry.variable) }
     }
     if !names_types(facts.types.store, scope) { return }
-    let items = std.mem.replace(mut facts.solver.remaining_items, MAX_HEAD_ITEMS)
-    let budget = facts.budget
-    let checks = facts.check_budget
-    let context = facts.context_left
-    let members = facts.member_left
-    let meta = facts.meta_left
-    let overloads = facts.overload_left
+    let before_head = head_limits(mut facts)
     let roots: Vec<TypeId> = []
     push_roots(facts.types, document, params, mut roots)
     let head = plan_substitution(mut facts, document, move scope, move roots, [], [], [])
     let taken: Option<PackId> = if head.complete { .Some(copied_pack(mut facts, document, mut head, params, 0, 0)) } else { .None }
-    facts.solver.remaining_items = items
-    facts.budget = budget
-    facts.check_budget = checks
-    facts.context_left = context
-    facts.member_left = members
-    facts.meta_left = meta
-    facts.overload_left = overloads
+    restore_limits(mut facts, before_head)
     let .Some(parameters) = taken else { return }
     let walk = AliasWalk { bindings: document.resolution.bindings, remaining: MAX_HEAD_TYPES }
-    if !known_pack(facts.types, mut walk, parameters, 0, 0) || results.tail is .Pending(_) | .Unavailable { return }
-    for item in results.head {
-        if !known_type(facts.types, mut walk, item.ty, 0, 0) { return }
-    }
-    if results.tail is .Variadic(ty) && !known_type(facts.types, mut walk, ty, 0, 0) { return }
+    if !known_pack(facts.types, mut walk, parameters, 0, 0) || !known_items(facts.types, mut walk, results) { return }
     let before: view TypePack = facts.types.store.packs[returns.raw.to_u64()]
     let given = if results.tail == before.tail && results.head == before.head { returns } else {
         add_pack(mut facts.types.store, results.clone())
     }
     if parameters == params && given == returns { return }
+    add_call_head(mut facts, function, token, parameters, given)
+}
+
+/// Does the same for a standard function whose `results` its signature cannot give, from the
+/// arguments of the call and those results. The other standard functions keep their signature.
+priv fn record_builtin_head(
+    mut facts: Inference, document: Document, function: u64, site: CallSite, args: TypePack, results: TypePack,
+) {
+    let .Some(name) = site.token else { return }
+    if args.head.is_empty() || args.head.len() > MAX_HEAD_ITEMS { return }
+    let kind = facts.types.store.functions[function].builtin
+    // The literal that picks the results is not the first argument after a receiver.
+    if kind == .Select && site.offset != 0 { return }
+    let taken: TypePack = match kind {
+        // The arguments fill a pack in the signature, so they are its parameters in this call.
+        .Pack | .Select | .Pcall => {
+            // The results do not say what a generic pack adds, and a hidden `any` does not show.
+            if !(args.tail is .Closed | .Variadic(_)) { return }
+            let head: Vec<PackItem> = Vec.with_capacity(args.head.len())
+            for item in args.head {
+                if !decided_type(facts.types.store, item.ty) { return }
+                head.push(PackItem { label: .None, ty: item.ty })
+            }
+            if args.tail is .Variadic(ty) && !decided_type(facts.types.store, ty) { return }
+            if kind == .Select && facts.types.store.nodes[head[0].ty.raw.to_u64()] == TypeNode.Primitive(.String) {
+                // Only the literal "#" gives results. Any other string is an error.
+                let literal = first_child(document.tree, document.tree.nodes[site.arguments.to_u64()])
+                head[0].ty = add_type(mut facts.types.store, .StringLiteral(literal.first))
+            }
+            TypePack { head: move head, tail: args.tail }
+        }
+        .Freeze | .Clone | .Assert => {
+            let .Some(pack) = first_parameter(facts.types.store, function, args.head[0].ty) else { return }
+            move pack
+        }
+        _ => return,
+    }
+    add_known_head(mut facts, document, function, name, move taken, results)
+}
+
+/// The parameters at index `function` with `given` as the type of the first.
+priv fn first_parameter(store: TypeStore, function: u64, given: TypeId) -> Option<TypePack> {
+    if !decided_type(store, given) { return .None }
+    let pack = store.packs[store.functions[function].parameters.raw.to_u64()].clone()
+    if pack.head.is_empty() { return .None }
+    pack.head[0].ty = given
+    .Some(move pack)
+}
+
+/// Keeps what the evaluation of a direct `assert` call found, until `record_assertions`.
+priv fn keep_assertion(
+    mut facts: Inference, document: Document, call: Node, callee: TypeId, args: TypePack, given: TypeId, result: TypeId,
+) {
+    let .Some(function) = signature_of(facts.types.store, callee) else { return }
+    if facts.types.store.functions[function].builtin != .Assert { return }
+    let .Some(token) = callee_token(document.tree, first_child(document.tree, call)) else { return }
+    let syntax = last_child(document.tree, call)
+    if has_syntax_error(parsed_file(document), syntax.first, syntax.end) { return }
+    let tail: PackTail = if args.head.is_empty() { args.tail } else { .Closed }
+    if args.head.is_empty() && !(tail is .Variadic(_) | .Pending(_)) { return }
+    facts.solver.assertions.push(Assertion { function, token, given, result, tail })
+}
+
+/// Runs once every pending type is settled.
+priv fn record_assertions(mut facts: Inference, document: Document) {
+    let work = std.mem.take(mut facts.solver.assertions)
+    for entry in work {
+        if entry.tail is .Pending(task) {
+            // A call without a certain first result does not decide the argument.
+            let source: view TypePack = facts.types.store.packs[produced_pack(facts.solver, task).raw.to_u64()]
+            if source.head.is_empty() && !(source.tail is .Variadic(_)) { continue }
+        }
+        let .Some(taken) = first_parameter(facts.types.store, entry.function, entry.given) else { continue }
+        let results = TypePack { head: [PackItem { label: .None, ty: entry.result }], tail: .Closed }
+        add_known_head(mut facts, document, entry.function, entry.token, move taken, results)
+    }
+}
+
+/// Keeps the table that a loop reads through `pairs` or `ipairs`, until `record_loop_calls`.
+priv fn keep_loop_call(mut facts: Inference, document: Document, call: Node, table: TypeId) {
+    let callee = ungrouped(document.tree, first_child(document.tree, call))
+    let .Some(ty) = ambient_value(facts.types, document, callee.first) else { return }
+    let .Some(function) = signature_of(facts.types.store, ty) else { return }
+    facts.solver.loop_calls.push(LoopCall { function, token: callee.first, arguments: last_child_index(document.tree, call), table })
+}
+
+/// Runs once every pending type is settled. The loop has the key and the value from the indexer, so
+/// this only puts them in the signature. A table without an indexer decides neither.
+priv fn record_loop_calls(mut facts: Inference, document: Document) {
+    let work = std.mem.take(mut facts.solver.loop_calls)
+    for entry in work {
+        let .Some(item) = table_item(mut facts, unaliased(facts.types, entry.table)) else { continue }
+        let generics = facts.types.store.functions[entry.function].generics.clone()
+        let scope = ExplicitBindings {}
+        if generics.len() == 2 {
+            scope.named.push(NamedArgument { binding: generics[0].binding, value: .Type(item.key) })
+        } else if generics.len() != 1 { continue }
+        scope.named.push(NamedArgument { binding: generics[generics.len() - 1].binding, value: .Type(item.value) })
+        let limits = head_limits(mut facts)
+        let returns = facts.types.store.functions[entry.function].returns
+        let roots: Vec<TypeId> = []
+        push_roots(facts.types, document, returns, mut roots)
+        let copy = plan_substitution(mut facts, document, move scope, move roots, [], [], [])
+        let results = substituted_pack(mut facts, document, mut copy, returns, 0, 0)
+        let site = CallSite { token: .Some(entry.token), arguments: entry.arguments, offset: 0 }
+        record_call_head(mut facts, document, entry.function, site, mut copy, results)
+        restore_limits(mut facts, limits)
+    }
+}
+
+/// What inference can still spend, which a call head must not use up.
+priv struct HeadLimits {
+    items: u64,
+    budget: ScalarBudget,
+    checks: ScalarBudget,
+    context: u64,
+    members: u64,
+    meta: u64,
+    overloads: u64,
+}
+
+priv fn head_limits(mut facts: Inference) -> HeadLimits {
+    HeadLimits {
+        items: std.mem.replace(mut facts.solver.remaining_items, MAX_HEAD_ITEMS),
+        budget: facts.budget,
+        checks: facts.check_budget,
+        context: facts.context_left,
+        members: facts.member_left,
+        meta: facts.meta_left,
+        overloads: facts.overload_left,
+    }
+}
+
+priv fn restore_limits(mut facts: Inference, limits: HeadLimits) {
+    facts.solver.remaining_items = limits.items
+    facts.budget = limits.budget
+    facts.check_budget = limits.checks
+    facts.context_left = limits.context
+    facts.member_left = limits.members
+    facts.meta_left = limits.meta
+    facts.overload_left = limits.overloads
+}
+
+/// Leaves the signature at the name if a part of these types is not known.
+priv fn add_known_head(
+    mut facts: Inference, document: Document, function: u64, token: u32, move taken: TypePack, results: TypePack,
+) {
+    let walk = AliasWalk { bindings: document.resolution.bindings, remaining: MAX_HEAD_TYPES }
+    if !known_items(facts.types, mut walk, taken) || !known_items(facts.types, mut walk, results) { return }
+    let parameters = add_pack(mut facts.types.store, move taken)
+    let returns = add_pack(mut facts.types.store, results.clone())
+    add_call_head(mut facts, function, token, parameters, returns)
+}
+
+priv fn known_items(types: LocalTypes, mut walk: AliasWalk, pack: TypePack) -> bool {
+    if pack.tail is .Pending(_) | .Unavailable { return false }
+    for item in pack.head {
+        if !known_type(types, mut walk, item.ty, 0, 0) { return false }
+    }
+    if pack.tail is .Variadic(ty) { known_type(types, mut walk, ty, 0, 0) } else { true }
+}
+
+/// Shows the function at index `function` with these types at its name in one call.
+priv fn add_call_head(mut facts: Inference, function: u64, token: u32, parameters: PackId, returns: PackId) {
     let has_body = facts.types.store.functions[function].has_body
     let checked = facts.types.store.functions[function].checked
     let deprecated = facts.types.store.functions[function].deprecated
     let builtin = facts.types.store.functions[function].builtin
     let engine_call = facts.types.store.functions[function].engine_call
     let at = facts.types.store.functions.len().to_u32()
-    facts.types.store.functions.push(Signature { generics: [], parameters, returns: given, has_body, checked, deprecated, builtin, engine_call })
+    facts.types.store.functions.push(
+        Signature { generics: [], parameters, returns, has_body, checked, deprecated, builtin, engine_call },
+    )
     let ty = add_type(mut facts.types.store, .Function(at))
     record_choice(mut facts.types, token, ty, .Unique(ty))
 }

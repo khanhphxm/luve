@@ -1,0 +1,115 @@
+namespace luau_lsp
+
+/// A key that is being written between brackets, as in `t["na"]` or `t[na]`.
+priv struct KeySite {
+    /// The token of the opening bracket.
+    bracket: u32,
+    owner: Node,
+    /// The quotes that are there already.
+    quote: Option<u8>,
+    /// The text to replace, without its opening quote.
+    start: u32,
+    end: u32,
+    /// What has to follow the key: the quote and the bracket that are missing or replaced.
+    closing: str,
+}
+
+/// Offers the names that can be read with a string key at the cursor. Inside a string, moves `site`
+/// to the text between its quotes.
+priv fn suggest_index_keys(mut found: Suggestions, document: Document, types: LocalTypes, mut site: CompletionSite) {
+    let .Some(place) = key_site(document, site) else { return }
+    let .Some(owner) = key_owner(document, types, place) else { return }
+    let typed = document.text.view_of()[place.start.to_u64()..site.offset.to_u64()]
+    // Only the text before an escape is written as it is in the name.
+    let plain = std.bytes.find_byte(document.text, place.start.to_u64(), site.offset.to_u64(), '\\') - place.start.to_u64()
+    let members = member_suggestions(document, types, place.bracket, owner, typed[0..plain])
+    if members.incomplete { found.incomplete = true }
+    site.start = place.start
+    site.end = place.end
+    let quote = place.quote ?? '"'
+    for item in move members.entries {
+        let text = escaped_text(item.name, quote)
+        if !prefix_matches(text, typed) { continue }
+        item.rank = MATCH_RANK
+        item.bracket = false
+        item.member = .Some(item.name.clone())
+        if place.quote.is_none() {
+            item.name = "\"$text\""
+            if !place.closing.is_empty() { item.insert = .Some("${item.name}${place.closing}") }
+        } else if !place.closing.is_empty() || text != item.name {
+            item.insert = .Some("$text${place.closing}")
+        }
+        if !put_first(mut found, move item) { return }
+    }
+}
+
+priv fn key_owner(document: Document, types: LocalTypes, place: KeySite) -> Option<TypeId> {
+    if types.receivers.lookup(place.bracket) is .Some(owner) { return .Some(owner) }
+    expression_type(document, types, place.owner)
+}
+
+/// `.None` unless the cursor is in what is all of a key so far.
+priv fn key_site(document: Document, site: CompletionSite) -> Option<KeySite> {
+    if open_string(document, site.offset) is .Some(token) { return quoted_key(document, site.offset, token) }
+    if site.context != .Value { return .None }
+    let slot = slot_at(document, site)
+    if slot.after != .RBracket && !takes_new_value(slot) { return .None }
+    let (bracket, index) = index_before(document, slot.first)?
+    let closing = if lacks_bracket(document, index, site.end) { "]" } else { "" }
+    .Some(KeySite { bracket, owner: first_child(document.tree, index), quote: .None, start: site.start, end: site.end, closing })
+}
+
+priv fn quoted_key(document: Document, offset: u32, token: u32) -> Option<KeySite> {
+    let (bracket, index) = index_before(document, token)?
+    let string = document.tokens[token.to_u64()]
+    let quote = byte_at(document.text, string.start.to_u64())
+    let word_end = offset
+    while word_end < string.end && is_name_continue(byte_at(document.text, word_end.to_u64())) { word_end += 1 }
+    let closed = string.kind == .QuotedString
+    if closed {
+        let after = following(document, token.to_u64() + 1, string.end, true)
+        if after != .RBracket {
+            let next = document.tokens[skip_comments(document.tokens, token.to_u64() + 1)].start.to_u64()
+            let same_line = std.bytes.find_byte(document.text, string.end.to_u64(), next, '\n') == next
+            // An unclosed key can take the opening quote of a later string for its own end.
+            if byte_at(document.text, word_end.to_u64()) == ']' || same_line && after == .Name {
+                closed = false
+            } else if !ends_operand(after) {
+                return .None
+            }
+        }
+    }
+    let end = if closed { string.end - 1 } else { word_end }
+    let closing = if closed { "" } else if quote == '"' { "\"" } else { "'" }
+    if lacks_bracket(document, index, if closed { string.end } else { word_end }) {
+        // The edit has to reach over the quote to write after it.
+        end = if closed { string.end } else { word_end }
+        closing = if quote == '"' { "\"]" } else { "']" }
+    }
+    .Some(KeySite { bracket, owner: first_child(document.tree, index), quote: .Some(quote), start: string.start + 1, end, closing })
+}
+
+/// Whether the key that ends at byte `end` certainly lacks its closing bracket. A bracket further
+/// on in the line could be the one, and other text could be the rest of the key.
+priv fn lacks_bracket(document: Document, index: Node, end: u32) -> bool {
+    let key = last_child(document.tree, index)
+    if index.end > key.end && document.tokens[(index.end - 1).to_u64()].kind == .RBracket { return false }
+    let text = document.text.view_of()
+    let at = end.to_u64()
+    let stop = std.bytes.find_byte(text, at, text.len(), '\n')
+    if std.bytes.find_byte(text, at, stop, ']') < stop { return false }
+    while at < stop && text[at] is ' ' | '\t' | '\r' { at += 1 }
+    if at < stop && !(text[at] is ')' | ',' | ';' | '}') && !(text[at] == '-' && byte_at(text, at + 1) == '-') { return false }
+    let next = std.slice.partition_point(document.tokens, { token => token.start < end })
+    document.tokens[skip_comments(document.tokens, next)].kind != .RBracket
+}
+
+/// The bracket right before the token `first`, and the index expression that it opens.
+priv fn index_before(document: Document, first: u32) -> Option<(u32, Node)> {
+    let bracket = prior_completion_token(document.tokens, first)?
+    if document.tokens[bracket.to_u64()].kind != .LBracket { return .None }
+    let path = nodes_over(document.tree, bracket)
+    let index = document.tree.nodes[path[path.len() - 1].to_u64()]
+    if index.kind != .Index { return .None }
+    .Some((bracket, index))
+}

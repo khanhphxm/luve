@@ -19,25 +19,29 @@ priv struct MemberSearch {
 
 priv struct FoundMembers {
     names: Map<str, SuggestionType> = [],
+    /// Those of `names` that the API marks as deprecated.
+    deprecated: Set<str> = [],
     /// The types whose names are in `names`.
     seen: Set<u32> = [],
 }
 
 /// Offers the names that start with `prefix` and can be read from `owner`, the type of what is
-/// before the `.` or `:` at token `separator`.
+/// before the `.`, `:` or `[` at token `separator`. After a `:`, only functions are offered unless
+/// `show_properties` asks for data as well.
 ///
 /// As in Luau 0.751, a union has the names that all of its members have, an intersection has those
 /// of any part, and both take the type of a name from the first one. Unlike Luau, this does not
 /// offer a name that only the assignment at the cursor declares.
-priv fn member_suggestions(document: Document, types: LocalTypes, separator: u32, owner: TypeId, prefix: [u8]) -> Suggestions {
+priv fn member_suggestions(document: Document, types: LocalTypes, separator: u32, owner: TypeId, prefix: [u8], show_properties: bool = false) -> Suggestions {
     let search = MemberSearch {
-        dot: document.tokens[separator.to_u64()].kind == .Dot,
+        dot: document.tokens[separator.to_u64()].kind != .Colon,
         typed: skip_comments(document.tokens, separator.to_u64() + 1).to_u32(),
     }
     let found = FoundMembers {}
     collect_members(document, types, prefix, mut search, mut found, owner, 0)
     let result = Suggestions { incomplete: search.cut }
     let receiver = present_part(types, owner)
+    let library = builtin_active(types, "table") && types.environment.values.lookup("table") == .Some(owner)
     // Data must not take the place of methods if there are too many names.
     let data: Vec<Suggestion> = []
     for i in 0..found.names.len() {
@@ -47,7 +51,9 @@ priv fn member_suggestions(document: Document, types: LocalTypes, separator: u32
         if !plain && !search.dot { continue }
         let kind = member_kind(document, types, receiver, ty)
         let lower = !search.dot && kind == .Field
-        let item = Suggestion { name, kind, ty, lower, bracket: !plain }
+        if lower && !show_properties { continue }
+        let deprecated = found.deprecated.contains(name) || library && name is "getn" | "foreach" | "foreachi"
+        let item = Suggestion { name, kind, ty, lower, bracket: !plain, deprecated }
         if lower {
             data.push(move item)
         } else if !offer(mut result, move item) {
@@ -208,10 +214,13 @@ priv fn collect_fields(
             {
                 written.push(move text)
             }
-        } else if type_word_kind(types.store, file, token) == .Name {
-            collect_name(mut found.names, hidden, prefix, type_word(types.store, file, token), field.value)
-        } else if type_field_name(types.store, document, token) is .Some(name) {
-            collect_name(mut found.names, hidden, prefix, name, field.value)
+        } else {
+            let old = types.store.deprecated_members.contains(token)
+            if type_word_kind(types.store, file, token) == .Name {
+                collect_name(mut found, hidden, prefix, type_word(types.store, file, token), field.value, old)
+            } else if type_field_name(types.store, document, token) is .Some(name) {
+                collect_name(mut found, hidden, prefix, name, field.value, old)
+            }
         }
     }
     for name in move written { let _ = hidden.insert(name) }
@@ -236,15 +245,17 @@ priv fn collect_listed(
     let .Some(listed) = keys else { return }
     if listed.excluded { return }
     for item in listed.strings {
-        collect_name(mut found.names, hidden, prefix, item.value.view_of(), value)
+        collect_name(mut found, hidden, prefix, item.value.view_of(), value, false)
     }
 }
 
-priv fn collect_name(mut names: Map<str, SuggestionType>, hidden: Set<str>, prefix: [u8], name: [u8], ty: TypeId) {
+priv fn collect_name(mut found: FoundMembers, hidden: Set<str>, prefix: [u8], name: [u8], ty: TypeId, deprecated: bool) {
     if !prefix_matches(name, prefix) { return }
     // A client cannot be sent any other name.
     let .Some(text) = (try std.text.from_utf8_slice(name)).ok() else { return }
-    if !names.contains(text) && !hidden.contains(text) { names.insert(move text, .Value(ty)) }
+    if found.names.contains(text) || hidden.contains(text) { return }
+    if deprecated { let _ = found.deprecated.insert(text.clone()) }
+    found.names.insert(move text, .Value(ty))
 }
 
 /// Adds the names that `__index` of the metatable `meta` supplies.
@@ -278,7 +289,9 @@ priv fn collect_prototype(
     collect_members(document, types, prefix, mut search, mut inner, result, depth)
     found.seen = std.mem.take(mut inner.seen)
     for name in inner.names.keys_view() {
-        if !found.names.contains(name) { found.names.insert(name.clone(), ty) }
+        if found.names.contains(name) { continue }
+        found.names.insert(name.clone(), ty)
+        if inner.deprecated.contains(name) { let _ = found.deprecated.insert(name.clone()) }
     }
 }
 
@@ -346,17 +359,21 @@ priv fn collect_shared(
         }
     }
     let shared: Map<str, SuggestionType> = []
+    let deprecated: Set<str> = []
     for i in 0..members.len() {
         let inner = FoundMembers {}
         collect_members(document, types, prefix, mut search, mut inner, members[i], depth)
         if i == 0 {
             shared = std.mem.take(mut inner.names)
+            deprecated = std.mem.take(mut inner.deprecated)
         } else {
             search.left -= std.num.min(search.left, shared.len())
             let kept: Map<str, SuggestionType> = []
             for at in 0..shared.len() {
                 let name = shared.keys_view()[at]
-                if inner.names.contains(name) { kept.insert(name.clone(), shared.values_view()[at]) }
+                if !inner.names.contains(name) { continue }
+                kept.insert(name.clone(), shared.values_view()[at])
+                if !inner.deprecated.contains(name) { let _ = deprecated.remove(name) }
             }
             shared = move kept
         }
@@ -365,7 +382,9 @@ priv fn collect_shared(
     search.unions.truncate(outer)
     for at in 0..shared.len() {
         let name = shared.keys_view()[at]
-        if !found.names.contains(name) { found.names.insert(name.clone(), shared.values_view()[at]) }
+        if found.names.contains(name) { continue }
+        found.names.insert(name.clone(), shared.values_view()[at])
+        if deprecated.contains(name) { let _ = found.deprecated.insert(name.clone()) }
     }
 }
 

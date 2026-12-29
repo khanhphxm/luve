@@ -1,0 +1,369 @@
+namespace luau_lsp
+
+@derive(std.Json)
+priv struct DocumentedItem {
+    label: str,
+    documentation: Option<HoverContents> = .None,
+    deprecated: bool = false,
+    tags: Vec<u32> = [],
+}
+
+@derive(std.Json)
+priv struct DocumentedList {
+    items: Vec<DocumentedItem>,
+}
+
+/// The items that completion offers at the `^` of the file `TYPE_MAIN`.
+priv fn documented_items(mut server: Server, marked: str) -> Vec<DocumentedItem>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { NotFound, std.json.Bad, jsonrpc.Error }
+{
+    let (source, position) = marked_place(marked)?
+    let _ = server.documents.remove(TYPE_MAIN)
+    insert_document(mut server.documents, TYPE_MAIN.clone(), 1, source)
+    server.hover_cache = .None
+    let .Result { raw } = ask_here(mut server, "completion", TYPE_MAIN, std.json.encode(position), "null")? else { assert false }
+    std.json.decode<DocumentedList>(raw)?.items
+}
+
+/// The first line of the documentation of each item that completion offers at the `^` and that has any.
+priv fn offered_docs(mut server: Server, marked: str) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { NotFound, std.json.Bad, jsonrpc.Error }
+{
+    server.completion_deprecated = true
+    let found: Vec<str> = []
+    for item in documented_items(mut server, marked)? {
+        let .Some(docs) = item.documentation else { continue }
+        let mark = if item.deprecated { " (deprecated)" } else { "" }
+        found.push("${item.label}$mark: ${docs.value.split("\n")[0]}")
+    }
+    found.sort()
+    found
+}
+
+/// The items that completion marks as deprecated at the `^`.
+priv fn deprecated_items(mut server: Server, marked: str) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { NotFound, std.json.Bad, jsonrpc.Error }
+{
+    server.completion_deprecated = true
+    let found = [item.label.clone() for item in documented_items(mut server, marked)? if item.deprecated]
+    found.sort()
+    found
+}
+
+test "completion finds the documentation of members, types and variables in one lookup" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        server.roots = ["/w"]
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/Api.luau", DOC_API)?
+        let found = offered_docs(mut server, "local Api = require('./Api')\nlocal x = Api.^")?
+        assert found == ["add: Adds two numbers.", "double: Doubles n."]
+        assert offered_docs(mut server, "local Api = require('./Api')\nlocal x = Api.dou^")? == ["double: Doubles n."]
+        assert offered_docs(mut server, "local Api = require('./Api')\nlocal x: Api.P^")? == ["Point: A point."]
+        assert offered_docs(mut server, "local Class = {}\nClass.__index = Class
+--- Of the class.\nfunction Class.method(self: any) end
+--- Hidden.\nfunction Class.own() end
+local object = setmetatable({ own = 1 }, Class)
+object.^")? == ["method: Of the class."]
+        assert offered_docs(mut server, "--- Help.\n@deprecated\nlocal function helper() end
+local function helped() end
+hel^")? == ["helper (deprecated): Deprecated"]
+    }
+}
+
+test "a member that a module takes from another keeps the documentation of that one" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([
+            ("/w/One.luau", "local M = {}\n--- Runs one.\nfunction M.run() end\n--- Of one.\nexport type Shape = number\nreturn M"),
+            ("/w/Two.luau", "local M = {}\n--- Runs two.\nfunction M.run() end\n--- Of two.\nexport type Shape = string\nreturn M"),
+            ("/w/Alone.luau", "--- Runs alone.\nlocal function run() end\nreturn run"),
+            ("/w/Api.luau", "local One = require('./One')
+local Two = require('./Two')
+--- Private.
+local function run() end
+local inner = {
+    --- Runs inside.
+    run = function() end,
+}
+export type First = One.Shape
+export type Shape = Two.Shape
+local M = { alone = require('./Alone'), own = run, inside = inner.run }
+M.first = One.run
+M.run = Two.run
+--- Not the same.
+M.last = Two.run
+M.none = function() end
+return M"),
+        ])?
+        let import = "local Api = require('./Api')\n"
+        assert offered_docs(mut server, "${import}Api.^")? == [
+            "alone: Runs alone.", "first: Runs one.", "inside: Runs inside.", "last: Not the same.", "own: Private.", "run: Runs two.",
+        ]
+        assert offered_docs(mut server, "${import}local x: Api.^")? == ["First: Of one.", "Shape: Of two."]
+        // The same through a variable, with the name of one that is hidden.
+        assert offered_docs(mut server, "${import}--- Outer.\nlocal function call() end
+do
+    local call = Api.first
+    cal^
+end")? == ["call: Runs one."]
+        assert offered_docs(mut server, "${import}--- Outer.\nlocal function call() end
+do
+    local call = Api.first
+    call = print
+    cal^
+end")?.is_empty()
+    }
+}
+
+test "modules that take a member from each other have no documentation for it, but keep the rest" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([
+            ("/w/Api.luau", "local B = require('./B')\nlocal Gone = require('./Gone')
+return { loop = B.loop, gone = Gone.gone, fine = B.fine }"),
+            ("/w/B.luau", "local Api = require('./Api')\nlocal M = { loop = Api.loop }\n--- Fine.\nfunction M.fine() end\nreturn M"),
+        ])?
+        assert offered_docs(mut server, "local Api = require('./Api')\nApi.^")? == ["fine: Fine."]
+    }
+}
+
+test "a key in brackets has the documentation of the member, not of a variable with its name" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([])?
+        let source = "--- A variable.\nlocal red = 1\nlocal t = {\n    --- A member.\n    red = 2,\n    --- Spaced.\n    ['a \"b\"'] = 3,\n}\n"
+        assert offered_docs(mut server, "${source}print(t[^])")? == ["\"a \\\"b\\\"\": Spaced.", "\"red\": A member.", "red: A variable."]
+        assert offered_docs(mut server, "${source}print(t['r^'])")? == ["red: A member."]
+    }
+}
+
+test "completion follows unsaved comments and goes back to the file on close" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([("/w/Api.luau", "local M = {}\n--- Saved.\nfunction M.run() end\nreturn M")])?
+        let main = "local Api = require('./Api')\nApi.^"
+        assert offered_docs(mut server, main)? == ["run: Saved."]
+        let out = std.bytes.Bytes.new()
+        let _ = handle_message(did_open(TYPE_API, 1, "local M = {}\\n--- @deprecated Unsaved.\\nfunction M.run() end\\nreturn M"), mut server, mut out)
+        assert offered_docs(mut server, main)? == ["run (deprecated): Deprecated Unsaved."]
+        let _ = handle_message(did_close(TYPE_API), mut server, mut out)
+        assert offered_docs(mut server, main)? == ["run: Saved."]
+    }
+}
+
+test "documentation in completion is inert, and in the format that the client takes" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([
+            ("/w/luau-lsp.json", r#"{"types":{"documentation":["docs.json"]}}"#),
+            ("/w/docs.json", r#"{"@luau/global/math.floor":{"documentation":"See [x](command:run) <b>."}}"#),
+        ])?
+        for (format, kind, text) in [
+            (MarkupKind.Markdown, "markdown", "See \\[x\\]\\(command:run) &lt;b&gt;."),
+            (MarkupKind.Plaintext, "plaintext", "See [x](command:run) <b>."),
+        ] {
+            server.completion_format = format
+            for marked in ["math.floo^", "--- See [x](command:run) <b>.\nlocal function mine() end\nmin^"] {
+                let items = documented_items(mut server, marked)?
+                assert items.len() == 1
+                let .Some(docs) = items[0].documentation else { assert false }
+                assert docs.kind == kind && docs.value == text
+            }
+        }
+    }
+}
+
+test "a deprecated item says so only in the ways that the client takes" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([("/w/Api.luau", "return { old = @deprecated function() end, new = function() end }")])?
+        for (flag, tag) in [(false, false), (true, false), (false, true), (true, true)] {
+            server.completion_deprecated = flag
+            server.completion_deprecated_tag = tag
+            for item in documented_items(mut server, "local Api = require('./Api')\nApi.^")? {
+                let old = item.label == "old"
+                assert item.deprecated == (old && flag) && item.tags == (if old && tag { [1u32] } else { [] })
+            }
+        }
+    }
+}
+
+test "attributes, comments and the standard library deprecate what is offered, but not its namesakes" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([])?
+        assert deprecated_items(mut server, "table.^")? == ["foreach", "foreachi", "getn"]
+        assert deprecated_items(mut server, "local t = table\nt.get^")? == ["getn"]
+        assert deprecated_items(mut server, "local t = { getn = 1, foreach = print }\nt.^")?.is_empty()
+        assert deprecated_items(mut server, "@deprecated\nlocal function name() end\nlocal other = name\ndo local name = 1 na^ end")?.is_empty()
+        assert deprecated_items(mut server, "@deprecated\nlocal function name() end\nna^")? == ["name"]
+        assert deprecated_items(mut server, "local t = {\n--- @deprecated\nold = 1,\nnew = 2 }\nt.^")? == ["old"]
+    }
+}
+
+test "the Roblox API deprecates members, classes and globals, but not what a file declares" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = roblox_server()?
+        // The prefix also matches `BrickColor`.
+        assert deprecated_items(mut server, "local part = Instance.new('Part')\npart.brick^")? == ["brickColor"]
+        assert deprecated_items(mut server, "local a = Instance.new('BodyVelocit^')")? == ["BodyVelocity"]
+        assert deprecated_items(mut server, "local a: BodyVelocit^")? == ["BodyVelocity"]
+        assert deprecated_items(mut server, "type BodyVelocity = number\nlocal a: BodyVelocit^")?.is_empty()
+        assert deprecated_items(mut server, "wai^")? == ["wait"]
+        assert deprecated_items(mut server, "local function wait() end\nwai^")?.is_empty()
+    }
+}
+
+test "completion follows the settings of the folder of the file" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([])?
+        server.snippets = true
+        let source = "local t = { data = 1 }\nfunction t:run(n: number) end\nt:^"
+        let inner = "/w"
+        for (wanted, shown) in [
+            (EditorPreferences {}, r#"run=t:run(${1:n})$0"#),
+            (EditorPreferences { fill_arguments: false }, r#"run=t:run($1)$0"#),
+            (EditorPreferences { add_parentheses: false, show_properties_on_method_call: true }, "data=t:data run=t:run"),
+        ] {
+            server.configuration.scoped.insert(inner.clone(), wanted)
+            assert std.text.join(completed_calls(mut server, TYPE_MAIN, source)?, " ") == shown
+            assert std.text.join(completed_calls(mut server, "file:///other/x.luau", source)?, " ") == r#"run=t:run(${1:n})$0"#
+        }
+        server.configuration.scoped.insert(inner.clone(), EditorPreferences { show_keywords: false })
+        assert completed_calls(mut server, TYPE_MAIN, "whil^")?.is_empty()
+        assert !completed_calls(mut server, "file:///other/x.luau", "whil^")?.is_empty()
+        server.configuration.scoped.insert(inner.clone(), EditorPreferences { completion: false })
+        let (text, position) = marked_place(source)?
+        insert_document(mut server.documents, TYPE_API.clone(), 1, text)
+        let .Result { raw } = ask_here(mut server, "completion", TYPE_API, std.json.encode(position), "null")? else { assert false }
+        assert raw == "null"
+    }
+}
+
+priv const DEFINED: str = "--- Beeps.
+declare function beep(n: number): ()
+--- A size.
+export type Size = number
+--- An animal.
+declare extern type Animal with
+    --- Its name.
+    name: string
+    --- Speaks.
+    function speak(self): ()
+    --- With a space.
+    ['full name']: string
+end
+--- A dog.
+declare extern type Dog extends Animal with
+    name: string
+    --- Its breed.
+    breed: string
+end
+--- @deprecated
+declare bell: Dog
+declare pet: Dog?
+"
+
+test "completion shows the comments of a definition file on globals, types and class members" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([("/w/luau-lsp.json", r#"{"types":{"definitions":["defs.d.luau"]}}"#), ("/w/defs.d.luau", DEFINED)])?
+        for encoding in [Encoding.Utf8, Encoding.Utf16] {
+            server.encoding = encoding
+            assert offered_docs(mut server, "be^")? == ["beep: Beeps.", "bell (deprecated): Deprecated"]
+            assert offered_docs(mut server, "local a: Siz^")? == ["Size: A size."]
+            assert offered_docs(mut server, "local a: Do^")? == ["Dog: A dog."]
+            // A member without a comment hides that of the class above.
+            for owner in ["bell", "pet"] {
+                assert offered_docs(mut server, "$owner.^")? == ["breed: Its breed.", "full name: With a space.", "speak: Speaks."]
+            }
+            assert offered_docs(mut server, "bell:^")? == ["speak: Speaks."]
+            assert offered_docs(mut server, "bell['br^']")? == ["breed: Its breed."]
+        }
+    }
+}
+
+test "what a file declares has nothing of a definition with its name" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([("/w/luau-lsp.json", r#"{"types":{"definitions":["defs.d.luau"]}}"#), ("/w/defs.d.luau", DEFINED)])?
+        assert offered_docs(mut server, "local function beep() end\nbee^")?.is_empty()
+        assert offered_docs(mut server, "--- Mine.\nlocal function beep() end\nbee^")? == ["beep: Mine."]
+        assert offered_docs(mut server, "local function f(beep) bee^ end")?.is_empty()
+        assert offered_docs(mut server, "type Dog = { breed: number }\nlocal a: Do^")?.is_empty()
+        assert offered_docs(mut server, "type Dog = { breed: number }\nlocal a = {} :: Dog\na.^")?.is_empty()
+        assert offered_docs(mut server, "local t = { beep = 1 }\nt.^")?.is_empty()
+        assert offered_docs(mut server, "local t = { beep = 1 }\nprint(t['bee^'])")?.is_empty()
+        // After the scope of the local, the name is the global again.
+        assert offered_docs(mut server, "do local beep = 1 end\nbee^")? == ["beep: Beeps."]
+    }
+}
+
+test "each file has the comments of its own definition files, with unsaved edits and the last declaration" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([
+            ("/w/luau-lsp.json", r#"{"types":{"definitions":["one.d.luau","two.d.luau"]},
+                "overrides":[{"files":["Other.luau"],"types":{"definitions":["one.d.luau"]}}]}"#),
+            ("/w/one.d.luau", "--- One.\ndeclare function beep(): ()\n--- Only one.\ndeclare function beam(): ()"),
+            ("/w/two.d.luau", "--- Two.\ndeclare function beep(): ()"),
+        ])?
+        assert offered_docs(mut server, "bee^")? == ["beep: Two."]
+        assert offered_docs(mut server, "be^")? == ["beam: Only one.", "beep: Two."]
+        let other = "file:///w/Other.luau"
+        insert_document(mut server.documents, other.clone(), 1, "bee")
+        let .Result { raw } = ask_here(mut server, "completion", other, r#"{"line":0,"character":3}"#, "null")? else { assert false }
+        assert raw.contains("One.") && !raw.contains("Two.")
+        let two = "file:///w/two.d.luau"
+        let out = std.bytes.Bytes.new()
+        let _ = handle_message(did_open(two, 1, "\\n--- Unsaved.\\ndeclare function beep(): ()"), mut server, mut out)
+        assert offered_docs(mut server, "bee^")? == ["beep: Unsaved."]
+        let _ = handle_message(did_close(two), mut server, mut out)
+        assert offered_docs(mut server, "bee^")? == ["beep: Two."]
+    }
+}
+
+test "documentation files come before the comments of definition files" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([
+            ("/w/luau-lsp.json", r#"{"types":{"definitions":["defs.d.luau"],"documentation":["docs.json"]}}"#),
+            ("/w/defs.d.luau", DEFINED),
+            ("/w/docs.json", r#"{"@x/global/beep":{"documentation":"From a file."},"@x/globaltype/Animal.speak":{"documentation":"Says it."},
+                "@x/globaltype/Dog.breed":{"documentation":""}}"#),
+        ])?
+        assert offered_docs(mut server, "bee^")? == ["beep: From a file."]
+        assert offered_docs(mut server, "bell.^")? == ["breed: Its breed.", "full name: With a space.", "speak: Says it."]
+    }
+}
+
+test "a definition file that is too large for one request has no comments, but still its names" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let filler = "-- ${"x".repeat(1000)}\n".repeat(900)
+        let files: Vec<(str, str)> = []
+        let list: Vec<str> = []
+        for i in 0..5 {
+            files.push(("/w/d$i.d.luau", "$filler--- Of $i.\ndeclare function beep$i(): ()"))
+            list.push("\"d$i.d.luau\"")
+        }
+        files.push(("/w/luau-lsp.json", "{\"types\":{\"definitions\":[${std.text.join(list, ",")}]}}"))
+        let server = files_server(files)?
+        let items = documented_items(mut server, "beep^")?
+        assert items.len() == 5
+        for i in 0..5 { assert items[i].label == "beep$i" && items[i].documentation.is_some() == (i < 4) }
+        assert offered_docs(mut server, "beep4^")? == ["beep4: Of 4."]
+    }
+}
+
+/// Each item at the `^` of the last line with that line after its edit, as `label=line`.
+priv fn completed_calls(mut server: Server, uri: str, marked: str) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { NotFound, std.json.Bad, jsonrpc.Error }
+{
+    let (source, position) = marked_place(marked)?
+    let _ = server.documents.remove(uri)
+    insert_document(mut server.documents, uri.clone(), 1, source.clone())
+    let .Result { raw } = ask_here(mut server, "completion", uri, std.json.encode(position), "null")? else { assert false }
+    let lines = source.split("\n")
+    let last: view str = lines[lines.len() - 1]
+    let found: Vec<str> = []
+    for item in std.json.decode<OfferedList>(raw)?.items {
+        let start = item.textEdit.range.start.character.to_u64()
+        found.push("${item.label}=${last[..start]}${item.textEdit.newText}")
+    }
+    found.sort()
+    found
+}

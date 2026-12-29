@@ -15,15 +15,34 @@ priv fn hover_symbol(types: LocalTypes, document: Document, token: u32) -> Optio
             if !types.store.ambient_types.contains(name) && !engine_names_type(types, name) { return .None }
             .Some("globaltype/$name")
         }
-        .Member => member_symbol(types, document, prior_completion_token(document.tokens, token)?, name),
+        .Member => {
+            let names: Set<str> = []
+            let _ = names.insert(name.clone())
+            member_symbols(types, document, prior_completion_token(document.tokens, token)?, move names).lookup(name)
+        }
         _ => .None,
     }
 }
 
-/// The same for `item`, which completion offers at `site`.
-priv fn completion_symbol(types: LocalTypes, document: Document, site: CompletionSite, item: Suggestion) -> Option<str> {
+/// The same for all that completion offers at `site`, by the name of the item. Goes once through the
+/// members of each type that the names can come from.
+priv fn completion_symbols(types: LocalTypes, document: Document, site: CompletionSite, found: Suggestions) -> Map<str, str> {
+    if site.context is .Member(separator) {
+        let names: Set<str> = []
+        for item in found.entries { let _ = names.insert(item.name.clone()) }
+        return member_symbols(types, document, separator, move names)
+    }
+    let symbols: Map<str, str> = []
+    for item in found.entries {
+        if listed_symbol(types, document, site, item) is .Some(symbol) { symbols.insert(item.name.clone(), move symbol) }
+    }
+    symbols
+}
+
+/// The key of a global, type or enum that completion offers at `site`.
+priv fn listed_symbol(types: LocalTypes, document: Document, site: CompletionSite, item: Suggestion) -> Option<str> {
     match site.context {
-        .Member(separator) => member_symbol(types, document, separator, item.name),
+        .Member(_) => .None,
         .Qualified(module) => {
             // Only the enums are offered without a type. An import has a binding for each of its own.
             let listed = item.kind == .Type && item.ty == .Unknown
@@ -48,23 +67,80 @@ priv fn engine_names_type(types: LocalTypes, name: str) -> bool {
     types.store.roblox.is_some() && (engine_row(CLASS_ROWS, name).is_some() || engine_datatype(name))
 }
 
-/// The key of the member `name` of the value before the `.` or `:` at token `separator`.
-priv fn member_symbol(types: LocalTypes, document: Document, separator: u32, name: str) -> Option<str> {
-    let owner = types.receivers.lookup(separator)?
+/// Where definition files declare what completion offers at `site`, by the name of the item. The
+/// ranges are in UTF-16. As in `ambient_origin`, the nearest class that has a place for a member
+/// decides, and a name that the file itself declares has none.
+priv fn definition_places(types: LocalTypes, document: Document, site: CompletionSite, found: Suggestions) -> Map<str, Location> {
+    let places: Map<str, Location> = []
+    let origins: view Map<str, Location> = types.environment.origins
+    if origins.is_empty() { return places }
+    let owner: Option<TypeId> = if site.context is .Member(separator) {
+        types.receivers.lookup(separator)
+    } else if key_site(document, site) is .Some(place) {
+        key_owner(document, types, place)
+    } else {
+        .None
+    }
+    let classes: Vec<str> = if owner is .Some(ty) { class_places(types, ty) } else { [] }
+    for item in found.entries {
+        let member: Option<str> = if site.context is .Member(_) { .Some(item.name.clone()) } else { item.member.clone() }
+        if member is .Some(name) {
+            for class in classes {
+                if origins.lookup("$class$name") is .Some(place) {
+                    places.insert(item.name.clone(), move place)
+                    break
+                }
+            }
+            continue
+        }
+        let space = match item.ty {
+            .Value(ty) if site.context == .Value && types.environment.values.lookup(item.name) == .Some(ty) => "v",
+            .Binding(id) if types.store.ambient_types.lookup(item.name) == .Some(id) => "t",
+            _ => continue,
+        }
+        if origins.lookup("$space:${item.name}") is .Some(place) { places.insert(item.name.clone(), move place) }
+    }
+    places
+}
+
+/// What the keys of the members of `ty` start with, if it is a class: those of the class itself, and
+/// then those of the classes that it extends. Only a class from a file has any.
+priv fn class_places(types: LocalTypes, ty: TypeId) -> Vec<str> {
+    let found: Vec<str> = []
+    let at = class_index(types, present_part(types, ty))
+    for _ in 0..MAX_TYPE_DEPTH {
+        let .Some(index) = at else { break }
+        let class: view ExternClass = types.store.classes[index.to_u64()]
+        if class.origin.starts_with("/") { found.push(member_key(class.origin, class.name, "")) }
+        at = class_ancestor(types, index)
+    }
+    found
+}
+
+/// The keys of those of the members `names` that the environment declares, by name. The value that has
+/// them is before the `.` or `:` at token `separator`.
+priv fn member_symbols(types: LocalTypes, document: Document, separator: u32, move names: Set<str>) -> Map<str, str> {
+    let found: Map<str, str> = []
+    let .Some(owner) = types.receivers.lookup(separator) else { return found }
     // The receiver of a string method has the type of the library.
     if types.environment.string_lib == .Some(owner) {
-        return library_symbol(types, document, "string", owner, name)
+        library_symbols(types, document, "string", owner, mut names, mut found)
+        return found
     }
-    let before = prior_completion_token(document.tokens, separator)?
+    let .Some(before) = prior_completion_token(document.tokens, separator) else { return found }
     if target_at(document, before) == .Some(Target.Global) && ambient_value(types, document, before) is .Some(value) {
         let global = token_str(parsed_file(document), document.tokens[before.to_u64()])
-        if library_symbol(types, document, global, value, name) is .Some(symbol) { return .Some(move symbol) }
+        library_symbols(types, document, global, value, mut names, mut found)
+        if names.is_empty() { return found }
     }
     if types.store.nodes[owner.raw.to_u64()] is .Table(_) {
-        return library_symbol(types, document, global_of(types, owner)?, owner, name)
+        if global_of(types, owner) is .Some(global) { library_symbols(types, document, global, owner, mut names, mut found) }
+        return found
     }
     let left = MAX_SHARED_OWNERS
-    owner_symbol(types, document, owner, name, mut left)
+    let rest = owner_symbols(types, document, owner, names, mut left)
+    for i in 0..rest.len() { found.insert(rest.keys_view()[i].clone(), rest.values_view()[i].clone()) }
+    found
 }
 
 /// The only global whose declaration gave `ty`, as for `local m = math`. Tables that are merely
@@ -81,69 +157,128 @@ priv fn global_of(types: LocalTypes, ty: TypeId) -> Option<view str> from { type
     .Some(names[found?])
 }
 
-/// The key of a field of the global table `global`, if its type `ty` still has the field.
-priv fn library_symbol(types: LocalTypes, document: Document, global: str, ty: TypeId, name: str) -> Option<str> {
-    let .Table(table) = types.store.nodes[unaliased(types, meta_base(types, ty)).raw.to_u64()] else { return .None }
-    let _ = declared_field(types, document, table, name)?
-    .Some("global/$global.$name")
+/// Moves the names that the type `ty` of the global table `global` still has as fields from `names` to
+/// `found`, with their keys.
+priv fn library_symbols(
+    types: LocalTypes,
+    document: Document,
+    global: str,
+    ty: TypeId,
+    mut names: Set<str>,
+    mut found: Map<str, str>,
+) {
+    let .Table(table) = types.store.nodes[unaliased(types, meta_base(types, ty)).raw.to_u64()] else { return }
+    for field in types.store.tables[table.to_u64()] {
+        let .Some(name) = field_text(types.store, document, field) else { continue }
+        if names.remove(name) { found.insert(name.clone(), "global/$global.$name") }
+    }
 }
 
 /// The most parts of a union that one lookup looks at.
 priv const MAX_SHARED_OWNERS: u64 = 64
 
-/// The key of a member of a class or string. In a union, all parts must have the same one.
-priv fn owner_symbol(types: LocalTypes, document: Document, owner: TypeId, name: str, mut left: u64) -> Option<str> {
-    if left == 0 { return .None }
+/// The keys of members of a class or string. In a union, all parts must have the same one.
+priv fn owner_symbols(types: LocalTypes, document: Document, owner: TypeId, names: Set<str>, mut left: u64) -> Map<str, str> {
+    let found: Map<str, str> = []
+    if left == 0 { return found }
     left -= 1
     let part = present_part(types, owner)
     match types.store.nodes[part.raw.to_u64()] {
-        .Extern(class) => class_symbol(types, document, class, name),
+        .Extern(class) => found = class_symbols(types, document, class, names),
         .StringLiteral(_) | .Primitive(.String) => {
-            library_symbol(types, document, "string", types.environment.string_lib?, name)
+            let .Some(library) = types.environment.string_lib else { return found }
+            let rest = names.clone()
+            library_symbols(types, document, "string", library, mut rest, mut found)
         }
         .Union(index) => {
-            let shared: Option<str> = .None
+            let first = true
             for member in types.store.joins[index.to_u64()] {
                 if types.store.nodes[unaliased(types, member).raw.to_u64()] is .Primitive(.Nil | .Never) { continue }
-                let symbol = owner_symbol(types, document, member, name, mut left)?
-                if shared is .Some(known) && known != symbol { return .None }
-                shared = .Some(move symbol)
+                let symbols = owner_symbols(types, document, member, names, mut left)
+                if first {
+                    found = move symbols
+                    first = false
+                } else {
+                    let shared: Map<str, str> = []
+                    for i in 0..found.len() {
+                        let name = found.keys_view()[i]
+                        let symbol = found.values_view()[i]
+                        if symbols.get_view(name) is .Some(other) && other == symbol { shared.insert(name.clone(), symbol.clone()) }
+                    }
+                    found = move shared
+                }
+                if found.is_empty() { return found }
             }
-            shared
         }
-        _ => .None,
+        _ => {}
     }
+    found
 }
 
-/// The key of a member under the nearest class that declares it.
-priv fn class_symbol(types: LocalTypes, document: Document, class: u32, name: str) -> Option<str> {
+/// The keys of members under the nearest class that declares each.
+priv fn class_symbols(types: LocalTypes, document: Document, class: u32, names: Set<str>) -> Map<str, str> {
+    let found: Map<str, str> = []
+    let rest = names.clone()
     let at = class
     for _ in 0..MAX_TYPE_DEPTH {
         let entry: view ExternClass = types.store.classes[at.to_u64()]
+        let .Some(table) = class_table(types.store, at) else { return found }
         // The own fields of a mapped instance are its parent and children in the project.
         let mapped = entry.origin == STUDIO_BUILD && entry.profile == MAPPED_CLASS
-        if !mapped && declared_field(types, document, class_table(types.store, at)?, name) is .Some(field) {
-            if entry.origin != STUDIO_BUILD { return .Some("globaltype/${entry.name}.$name") }
-            let method = types.store.nodes[unaliased(types, field.value).raw.to_u64()] is .Function(_)
-            return engine_member_symbol(entry.name, name, method)
+        // `game` also has a field for each service, which is not a member in the API.
+        let declared: Option<Set<str>> = if entry.origin == STUDIO_BUILD && entry.name == "DataModel" {
+            .Some(engine_members(entry.name))
+        } else { .None }
+        let fields: view Vec<TypeField> = types.store.tables[table.to_u64()]
+        let i = if mapped { 0 } else { fields.len() }
+        // The last field with a name wins, as for a read.
+        while i > 0 {
+            i -= 1
+            let .Some(name) = field_text(types.store, document, fields[i]) else { continue }
+            if !rest.remove(name) { continue }
+            if entry.origin != STUDIO_BUILD {
+                found.insert(name.clone(), "globaltype/${entry.name}.$name")
+                continue
+            }
+            if declared is .Some(known) && !known.contains(name) { continue }
+            let method = types.store.nodes[unaliased(types, fields[i].value).raw.to_u64()] is .Function(_)
+            found.insert(name.clone(), engine_member_symbol(entry.name, name, method))
         }
-        at = class_ancestor(types, at)?
+        if rest.is_empty() { return found }
+        let .Some(parent) = class_ancestor(types, at) else { return found }
+        at = parent
     }
-    .None
+    found
+}
+
+/// What the API declares for `class` and its ancestors.
+priv fn engine_members(class: str) -> Set<str> {
+    let found: Set<str> = []
+    let next: str = class.clone()
+    while engine_row(CLASS_ROWS, next) is .Some(row) {
+        let at = row.find(";") ?? row.len()
+        while at < row.len() {
+            let cell = at + 1
+            at = row.find_from(";", cell) ?? row.len()
+            let _ = next_cell(row, mut cell)
+            let _ = found.insert(next_cell(row, mut cell).to_owned())
+        }
+        let start = next.len() + 1
+        next = next_cell(row, mut start).to_owned()
+    }
+    found
 }
 
 /// Roblox documents the global `Enum` as the class `Enums`, `Enum.Material` as an `Enum` and
 /// `Enum.Material.Grass` as an `EnumItem`.
-priv fn engine_member_symbol(class: str, name: str, method: bool) -> Option<str> {
-    if class == "Enum" { return .Some(if method { "globaltype/Enums.$name" } else { "enum/$name" }) }
+priv fn engine_member_symbol(class: str, name: str, method: bool) -> str {
+    if class == "Enum" { return if method { "globaltype/Enums.$name" } else { "enum/$name" } }
     if class.starts_with("Enum.") {
-        if !class.ends_with(".Items") { return .Some("globaltype/EnumItem.$name") }
-        if method { return .Some("globaltype/Enum.$name") }
-        return .Some("enum/${class[5..class.len() - 6]}.$name")
+        if !class.ends_with(".Items") { return "globaltype/EnumItem.$name" }
+        if method { return "globaltype/Enum.$name" }
+        return "enum/${class[5..class.len() - 6]}.$name"
     }
-    // `game` also has a field for each service, which is not a member in the API.
-    if class == "DataModel" && !engine_declares(class, name) { return .None }
-    .Some("globaltype/$class.$name")
+    "globaltype/$class.$name"
 }
 
 /// The last field with a name wins, as for a read.
