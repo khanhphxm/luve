@@ -1,0 +1,180 @@
+namespace luau_lsp
+
+/// The type of `owner` where a check has proved that the property at `path` holds one of `values`.
+/// Only reads change, so an assignment still takes whatever it took before. Drops the members of a
+/// union that the check rules out. Keeps `owner` itself, and with it the name of an alias, if the
+/// check changes nothing or if no field is declared there. `.None` if `owner` is too large.
+///
+/// Never waits for a call or for a parameter's bounds. The caller has to if the property depends
+/// on one.
+priv fn narrow_property(mut facts: Inference, document: Document, owner: TypeId, path: [PropertyKey], values: Scalar) -> Option<TypeId> {
+    if path.is_empty() { return .None }
+    let seen: Map<(u32, u64), Option<TypeId>> = []
+    let narrowed = narrow_owner(mut facts, document, owner, path, values, false, mut seen, 0)?
+    if !is_never(facts.types.store, narrowed) { return .Some(narrowed) }
+    // Luau still knows the other properties on a branch that cannot run.
+    seen.clear()
+    narrow_owner(mut facts, document, owner, path, values, true, mut seen, 0)
+}
+
+/// Never if the check rules out all of `ty`, unless `keep` asks for its tables even so.
+priv fn narrow_owner(
+    mut facts: Inference,
+    document: Document,
+    ty: TypeId,
+    path: [PropertyKey],
+    values: Scalar,
+    keep: bool,
+    mut seen: Map<(u32, u64), Option<TypeId>>,
+    depth: u64,
+) -> Option<TypeId> {
+    if depth == MAX_TYPE_DEPTH || !spend_shape(mut facts, 1) { return .None }
+    let .Some(open) = opened_member(mut facts, document, ty) else { return .Some(ty) }
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Table(table) => narrow_field(mut facts, document, ty, table, path, values, keep, mut seen, depth),
+        // Reading a property proves that the value is not nil.
+        .Optional(inner) => narrow_owner(mut facts, document, inner, path, values, keep, mut seen, depth + 1),
+        .Union(join) | .Intersection(join) => {
+            // Shared aliases can double the number of paths at each level.
+            let key = (ty.raw, path.len())
+            if seen.lookup(key) is .Some(result) { return result }
+            seen.insert(key, .None)
+            let union = facts.types.store.nodes[open.raw.to_u64()] is .Union(_)
+            let count = facts.types.store.joins[join.to_u64()].len()
+            if !spend_shape(mut facts, count) { return .None }
+            let members: Vec<TypeId> = Vec.with_capacity(count)
+            let changed = false
+            for i in 0..count {
+                let member = facts.types.store.joins[join.to_u64()][i]
+                let rest = narrow_owner(mut facts, document, member, path, values, keep, mut seen, depth + 1)?
+                if rest != member { changed = true }
+                if is_never(facts.types.store, rest) {
+                    if !union {
+                        seen.insert(key, .Some(rest))
+                        return .Some(rest)
+                    }
+                } else if members.is_empty() || members[members.len() - 1] != rest {
+                    members.push(rest)
+                }
+            }
+            let result = if union {
+                joined_rest(mut facts.types.store, ty, move members, changed)
+            } else if !changed { ty } else if members.len() == 1 { members[0] } else {
+                add_joined(mut facts.types.store, move members, .Intersection)
+            }
+            seen.insert(key, .Some(result))
+            .Some(result)
+        }
+        .Primitive(.Any | .Unknown) => .Some(ty),
+        // Like Luau, also rules out a string, whatever its library declares.
+        .Primitive(_) | .StringLiteral(_) | .BooleanLiteral(_) if !keep => {
+            .Some(primitive_type(mut facts.types.store, .Never))
+        }
+        _ => .Some(ty),
+    }
+}
+
+/// `narrow_owner` for the table at index `table`, which `ty` names.
+priv fn narrow_field(
+    mut facts: Inference,
+    document: Document,
+    ty: TypeId,
+    table: u32,
+    path: [PropertyKey],
+    values: Scalar,
+    keep: bool,
+    mut seen: Map<(u32, u64), Option<TypeId>>,
+    depth: u64,
+) -> Option<TypeId> {
+    let key = path[0].token
+    let .Found(value) = table_member(mut facts, document, table, path[0].name) else { return .Some(ty) }
+    let narrowed = if path.len() == 1 {
+        narrow_leaf(mut facts, document, value, values, depth + 1)
+    } else {
+        narrow_owner(mut facts, document, value, path[1..], values, keep, mut seen, depth + 1)
+    }
+    if narrowed == .Some(value) && (keep || !is_never(facts.types.store, value)) { return .Some(ty) }
+    // Only this property is not known. The others still are.
+    let read = narrowed ?? unavailable_type(mut facts.types.store)
+    let .Some(original) = facts.members.tables.get_view(table) else { return .None }
+    let declared = original.names.contains(path[0].name)
+    if is_never(facts.types.store, read) {
+        // An indexer says nothing about whether the table has the name.
+        if !declared { return .Some(ty) }
+        if !keep { return .Some(read) }
+    }
+    let view_key = (table, read.raw, path[0].name.clone())
+    if facts.field_views.lookup(view_key) is .Some(known) { return .Some(known) }
+    let count = facts.types.store.tables[table.to_u64()].len()
+    if !spend_shape(mut facts, count + 1) { return .None }
+    let fields: Vec<TypeField> = Vec.with_capacity(count + 1)
+    for field in facts.types.store.tables[table.to_u64()] {
+        if !reads_name(document, field, key) {
+            fields.push(field)
+            continue
+        }
+        fields.push(TypeField { key: field.key, access: .Read, value: read })
+        if field.access == .Both { fields.push(TypeField { key: field.key, access: .Write, value: field.value }) }
+    }
+    if !declared { fields.push(TypeField { key: .Name(key), access: .Read, value: read }) }
+    // Not `new_shape`, since a later write must not add fields to what a check has proved.
+    let index = facts.types.store.tables.len().to_u32()
+    facts.types.store.tables.push(move fields)
+    let result = add_type(mut facts.types.store, .Table(index))
+    facts.field_views.insert(move view_key, result)
+    .Some(result)
+}
+
+priv fn reads_name(document: Document, field: TypeField, key: u32) -> bool {
+    field.access != .Write && field.key is .Name(token) && same_field_name(document, token, key)
+}
+
+/// The part of a property's type that is in `values`, or `.None` if it is not known. Unlike
+/// `narrowed_type`, also looks for tables and functions in a union, and gives never for one that
+/// the check rules out.
+priv fn narrow_leaf(mut facts: Inference, document: Document, ty: TypeId, values: Scalar, depth: u64) -> Option<TypeId> {
+    if depth == MAX_TYPE_DEPTH || !spend_shape(mut facts, 1) { return .None }
+    if blocked(facts.types.store, ty).is_some() || !facts.parameters_settled && symbolic(facts.types.store, ty) { return .None }
+    if narrowed_type(mut facts, document, ty, values.clone()) is .Some(known) { return .Some(known) }
+    let open = opened_member(mut facts, document, ty)?
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Optional(inner) => {
+            let rest = narrow_leaf(mut facts, document, inner, values, depth + 1)?
+            if values.mask & SCALAR_NIL == 0 { return .Some(rest) }
+            if rest == inner { return .Some(ty) }
+            .Some(if is_never(facts.types.store, rest) {
+                primitive_type(mut facts.types.store, .Nil)
+            } else {
+                add_type(mut facts.types.store, .Optional(rest))
+            })
+        }
+        .Union(join) => {
+            let count = facts.types.store.joins[join.to_u64()].len()
+            let members: Vec<TypeId> = Vec.with_capacity(count)
+            let changed = false
+            for i in 0..count {
+                let member = facts.types.store.joins[join.to_u64()][i]
+                let rest = narrow_leaf(mut facts, document, member, values, depth + 1)?
+                if rest != member { changed = true }
+                if !is_never(facts.types.store, rest) { members.push(rest) }
+            }
+            .Some(joined_rest(mut facts.types.store, ty, move members, changed))
+        }
+        _ => {
+            let kind = guarded_shape(mut facts, document, ty, 0)
+            // A metatable can give a table any name that `typeof` returns.
+            if kind == 0 || values.mask & (kind | GUARD_VAGUE | GUARD_LOST) != 0 { return .None }
+            .Some(primitive_type(mut facts.types.store, .Never))
+        }
+    }
+}
+
+/// What a check leaves of the union `ty`.
+priv fn joined_rest(mut store: TypeStore, ty: TypeId, move members: Vec<TypeId>, changed: bool) -> TypeId {
+    if members.is_empty() { return primitive_type(mut store, .Never) }
+    if changed { union_of(mut store, move members) } else { ty }
+}
+
+priv fn is_never(store: TypeStore, ty: TypeId) -> bool {
+    store.nodes[ty.raw.to_u64()] == TypeNode.Primitive(.Never)
+}
