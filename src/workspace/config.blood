@@ -1,11 +1,18 @@
 namespace luau_lsp
 
-/// Opens files relative to a real directory descriptor, which `std.sys.Fs` cannot do.
+/// Reads directories through a real descriptor, which `std.sys.Fs` cannot do.
 priv service ConfigFiles {
     /// Opens `name`, a single component, in `parent`, or gives `.None` if nothing is there. Must
     /// refuse a link, and must not wait for the other end of a FIFO.
     fn open_in(parent: std.os.Fd, name: str, directory: bool) -> Option<std.os.Fd> from {} fails { ConfigError };
+    /// What `directory` holds, in no particular order. It must be newly opened, as this reads it to
+    /// its end. Fails with `.Limit` past `max_entries`, and with `.Unavailable` if the name of a
+    /// directory or a Luau file is not UTF-8.
+    fn list_in(directory: std.os.Fd, max_entries: u64) -> Vec<std.sys.DirEntry> fails { ConfigError };
 }
+
+/// How much of a directory to read at a time.
+priv const LISTING_CHUNK_BYTES: u64 = 16_384
 
 // `pub` because a `priv` layer can only be provided in the file that declares it.
 pub layer ConfigFiles.Host: ConfigFiles needs { std.os.Libc } {
@@ -18,6 +25,63 @@ pub layer ConfigFiles.Host: ConfigFiles needs { std.os.Libc } {
             std.os.Errno { code } => if code == std.os.ENOENT { .None } else { fail .Unavailable },
         }
     }
+    fn list_in(directory: std.os.Fd, max_entries: u64) -> Vec<std.sys.DirEntry> fails { ConfigError } {
+        // Only lent: `into_raw` gives the descriptor up without closing it.
+        let lent = std.os.DirFd.from_raw(directory.borrow().raw_fd())
+        let entries = try read_entries(lent, max_entries)
+        let _ = std.os.DirFd.into_raw(move lent)
+        entries?
+    }
+}
+
+priv fn read_entries(directory: std.os.DirFd, max_entries: u64) -> Vec<std.sys.DirEntry>
+    needs { std.os.Libc }
+    fails { ConfigError }
+{
+    let entries: Vec<std.sys.DirEntry> = []
+    let cursor = std.os.DirCursor.new()
+    let chunk = std.bytes.Bytes.zeroed(LISTING_CHUNK_BYTES)
+    let seen: u64 = 0
+    loop {
+        let next = try { cursor.next(directory, mut chunk, LISTING_CHUNK_BYTES)? } catch {
+            std.os.Errno { .. } => fail .Unavailable,
+        }
+        let .Some(raw) = next else { return entries }
+        if seen == max_entries {
+            fail .Limit
+        }
+        seen += 1
+        let bytes = chunk.view_range(raw.name_off, raw.name_off + raw.name_len)
+        let .Some(kind) = entry_kind(directory, bytes, raw.dtype)? else { continue }
+        let name = std.text.from_utf8_slice(bytes) catch {
+            std.Malformed { .. } => {
+                if kind == .Dir || source_file_name(std.text.from_utf8_lossy(bytes)) {
+                    fail .Unavailable
+                }
+                continue
+            },
+        }
+        entries.push(std.sys.DirEntry { name, kind })
+    }
+}
+
+/// `.None` if the entry is gone by now. `dtype` is what the listing says it is, which some file
+/// systems leave open.
+priv fn entry_kind(directory: std.os.DirFd, name: [u8], dtype: u8) -> Option<std.sys.FileKind>
+    needs { std.os.Libc }
+    fails { ConfigError }
+{
+    match dtype {
+        0 => {},
+        4 => return .Some(.Dir),
+        8 => return .Some(.File),
+        10 => return .Some(.Symlink),
+        _ => return .Some(.Other),
+    }
+    let stat = try { directory.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { return .None } else { fail .Unavailable },
+    }
+    .Some(std.sys.stat_meta(stat).kind)
 }
 
 priv linear enum ConfigSource {
@@ -161,6 +225,24 @@ priv fn open_below(parent: std.os.Fd, path: str, directory: bool) -> Option<std.
     } else {
         open_path(path, .ReadNonBlockNoFollow)?
     }
+}
+
+/// What `directory`, newly opened from `path`, holds. Fails if that is more than `max_entries`.
+priv fn list_directory(directory: std.os.Fd, path: str, max_entries: u64) -> Vec<std.sys.DirEntry>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    // As in `open_below`, only an in-memory file system may look up the path again.
+    if std.sys.Fs.native_fd(directory).is_some() {
+        return ConfigFiles.list_in(directory, max_entries)?
+    }
+    let entries = try { std.sys.Fs.list(path)? } catch {
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    if entries.len() > max_entries {
+        fail .Limit
+    }
+    entries
 }
 
 priv fn open_path(path: str, how: std.sys.OpenHow) -> Option<std.os.Fd>

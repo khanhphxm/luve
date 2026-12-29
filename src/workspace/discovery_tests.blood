@@ -1,0 +1,137 @@
+namespace luau_lsp
+
+/// The paths found below `roots`, sorted and without `base`, or the error's name.
+priv fn sources_in(base: str, roots: [str]) -> str needs { std.sys.Fs, ConfigFiles } {
+    let paths = try { workspace_sources(roots)? } catch {
+        e => return std.text.show(e).replace("ConfigError.", ""),
+    }
+    paths.sort()
+    std.text.join(paths, " ").replace("$base/", "")
+}
+
+priv fn check_sources(base: str) needs { std.sys.Fs, ConfigFiles } fails { std.sys.IoError } {
+    let root = "$base/w"
+    put_text("$base/out/secret.luau", "")?
+    put_text("$root/.gitignore", "Packages")?
+    put_text("$root/.git/hooks/x.lua", "")?
+    put_text("$root/.hidden/.h.luau", "")?
+    put_text("$root/Packages/_Index/p.lua", "")?
+    put_text("$root/dir.luau/in.luau", "")?
+    put_text("$root/a.luau", "")?
+    put_text("$root/a.luau.txt", "")?
+    std.sys.Fs.symlink("$base/out", "$root/linked")?
+    std.sys.Fs.symlink("$base/out/secret.luau", "$root/link.luau")?
+    std.sys.Fs.symlink(root, "$root/loop")?
+    std.sys.Fs.symlink(root, "$base/alias")?
+
+    let below = "w/.hidden/.h.luau w/Packages/_Index/p.lua w/a.luau w/dir.luau/in.luau"
+    assert sources_in(base, [root.clone()]) == below
+    assert sources_in(base, ["$base/alias"]) == below.replace("w/", "alias/")
+    assert sources_in(base, ["$root/Packages", root.clone(), root.clone(), "$root/Packages/_Index"]) == below
+    // Neither root reaches the other here, though one lies inside the other.
+    assert sources_in(base, [root.clone(), "$root/linked"]) == "$below w/linked/secret.luau"
+    assert sources_in(base, [root.clone(), "$root/.git"]) == "w/.git/hooks/x.lua $below"
+
+    assert sources_in(base, ["$base/none"]) == ""
+    assert sources_in(base, ["$base/none", "$root/Packages"]) == "w/Packages/_Index/p.lua"
+    assert sources_in(base, [root.clone(), "$root/a.luau"]) == "Unavailable"
+}
+
+/// How many entries `directory` holds, or the error's name.
+priv fn listing_size(directory: std.os.Fd, path: str, max_entries: u64) -> str needs { std.sys.Fs, ConfigFiles } {
+    let entries = try { list_directory(directory, path, max_entries)? } catch {
+        e => return std.text.show(e).replace("ConfigError.", ""),
+    }
+    "${entries.len()}"
+}
+
+test "sources are found in memory" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        check_sources("/base")?
+        assert sources_in("/base", ["/", "/base/out"]).starts_with("out/secret.luau w/.hidden")
+    }
+}
+
+test "sources are found on disk" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        let temp = std.r#test.TempDir.with_prefix("discovery")?
+        let checked = try check_sources(temp.path())
+        temp.close()?
+        checked?
+    }
+}
+
+test "directories nested too deep are refused, not left out" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        let deepest = "/w${std.text.repeat("/d", MAX_SOURCE_DEPTH)}"
+        put_text("$deepest/x.luau", "")?
+        assert sources_in("/w", ["/w"]).ends_with("d/x.luau")
+        std.sys.Fs.make_dir_all("$deepest/d")?
+        assert sources_in("/w", ["/w"]) == "Limit"
+    }
+}
+
+test "a listing over its limit is refused in memory" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        put_text("/w/a", "")?
+        put_text("/w/b", "")?
+        let directory = std.sys.Fs.open("/w", .ReadNonBlock)?
+        assert listing_size(directory, "/w", 2) == "2"
+        assert listing_size(directory, "/w", 1) == "Limit"
+        std.sys.Fs.close(move directory)?
+    }
+}
+
+/// More files than one read of a directory returns.
+priv fn check_long_listing(root: str) needs { std.sys.Fs, ConfigFiles } fails { std.sys.IoError } {
+    for i in 0..1000 {
+        std.sys.Fs.close(std.sys.Fs.open("$root/a_file_with_a_rather_long_name_$i", .CreateNew)?)?
+    }
+    let whole = std.sys.Fs.open(root, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move whole)
+    assert listing_size(whole, root, 1000) == "1000"
+    let cut = std.sys.Fs.open(root, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move cut)
+    assert listing_size(cut, root, 999) == "Limit"
+}
+
+test "a listing over its limit is refused on disk" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        let temp = std.r#test.TempDir.with_prefix("discovery")?
+        let checked = try check_long_listing(temp.path())
+        temp.close()?
+        checked?
+    }
+}
+
+/// Replaces an open directory with a link that leads out of the root.
+priv fn check_swap(base: str) needs { std.sys.Fs, ConfigFiles } fails { std.sys.IoError } {
+    let root = "$base/w"
+    put_text("$base/out/secret.luau", "")?
+    put_text("$base/out/other.luau", "")?
+    put_text("$root/dir/x.luau", "")?
+    let parent = std.sys.Fs.open(root, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move parent)
+    let directory = std.sys.Fs.open("$root/dir", .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move directory)
+    std.sys.Fs.rename("$root/dir", "$root/moved")?
+    std.sys.Fs.symlink("$base/out", "$root/dir")?
+    assert listing_size(directory, "$root/dir", 10) == "1"
+    let refused = match move (try open_below(parent, "$root/dir", true)) {
+        .Ok(opened) => {
+            close_opened(move opened)
+            false
+        },
+        .Err(error) => error == .Unavailable,
+    }
+    assert refused
+}
+
+test "a directory replaced with a link does not lead out of the root" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        let temp = std.r#test.TempDir.with_prefix("discovery")?
+        let checked = try check_swap(temp.path())
+        temp.close()?
+        checked?
+    }
+}
