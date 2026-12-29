@@ -1,0 +1,265 @@
+namespace luau_lsp
+
+/// The largest TOML file that is converted. The parser's key hash has no seed, so every key can be
+/// made to collide with all those before it. The work then grows with the square of the file's size,
+/// which `MAX_MODULE_BYTES` alone does not keep small enough.
+priv const MAX_TOML_BYTES: u64 = 131_072
+
+/// Whether Rojo turns the file at `path` into a ModuleScript that returns the file's data.
+priv fn data_module_path(path: str) -> bool {
+    // These describe an instance or a project instead of holding a module's value.
+    for suffix in [".meta.json", ".meta.jsonc", ".model.json", ".model.jsonc", ".project.json", ".project.jsonc"] {
+        if path.ends_with(suffix) { return false }
+    }
+    for suffix in [".json", ".jsonc", ".toml", ".yaml", ".yml"] {
+        if path.ends_with(suffix) { return true }
+    }
+    false
+}
+
+/// A Luau module that returns the data in `text`, or `.None` if `path` is not a data module, `text`
+/// is malformed, or either text is too large. The result is one literal built from parsed values,
+/// so nothing in `text` can become code. Its offsets mean nothing in `text`.
+priv fn mapped_data_source(path: str, text: [u8]) -> Option<std.bytes.Bytes> {
+    if !data_module_path(path) || text.len() > MAX_MODULE_BYTES { return .None }
+    if (try std.bytes.validate_utf8(text)).is_err() { return .None }
+    let body = if text.starts_with(b"\xEF\xBB\xBF") { text[3..] } else { text }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    out.push_str("return ")
+    let converted = if path.ends_with(".toml") {
+        try push_toml(mut out, body)
+    } else if path.ends_with(".json") {
+        try push_json(mut out, body)
+    } else if path.ends_with(".jsonc") {
+        try push_jsonc(mut out, body)
+    } else {
+        try push_yaml(mut out, body)
+    }
+    if converted.is_err() { return .None }
+    .Some(move out)
+}
+
+priv fn push_jsonc(mut out: std.bytes.Bytes, text: [u8]) fails { ModuleError } {
+    let json = std.bytes.Bytes.with_capacity(text.len())
+    json.push_bytes(text)
+    blank_jsonc(text, mut json) catch { _ => fail .InvalidText }
+    push_json(mut out, json)?
+}
+
+priv fn push_json(mut out: std.bytes.Bytes, text: [u8]) fails { ModuleError } {
+    let p = std.json.Pull.with_surrogates(text, .Reject)
+    push_json_value(mut out, mut p) catch {
+        std.json.Bad { .. } => fail .InvalidText,
+        _ => ?,
+    }
+    if !p.at_end() { fail .InvalidText }
+}
+
+/// The reader refuses values nested deeper than `std.json.MAX_DEPTH`.
+priv fn push_json_value(mut out: std.bytes.Bytes, mut p: std.json.Pull) fails { std.json.Bad, ModuleError } {
+    match p.peek_kind()? {
+        .Null => {
+            p.read_null()?
+            out.push_str("nil")
+        },
+        .Bool => out.push_str(if p.read_bool()? { "true" } else { "false" }),
+        .Number => push_number(mut out, p.read_f64()?),
+        .Str => push_quoted(mut out, p.read_str()?),
+        .Array => {
+            p.enter_array()?
+            out.push_byte('{')
+            while p.next_elem_kind()? is .Some(_) {
+                push_json_value(mut out, mut p)?
+                out.push_byte(',')
+            }
+            out.push_byte('}')
+        },
+        .Object => {
+            p.enter_object()?
+            out.push_byte('{')
+            while p.next_field_key()? is .Some(raw) {
+                push_key(mut out, std.json.key_str(raw)?)
+                push_json_value(mut out, mut p)?
+                out.push_byte(',')
+            }
+            out.push_byte('}')
+        },
+    }
+    check_data_size(out)?
+}
+
+priv fn push_toml(mut out: std.bytes.Bytes, text: [u8]) fails { ModuleError } {
+    if text.len() > MAX_TOML_BYTES { fail .Limit }
+    let value = toml.parse_bytes(text) catch { _ => fail .InvalidText }
+    push_toml_value(mut out, value)?
+}
+
+/// The parser refuses values nested deeper than 64 containers.
+priv fn push_toml_value(mut out: std.bytes.Bytes, value: toml.Value) fails { ModuleError } {
+    match value {
+        .Str(v) => push_quoted(mut out, v),
+        .Int(v) => out.push_i64(v),
+        .Float(v) => push_number(mut out, v),
+        .Bool(v) => out.push_str(if v { "true" } else { "false" }),
+        // Luau has no date literal.
+        .DateTime { raw, .. } => push_quoted(mut out, raw),
+        .Array(items) => {
+            out.push_byte('{')
+            for item in items {
+                push_toml_value(mut out, item)?
+                out.push_byte(',')
+            }
+            out.push_byte('}')
+        },
+        .Table(entries) => {
+            out.push_byte('{')
+            for entry in entries {
+                push_key(mut out, entry.key)
+                push_toml_value(mut out, entry.value)?
+                out.push_byte(',')
+            }
+            out.push_byte('}')
+        },
+    }
+    check_data_size(out)?
+}
+
+priv fn push_yaml(mut out: std.bytes.Bytes, text: [u8]) fails { ModuleError } {
+    let options = yaml.Options {
+        max_depth: std.json.MAX_DEPTH,
+        max_input_bytes: MAX_MODULE_BYTES,
+        validate_aliases: true,
+        // Anchors chosen to collide under one seed do not collide once the text differs.
+        hash_seed: std.hash.xxh64(text, 0),
+    }
+    let doc = yaml.parse_bytes_with(text, options) catch { _ => fail .InvalidText }
+    let .Some(root) = doc.root_id() else {
+        out.push_str("nil")
+        return
+    }
+    let written: Map<u32, AnchoredText> = []
+    let _ = push_yaml_value(mut out, mut written, doc, root, 0)?
+}
+
+/// Where the text of an anchored YAML value is in the output. `height` is how many containers
+/// deep the value goes, as a scalar or an empty container has none in it.
+@derive(Copy)
+priv struct AnchoredText {
+    start: u64,
+    end: u64,
+    height: u64,
+}
+
+/// Returns the `AnchoredText.height` of the value. Every alias is written out in full, but as a copy
+/// of what its anchor became: a number can be far longer in the file than in the output, so the size
+/// limit would not bound the work of converting it for every alias. That limit ends an expansion
+/// that grows too large, and the depth limit ends an alias inside its own anchor.
+priv fn push_yaml_value(
+    mut out: std.bytes.Bytes,
+    mut written: Map<u32, AnchoredText>,
+    doc: yaml.Doc,
+    id: yaml.NodeId,
+    depth: u64,
+) -> u64 fails { ModuleError } {
+    if depth > std.json.MAX_DEPTH { fail .Limit }
+    let .Some(node) = doc.resolve(id) else { fail .InvalidText }
+    if node != id && written.lookup(node.idx) is .Some(value) {
+        if depth + value.height > std.json.MAX_DEPTH { fail .Limit }
+        if out.len() + (value.end - value.start) > MAX_MODULE_BYTES { fail .Limit }
+        let copy = out.view_of()[value.start..value.end].to_vec()
+        out.push_bytes(copy)
+        return value.height
+    }
+    let start = out.len()
+    let height: u64 = 0
+    match doc.kind(node) {
+        .Seq => {
+            out.push_byte('{')
+            let next = doc.first_child(node)
+            while next is .Some(item) {
+                height = std.num.max(height, 1 + push_yaml_value(mut out, mut written, doc, item, depth + 1)?)
+                out.push_byte(',')
+                next = doc.next_child(node, item)
+            }
+            out.push_byte('}')
+        },
+        .Map => {
+            out.push_byte('{')
+            let next = doc.first_child(node)
+            while next is .Some(key) {
+                let .Some(value) = doc.next_child(node, key) else { fail .InvalidText }
+                push_key(mut out, yaml_text(doc, doc.resolve(key))?)
+                height = std.num.max(height, 1 + push_yaml_value(mut out, mut written, doc, value, depth + 1)?)
+                out.push_byte(',')
+                next = doc.next_child(node, value)
+            }
+            out.push_byte('}')
+        },
+        _ => push_yaml_scalar(mut out, doc, node)?,
+    }
+    check_data_size(out)?
+    if doc.anchor(node).is_some() {
+        written.insert(node.idx, AnchoredText { start, end: out.len(), height })
+    }
+    height
+}
+
+priv fn push_yaml_scalar(mut out: std.bytes.Bytes, doc: yaml.Doc, node: yaml.NodeId) fails { ModuleError } {
+    if doc.is_null(node) {
+        out.push_str("nil")
+    } else if doc.as_bool(node) is .Some(value) {
+        out.push_str(if value { "true" } else { "false" })
+    } else if doc.as_i64(node) is .Some(value) {
+        out.push_i64(value)
+    } else if doc.as_u64(node) is .Some(value) {
+        out.push_u64(value)
+    } else if doc.as_f64(node) is .Some(value) {
+        push_number(mut out, value)
+    } else {
+        push_quoted(mut out, yaml_text(doc, .Some(node))?)
+    }
+}
+
+/// Luau has no literal for a table used as a key.
+priv fn yaml_text(doc: yaml.Doc, node: Option<yaml.NodeId>) -> str fails { ModuleError } {
+    let .Some(id) = node else { fail .InvalidText }
+    if doc.kind(id) != .Scalar { fail .InvalidText }
+    doc.as_str(id) ?? fail .InvalidText
+}
+
+/// Types show a key the way it is written, so only one that is not a name gets brackets.
+priv fn push_key(mut out: std.bytes.Bytes, key: str) {
+    if is_identifier(key) && name_kind(key) == .Name {
+        out.push_str(key)
+    } else {
+        out.push_byte('[')
+        push_quoted(mut out, key)
+        out.push_byte(']')
+    }
+    out.push_byte('=')
+}
+
+priv fn push_quoted(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte('"')
+    out.push_str(escaped_text(value, '"'))
+    out.push_byte('"')
+}
+
+/// Luau has no literal for an infinity or NaN, but `1e999` is read as infinity.
+priv fn push_number(mut out: std.bytes.Bytes, value: f64) {
+    if value.is_nan() {
+        out.push_str("0/0")
+    } else if value == std.f64.INFINITY {
+        out.push_str("1e999")
+    } else if value == std.f64.NEG_INFINITY {
+        out.push_str("-1e999")
+    } else {
+        let shown = std.text.show(value)
+        out.push_bytes(if shown.ends_with(".0") { shown[..shown.len() - 2] } else { shown })
+    }
+}
+
+/// Checked after every value, so a few aliases cannot grow into a large text.
+priv fn check_data_size(out: std.bytes.Bytes) fails { ModuleError } {
+    if out.len() > MAX_MODULE_BYTES { fail .Limit }
+}

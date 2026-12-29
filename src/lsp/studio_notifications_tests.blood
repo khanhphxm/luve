@@ -1,0 +1,224 @@
+namespace luau_lsp
+
+priv const STUDIO_SETTINGS: str = r#"{"environment":"roblox","roblox":{"strictDataModelTypes":true}}"#
+priv const STUDIO_LINE: str = "--!strict\nlocal found = game:GetService('ReplicatedStorage').FromStudio\nreturn found"
+
+/// A server for `/w` in the Roblox environment, with `source` open as its Main module.
+priv fn studio_server(source: str) -> Server needs { std.sys.Fs } fails { std.sys.IoError } {
+    let server = server_in(.Running)?
+    server.roots = ["/w"]
+    std.sys.Fs.make_dir_all("/w")?
+    std.sys.write_text("/w/luau-lsp.json", STUDIO_SETTINGS)?
+    insert_document(mut server.documents, TYPE_MAIN.clone(), 1, source.clone())
+    server
+}
+
+/// What the hover on the `local` in the second line shows, then the problems of the document.
+priv fn studio_state(mut server: Server) -> str
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error, std.json.Bad, jsonrpc.RpcError }
+{
+    let hover = imported_hover(mut server, TYPE_MAIN, 1, 6)? ?? "-"
+    let problems = document_problems(
+        mut server.documents, server.roots, mut server.typed, mut server.maps, mut server.hover_cache, .Utf16, TYPE_MAIN,
+    )?
+    let .Some(found) = problems else { assert false }
+    "$hover | ${std.text.join([item.message.clone() for item in found.diagnostics], ", ")}"
+}
+
+/// Whether the client's reports became out of date.
+priv fn sent_studio(mut server: Server, children: str) -> bool {
+    server.settings.changed = false
+    studio_full(mut server, studio_place(children))
+    server.settings.changed
+}
+
+test "each full message replaces the last, a bad one changes nothing, and clear takes all back" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = studio_server(STUDIO_LINE)?
+        let before = studio_state(mut server)?
+        assert before.starts_with("- |") && before.contains("FromStudio")
+        let folder = studio_json("FromStudio", "Folder", "")
+        assert sent_studio(mut server, folder)
+        assert studio_state(mut server)? == "found: Folder | "
+        assert !sent_studio(mut server, folder)
+        for bad in ["42", "{\"ClassName\":\"Folder\"}"] {
+            assert server.warning.is_empty()
+            assert !sent_studio(mut server, bad)
+            assert server.warning.to_str()?.contains("malformed")
+            server.warning.clear()
+            assert studio_state(mut server)? == "found: Folder | "
+        }
+        assert sent_studio(mut server, studio_json("FromStudio", "Part", ""))
+        assert studio_state(mut server)? == "found: Part | "
+        assert sent_studio(mut server, studio_json("Different", "Folder", ""))
+        assert studio_state(mut server)? == before
+        assert sent_studio(mut server, folder)
+        server.settings.changed = false
+        studio_clear(mut server)
+        assert server.settings.changed
+        assert studio_state(mut server)? == before
+        server.settings.changed = false
+        studio_clear(mut server)
+        assert !server.settings.changed
+    }
+}
+
+test "messages from Studio are handled only while the server runs" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = studio_server(STUDIO_LINE)?
+        let before = studio_state(mut server)?
+        let place = studio_place(studio_json("FromStudio", "Folder", ""))
+        let full = "{\"jsonrpc\":\"2.0\",\"method\":\"$$/plugin/full\",\"params\":$place}"
+        for phase in [Phase.Fresh, Phase.Shutdown] {
+            server.phase = phase
+            notify(mut server, full)
+            server.phase = .Running
+            assert studio_state(mut server)? == before
+        }
+        for params in ["", ",\"params\":null", ",\"params\":{}"] {
+            let clear = "{\"jsonrpc\":\"2.0\",\"method\":\"$$/plugin/clear\"$params}"
+            notify(mut server, full)
+            assert studio_state(mut server)? == "found: Folder | "
+            server.phase = .Shutdown
+            notify(mut server, clear)
+            server.phase = .Running
+            assert studio_state(mut server)? == "found: Folder | "
+            notify(mut server, clear)
+            assert studio_state(mut server)? == before
+        }
+    }
+}
+
+test "Studio adds instances around a mapped script, whose files stay as the sourcemap says" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let source = "--!strict\nlocal found = script.Parent.FromStudio\nlocal api = require(script.Parent.Api)\nreturn found, api"
+        let server = studio_server(source)?
+        let modules = "${module_json("Main", "Main.luau", "")},${module_json("Api", "Api.luau", "")}"
+        let map = instance_json("Game", "DataModel", instance_json("ReplicatedStorage", "ReplicatedStorage", modules))
+        std.sys.write_text("/w/sourcemap.json", map)?
+        std.sys.write_text("/w/Api.luau", "return 'disk'")?
+        std.sys.write_text("/w/Other.luau", "return 5")?
+        let before = studio_state(mut server)?
+        assert before.contains("FromStudio")
+        // Neither the class nor the file of an instance that the sourcemap has can come from Studio.
+        let api = studio_json("Api", "Folder", "").replace("\"FilePaths\":[]", "\"FilePaths\":[\"/w/Other.luau\"]")
+        assert sent_studio(mut server, "$api,${studio_json("FromStudio", "Folder", "")}")
+        assert studio_state(mut server)? == "found: Folder | "
+        assert imported_hover(mut server, TYPE_MAIN, 2, 6)? == .Some("api: string")
+
+        // The sourcemap is still followed as it changes, breaks and goes away.
+        std.sys.write_text("/w/sourcemap.json", map.replace("\"Api\"", "\"FromStudio\""))?
+        assert studio_state(mut server)?.starts_with("found: ModuleScript | ")
+        std.sys.write_text("/w/sourcemap.json", map)?
+        assert studio_state(mut server)? == "found: Folder | "
+        studio_clear(mut server)
+        assert studio_state(mut server)? == before
+        assert imported_hover(mut server, TYPE_MAIN, 2, 6)? == .Some("api: string")
+    }
+}
+
+test "Studio still has its own instances while a sourcemap is broken or gone" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = studio_server(STUDIO_LINE)?
+        assert sent_studio(mut server, studio_json("FromStudio", "Folder", ""))
+        for text in [instance_json("Game", "DataModel", ""), "{", "null"] {
+            std.sys.write_text("/w/sourcemap.json", text)?
+            assert studio_state(mut server)? == "found: Folder | "
+        }
+        std.sys.Fs.remove("/w/sourcemap.json")?
+        assert studio_state(mut server)? == "found: Folder | "
+        // The sourcemap of a library has no place for them.
+        std.sys.write_text("/w/sourcemap.json", instance_json("Library", "Folder", ""))?
+        assert studio_state(mut server)?.contains("FromStudio")
+    }
+}
+
+test "Studio does not change which files are in the Roblox environment" {
+    for settings in ["{}", r#"{"environment":"standard"}"#] {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let server = studio_server(STUDIO_LINE)?
+            std.sys.write_text("/w/luau-lsp.json", settings)?
+            let before = studio_state(mut server)?
+            let _ = sent_studio(mut server, studio_json("FromStudio", "Folder", ""))
+            assert studio_state(mut server)? == before
+            assert !before.contains("Folder")
+        }
+    }
+}
+
+test "instances from Studio stay in the only folder and leave with it" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = studio_server(STUDIO_LINE)?
+        let folder = studio_json("FromStudio", "Folder", "")
+        let own = r#"{"uri":"file:///w","name":"w"}"#
+        let other = r#"{"uri":"file:///other","name":"other"}"#
+        assert sent_studio(mut server, folder)
+        assert studio_state(mut server)? == "found: Folder | "
+        change_folders("{\"added\":[$other],\"removed\":[]}", mut server)
+        let without = studio_state(mut server)?
+        assert without.contains("FromStudio")
+        assert !sent_studio(mut server, folder)
+        assert server.warning.to_str()?.contains("one workspace folder")
+        assert studio_state(mut server)? == without
+        change_folders("{\"added\":[],\"removed\":[$other]}", mut server)
+        assert studio_state(mut server)? == without
+        assert sent_studio(mut server, folder)
+        assert studio_state(mut server)? == "found: Folder | "
+        // The next folder does not get what was sent for the last one, and neither does that one again.
+        change_folders("{\"added\":[$other],\"removed\":[$own]}", mut server)
+        change_folders("{\"added\":[$own],\"removed\":[$other]}", mut server)
+        assert studio_state(mut server)? == without
+    }
+}
+
+test "a module that gives an instance from Studio is solved again" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = studio_server("--!strict\nlocal found = require('./Api')\nreturn found")?
+        std.sys.write_text("/w/Api.luau", STUDIO_LINE)?
+        for class_name in ["Folder", "Part"] {
+            assert sent_studio(mut server, studio_json("FromStudio", class_name, ""))
+            assert studio_state(mut server)? == "found: $class_name | "
+        }
+        studio_clear(mut server)
+        assert !studio_state(mut server)?.contains("Part")
+    }
+}
+
+/// What the server sends once it has handled a message from Studio.
+priv fn studio_frames(mut server: Server) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { std.sys.IoError, FrameError, std.Malformed, std.json.Bad }
+{
+    provide { std.sys.Stdio.Capture } {
+        let header = std.bytes.Bytes.new()
+        refresh_settings(mut server, mut header)?
+        briefly(std.sys.Stdio.Capture.stdout_bytes())?
+    }
+}
+
+test "open documents are reported again only when Studio has something new" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let folder = studio_json("FromStudio", "Folder", "")
+        let server = studio_server(STUDIO_LINE)?
+        project_changed(mut server)
+        let before = studio_frames(mut server)?
+        assert before.len() == 1 && before[0].contains("FromStudio")
+        assert sent_studio(mut server, folder)
+        assert studio_frames(mut server)? == ["Main: clean"]
+        let _ = sent_studio(mut server, folder)
+        assert studio_frames(mut server)?.is_empty()
+        // The document cannot tell the difference.
+        assert sent_studio(mut server, "$folder,${studio_json("Other", "Folder", "")}")
+        assert studio_frames(mut server)?.is_empty()
+        studio_clear(mut server)
+        assert studio_frames(mut server)? == before
+
+        server.pull_diagnostics = true
+        server.settings.refresh = true
+        assert sent_studio(mut server, folder)
+        assert studio_frames(mut server)? == ["workspace/diagnostic/refresh"]
+        let _ = sent_studio(mut server, folder)
+        assert studio_frames(mut server)?.is_empty()
+    }
+}
