@@ -19,7 +19,7 @@ priv fn check_overload(mut facts: Inference, document: Document, site: CheckedCa
         match overload_fit(mut facts, document, member.function, mut given, args.tail) {
             .Fits => fits.push(member.ty),
             .Mismatch => {
-                if site.kind == .NoMatch && !proven_misfit(mut facts, document, member.function, given) { return }
+                if site.kind == .NoMatch && !proven_misfit(mut facts, document, site.call, member.function, given) { return }
                 misfits.push(member.ty)
             }
             .WrongCount => {}
@@ -54,21 +54,97 @@ priv fn check_overload(mut facts: Inference, document: Document, site: CheckedCa
 
 /// Whether some argument cannot be what the function takes, whatever an `any` in the call holds.
 /// The choice of an overload counts such an `any` as a mismatch, as Luau does.
-priv fn proven_misfit(mut facts: Inference, document: Document, function: u64, given: OverloadArguments) -> bool {
+priv fn proven_misfit(mut facts: Inference, document: Document, call: Node, function: u64, given: OverloadArguments) -> bool {
     let pack = facts.types.store.functions[function].parameters
     for i in 0..given.head.len() {
         let .Some(formal) = expected_item(facts.types.store, pack, i) else { return false }
-        let actual = opened_context(mut facts, document, given.head[i].ty)
-        let wanted = opened_context(mut facts, document, formal)
-        if symbolic(facts.types.store, actual) || symbolic(facts.types.store, wanted) { continue }
-        // `subtype` leaves two types without a function or class open, but a choice compares them.
-        let work = new_match(0, [], .Closed, actual)
-        work.steps = facts.check_budget.nodes
-        let answer = relate_terms(facts.types, document, mut work, mut facts.check_budget, Term { ty: actual }, Term { ty: wanted })
-        facts.check_budget.nodes = std.num.min(facts.check_budget.nodes, work.steps)
-        if answer.relation == .No && !answer.suppress && !answer.vague { return true }
+        if never_fits(mut facts, document, call, given.head[i].ty, formal, 0) { return true }
     }
     false
+}
+
+priv fn never_fits(mut facts: Inference, document: Document, call: Node, actual: TypeId, wanted: TypeId, depth: u64) -> bool {
+    let source = opened_context(mut facts, document, actual)
+    let target = opened_context(mut facts, document, wanted)
+    clearly_unrelated(mut facts, document, source, target) && !fits_once_grown(mut facts, document, call, source, target, depth)
+}
+
+priv fn clearly_unrelated(mut facts: Inference, document: Document, source: TypeId, target: TypeId) -> bool {
+    if symbolic(facts.types.store, source) || symbolic(facts.types.store, target) { return false }
+    // `subtype` leaves two types without a function or class open, but a choice compares them.
+    let work = new_match(0, [], .Closed, source)
+    work.steps = facts.check_budget.nodes
+    let answer = relate_terms(facts.types, document, mut work, mut facts.check_budget, Term { ty: source }, Term { ty: target })
+    facts.check_budget.nodes = std.num.min(facts.check_budget.nodes, work.steps)
+    answer.relation == .No && !answer.suppress && !answer.vague
+}
+
+/// Whether `source`, which does not fit `target` as it is, only lacks indexers. Luau gives a
+/// constructed table the indexer that a call wants, but only in the function that made the table.
+priv fn fits_once_grown(mut facts: Inference, document: Document, call: Node, source: TypeId, target: TypeId, depth: u64) -> bool {
+    if depth >= MAX_TYPE_DEPTH { return true }
+    match facts.types.store.nodes[source.raw.to_u64()] {
+        .Optional(inner) => {
+            let empty = primitive_type(mut facts.types.store, .Nil)
+            return !never_fits(mut facts, document, call, empty, target, depth + 1)
+                && !never_fits(mut facts, document, call, inner, target, depth + 1)
+        }
+        .Union(join) => {
+            for i in 0..facts.types.store.joins[join.to_u64()].len() {
+                let part = facts.types.store.joins[join.to_u64()][i]
+                if never_fits(mut facts, document, call, part, target, depth + 1) { return false }
+            }
+            return true
+        }
+        _ => {}
+    }
+    match facts.types.store.nodes[target.raw.to_u64()] {
+        .Optional(inner) => !never_fits(mut facts, document, call, source, inner, depth + 1),
+        .Union(join) => {
+            for i in 0..facts.types.store.joins[join.to_u64()].len() {
+                let part = facts.types.store.joins[join.to_u64()][i]
+                if !never_fits(mut facts, document, call, source, part, depth + 1) { return true }
+            }
+            false
+        }
+        .Table(want) => {
+            let base = opened_context(mut facts, document, meta_base(facts.types, source))
+            let .Table(have) = facts.types.store.nodes[base.raw.to_u64()] else { return false }
+            grown_fields_fit(mut facts, document, call, have, want.to_u64(), depth)
+        }
+        _ => false,
+    }
+}
+
+/// Whether every field of the table `want` can take that of `have`, and at least one takes it only
+/// because a table grows.
+priv fn grown_fields_fit(mut facts: Inference, document: Document, call: Node, have: u32, want: u64, depth: u64) -> bool {
+    let grew = false
+    for i in 0..facts.types.store.tables[want].len() {
+        let field = facts.types.store.tables[want][i]
+        let work = new_match(0, [], .Closed, field.value)
+        work.steps = facts.check_budget.nodes
+        let found = matching_field(facts.types.store, document, mut work, have.to_u64(), field.key)
+        facts.check_budget.nodes = std.num.min(facts.check_budget.nodes, work.steps)
+        if !work.complete { return true }
+        let .Some(own) = found else {
+            if field.key is .Name(_) || !grows_at(facts, document, have, call) { return false }
+            grew = true
+            continue
+        }
+        if !(field.key is .Name(_)) {
+            let given = index_term(mut facts.types.store, own.key, 0)
+            let wanted = index_term(mut facts.types.store, field.key, 0)
+            if never_fits(mut facts, document, call, given.ty, wanted.ty, depth + 1) { return false }
+        }
+        let value = opened_context(mut facts, document, own.value)
+        let taken = opened_context(mut facts, document, field.value)
+        if clearly_unrelated(mut facts, document, value, taken) {
+            if !fits_once_grown(mut facts, document, call, value, taken, depth + 1) { return false }
+            grew = true
+        }
+    }
+    grew
 }
 
 /// The receiver of `a:b()` or of a `__call` counts, because the signatures in the message list it.
