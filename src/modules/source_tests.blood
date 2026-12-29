@@ -1,0 +1,141 @@
+namespace luau_lsp
+
+/// Where the module at `path` exports the value `name`, or what else the lookup came to.
+priv fn value_in(
+    mut graph: ModuleGraph,
+    mut documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+    name: str,
+) -> str needs { std.sys.Fs, ConfigFiles } {
+    export_in(mut graph, mut documents, root, path, .Value, name)
+}
+
+priv fn export_in(
+    mut graph: ModuleGraph,
+    mut documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+    space: Space,
+    name: str,
+) -> str needs { std.sys.Fs, ConfigFiles } {
+    let hit = try {
+        provide { std.sys.Random.Fixed } {
+            lookup_export(mut graph, [root.clone()], mut documents, file_uri(path), .Utf16, space, name)?
+        }
+    } catch {
+        ModuleError.Unavailable => return "Unavailable",
+        ModuleError.Limit => return "Limit",
+        ModuleError.InvalidText => return "InvalidText",
+        std.sys.IoError { .. } => return "IoError",
+    }
+    match hit {
+        .Found(start, end) => "${start.line}:${start.character}-${end.line}:${end.character}",
+        .Forward(ImportSite { import: .Path(specifier), .. }) => "forward $specifier",
+        .Forward(_) => "forward an instance path",
+        .Missing => "missing",
+    }
+}
+
+test "exports come from the open document rather than the file" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        let graph = empty_graph()
+        let documents = no_documents()?
+        let path = "/w/m.luau"
+        let uri = "file:///w/m.luau"
+        put_text(path, "return { a = 1 }")?
+        assert value_in(mut graph, mut documents, "/w", path, "a") == "0:9-0:10"
+
+        open_as(mut documents, uri, 1, "return {   a = 1 }")
+        assert value_in(mut graph, mut documents, "/w", path, "a") == "0:11-0:12"
+        change_as(mut documents, uri, 2, r#"
+            {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"text":"\n"}
+        "#)
+        assert value_in(mut graph, mut documents, "/w", path, "a") == "1:11-1:12"
+        std.sys.Fs.remove(path)?
+        assert value_in(mut graph, mut documents, "/w", path, "a") == "1:11-1:12"
+        put_text(path, "return { a = 1 }")?
+
+        open_as(mut documents, "file:///w/%6D.luau", 1, "return { a = 1 }")
+        assert value_in(mut graph, mut documents, "/w", path, "a") == "Unavailable"
+        close_as(mut documents, "file:///w/%6D.luau")
+        change_as(mut documents, uri, 3, r#"
+            {"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":0}},"text":""}
+        "#)
+        assert value_in(mut graph, mut documents, "/w", path, "a") == "Unavailable"
+        close_as(mut documents, uri)
+        assert value_in(mut graph, mut documents, "/w", path, "a") == "0:9-0:10"
+    }
+}
+
+test "a changed, unreadable or removed file ends its last summary" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        let graph = empty_graph()
+        let documents = no_documents()?
+        let path = "/w/m.luau"
+        put_text(path, "return { a = 1 }")?
+        assert value_in(mut graph, mut documents, "/w", path, "a") == "0:9-0:10"
+        put_text(path, "\nreturn { a = 1, b = 2 }")?
+        assert value_in(mut graph, mut documents, "/w", path, "a") == "1:9-1:10"
+        assert value_in(mut graph, mut documents, "/w", path, "b") == "1:16-1:17"
+
+        // Luau accepts any bytes in a comment, but an editor shows other text than is on disk.
+        std.sys.Fs.write(path, b"-- \xff\nreturn { a = 1 }".to_vec())?
+        assert value_in(mut graph, mut documents, "/w", path, "a") == "InvalidText"
+        std.sys.Fs.write(path, Vec.filled(MAX_MODULE_BYTES + 1, ' '))?
+        assert value_in(mut graph, mut documents, "/w", path, "a") == "Limit"
+        std.sys.Fs.remove(path)?
+        assert value_in(mut graph, mut documents, "/w", path, "a") == "missing"
+        std.sys.Fs.make_dir_all(path)?
+        assert value_in(mut graph, mut documents, "/w", path, "a") == "Unavailable"
+    }
+}
+
+test "a returned import forwards values but not types" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        let graph = empty_graph()
+        let documents = no_documents()?
+        let path = "/w/m.luau"
+        put_text(path, "export type T = number\nreturn require('./n')")?
+        assert export_in(mut graph, mut documents, "/w", path, .Type, "T") == "0:12-0:13"
+        assert export_in(mut graph, mut documents, "/w", path, .Type, "U") == "missing"
+        assert value_in(mut graph, mut documents, "/w", path, "T") == "forward ./n"
+    }
+}
+
+priv fn check_module_links(base: str) needs { std.sys.Fs, ConfigFiles } fails { std.sys.IoError } {
+    let graph = empty_graph()
+    let documents = no_documents()?
+    let root = "$base/w"
+    put_text("$base/out/m.luau", "return { a = 1 }")?
+    put_text("$root/real/m.luau", "return { a = 1 }")?
+    std.sys.Fs.symlink("$base/out/m.luau", "$root/final.luau")?
+    std.sys.Fs.symlink("$base/out", "$root/linked")?
+    std.sys.Fs.symlink(root, "$base/alias")?
+
+    assert value_in(mut graph, mut documents, root, "$root/real/m.luau", "a") == "0:9-0:10"
+    assert value_in(mut graph, mut documents, "$base/alias", "$base/alias/real/m.luau", "a") == "0:9-0:10"
+    for path in ["$root/final.luau", "$root/linked/m.luau", "$base/out/m.luau"] {
+        assert value_in(mut graph, mut documents, root, path, "a") == "Unavailable"
+    }
+
+    // The summary of the file that was there must not outlive its directory.
+    std.sys.Fs.rename("$root/real", "$root/old")?
+    std.sys.Fs.symlink("$base/out", "$root/real")?
+    assert value_in(mut graph, mut documents, root, "$root/real/m.luau", "a") == "Unavailable"
+}
+
+test "modules behind links below the root are refused in memory" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        check_module_links("/base")?
+    }
+}
+
+test "modules behind links below the root are refused on disk" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        let temp = std.r#test.TempDir.with_prefix("modules")?
+        let checked = try check_module_links(temp.path())
+        temp.close()?
+        checked?
+    }
+}

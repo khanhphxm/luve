@@ -1,19 +1,23 @@
 namespace luau_lsp
 
+/// What a position names in a required module.
+priv enum ModuleReference {
+    Module(ImportSite),
+    Member(MemberQuery),
+}
+
 /// Answers `textDocument/definition` with a `Location` and `textDocument/references` with
 /// `Location[]`, or either with `null` if the position names nothing the server can answer for.
-/// The definition of a required module is the start of its file.
+/// The definition of a required module is the start of its file, and that of one of its members is
+/// the name in the file that declares it.
 priv fn respond_navigation(
     id: jsonrpc.Id,
-    mut documents: std.SecureMap<str, Document>,
-    mut maps: MapCache,
-    roots: [str],
-    encoding: Encoding,
+    mut server: Server,
     kind: Navigation,
     params: [u8],
     mut out: std.bytes.Bytes,
 ) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
-    navigate(id, mut documents, mut maps, roots, encoding, kind, params, mut out) catch {
+    navigate(id, mut server, kind, params, mut out) catch {
         error => jsonrpc.encode_error_into(id, error, mut out),
     }
 }
@@ -21,10 +25,7 @@ priv fn respond_navigation(
 /// Leaves `out` empty when it fails.
 priv fn navigate(
     id: jsonrpc.Id,
-    mut documents: std.SecureMap<str, Document>,
-    mut maps: MapCache,
-    roots: [str],
-    encoding: Encoding,
+    mut server: Server,
     kind: Navigation,
     params: [u8],
     mut out: std.bytes.Bytes,
@@ -32,7 +33,8 @@ priv fn navigate(
     let request = navigation_params(params, kind) catch {
         std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid navigation params"),
     }
-    let document = requested_document(mut documents, request.uri)?
+    let encoding = server.encoding
+    let document = requested_document(mut server.documents, request.uri)?
     let offset = requested_offset(document, request.position, encoding)?
     let binding: Option<BindingId> = if name_at(document.tokens, offset) is .Some(name) {
         binding_at(document.resolution, name)
@@ -42,8 +44,12 @@ priv fn navigate(
     let w = begin_result(id, std.mem.take(mut out))
     if binding is .Some(target) {
         write_binding(mut w, document, encoding, kind, request, target)?
-    } else if kind == .Definition && require_at(document, offset) is .Some(import) {
-        write_module(mut w, mut maps, roots, documents, request.uri, import)?
+    } else if kind == .Definition
+        && module_reference(document, offset) is .Some(reference)
+        && definition_elsewhere(mut server, request.uri, move reference)? is .Some(found)
+    {
+        write_location(mut w, found.uri, found.range)
+        check_response_size(w, 1)?
     } else {
         w.null()
     }
@@ -51,15 +57,45 @@ priv fn navigate(
     out = std.json.Writer.finish_bytes(move w)
 }
 
-priv fn write_module(
-    mut w: std.json.Writer,
-    mut maps: MapCache,
-    roots: [str],
-    documents: std.SecureMap<str, Document>,
+priv fn module_reference(document: Document, offset: u64) -> Option<ModuleReference> {
+    if require_at(document, offset) is .Some(site) {
+        return .Some(.Module(site))
+    }
+    .Some(.Member(member_query(document, offset)?))
+}
+
+priv fn definition_elsewhere(
+    mut server: Server,
     importer: str,
-    import: Import,
-) needs { std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
-    let resolved = resolve_import(mut maps, roots, documents, importer, import) catch {
+    move reference: ModuleReference,
+) -> Option<Location> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    try {
+        match move reference {
+            .Module(site) => {
+                let uri = resolve_site(
+                    mut server.graph,
+                    mut server.maps,
+                    server.roots,
+                    server.documents,
+                    importer,
+                    site,
+                )?
+                .Some(Location {
+                    uri: uri?,
+                    range: Range { start: TEXT_START.position, end: TEXT_START.position },
+                })
+            },
+            .Member(query) => resolve_member(
+                mut server.graph,
+                mut server.maps,
+                server.roots,
+                mut server.documents,
+                importer,
+                server.encoding,
+                move query,
+            )?,
+        }
+    } catch {
         MapError.Invalid => fail jsonrpc.RpcError.new(
             REQUEST_FAILED,
             "cannot resolve the module: sourcemap.json is invalid, or it does not match this script to exactly one instance",
@@ -72,14 +108,21 @@ priv fn write_module(
             REQUEST_FAILED,
             "cannot resolve the module: sourcemap.json is too large",
         ),
+        ModuleError.Unavailable => fail jsonrpc.RpcError.new(
+            REQUEST_FAILED,
+            "cannot find the member: a required module cannot be read or is out of sync",
+        ),
+        ModuleError.Limit => fail jsonrpc.RpcError.new(
+            REQUEST_FAILED,
+            "cannot find the member: a required module or the chain of modules it returns is too large",
+        ),
+        ModuleError.InvalidText => fail jsonrpc.RpcError.new(
+            REQUEST_FAILED,
+            "cannot find the member: a required module is not valid UTF-8",
+        ),
+        std.sys.IoError { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "system random source failed"),
         error => fail jsonrpc.RpcError.new(REQUEST_FAILED, config_error_message(error)),
     }
-    let .Some(uri) = resolved else {
-        w.null()
-        return
-    }
-    write_location(mut w, uri, Range { start: TEXT_START.position, end: TEXT_START.position })
-    check_response_size(w, 1)?
 }
 
 priv fn config_error_message(error: ConfigError) -> str {

@@ -1,0 +1,143 @@
+namespace luau_lsp
+
+/// The largest closed module that is read.
+priv const MAX_MODULE_BYTES: u64 = 2_097_152
+
+priv enum ExportHit {
+    /// Where the exported name starts and ends.
+    Found(Position, Position),
+    /// The module returns what this import loads, so the name may be there.
+    Forward(ImportSite),
+    Missing,
+}
+
+@derive(Copy)
+priv enum ModuleError {
+    /// The module cannot be read safely, or it is open but its text is in doubt.
+    Unavailable,
+    Limit,
+    InvalidText,
+}
+
+/// Finds `name` among the exports of the module at `uri`. An open document takes the place of the
+/// file on disk. The file is read only if it is in one of `roots`, and links below a root are
+/// refused. `encoding` must be the same in every call, because summaries hold converted positions.
+priv fn lookup_export(
+    mut graph: ModuleGraph,
+    roots: [str],
+    mut documents: std.SecureMap<str, Document>,
+    uri: str,
+    encoding: Encoding,
+    space: Space,
+    name: str,
+) -> ExportHit needs { std.sys.Fs, ConfigFiles, std.sys.Random } fails { ModuleError, std.sys.IoError } {
+    let .Some(path) = file_path(uri) else { fail .Unavailable }
+    match overlay_for(documents, path) {
+        .Open(open_uri) => {
+            let summary = document_summary(mut documents, open_uri, encoding) catch {
+                std.Malformed { .. } => fail .InvalidText,
+                _ => ?,
+            }
+            let .Some(exports) = summary else { fail .Unavailable }
+            return export_hit(exports, space, name)
+        },
+        .Unavailable => fail .Unavailable,
+        .Absent => {},
+    }
+    closed_export(mut graph, roots, path, encoding, space, name)?
+}
+
+/// `lookup_export` for a file that is not open.
+priv fn closed_export(
+    mut graph: ModuleGraph,
+    roots: [str],
+    path: str,
+    encoding: Encoding,
+    space: Space,
+    name: str,
+) -> ExportHit
+    needs { std.sys.Fs, ConfigFiles, std.sys.Random }
+    fails { ModuleError, std.sys.IoError }
+{
+    errdefer forget_module(mut graph, path)
+    let .Some(root) = enclosing_root(roots, path) else { fail .Unavailable }
+    let opened = open_module(roots[root], path) catch {
+        _ => fail .Unavailable,
+    }
+    let .Some(fd) = opened else {
+        forget_module(mut graph, path)
+        return .Missing
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let file = module_stat(fd)?
+    if file.kind != .File {
+        fail .Unavailable
+    }
+    if file.len > MAX_MODULE_BYTES {
+        fail .Limit
+    }
+    if cached_summary(graph, path, file) is .Some(summary) {
+        return export_hit(summary, space, name)
+    }
+    let summary = summarize_source(read_module(fd, file)?, parse_mode(path), encoding)?
+    let hit = export_hit(summary, space, name)
+    store_summary(mut graph, path, file, move summary)
+    hit
+}
+
+/// Opens each directory from the one before, so replacing one with a link cannot lead out of `root`.
+priv fn open_module(root: str, path: str) -> Option<std.os.Fd>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let .Some(directory) = open_directory(root, std.path.parent(path) ?? "/")? else { return .None }
+    defer std.sys.Fs.close_quiet(move directory)
+    open_below(directory, path, false)?
+}
+
+priv fn module_stat(fd: std.os.Fd) -> std.sys.Stat needs { std.sys.Fs } fails { ModuleError } {
+    try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+}
+
+/// The text of the module open as `fd`, which was `file` just before.
+priv fn read_module(fd: std.os.Fd, file: std.sys.Stat) -> std.bytes.Bytes
+    needs { std.sys.Fs }
+    fails { ModuleError }
+{
+    let text = try { std.sys.Fs.read_regular_bounded_fd(fd, MAX_MODULE_BYTES)? } catch {
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    // The text may mix two versions, and `file` describes neither.
+    if module_stat(fd)? != file {
+        fail .Unavailable
+    }
+    std.bytes.validate_utf8(text) catch {
+        std.Malformed { .. } => fail .InvalidText,
+    }
+    text
+}
+
+/// Everything else that is built from `text` is released on return.
+priv fn summarize_source(move text: std.bytes.Bytes, mode: ParseMode, encoding: Encoding) -> ModuleSummary
+    needs { std.sys.Random }
+    fails { ModuleError, std.sys.IoError }
+{
+    let document = closed_document(move text)
+    let .Some(resolved) = cached_resolution(mut document, mode, true)? else { fail .Unavailable }
+    summarize(resolved, encoding) catch {
+        std.Malformed { .. } => fail .InvalidText,
+    }
+}
+
+priv fn export_hit(summary: ModuleSummary, space: Space, name: str) -> ExportHit {
+    if exported_member(summary, space, name) is .Some(found) {
+        return .Found(found.start, found.end)
+    }
+    if space == .Value && summary.forwarded is .Some(site) {
+        return .Forward(site.clone())
+    }
+    .Missing
+}

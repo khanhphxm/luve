@@ -1,0 +1,229 @@
+namespace luau_lsp
+
+/// The paths a graph holds before it starts over.
+priv const MAX_GRAPH_MODULES: u64 = 4_096
+
+/// What the summaries in a graph may take together, as `summary_bytes` counts it.
+priv const MAX_CACHED_BYTES: u64 = 8_388_608
+
+/// A `require` that was followed, by the token of its `require` in the importer.
+@derive(Copy, Eq)
+priv struct ModuleEdge {
+    site: u32,
+    target: u32,
+}
+
+priv struct CachedSummary {
+    stamp: std.sys.Stat,
+    summary: ModuleSummary,
+    bytes: u64,
+}
+
+priv struct GraphModule {
+    /// Whether this was last read from its file. An open document never is.
+    closed: bool,
+    cached: Option<CachedSummary>,
+    /// At most one for each site.
+    imports: Vec<ModuleEdge>,
+    /// Each importer once, however many of its sites lead here.
+    importers: Vec<u32>,
+}
+
+/// The imports that lookups have followed, and what the closed files among them export. Whatever
+/// no open document leads to any more is dropped when the next file is cached, so an importer can
+/// be edited and followed again without reading its modules again.
+priv struct ModuleGraph {
+    modules: Vec<GraphModule>,
+    /// Where each path is in `modules`. Paths come from the workspace, so they are not hashed.
+    indices: std.BTreeMap<str, u32>,
+    cached_bytes: u64,
+    /// Whether a module may have become unreachable since the last sweep.
+    stale: bool,
+}
+
+priv fn empty_graph() -> ModuleGraph {
+    ModuleGraph { modules: [], indices: std.BTreeMap.new(), cached_bytes: 0, stale: false }
+}
+
+/// Makes `to_path` the only module that the `require` at token `site` of `from_path` leads to.
+priv fn record_import(mut graph: ModuleGraph, from_path: str, site: u32, to_path: Option<str>) {
+    let .Some(path) = to_path else {
+        if graph.indices.get_cloned(from_path) is .Some(from) {
+            remove_import(mut graph, from, site)
+        }
+        return
+    }
+    let added = missing_modules(graph, from_path) + missing_modules(graph, path)
+    ensure_module_room(mut graph, added)
+    let from = ensure_module(mut graph, from_path)
+    let target = ensure_module(mut graph, path)
+    let edge = ModuleEdge { site, target }
+    if graph.modules[from.to_u64()].imports.contains(edge) {
+        return
+    }
+    remove_import(mut graph, from, site)
+    if !imports_module(graph, from, target) {
+        graph.modules[target.to_u64()].importers.push(from)
+    }
+    graph.modules[from.to_u64()].imports.push(edge)
+}
+
+/// Drops what is known of the source at `path`. The imports that lead to it still do.
+priv fn forget_module(mut graph: ModuleGraph, path: str) {
+    let .Some(module) = graph.indices.get_cloned(path) else { return }
+    drop_source(mut graph, module)
+    graph.modules[module.to_u64()].closed = false
+}
+
+/// The summary of the file at `path`, if `stamp` says that it is still the one that was read.
+priv fn cached_summary(graph: ModuleGraph, path: str, stamp: std.sys.Stat) -> Option<view ModuleSummary> from { graph } {
+    let module = graph.indices.get_cloned(path)?
+    match graph.modules[module.to_u64()].cached {
+        .Some(cached) => if cached.stamp == stamp { .Some(cached.summary) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Caches what the file at `path` exports, unless that alone is over the budget.
+priv fn store_summary(mut graph: ModuleGraph, path: str, stamp: std.sys.Stat, move summary: ModuleSummary) {
+    if cached_summary(graph, path, stamp).is_some() {
+        return
+    }
+    if graph.stale {
+        evict_unreachable(mut graph)
+    }
+    forget_module(mut graph, path)
+    let bytes = summary_bytes(summary)
+    let fits = bytes <= MAX_CACHED_BYTES
+    if fits && graph.cached_bytes + bytes > MAX_CACHED_BYTES {
+        evict_unreachable(mut graph)
+        if graph.cached_bytes + bytes > MAX_CACHED_BYTES {
+            graph = empty_graph()
+        }
+    }
+    let added = missing_modules(graph, path)
+    ensure_module_room(mut graph, added)
+    let module = ensure_module(mut graph, path).to_u64()
+    graph.modules[module].closed = true
+    if fits {
+        graph.modules[module].cached = .Some(CachedSummary { stamp, summary, bytes })
+        graph.cached_bytes += bytes
+    }
+}
+
+/// About what `summary` keeps allocated.
+priv fn summary_bytes(summary: ModuleSummary) -> u64 {
+    let bytes = summary.exports.cap() * std.mem.size_of<Export>()
+    for export in summary.exports {
+        bytes += export.name.len()
+    }
+    if summary.forwarded is .Some(site) {
+        match site.import {
+            .Path(specifier) => bytes += specifier.len(),
+            .InstancePath(steps) => {
+                bytes += steps.cap() * std.mem.size_of<InstanceStep>()
+                for step in steps {
+                    match step {
+                        .Child(name) | .Service(name) | .Ancestor(name) => bytes += name.len(),
+                        .Script | .Game | .Parent => {},
+                    }
+                }
+            },
+        }
+    }
+    bytes
+}
+
+/// Drops what is known of every module that no open document leads to.
+priv fn evict_unreachable(mut graph: ModuleGraph) {
+    let reached = reachable_modules(graph)
+    for i in 0..reached.len() {
+        if !reached[i] {
+            drop_source(mut graph, i.to_u32())
+        }
+    }
+    graph.stale = false
+}
+
+priv fn reachable_modules(graph: ModuleGraph) -> Vec<bool> {
+    let reached = Vec.filled<bool>(graph.modules.len(), false)
+    let pending: Vec<u32> = []
+    for i in 0..graph.modules.len() {
+        if is_open_importer(graph.modules[i]) {
+            reached[i] = true
+            pending.push(i.to_u32())
+        }
+    }
+    let next: u64 = 0
+    while next < pending.len() {
+        for edge in graph.modules[pending[next].to_u64()].imports {
+            if !reached[edge.target.to_u64()] {
+                reached[edge.target.to_u64()] = true
+                pending.push(edge.target)
+            }
+        }
+        next += 1
+    }
+    reached
+}
+
+priv fn is_open_importer(module: GraphModule) -> bool {
+    !module.closed && !module.imports.is_empty()
+}
+
+priv fn drop_source(mut graph: ModuleGraph, module: u32) {
+    if std.mem.take(mut graph.modules[module.to_u64()].cached) is .Some(cached) {
+        graph.cached_bytes -= cached.bytes
+    }
+    for edge in std.mem.take(mut graph.modules[module.to_u64()].imports) {
+        unlink(mut graph, module, edge.target)
+    }
+}
+
+priv fn remove_import(mut graph: ModuleGraph, from: u32, site: u32) {
+    let found = graph.modules[from.to_u64()].imports.find_index { edge => edge.site == site }
+    let .Some(at) = found else { return }
+    let .Some(edge) = graph.modules[from.to_u64()].imports.try_remove(at) else { return }
+    unlink(mut graph, from, edge.target)
+}
+
+/// Takes `from` out of the importers of `target`, unless another of its sites still leads there.
+priv fn unlink(mut graph: ModuleGraph, from: u32, target: u32) {
+    if imports_module(graph, from, target) {
+        return
+    }
+    let found = graph.modules[target.to_u64()].importers.find_index { importer => importer == from }
+    let .Some(at) = found else { return }
+    let _ = graph.modules[target.to_u64()].importers.try_remove(at)
+    for importer in graph.modules[target.to_u64()].importers {
+        if is_open_importer(graph.modules[importer.to_u64()]) {
+            return
+        }
+    }
+    graph.stale = true
+}
+
+priv fn imports_module(graph: ModuleGraph, from: u32, target: u32) -> bool {
+    graph.modules[from.to_u64()].imports.find_index({ edge => edge.target == target }).is_some()
+}
+
+priv fn missing_modules(graph: ModuleGraph, path: str) -> u64 {
+    if graph.indices.contains(path) { 0 } else { 1 }
+}
+
+/// Starts over if `added` more modules do not fit, which invalidates every index.
+priv fn ensure_module_room(mut graph: ModuleGraph, added: u64) {
+    if graph.modules.len() + added > MAX_GRAPH_MODULES {
+        graph = empty_graph()
+    }
+}
+
+priv fn ensure_module(mut graph: ModuleGraph, path: str) -> u32 {
+    if graph.indices.get_cloned(path) is .Some(module) {
+        return module
+    }
+    let module = graph.modules.len().to_u32()
+    graph.modules.push(GraphModule { closed: false, cached: .None, imports: [], importers: [] })
+    graph.indices.insert(path.clone(), module)
+    module
+}

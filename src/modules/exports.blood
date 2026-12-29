@@ -1,0 +1,222 @@
+namespace luau_lsp
+
+/// What a module gives to the files that require it. `exports` is sorted by name, and at most one
+/// value and one type have the same name. A value that is not in `exports` comes from the module
+/// that `forwarded` loads, if any.
+priv struct ModuleSummary {
+    exports: Vec<Export>,
+    forwarded: Option<ImportSite>,
+}
+
+/// `start..end` is the name where it is declared, with its quotes if it is a string.
+priv struct Export {
+    name: str,
+    space: Space,
+    start: Position,
+    end: Position,
+}
+
+/// A type that is not `exported` only matters as a duplicate of one that is.
+priv struct Declared {
+    name: str,
+    space: Space,
+    token: u32,
+    exported: bool,
+}
+
+/// Names declared more than once are left out, and a file with syntax errors exports nothing. The
+/// document must be resolved.
+priv fn summarize(document: Document, encoding: Encoding) -> ModuleSummary fails { std.Malformed } {
+    let file = parsed_file(document)
+    if !file.tree.errors.is_empty() {
+        return ModuleSummary { exports: [], forwarded: .None }
+    }
+    let declared: Vec<Declared> = []
+    let forwarded: Option<ImportSite> = .None
+    let module: Option<BindingId> = .None
+    if returned_value(file.tree) is .Some(value) {
+        declare_fields(mut declared, file, value)
+        forwarded = module_site(document, value)
+        module = returned_local(document, value)
+    }
+    if module is .Some(id) && initializer(document, id) is .Some(value) {
+        declare_fields(mut declared, file, bare_value(file.tree, value))
+    }
+    declare_types(mut declared, document)
+    for id in children_of(file.tree, file.tree.nodes[file.tree.root.to_u64()]) {
+        let statement = file.tree.nodes[id.to_u64()]
+        match statement.kind {
+            .Export => declare_exported(mut declared, file, last_child(file.tree, statement)),
+            .Function => declare_member(mut declared, document, declared_name(file.tree, statement), module),
+            .Assign => {
+                for target in children_of(file.tree, first_child(file.tree, statement)) {
+                    declare_member(mut declared, document, file.tree.nodes[target.to_u64()], module)
+                }
+            }
+            _ => {}
+        }
+    }
+    declared.sort_by({ a, b => compare_declared(a, b) })
+
+    let kept: Vec<u64> = []
+    let offsets: Vec<u32> = []
+    let at: u64 = 0
+    while at < declared.len() {
+        let next = at + 1
+        while next < declared.len() && compare_declared(declared[at], declared[next]) == .Equal {
+            next += 1
+        }
+        let space = declared[at].space
+        if next > at + 1 {
+            // Looking further would find a value that this module replaces.
+            if space == .Value {
+                forwarded = .None
+            }
+        } else if declared[at].exported {
+            let token = file.tokens[declared[at].token.to_u64()]
+            offsets.push(token.start)
+            offsets.push(token.end)
+            kept.push(at)
+        }
+        at = next
+    }
+    let positions = positions_at(document.text, document.line_starts, offsets, encoding)?
+    let exports: Vec<Export> = Vec.with_capacity(kept.len())
+    for i in 0..kept.len() {
+        let name = std.mem.take(mut declared[kept[i]].name)
+        let space = declared[kept[i]].space
+        exports.push(Export { name, space, start: positions[i * 2], end: positions[i * 2 + 1] })
+    }
+    ModuleSummary { exports, forwarded }
+}
+
+priv fn exported_member(summary: ModuleSummary, space: Space, name: str) -> Option<view Export> from { summary } {
+    let first = std.slice.partition_point(summary.exports, { e => std.text.cmp(e.name, name) == .Less })
+    for i in first..std.num.min(first + 2, summary.exports.len()) {
+        if summary.exports[i].space == space && summary.exports[i].name == name {
+            return .Some(summary.exports[i])
+        }
+    }
+    .None
+}
+
+priv fn compare_declared(a: Declared, b: Declared) -> Ordering {
+    let order = std.text.cmp(a.name, b.name)
+    if order != .Equal || a.space == b.space {
+        order
+    } else if a.space == .Value {
+        .Less
+    } else {
+        .Greater
+    }
+}
+
+/// The value that the file always returns, or `.None` if it can return from more than one place.
+priv fn returned_value(tree: Tree) -> Option<Node> {
+    let root = tree.nodes[tree.root.to_u64()]
+    if root.child_count == 0 {
+        return .None
+    }
+    let last = last_child(tree, root)
+    if last.kind != .Return || last.child_count == 0 {
+        return .None
+    }
+    let values = first_child(tree, last)
+    if values.child_count != 1 {
+        return .None
+    }
+    // Backwards, a function comes before anything inside it, as in `check_module_returns`.
+    let function_start = std.u32.MAX
+    let at = tree.nodes.len()
+    while at > 0 {
+        at -= 1
+        let node = tree.nodes[at]
+        if node.first < function_start {
+            if node.kind == .FunctionBody {
+                function_start = node.first
+            } else if node.kind == .Return && node.first != last.first {
+                return .None
+            }
+        }
+    }
+    .Some(bare_value(tree, first_child(tree, values)))
+}
+
+/// The local that `value` names, if it is never assigned again.
+priv fn returned_local(document: Document, value: Node) -> Option<BindingId> {
+    if value.kind != .Name {
+        return .None
+    }
+    let target = target_at(document, value.first)?
+    let id = bound_target(target)?
+    if document.resolution.bindings[id.raw.to_u64()].kind != .Local || is_written(document, value.first, target) {
+        return .None
+    }
+    .Some(id)
+}
+
+priv fn declare_types(mut declared: Vec<Declared>, document: Document) {
+    let file = parsed_file(document)
+    for binding in document.resolution.bindings {
+        if binding.space == .Type && binding.scope.raw == 0 {
+            let name = token_str(file, file.tokens[binding.token.to_u64()])
+            declared.push(Declared { name, space: .Type, token: binding.token, exported: binding.exported })
+        }
+    }
+}
+
+/// Takes the statement after `export`. `declare_types` has declared the types.
+priv fn declare_exported(mut declared: Vec<Declared>, file: ParsedFile, statement: Node) {
+    match statement.kind {
+        .LocalFunction => declare_key(mut declared, file, declared_name(file.tree, statement), true),
+        .Local => {
+            if find_child(file.tree, statement, .Bindings) is .Some(bindings) {
+                for id in children_of(file.tree, bindings) {
+                    let name = first_child(file.tree, file.tree.nodes[id.to_u64()])
+                    declare_key(mut declared, file, name, true)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Declares the fields of `value` if it is a table.
+priv fn declare_fields(mut declared: Vec<Declared>, file: ParsedFile, value: Node) {
+    if value.kind != .Table {
+        return
+    }
+    for id in children_of(file.tree, value) {
+        let field = file.tree.nodes[id.to_u64()]
+        if field.child_count == 2 {
+            let key = first_child(file.tree, field)
+            declare_key(mut declared, file, key, key.first == field.first)
+        }
+    }
+}
+
+/// Declares what an assignment to `target` adds to the local `module` itself.
+priv fn declare_member(mut declared: Vec<Declared>, document: Document, target: Node, module: Option<BindingId>) {
+    let .Some(id) = module else { return }
+    if !(target.kind is .Member | .Method | .Index) {
+        return
+    }
+    let file = parsed_file(document)
+    let owner = bare_value(file.tree, first_child(file.tree, target))
+    if owner.kind == .Name && target_at(document, owner.first) == .Some(.Bound(id)) {
+        declare_key(mut declared, file, last_child(file.tree, target), target.kind != .Index)
+    }
+}
+
+/// `key` is a name if it is a `label`, and otherwise an expression, which has to be a string.
+priv fn declare_key(mut declared: Vec<Declared>, file: ParsedFile, key: Node, label: bool) {
+    let token = bare_value(file.tree, key).first
+    let found: Option<str> = if label {
+        .Some(token_str(file, file.tokens[token.to_u64()]))
+    } else {
+        static_string(file, key)
+    }
+    if found is .Some(name) {
+        declared.push(Declared { name, space: .Value, token, exported: true })
+    }
+}
