@@ -1,0 +1,227 @@
+namespace luau_lsp
+
+/// A type with the scope that gives its names a meaning. In scope 0, every name is its own type.
+@derive(Copy, Eq)
+priv struct Term {
+    ty: TypeId,
+    scope: u32 = 0,
+}
+
+@derive(Copy, Eq)
+priv enum PackSource {
+    Arguments,
+    Stored(PackId),
+    /// The arguments of an application that an alias takes as one pack.
+    Listed(u32),
+    Repeated(TypeId),
+    Slot(u32),
+    Gap,
+}
+
+/// The part of a pack from `at` on. Matching a pack copies none of it.
+@derive(Copy, Eq)
+priv struct PackPart {
+    source: PackSource,
+    scope: u32 = 0,
+    at: u64 = 0,
+    /// The parameters of a function with a body, which also accepts more arguments of any type.
+    lenient: bool = false,
+}
+
+@derive(Copy)
+priv enum PackEnd {
+    Closed,
+    Variadic(Term),
+    More(PackPart),
+    Rigid(BindingId),
+    Gap,
+}
+
+@derive(Copy, Eq)
+priv enum ScopeValue {
+    Slot(u32),
+    Type(Term),
+    Pack(PackPart),
+}
+
+@derive(Copy, Eq)
+priv struct ScopeEntry {
+    key: u64,
+    value: ScopeValue,
+}
+
+priv struct MatchScope {
+    parent: u32 = 0,
+    /// In increasing order of key.
+    entries: Vec<ScopeEntry> = [],
+}
+
+/// An inferred parameter has no binding, so its keys come after those of all declared ones.
+priv fn variable_key(variable: VariableId) -> u64 {
+    std.u32.MAX.to_u64() + 1 + variable.raw.to_u64()
+}
+
+priv fn scope_value(work: GenericMatch, scope: u32, key: u64) -> Option<ScopeValue> {
+    let at = scope
+    while at != 0 {
+        let known: view MatchScope = work.scopes[at.to_u64()]
+        let i = std.slice.partition_point(known.entries.view_of(), { entry => entry.key < key })
+        if i < known.entries.len() && known.entries[i].key == key { return .Some(known.entries[i].value) }
+        at = known.parent
+    }
+    .None
+}
+
+priv fn part_item(store: TypeStore, work: GenericMatch, part: PackPart) -> Option<Term> {
+    match part.source {
+        .Arguments => if part.at < work.given.len() { .Some(Term { ty: work.given[part.at].ty }) } else { .None },
+        .Stored(id) => .Some(Term { ty: pack_type(store, id, part.at)?, scope: part.scope }),
+        .Listed(i) => {
+            let arguments = store.applications[i.to_u64()].arguments.view_of()
+            if part.at < arguments.len() && arguments[part.at] is .Type(ty) { .Some(Term { ty, scope: part.scope }) } else { .None }
+        }
+        .Repeated(_) | .Slot(_) | .Gap => .None,
+    }
+}
+
+/// What follows the last item.
+priv fn part_end(store: TypeStore, work: GenericMatch, part: PackPart) -> PackEnd {
+    let tail = match part.source {
+        .Arguments => work.rest,
+        .Stored(id) => store.packs[id.raw.to_u64()].tail,
+        .Listed(_) => PackTail.Closed,
+        .Repeated(ty) => return .Variadic(Term { ty }),
+        .Slot(_) => return .More(part),
+        .Gap => return .Gap,
+    }
+    match tail {
+        .Closed => if part.lenient { .Variadic(Term { ty: work.any }) } else { .Closed },
+        .Variadic(ty) | .HiddenAny(ty) => .Variadic(Term { ty, scope: part.scope }),
+        .Generic(id) => if scope_value(work, part.scope, id.raw.to_u64()) is .Some(.Pack(more)) { .More(more) } else { .Rigid(id) },
+        .Pending(_) | .Unavailable => .Gap,
+    }
+}
+
+/// Moves on to the next part that has an item, or to the end. `bind_pack` keeps out cycles.
+priv fn settled_part(store: TypeStore, work: GenericMatch, part: PackPart) -> PackPart {
+    let at = part
+    loop {
+        if at.source is .Slot(slot) {
+            let .Some(bound) = work.packs[slot.to_u64()] else { return at }
+            at = bound
+            continue
+        }
+        if part_item(store, work, at).is_some() { return at }
+        let .More(more) = part_end(store, work, at) else { return at }
+        at = more
+    }
+}
+
+priv fn past_items(store: TypeStore, work: GenericMatch, part: PackPart) -> PackPart {
+    let at = part
+    while part_item(store, work, at).is_some() { at.at += 1 }
+    at
+}
+
+/// The first use of a pack decides its shape, as in Luau. A pack within itself has none.
+priv fn bind_pack(store: TypeStore, mut work: GenericMatch, slot: u32, part: PackPart) {
+    let own = PackPart { source: .Slot(slot) }
+    let at = part
+    loop {
+        let .More(_) = part_end(store, work, past_items(store, work, at)) else { break }
+        at = settled_part(store, work, past_items(store, work, at))
+        if at == own {
+            work.packs[slot.to_u64()] = .Some(PackPart { source: .Gap })
+            return
+        }
+        if at.source is .Slot(_) { break }
+    }
+    work.packs[slot.to_u64()] = .Some(part)
+}
+
+priv fn match_packs(mut facts: Inference, document: Document, mut work: GenericMatch, sub: PackPart, sup: PackPart, depth: u64) {
+    if !matching_step(mut work, depth) { return }
+    let a = settled_part(facts.types.store, work, sub)
+    let b = settled_part(facts.types.store, work, sup)
+    if a == b { return }
+    if a.source is .Slot(slot) { return bind_pack(facts.types.store, mut work, slot, b) }
+    if b.source is .Slot(slot) { return bind_pack(facts.types.store, mut work, slot, a) }
+    // Nothing in scope 0 can hold a slot.
+    if a.scope == 0 && b.scope == 0 { return }
+    let left = part_item(facts.types.store, work, a)
+    let right = part_item(facts.types.store, work, b)
+    while left is .Some(x) && right is .Some(y) {
+        match_types(mut facts, document, mut work, x, y, depth + 1)
+        a.at += 1
+        b.at += 1
+        left = part_item(facts.types.store, work, a)
+        right = part_item(facts.types.store, work, b)
+    }
+    let first = part_end(facts.types.store, work, a)
+    let second = part_end(facts.types.store, work, b)
+    if left.is_none() && first is .More(_) || right.is_none() && second is .More(_) {
+        return match_packs(mut facts, document, mut work, a, b, depth + 1)
+    }
+    if left.is_none() && first is .Gap { return hide_part(mut facts, document, mut work, b) }
+    if right.is_none() && second is .Gap { return hide_part(mut facts, document, mut work, a) }
+    // Like Luau, this learns nothing from two variadic tails.
+    if left.is_none() && first is .Variadic(each) {
+        while right is .Some(item) {
+            match_types(mut facts, document, mut work, each, item, depth + 1)
+            b.at += 1
+            right = part_item(facts.types.store, work, b)
+        }
+    } else if right.is_none() && second is .Variadic(each) {
+        while left is .Some(item) {
+            match_types(mut facts, document, mut work, item, each, depth + 1)
+            a.at += 1
+            left = part_item(facts.types.store, work, a)
+        }
+    } else {
+        return
+    }
+    if part_end(facts.types.store, work, a) is .More(_) || part_end(facts.types.store, work, b) is .More(_) {
+        match_packs(mut facts, document, mut work, a, b, depth + 1)
+    }
+}
+
+/// Nothing says what this part stands for, which is not the same as `unknown`.
+priv fn hide_part(mut facts: Inference, document: Document, mut work: GenericMatch, part: PackPart) {
+    let at = settled_part(facts.types.store, work, part)
+    while part_item(facts.types.store, work, at) is .Some(item) {
+        hide_type(mut facts, document, mut work, item)
+        at.at += 1
+        at = settled_part(facts.types.store, work, at)
+    }
+    if at.source is .Slot(slot) {
+        work.packs[slot.to_u64()] = .Some(PackPart { source: .Gap })
+    } else if part_end(facts.types.store, work, at) is .Variadic(each) {
+        hide_type(mut facts, document, mut work, each)
+    }
+}
+
+/// The types that a part ends up with. Luau drops the names of parameters here.
+priv fn solved_pack(mut facts: Inference, document: Document, mut work: GenericMatch, part: PackPart, depth: u64) -> TypePack {
+    let head: Vec<PackItem> = []
+    let at = settled_part(facts.types.store, work, part)
+    while part_item(facts.types.store, work, at) is .Some(item) {
+        head.push(PackItem { label: .None, ty: solved_term(mut facts, document, mut work, item, depth) })
+        at.at += 1
+        at = settled_part(facts.types.store, work, at)
+    }
+    if at.source is .Slot(_) {
+        return TypePack { head, tail: .Variadic(primitive_type(mut facts.types.store, .Unknown)) }
+    }
+    let tail: PackTail = match part_end(facts.types.store, work, at) {
+        .Variadic(each) => if at.lenient && each.ty == work.any {
+            .HiddenAny(work.any)
+        } else {
+            let ty = solved_term(mut facts, document, mut work, each, depth)
+            if available_type(facts.types.store, ty).is_some() { .Variadic(ty) } else { .Unavailable }
+        },
+        .Rigid(id) => .Generic(id),
+        .Closed => .Closed,
+        .More(_) | .Gap => .Unavailable,
+    }
+    TypePack { head, tail }
+}

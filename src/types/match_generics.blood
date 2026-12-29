@@ -1,0 +1,537 @@
+namespace luau_lsp
+
+priv const MATCH_STEPS: u64 = 16_384
+/// Like the first result of a call, the first steps of each are free. This many others cost as
+/// much as one copied item.
+priv const STEPS_PER_ITEM: u64 = 16
+
+/// The types that a type parameter must accept, and those that must accept it.
+priv struct TypeSlot {
+    lower: Vec<Term> = [],
+    upper: Vec<Term> = [],
+    solved: Option<TypeId> = .None,
+    active: bool = false,
+}
+
+/// The state of one call to a function with declared generics, in the way of Luau 0.751's
+/// Unifier2. Each generic of the callee, and of a generic function passed to it, has a slot.
+priv struct GenericMatch {
+    given: [PackItem],
+    rest: PackTail,
+    any: TypeId,
+    /// The first is empty. The second holds what the callee declares.
+    scopes: Vec<MatchScope>,
+    types: Vec<TypeSlot> = [],
+    packs: Vec<Option<PackPart>> = [],
+    seen: Set<(u32, u32, u32, u32)> = Set.new(),
+    /// The pairs that `term_relation` has looked at for one answer.
+    compared: Set<(u32, u32, u32, u32)> = Set.new(),
+    steps: u64,
+    complete: bool = true,
+}
+
+/// What each generic that `function` declares stands for in a call with `arguments`, in increasing
+/// order of binding. The types in `arguments` are settled. One that is not known leaves only the
+/// generics that depend on it without a type.
+priv fn infer_named(mut facts: Inference, document: Document, function: u64, arguments: TypePack) -> Vec<NamedArgument> {
+    let any = primitive_type(mut facts.types.store, .Any)
+    let work = new_match(facts.solver.remaining_items, arguments.head, arguments.tail, any)
+    let limit = work.steps
+    let scope = signature_scope(facts.types.store, document, mut work, function, 0)
+    let formals = PackPart { source: .Stored(facts.types.store.functions[function].parameters), scope }
+    match_packs(mut facts, document, mut work, PackPart { source: .Arguments }, formals, 0)
+    let _ = spend_items(mut facts.solver, (limit - work.steps) / STEPS_PER_ITEM)
+    let count = work.scopes[scope.to_u64()].entries.len()
+    let bound: Vec<NamedArgument> = Vec.with_capacity(count)
+    for i in 0..count {
+        let entry = work.scopes[scope.to_u64()].entries[i]
+        if entry.key > std.u32.MAX.to_u64() { continue }
+        let value = solved_value(mut facts, document, mut work, entry.value, 0)
+        bound.push(NamedArgument { binding: BindingId { raw: entry.key.to_u32() }, value })
+    }
+    if work.complete { return bound }
+    for i in 0..bound.len() {
+        bound[i].value = match bound[i].value {
+            .Type(_) => .Type(unavailable_type(mut facts.types.store)),
+            .Pack(_) => .Pack(add_pack(mut facts.types.store, TypePack { head: [], tail: .Unavailable })),
+        }
+    }
+    bound
+}
+
+priv fn new_match(items: u64, given: [PackItem], rest: PackTail, any: TypeId) -> GenericMatch from { given } {
+    let steps = std.num.min(MATCH_STEPS, (items + 1) * STEPS_PER_ITEM)
+    GenericMatch { given, rest, any, scopes: [MatchScope {}], steps }
+}
+
+/// Gives a new slot to all that a function binds.
+priv fn signature_scope(store: TypeStore, document: Document, mut work: GenericMatch, function: u64, parent: u32) -> u32 {
+    let signature: view Signature = store.functions[function]
+    let entries: Vec<ScopeEntry> = Vec.with_capacity(signature.generics.len() + signature.inferred.len())
+    for generic in signature.generics {
+        let value: ScopeValue = if document.resolution.bindings[generic.binding.raw.to_u64()].kind == .GenericPack {
+            work.packs.push(.None)
+            .Pack(PackPart { source: .Slot((work.packs.len() - 1).to_u32()) })
+        } else {
+            new_slot(mut work)
+        }
+        entries.push(ScopeEntry { key: generic.binding.raw.to_u64(), value })
+    }
+    for variable in signature.inferred {
+        entries.push(ScopeEntry { key: variable_key(variable), value: new_slot(mut work) })
+    }
+    std.slice.sort_by_key(mut entries, { entry => entry.key })
+    work.scopes.push(MatchScope { parent, entries })
+    (work.scopes.len() - 1).to_u32()
+}
+
+priv fn new_slot(mut work: GenericMatch) -> ScopeValue {
+    work.types.push(TypeSlot {})
+    .Slot((work.types.len() - 1).to_u32())
+}
+
+priv fn matching_step(mut work: GenericMatch, depth: u64) -> bool {
+    if work.steps == 0 || depth >= MAX_TYPE_DEPTH { work.complete = false }
+    if !work.complete { return false }
+    work.steps -= 1
+    true
+}
+
+priv fn name_value(store: TypeStore, work: GenericMatch, term: Term) -> Option<ScopeValue> {
+    match store.nodes[term.ty.raw.to_u64()] {
+        .Named(id) => scope_value(work, term.scope, id.raw.to_u64()),
+        .Inferred(variable) => scope_value(work, term.scope, variable_key(variable)),
+        _ => .None,
+    }
+}
+
+/// Replaces the name of an alias parameter with its argument, which is from an earlier scope.
+priv fn settled_term(store: TypeStore, work: GenericMatch, term: Term) -> Term {
+    let at = term
+    while name_value(store, work, at) is .Some(.Type(next)) { at = next }
+    at
+}
+
+priv fn slot_of(store: TypeStore, work: GenericMatch, term: Term) -> Option<u64> {
+    if name_value(store, work, term) is .Some(.Slot(i)) { .Some(i.to_u64()) } else { .None }
+}
+
+/// Every value of `sub` must be one of `sup`. Collects what this says about the slots in both.
+priv fn match_types(mut facts: Inference, document: Document, mut work: GenericMatch, sub: Term, sup: Term, depth: u64) {
+    let a = settled_term(facts.types.store, work, sub)
+    let b = settled_term(facts.types.store, work, sup)
+    if a == b || a.scope == 0 && b.scope == 0 { return }
+    let left = slot_of(facts.types.store, work, a)
+    let right = slot_of(facts.types.store, work, b)
+    if right is .Some(i) {
+        if left == right { return }
+        work.types[i].lower.push(a)
+        if left.is_none() { return }
+    }
+    if !matching_step(mut work, depth) || !work.seen.insert((a.ty.raw, a.scope, b.ty.raw, b.scope)) { return }
+    if left is .Some(i) {
+        limit_slot(mut facts, document, mut work, i, a, b, depth)
+        return
+    }
+    let .Some(x) = opened_term(facts.types, document, mut work, a) else { return hide_type(mut facts, document, mut work, b) }
+    let .Some(y) = opened_term(facts.types, document, mut work, b) else { return hide_type(mut facts, document, mut work, a) }
+    let first = slot_of(facts.types.store, work, x).is_some()
+    let second = slot_of(facts.types.store, work, y).is_some()
+    if first || second {
+        // Only the alias of the slot goes. The other side keeps its own name.
+        match_types(mut facts, document, mut work, if first { x } else { a }, if second { y } else { b }, depth + 1)
+        return
+    }
+    match_shapes(mut facts, document, mut work, x, y, depth)
+}
+
+/// Luau takes a function that must accept a slot to be its only one.
+priv fn limit_slot(mut facts: Inference, document: Document, mut work: GenericMatch, slot: u64, a: Term, b: Term, depth: u64) {
+    for i in 0..work.types[slot].upper.len() {
+        let known = work.types[slot].upper[i]
+        if facts.types.store.nodes[known.ty.raw.to_u64()] is .Function(_) {
+            match_types(mut facts, document, mut work, known, b, depth + 1)
+            return
+        }
+    }
+    let members: Vec<Term> = []
+    match facts.types.store.nodes[b.ty.raw.to_u64()] {
+        .Optional(_) | .Union(_) => push_members(facts.types, document, mut work, b, mut members, 0),
+        .Intersection(i) => {
+            for ty in facts.types.store.joins[i.to_u64()] { members.push(Term { ty, scope: b.scope }) }
+        }
+        _ => {}
+    }
+    for member in members {
+        if slot_of(facts.types.store, work, member) is .Some(i) && i != slot { work.types[i].lower.push(a) }
+    }
+    work.types[slot].upper.push(b)
+}
+
+/// Neither of the two is a slot or the name of an alias.
+priv fn match_shapes(mut facts: Inference, document: Document, mut work: GenericMatch, a: Term, b: Term, depth: u64) {
+    let left = facts.types.store.nodes[a.ty.raw.to_u64()]
+    let right = facts.types.store.nodes[b.ty.raw.to_u64()]
+    if left is .Unavailable | .Pending(_) { return hide_type(mut facts, document, mut work, b) }
+    if right is .Unavailable | .Pending(_) { return hide_type(mut facts, document, mut work, a) }
+    if left is .Optional(_) | .Union(_) {
+        let members: Vec<Term> = []
+        push_members(facts.types, document, mut work, a, mut members, 0)
+        for member in members {
+            if compatible_tables(facts.types, document, mut work, member, b) {
+                match_types(mut facts, document, mut work, member, b, depth + 1)
+            }
+        }
+        return
+    }
+    if right is .Optional(_) | .Union(_) {
+        let members: Vec<Term> = []
+        push_members(facts.types, document, mut work, b, mut members, 0)
+        for member in members {
+            if member.scope == a.scope || is_plain(facts.types.store, member) {
+                let fuel = MAX_TYPE_DEPTH
+                if same_type(facts.types.store, a.ty, member.ty, mut fuel) { return }
+            }
+        }
+        for member in members {
+            if compatible_tables(facts.types, document, mut work, a, member) {
+                match_types(mut facts, document, mut work, a, member, depth + 1)
+            }
+        }
+        return
+    }
+    if left is .Intersection(i) {
+        for j in 0..facts.types.store.joins[i.to_u64()].len() {
+            let part = Term { ty: facts.types.store.joins[i.to_u64()][j], scope: a.scope }
+            match_types(mut facts, document, mut work, part, b, depth + 1)
+        }
+        return
+    }
+    if right is .Intersection(i) {
+        for j in 0..facts.types.store.joins[i.to_u64()].len() {
+            let part = Term { ty: facts.types.store.joins[i.to_u64()][j], scope: b.scope }
+            match_types(mut facts, document, mut work, a, part, depth + 1)
+        }
+        return
+    }
+    if left is .Function(i) && right is .Function(j) {
+        match_functions(mut facts, document, mut work, a, i.to_u64(), b, j.to_u64(), depth)
+    } else if left is .Table(i) && right is .Table(j) {
+        match_tables(mut facts, document, mut work, a, i.to_u64(), b, j.to_u64(), depth)
+    } else if left == TypeNode.Primitive(.Any) {
+        match_any(mut facts, document, mut work, b, depth)
+    } else if right == TypeNode.Primitive(.Any) {
+        match_any(mut facts, document, mut work, a, depth)
+    } else {
+        // The shape of an operation or a parameter is only known once its own function is called.
+        if unknown_shape(left) { hide_type(mut facts, document, mut work, b) }
+        if unknown_shape(right) { hide_type(mut facts, document, mut work, a) }
+    }
+}
+
+priv fn unknown_shape(node: TypeNode) -> bool {
+    node is .Inferred(_) | .Operation(_) | .Primitive(.Never)
+}
+
+/// Whether the names in a type mean the same in every scope.
+priv fn is_plain(store: TypeStore, term: Term) -> bool {
+    term.scope == 0 || store.nodes[term.ty.raw.to_u64()] is .Primitive(_) | .BooleanLiteral(_) | .StringLiteral(_)
+}
+
+/// `any` stands for a function or table of any types.
+priv fn match_any(mut facts: Inference, document: Document, mut work: GenericMatch, shape: Term, depth: u64) {
+    let any = Term { ty: work.any }
+    let all = PackPart { source: .Repeated(work.any) }
+    match facts.types.store.nodes[shape.ty.raw.to_u64()] {
+        .Function(i) => {
+            let parameters = PackPart { source: .Stored(facts.types.store.functions[i.to_u64()].parameters), scope: shape.scope }
+            let returns = PackPart { source: .Stored(facts.types.store.functions[i.to_u64()].returns), scope: shape.scope }
+            match_packs(mut facts, document, mut work, parameters, all, depth + 1)
+            match_packs(mut facts, document, mut work, all, returns, depth + 1)
+        }
+        .Table(i) => {
+            for j in 0..facts.types.store.tables[i.to_u64()].len() {
+                let field = facts.types.store.tables[i.to_u64()][j]
+                let value = Term { ty: field.value, scope: shape.scope }
+                if field.key is .Index(key) {
+                    match_types(mut facts, document, mut work, any, Term { ty: key, scope: shape.scope }, depth + 1)
+                }
+                if field.access != .Write { match_types(mut facts, document, mut work, any, value, depth + 1) }
+                if field.access != .Read && field.key is .Name(_) {
+                    match_types(mut facts, document, mut work, value, any, depth + 1)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn match_functions(
+    mut facts: Inference,
+    document: Document,
+    mut work: GenericMatch,
+    a: Term,
+    left: u64,
+    b: Term,
+    right: u64,
+    depth: u64,
+) {
+    let scope = a.scope
+    if binds_kind(facts.types.store, document, left, .Generic) && !binds_kind(facts.types.store, document, right, .Generic)
+        || binds_kind(facts.types.store, document, left, .GenericPack) && !binds_kind(facts.types.store, document, right, .GenericPack)
+    {
+        scope = signature_scope(facts.types.store, document, mut work, left, scope)
+    }
+    let taken = parameter_part(facts, a.ty, left, scope)
+    let passed = parameter_part(facts, b.ty, right, b.scope)
+    let given = PackPart { source: .Stored(facts.types.store.functions[left].returns), scope }
+    let wanted = PackPart { source: .Stored(facts.types.store.functions[right].returns), scope: b.scope }
+    match_packs(mut facts, document, mut work, passed, taken, depth + 1)
+    match_packs(mut facts, document, mut work, given, wanted, depth + 1)
+}
+
+priv fn binds_kind(store: TypeStore, document: Document, function: u64, kind: BindingKind) -> bool {
+    let signature: view Signature = store.functions[function]
+    if kind == .Generic && !signature.inferred.is_empty() { return true }
+    signature.generics.any({ generic => document.resolution.bindings[generic.binding.raw.to_u64()].kind == kind })
+}
+
+/// Only an annotation can say that a function takes no other arguments.
+priv fn parameter_part(facts: Inference, ty: TypeId, function: u64, scope: u32) -> PackPart {
+    let id = facts.types.store.functions[function].parameters
+    // Both the bodies and their types are in source order.
+    let i = std.slice.partition_point(facts.signatures.view_of(), { entry => entry.ty.raw < ty.raw })
+    let lenient = i < facts.signatures.len() && facts.signatures[i].ty == ty && facts.types.store.packs[id.raw.to_u64()].tail == .Closed
+    PackPart { source: .Stored(id), scope, lenient }
+}
+
+priv fn match_tables(
+    mut facts: Inference,
+    document: Document,
+    mut work: GenericMatch,
+    a: Term,
+    left: u64,
+    b: Term,
+    right: u64,
+    depth: u64,
+) {
+    for i in 0..facts.types.store.tables[right].len() {
+        let wanted = facts.types.store.tables[right][i]
+        let .Some(given) = matching_field(facts.types.store, document, mut work, left, wanted.key) else { continue }
+        let x = Term { ty: given.value, scope: a.scope }
+        let y = Term { ty: wanted.value, scope: b.scope }
+        let reads = given.access != .Write && wanted.access != .Write
+        let writes = given.access != .Read && wanted.access != .Read
+        if !(wanted.key is .Name(_)) {
+            let first = index_term(mut facts.types.store, given.key, a.scope)
+            let second = index_term(mut facts.types.store, wanted.key, b.scope)
+            match_types(mut facts, document, mut work, first, second, depth + 1)
+            if writes { match_types(mut facts, document, mut work, second, first, depth + 1) }
+        }
+        if reads { match_types(mut facts, document, mut work, x, y, depth + 1) }
+        if writes { match_types(mut facts, document, mut work, y, x, depth + 1) }
+    }
+}
+
+priv fn index_term(mut store: TypeStore, key: FieldKey, scope: u32) -> Term {
+    if key is .Index(ty) { Term { ty, scope } } else { Term { ty: primitive_type(mut store, .Number) } }
+}
+
+/// The field with the same name, or the indexer if `key` is not a name.
+priv fn matching_field(store: TypeStore, document: Document, mut work: GenericMatch, table: u64, key: FieldKey) -> Option<TypeField> {
+    let fields = store.tables[table].view_of()
+    for field in fields {
+        if work.steps == 0 {
+            work.complete = false
+            return .None
+        }
+        work.steps -= 1
+        if key is .Name(token) {
+            if field.key is .Name(other) && same_field_name(document, token, other) { return .Some(field) }
+        } else if !(field.key is .Name(_)) {
+            return .Some(field)
+        }
+    }
+    .None
+}
+
+priv fn same_field_name(document: Document, a: u32, b: u32) -> bool {
+    let file = parsed_file(document)
+    if name_text(file, a) == name_text(file, b) { return true }
+    if document.tokens[a.to_u64()].kind == .Name && document.tokens[b.to_u64()].kind == .Name { return false }
+    let left = literal_bytes(document.text, document.tokens[a.to_u64()])
+    let right = literal_bytes(document.text, document.tokens[b.to_u64()])
+    if left is .Some(x) {
+        return if right is .Some(y) { x.view_of() == y.view_of() } else { x.view_of() == name_text(file, b) }
+    }
+    if right is .Some(y) { y.view_of() == name_text(file, a) } else { false }
+}
+
+/// Whether Luau tries a member of a union on a table. A field in only one of two tables rules the
+/// member out, unless it is optional or the other table has an indexer.
+priv fn compatible_tables(types: LocalTypes, document: Document, mut work: GenericMatch, a: Term, b: Term) -> bool {
+    let .Some(x) = opened_term(types, document, mut work, a) else { return true }
+    let .Some(y) = opened_term(types, document, mut work, b) else { return true }
+    let .Table(i) = types.store.nodes[x.ty.raw.to_u64()] else { return true }
+    let .Table(j) = types.store.nodes[y.ty.raw.to_u64()] else { return true }
+    covers_fields(types.store, document, mut work, x, i.to_u64(), j.to_u64())
+        && covers_fields(types.store, document, mut work, y, j.to_u64(), i.to_u64())
+}
+
+priv fn covers_fields(store: TypeStore, document: Document, mut work: GenericMatch, a: Term, left: u64, right: u64) -> bool {
+    if matching_field(store, document, mut work, right, .Array).is_some() { return true }
+    for i in 0..store.tables[left].len() {
+        let field = store.tables[left][i]
+        if !(field.key is .Name(_)) || matching_field(store, document, mut work, right, field.key).is_some() { continue }
+        let value = settled_term(store, work, Term { ty: field.value, scope: a.scope })
+        let optional = store.nodes[value.ty.raw.to_u64()] is .Optional(_) | .Primitive(.Nil | .Any | .Unknown)
+        if field.access == .Write || !optional && slot_of(store, work, value).is_none() { return false }
+    }
+    true
+}
+
+/// The members of a union, without the aliases and `?` around them.
+priv fn push_members(types: LocalTypes, document: Document, mut work: GenericMatch, term: Term, mut members: Vec<Term>, depth: u64) {
+    if !matching_step(mut work, depth) { return }
+    let known = settled_term(types.store, work, term)
+    let open = if slot_of(types.store, work, known).is_some() { known } else { opened_term(types, document, mut work, known) ?? known }
+    match types.store.nodes[open.ty.raw.to_u64()] {
+        .Optional(ty) => {
+            push_members(types, document, mut work, Term { ty, scope: open.scope }, mut members, depth + 1)
+            for nil in types.store.primitives {
+                if types.store.nodes[nil.raw.to_u64()] == TypeNode.Primitive(.Nil) { members.push(Term { ty: nil }) }
+            }
+        }
+        .Union(i) => {
+            for ty in types.store.joins[i.to_u64()] {
+                push_members(types, document, mut work, Term { ty, scope: open.scope }, mut members, depth + 1)
+            }
+        }
+        _ => members.push(known),
+    }
+}
+
+/// The type behind the names of aliases, or `.None` if one of them has no valid type.
+priv fn opened_term(types: LocalTypes, document: Document, mut work: GenericMatch, term: Term) -> Option<Term> {
+    let at = settled_term(types.store, work, term)
+    // An alias can lead back to itself.
+    for _ in 0..MAX_TYPE_DEPTH {
+        let next: Term = match types.store.nodes[at.ty.raw.to_u64()] {
+            .Suppressed(ty) => Term { ty, scope: at.scope },
+            .Named(id) => {
+                if document.resolution.bindings[id.raw.to_u64()].kind == .Generic { return .Some(at) }
+                let .Alias(index) = types.bindings[id.raw.to_u64()] else { return .None }
+                let alias: view AliasType = types.store.aliases[index.to_u64()]
+                if alias.generics.any({ generic => generic.default.is_none() }) { return .None }
+                Term { ty: alias.body, scope: alias_scope(types.store, document, mut work, alias.generics, .None, 0) }
+            }
+            .Applied(i) => {
+                let applied: view AppliedType = types.store.applications[i.to_u64()]
+                if !fits_alias(types, document.resolution.bindings, applied) { return .None }
+                let .Alias(index) = types.bindings[applied.alias.raw.to_u64()] else { return .None }
+                let alias: view AliasType = types.store.aliases[index.to_u64()]
+                Term { ty: alias.body, scope: alias_scope(types.store, document, mut work, alias.generics, .Some(i), at.scope) }
+            }
+            _ => return .Some(at),
+        }
+        at = settled_term(types.store, work, next)
+    }
+    .None
+}
+
+/// `application` fits `generics`, or there is none and all of them have defaults. A recursive alias
+/// gets back the scope it is in, which ends the match.
+priv fn alias_scope(
+    store: TypeStore,
+    document: Document,
+    mut work: GenericMatch,
+    generics: [TypeParameter],
+    application: Option<u32>,
+    outer: u32,
+) -> u32 {
+    if generics.is_empty() { return 0 }
+    let own = work.scopes.len().to_u32()
+    // A default can refer to the parameters before it.
+    work.scopes.push(MatchScope {})
+    let next: u64 = 0
+    for generic in generics {
+        let supplied: Option<TypeArgument> = .None
+        if application is .Some(i) && next < store.applications[i.to_u64()].arguments.len() {
+            supplied = .Some(store.applications[i.to_u64()].arguments[next])
+        }
+        let value: ScopeValue = if document.resolution.bindings[generic.binding.raw.to_u64()].kind == .GenericPack {
+            let part = if supplied is .Some(.Pack(id)) {
+                next += 1
+                PackPart { source: .Stored(id), scope: outer }
+            } else if application is .Some(i) && (supplied.is_some() || generic.default.is_none()) {
+                // All the types that are left, which can be none.
+                let at = next
+                next = store.applications[i.to_u64()].arguments.len()
+                PackPart { source: .Listed(i), scope: outer, at }
+            } else if generic.default is .Some(.Pack(id)) {
+                PackPart { source: .Stored(id), scope: own }
+            } else {
+                PackPart { source: .Gap }
+            }
+            .Pack(settled_part(store, work, part))
+        } else {
+            let single: Option<TypeId> = match supplied {
+                .Some(.Type(ty)) => .Some(ty),
+                .Some(.Pack(id)) => if store.packs[id.raw.to_u64()].tail == .Closed && store.packs[id.raw.to_u64()].head.len() == 1 {
+                    pack_type(store, id, 0)
+                } else { .None },
+                .None => .None,
+            }
+            let term = if single is .Some(ty) {
+                next += 1
+                Term { ty, scope: outer }
+            } else if generic.default is .Some(.Type(ty)) {
+                Term { ty, scope: own }
+            } else {
+                // `fits_alias` leaves no parameter without a type.
+                return 0
+            }
+            .Type(settled_term(store, work, term))
+        }
+        work.scopes[own.to_u64()].entries.push(ScopeEntry { key: generic.binding.raw.to_u64(), value })
+    }
+    for i in 1..own {
+        let other: view MatchScope = work.scopes[i.to_u64()]
+        if other.parent == 0 && other.entries == work.scopes[own.to_u64()].entries {
+            let _ = work.scopes.pop() catch { NotFound => MatchScope {} }
+            return i
+        }
+    }
+    own
+}
+
+/// The names in `term` that its scope gives a meaning.
+priv fn scoped_names(facts: Inference, document: Document, mut work: GenericMatch, term: Term) -> Vec<ScopeEntry> {
+    let found: Vec<ScopeEntry> = []
+    if term.scope == 0 { return found }
+    let seen: Set<u32> = Set.new()
+    let names: Set<u64> = Set.new()
+    let next: Vec<TypeId> = [term.ty]
+    let tails: Vec<BindingId> = []
+    while next.try_pop() is .Some(ty) {
+        if !seen.insert(ty.raw) { continue }
+        if !matching_step(mut work, 0) { break }
+        let key: Option<u64> = match facts.types.store.nodes[ty.raw.to_u64()] {
+            .Named(id) => .Some(id.raw.to_u64()),
+            .Inferred(variable) => .Some(variable_key(variable)),
+            _ => .None,
+        }
+        if key is .Some(name) && scope_value(work, term.scope, name) is .Some(value) && names.insert(name) {
+            found.push(ScopeEntry { key: name, value })
+        }
+        let _ = push_parts(facts.types, document, ty, mut next, mut tails)
+    }
+    for id in tails {
+        let name = id.raw.to_u64()
+        if scope_value(work, term.scope, name) is .Some(value) && names.insert(name) {
+            found.push(ScopeEntry { key: name, value })
+        }
+    }
+    std.slice.sort_by_key(mut found, { entry => entry.key })
+    found
+}

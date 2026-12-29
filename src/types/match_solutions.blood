@@ -1,0 +1,365 @@
+namespace luau_lsp
+
+/// Nothing says what the slots in this type stand for, which is not the same as `unknown`.
+priv fn hide_type(mut facts: Inference, document: Document, mut work: GenericMatch, term: Term) {
+    for entry in scoped_names(facts, document, mut work, settled_term(facts.types.store, work, term)) {
+        match entry.value {
+            .Slot(i) => {
+                let ty = unavailable_type(mut facts.types.store)
+                work.types[i.to_u64()].lower.push(Term { ty })
+            }
+            .Type(inner) => hide_type(mut facts, document, mut work, inner),
+            .Pack(part) => hide_part(mut facts, document, mut work, part),
+        }
+    }
+}
+
+priv fn solved_value(mut facts: Inference, document: Document, mut work: GenericMatch, value: ScopeValue, depth: u64) -> TypeArgument {
+    match value {
+        .Slot(i) => .Type(solved_slot(mut facts, document, mut work, i.to_u64(), depth)),
+        .Type(term) => .Type(solved_term(mut facts, document, mut work, term, depth)),
+        .Pack(part) => {
+            let pack = solved_pack(mut facts, document, mut work, part, depth)
+            .Pack(add_pack(mut facts.types.store, move pack))
+        }
+    }
+}
+
+/// `term` with a type for each of its slots.
+priv fn solved_term(mut facts: Inference, document: Document, mut work: GenericMatch, term: Term, depth: u64) -> TypeId {
+    let known = settled_term(facts.types.store, work, term)
+    if slot_of(facts.types.store, work, known) is .Some(i) { return solved_slot(mut facts, document, mut work, i, depth) }
+    let names = scoped_names(facts, document, mut work, known)
+    if names.is_empty() { return known.ty }
+    let bindings = ExplicitBindings {}
+    for entry in names {
+        if depth >= MAX_TYPE_DEPTH { return unavailable_type(mut facts.types.store) }
+        let value = if entry.value is .Slot(i) {
+            TypeArgument.Type(solved_slot(mut facts, document, mut work, source_slot(facts.types.store, work, i.to_u64()), depth + 1))
+        } else { solved_value(mut facts, document, mut work, entry.value, depth + 1) }
+        let missing = match value {
+            .Type(ty) => available_type(facts.types.store, ty).is_none(),
+            .Pack(id) => has_gap(facts.types.store, facts.types.store.packs[id.raw.to_u64()]),
+        }
+        if missing { return unavailable_type(mut facts.types.store) }
+        if entry.key > std.u32.MAX.to_u64() {
+            let .Type(ty) = value else { return unavailable_type(mut facts.types.store) }
+            let variable = VariableId { raw: entry.key.to_u32() }
+            bindings.inferred.push(Replacement { variable, ty })
+        } else {
+            bindings.named.push(NamedArgument { binding: BindingId { raw: entry.key.to_u32() }, value })
+        }
+    }
+    replace_variables(mut facts, document, known.ty, move bindings)
+}
+
+/// The slot that alone gives this one its values. Luau looks through every such slot only inside a
+/// type, so `apply(identity, 1)` is `unknown` but `apply(box, 1)` is a box of a number.
+priv fn source_slot(store: TypeStore, work: GenericMatch, slot: u64) -> u64 {
+    let at = slot
+    for _ in 0..work.types.len() {
+        let lower = work.types[at].lower.view_of()
+        if lower.len() != 1 { return at }
+        let .Some(next) = slot_of(store, work, lower[0]) else { return at }
+        at = next
+    }
+    at
+}
+
+/// Like Luau, takes the least type that a slot must accept, unless that breaks a limit on it.
+priv fn solved_slot(mut facts: Inference, document: Document, mut work: GenericMatch, slot: u64, depth: u64) -> TypeId {
+    if work.types[slot].solved is .Some(known) { return known }
+    // A type within itself has no spelling.
+    if work.types[slot].active { return unavailable_type(mut facts.types.store) }
+    work.types[slot].active = true
+    let ty = chosen_type(mut facts, document, mut work, slot, depth)
+    work.types[slot].active = false
+    work.types[slot].solved = .Some(ty)
+    ty
+}
+
+priv fn chosen_type(mut facts: Inference, document: Document, mut work: GenericMatch, slot: u64, depth: u64) -> TypeId {
+    let least = work.types[slot].lower.clone()
+    let most = work.types[slot].upper.clone()
+    if least.len() == 1 && most.is_empty() && slot_of(facts.types.store, work, least[0]) is .Some(next) {
+        for term in work.types[next].lower {
+            if slot_of(facts.types.store, work, term).is_none() {
+                return solved_slot(mut facts, document, mut work, next, depth + 1)
+            }
+        }
+    }
+    let below = drop_slots(facts.types.store, work, mut least)
+    let _ = drop_slots(facts.types.store, work, mut most)
+    let lower = combined_terms(mut facts, document, mut work, least, .Union, depth)
+    let upper = combined_terms(mut facts, document, mut work, most, .Intersection, depth)
+    if lower is .Some(ty) && facts.types.store.nodes[ty.raw.to_u64()] == TypeNode.Primitive(.Never) { lower = .None }
+    if upper is .Some(ty) && facts.types.store.nodes[ty.raw.to_u64()] == TypeNode.Primitive(.Unknown) { upper = .None }
+    if below && (lower.is_some() || upper.is_some()) { return unavailable_type(mut facts.types.store) }
+    let .Some(low) = lower else { return upper ?? primitive_type(mut facts.types.store, .Unknown) }
+    let .Some(high) = upper else { return low }
+    if available_type(facts.types.store, low).is_none() { return low }
+    if available_type(facts.types.store, high).is_none() { return high }
+    match term_relation(mut facts, document, mut work, Term { ty: low }, Term { ty: high }, 0) {
+        .Yes => low,
+        .No => high,
+        .Undetermined => if is_generic(facts.types.store, document, low) || is_generic(facts.types.store, document, high) {
+            low
+        } else { unavailable_type(mut facts.types.store) },
+    }
+}
+
+priv fn is_generic(store: TypeStore, document: Document, ty: TypeId) -> bool {
+    if store.nodes[ty.raw.to_u64()] is .Named(id) { document.resolution.bindings[id.raw.to_u64()].kind == .Generic } else { false }
+}
+
+/// Removes the terms that are just another slot, and returns whether there were any.
+priv fn drop_slots(store: TypeStore, work: GenericMatch, mut terms: Vec<Term>) -> bool {
+    let kept: u64 = 0
+    for i in 0..terms.len() {
+        if slot_of(store, work, terms[i]).is_some() { continue }
+        terms[kept] = terms[i]
+        kept += 1
+    }
+    let found = kept < terms.len()
+    terms.truncate(kept)
+    found
+}
+
+/// The union or intersection of all `terms`. One type alone keeps its spelling.
+priv fn combined_terms(
+    mut facts: Inference,
+    document: Document,
+    mut work: GenericMatch,
+    terms: [Term],
+    op: ScalarOp,
+    depth: u64,
+) -> Option<TypeId> {
+    let types: Vec<TypeId> = []
+    let seen: Set<u32> = Set.new()
+    for term in terms {
+        let ty = solved_term(mut facts, document, mut work, term, depth + 1)
+        if available_type(facts.types.store, ty).is_none() { return .Some(ty) }
+        if seen.insert(ty.raw) { types.push(ty) }
+    }
+    if types.len() < 2 { return types.get_cloned(0) }
+    let parts: Vec<Term> = []
+    for ty in types {
+        if op == .Union {
+            push_members(facts.types, document, mut work, Term { ty }, mut parts, 0)
+        } else {
+            parts.push(Term { ty })
+        }
+    }
+    let members: Vec<TypeId> = []
+    for part in parts {
+        // The arguments of an alias can be in the scope of its body.
+        let ty = solved_term(mut facts, document, mut work, part, depth + 1)
+        let i: u64 = 0
+        let held = false
+        while i < members.len() {
+            let .Some(both) = merged_types(mut facts, document, mut work, members[i], ty, op) else {
+                i += 1
+                continue
+            }
+            if both == members[i] {
+                held = true
+                break
+            }
+            let _ = members.try_remove(i)
+            ty = both
+        }
+        if !held { members.push(ty) }
+    }
+    if op == .Intersection {
+        return .Some(if members.len() == 1 { members[0] } else { add_joined(mut facts.types.store, move members, op) })
+    }
+    let nil = primitive_type(mut facts.types.store, .Nil)
+    let optional = false
+    let present: Vec<TypeId> = Vec.with_capacity(members.len())
+    for ty in members {
+        if members.len() > 1 && ty == nil {
+            optional = true
+        } else if members.len() > 1 && facts.types.store.nodes[ty.raw.to_u64()] is .Optional(inner) {
+            optional = true
+            present.push(inner)
+        } else {
+            present.push(ty)
+        }
+    }
+    let joined = union_of(mut facts.types.store, move present)
+    .Some(if optional { add_type(mut facts.types.store, .Optional(joined)) } else { joined })
+}
+
+/// One type for both, or `.None` if two tables or functions have to stay apart.
+priv fn merged_types(
+    mut facts: Inference,
+    document: Document,
+    mut work: GenericMatch,
+    a: TypeId,
+    b: TypeId,
+    op: ScalarOp,
+) -> Option<TypeId> {
+    if a == b { return .Some(a) }
+    if term_relation(mut facts, document, mut work, Term { ty: a }, Term { ty: b }, 0) == .Yes {
+        return .Some(if op == .Union { b } else { a })
+    }
+    if term_relation(mut facts, document, mut work, Term { ty: b }, Term { ty: a }, 0) == .Yes {
+        return .Some(if op == .Union { a } else { b })
+    }
+    let first = opaque_shape(facts.types, a) != 0
+    let second = opaque_shape(facts.types, b) != 0
+    if first && second || op == .Union && (first || second) { return .None }
+    .Some(joined_type(mut facts, document, a, b, op))
+}
+
+priv fn term_relation(mut facts: Inference, document: Document, mut work: GenericMatch, a: Term, b: Term, depth: u64) -> Relation {
+    if depth == 0 { work.compared.clear() }
+    let x = settled_term(facts.types.store, work, a)
+    let y = settled_term(facts.types.store, work, b)
+    if x == y { return .Yes }
+    if !matching_step(mut work, depth) { return .Undetermined }
+    if is_plain(facts.types.store, x) && is_plain(facts.types.store, y) {
+        let fuel = MAX_TYPE_DEPTH
+        if same_type(facts.types.store, x.ty, y.ty, mut fuel) { return .Yes }
+        let answer = subtype(facts.types, document, x.ty, y.ty, mut facts.budget)
+        if answer.relation != .Undetermined { return answer.relation }
+    }
+    // Recursive aliases have the relation if no part of them breaks it.
+    if !work.compared.insert((x.ty.raw, x.scope, y.ty.raw, y.scope)) { return .Yes }
+    let .Some(sub) = opened_term(facts.types, document, mut work, x) else { return .Undetermined }
+    let .Some(sup) = opened_term(facts.types, document, mut work, y) else { return .Undetermined }
+    let left = facts.types.store.nodes[sub.ty.raw.to_u64()]
+    let right = facts.types.store.nodes[sup.ty.raw.to_u64()]
+    if left == TypeNode.Primitive(.Never) || right is .Primitive(.Unknown | .Any) { return .Yes }
+    let members: Vec<Term> = []
+    if left is .Optional(_) | .Union(_) {
+        push_members(facts.types, document, mut work, sub, mut members, 0)
+        let all = Relation.Yes
+        for member in members {
+            all = both_relations(all, term_relation(mut facts, document, mut work, member, sup, depth + 1))
+        }
+        return all
+    }
+    if right is .Optional(_) | .Union(_) {
+        push_members(facts.types, document, mut work, sup, mut members, 0)
+        let known = true
+        for member in members {
+            match term_relation(mut facts, document, mut work, sub, member, depth + 1) {
+                .Yes => return .Yes,
+                .No => {}
+                .Undetermined => known = false,
+            }
+        }
+        return if known { .No } else { .Undetermined }
+    }
+    if left is .Table(i) && right is .Table(j) {
+        return table_relation(mut facts, document, mut work, sub, i.to_u64(), sup, j.to_u64(), depth)
+    }
+    if left is .Function(i) && right is .Function(j) {
+        return function_relation(mut facts, document, mut work, sub, i.to_u64(), sup, j.to_u64(), depth)
+    }
+    if is_shape(left) && is_shape(right) { .No } else { .Undetermined }
+}
+
+/// Types of two different kinds share no values. Two of one kind get here only if they are scalar,
+/// which `subtype` has already compared.
+priv fn is_shape(node: TypeNode) -> bool {
+    node is .Table(_) | .Function(_) | .Primitive(_) | .StringLiteral(_) | .BooleanLiteral(_)
+}
+
+priv fn both_relations(a: Relation, b: Relation) -> Relation {
+    if a == .No || b == .No { .No } else if a == .Undetermined { a } else { b }
+}
+
+priv fn table_relation(
+    mut facts: Inference,
+    document: Document,
+    mut work: GenericMatch,
+    a: Term,
+    left: u64,
+    b: Term,
+    right: u64,
+    depth: u64,
+) -> Relation {
+    let all = Relation.Yes
+    for i in 0..facts.types.store.tables[right].len() {
+        let wanted = facts.types.store.tables[right][i]
+        let y = Term { ty: wanted.value, scope: b.scope }
+        let .Some(given) = matching_field(facts.types.store, document, mut work, left, wanted.key) else {
+            let open = wanted.key is .Name(_) && matching_field(facts.types.store, document, mut work, left, .Array).is_some()
+            let value = opened_term(facts.types, document, mut work, y) ?? y
+            let optional = wanted.key is .Name(_) && facts.types.store.nodes[value.ty.raw.to_u64()] is .Optional(_)
+            if !optional { all = both_relations(all, if open { .Undetermined } else { .No }) }
+            continue
+        }
+        if wanted.access != .Write && given.access == .Write || wanted.access != .Read && given.access == .Read { return .No }
+        let x = Term { ty: given.value, scope: a.scope }
+        if !(wanted.key is .Name(_)) {
+            let first = index_term(mut facts.types.store, given.key, a.scope)
+            let second = index_term(mut facts.types.store, wanted.key, b.scope)
+            all = both_relations(all, term_relation(mut facts, document, mut work, first, second, depth + 1))
+            all = both_relations(all, term_relation(mut facts, document, mut work, second, first, depth + 1))
+        }
+        if wanted.access != .Write { all = both_relations(all, term_relation(mut facts, document, mut work, x, y, depth + 1)) }
+        if wanted.access != .Read { all = both_relations(all, term_relation(mut facts, document, mut work, y, x, depth + 1)) }
+        if all == .No { return all }
+    }
+    all
+}
+
+/// Compares only functions with a fixed number of values and no generics.
+priv fn function_relation(
+    mut facts: Inference,
+    document: Document,
+    mut work: GenericMatch,
+    a: Term,
+    left: u64,
+    b: Term,
+    right: u64,
+    depth: u64,
+) -> Relation {
+    let taken = parameter_part(facts, a.ty, left, a.scope)
+    let passed = parameter_part(facts, b.ty, right, b.scope)
+    let given = facts.types.store.functions[left].returns
+    let wanted = facts.types.store.functions[right].returns
+    for i in [left, right] {
+        let signature: view Signature = facts.types.store.functions[i]
+        if !signature.generics.is_empty() || !signature.inferred.is_empty() { return .Undetermined }
+        if facts.types.store.packs[signature.parameters.raw.to_u64()].tail != .Closed { return .Undetermined }
+        if facts.types.store.packs[signature.returns.raw.to_u64()].tail != .Closed { return .Undetermined }
+    }
+    let count = facts.types.store.packs[given.raw.to_u64()].head.len()
+    if count != facts.types.store.packs[wanted.raw.to_u64()].head.len() { return .No }
+    let all = Relation.Yes
+    for i in 0..count {
+        let x = Term { ty: facts.types.store.packs[given.raw.to_u64()].head[i].ty, scope: a.scope }
+        let y = Term { ty: facts.types.store.packs[wanted.raw.to_u64()].head[i].ty, scope: b.scope }
+        all = both_relations(all, term_relation(mut facts, document, mut work, x, y, depth + 1))
+    }
+    loop {
+        let x = part_item(facts.types.store, work, passed)
+        let y = part_item(facts.types.store, work, taken)
+        if x is .Some(from) && y is .Some(to) {
+            all = both_relations(all, term_relation(mut facts, document, mut work, from, to, depth + 1))
+        } else {
+            // A function with a body ignores the arguments that it does not name.
+            return if x.is_none() && y.is_none() || y.is_none() && taken.lenient { all } else { both_relations(all, .Undetermined) }
+        }
+        passed.at += 1
+        taken.at += 1
+    }
+}
+
+/// The type behind the names of aliases, with their arguments in place, or `.None` if some part of
+/// it is not known.
+priv fn opened_alias(mut facts: Inference, document: Document, ty: TypeId) -> Option<TypeId> {
+    if !(facts.types.store.nodes[ty.raw.to_u64()] is .Named(_) | .Applied(_)) { return .Some(ty) }
+    let any = primitive_type(mut facts.types.store, .Any)
+    let work = new_match(facts.solver.remaining_items, [], .Closed, any)
+    let limit = work.steps
+    let open = opened_term(facts.types, document, mut work, Term { ty })
+    let result: Option<TypeId> = if open is .Some(term) { .Some(solved_term(mut facts, document, mut work, term, 0)) } else { .None }
+    let _ = spend_items(mut facts.solver, (limit - work.steps) / STEPS_PER_ITEM)
+    if !work.complete { return .None }
+    available_type(facts.types.store, result?)
+}
