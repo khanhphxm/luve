@@ -1,0 +1,183 @@
+namespace luau_lsp
+
+/// Failure to establish a relation is different from a proven mismatch. Suppression controls
+/// reporting, not the set of values: `any` and `unknown` have the same inhabitants.
+@derive(Copy, Eq, Show)
+priv struct Subtype {
+    relation: Relation,
+    suppress: bool = false,
+}
+
+priv fn scalar_subtype(left: Scalar, right: Scalar) -> Subtype {
+    let relation: Relation = if scalar_subset(left, right) { .Yes } else { .No }
+    Subtype { relation, suppress: relation == .No && left.suppress }
+}
+
+priv fn subtype(types: LocalTypes, document: Document, left: TypeId, right: TypeId, mut budget: ScalarBudget) -> Subtype {
+    let work = ScalarWork {}
+    let .Some(a) = bounded_scalar(types, document, left, mut budget, mut work) else { return Subtype { relation: .Undetermined } }
+    let .Some(b) = bounded_scalar(types, document, right, mut budget, mut work) else { return Subtype { relation: .Undetermined } }
+    scalar_subtype(a, b)
+}
+
+/// An alias argument refers to parameters visible at the application, not at its definition.
+@derive(Copy)
+priv struct ScalarArgument {
+    parameter: BindingId,
+    value: TypeId,
+    visible: u64,
+}
+
+/// Keep expansion bounded even for an acyclic alias that doubles at each level.
+priv struct ScalarWork {
+    remaining: u64 = 4096,
+    bytes: u64 = 262_144,
+    arguments: Vec<ScalarArgument> = [],
+    visible: u64 = 0,
+    /// Literal inference cares about a singleton even in a redundant union like `true | boolean`.
+    boolean_literal: bool = false,
+    string_literal: bool = false,
+}
+
+priv fn primitive_scalar(kind: Primitive) -> Scalar {
+    match kind {
+        .Never => Scalar {},
+        .Unknown | .Any => Scalar { mask: SCALAR_ALL, excluded: true, suppress: kind == .Any },
+        .String => Scalar { excluded: true },
+        .Nil => Scalar { mask: SCALAR_NIL },
+        .Boolean => Scalar { mask: SCALAR_BOOLEAN },
+        .Number => Scalar { mask: SCALAR_NUMBER },
+        .Thread => Scalar { mask: SCALAR_THREAD },
+        .Buffer => Scalar { mask: SCALAR_BUFFER },
+        .Vector => Scalar { mask: SCALAR_VECTOR },
+    }
+}
+
+/// `None` means this is not a closed scalar type, or its expansion exceeded the budget.
+priv fn read_scalar(types: LocalTypes, document: Document, id: TypeId, mut work: ScalarWork, depth: u64) -> Option<Scalar> {
+    if depth >= MAX_TYPE_DEPTH || work.remaining == 0 { return .None }
+    work.remaining -= 1
+    let store: view TypeStore = types.store
+    match store.nodes[id.raw.to_u64()] {
+        .Primitive(kind) => .Some(primitive_scalar(kind)),
+        .BooleanLiteral(value) => {
+            work.boolean_literal = true
+            .Some(Scalar { mask: if value { SCALAR_TRUE } else { SCALAR_FALSE } })
+        }
+        .StringLiteral(token) => {
+            let at = document.tokens[token.to_u64()]
+            let len = (at.end - at.start).to_u64()
+            if len > work.bytes { return .None }
+            work.bytes -= len
+            work.string_literal = true
+            let value = literal_bytes(document.text, at)?
+            .Some(Scalar { strings: [ScalarString { token, value }] })
+        }
+        .Optional(inner) => {
+            let set = read_scalar(types, document, inner, mut work, depth + 1)?
+            set.mask |= SCALAR_NIL
+            .Some(set)
+        }
+        .Suppressed(inner) => {
+            let set = read_scalar(types, document, inner, mut work, depth + 1)?
+            set.suppress = true
+            .Some(set)
+        }
+        .Negation(inner) => {
+            let set = read_scalar(types, document, inner, mut work, depth + 1)?
+            .Some(scalar_complement(move set))
+        }
+        .Union(i) | .Intersection(i) => {
+            let op: ScalarOp = if store.nodes[id.raw.to_u64()] is .Union(_) { .Union } else { .Intersection }
+            read_join(types, document, store.joins[i.to_u64()], op, mut work, depth + 1)
+        }
+        .Named(binding) => {
+            if document.resolution.bindings[binding.raw.to_u64()].kind == .Generic {
+                return scalar_parameter(types, document, binding, mut work, depth + 1)
+            }
+            scalar_alias(types, document, binding, [], mut work, depth + 1)
+        }
+        .Applied(i) => {
+            let application: view AppliedType = store.applications[i.to_u64()]
+            scalar_alias(types, document, application.alias, application.arguments, mut work, depth + 1)
+        }
+        .Table(_) | .Function(_) => .None,
+    }
+}
+
+/// Merge balanced halves, not a growing string set with each successive literal.
+priv fn read_join(
+    types: LocalTypes,
+    document: Document,
+    members: [TypeId],
+    op: ScalarOp,
+    mut work: ScalarWork,
+    depth: u64,
+) -> Option<Scalar> {
+    if members.len() == 1 {
+        return read_scalar(types, document, members[0], mut work, depth)
+    }
+    let middle = members.len() / 2
+    let left = read_join(types, document, members[..middle], op, mut work, depth)?
+    let right = read_join(types, document, members[middle..], op, mut work, depth)?
+    .Some(combine_scalars(move left, move right, op))
+}
+
+priv fn scalar_parameter(
+    types: LocalTypes,
+    document: Document,
+    binding: BindingId,
+    mut work: ScalarWork,
+    depth: u64,
+) -> Option<Scalar> {
+    let saved = work.visible
+    let i = saved
+    while i > 0 {
+        i -= 1
+        if work.arguments[i].parameter == binding {
+            let value = work.arguments[i].value
+            work.visible = work.arguments[i].visible
+            let result = read_scalar(types, document, value, mut work, depth)
+            work.visible = saved
+            return result
+        }
+    }
+    .None
+}
+
+priv fn scalar_alias(
+    types: LocalTypes,
+    document: Document,
+    binding: BindingId,
+    arguments: [TypeArgument],
+    mut work: ScalarWork,
+    depth: u64,
+) -> Option<Scalar> {
+    let .Alias(index) = types.bindings[binding.raw.to_u64()] else { return .None }
+    let alias: view AliasType = types.store.aliases[index.to_u64()]
+    if arguments.len() > alias.generics.len() || alias.generics.len() > work.remaining { return .None }
+    let saved = work.visible
+    let base = work.arguments.len()
+    work.remaining -= alias.generics.len()
+    for i in 0..alias.generics.len() {
+        let param = alias.generics[i]
+        if document.resolution.bindings[param.binding.raw.to_u64()].kind != .Generic { return .None }
+        let provided = i < arguments.len()
+        let arg = if provided { arguments[i] } else { param.default? }
+        let value = match arg {
+            .Type(ty) => ty,
+            .Pack(pack) => {
+                let list: view TypePack = types.store.packs[pack.raw.to_u64()]
+                if list.head.len() != 1 || list.tail != .Closed { return .None }
+                list.head[0].ty
+            },
+        }
+        let visible = if provided { saved } else { work.arguments.len() }
+        work.arguments.push(ScalarArgument { parameter: param.binding, value, visible })
+    }
+    work.visible = work.arguments.len()
+    let result = read_scalar(types, document, alias.body, mut work, depth)
+    work.arguments.truncate(base)
+    work.visible = saved
+    result
+}

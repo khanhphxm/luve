@@ -5,13 +5,29 @@ priv struct Inference {
     types: LocalTypes,
     /// In increasing order of `body`.
     signatures: Vec<BodySignature>,
+    /// The types of an annotated `...` whose function has no signature here, in the same order.
+    variadics: Vec<BodySignature>,
     /// By token: whether it is in a condition, where a check can narrow what it names.
-    guarded: Vec<bool>,
+    guarded: Vec<Guard>,
     /// By binding.
     uses: Vec<BindingUse>,
+    /// By binding: the `FunctionBody` of a function that lacks some annotation, or `std.u32.MAX`.
+    bodies: Vec<u32>,
+    literals: Literals,
+    budget: ScalarBudget = ScalarBudget {},
+    /// Operators may depend on literal bounds from later statements. Keep their initializers
+    /// and copies in source order until those bounds settle.
+    computed: Vec<PendingInitializer> = [],
 }
 
-/// `body` is the index of a `FunctionBody` whose whole signature is annotated.
+@derive(Copy)
+priv struct PendingInitializer {
+    id: BindingId,
+    expression: u32,
+    conditional: bool,
+}
+
+/// A type that belongs to the `FunctionBody` at index `body`.
 @derive(Copy)
 priv struct BodySignature {
     body: u32,
@@ -21,11 +37,12 @@ priv struct BodySignature {
 @derive(Copy)
 priv struct BindingUse {
     written: bool,
-    guarded: bool,
+    /// The first token that names it in a condition, or `std.u32.MAX`.
+    guard: u32,
 }
 
 /// The types of a resolved document's bindings, as far as annotations and simple initializers
-/// prove them.
+/// prove them. A literal keeps its own type only where a later use expects it.
 priv fn infer_local_types(document: Document) -> LocalTypes {
     let store = type_store(document)
     let bindings = Vec.filled(document.resolution.bindings.len(), BindingType.Unavailable)
@@ -34,17 +51,36 @@ priv fn infer_local_types(document: Document) -> LocalTypes {
     let facts = Inference {
         types: LocalTypes { store: move store, bindings: move bindings },
         signatures: [],
+        variadics: [],
         guarded: move guarded,
         uses: move uses,
+        bodies: Vec.filled(document.resolution.bindings.len(), std.u32.MAX),
+        literals: no_literals(document.resolution.bindings.len()),
     }
     let nodes = document.tree.nodes.view_of()
     for i in 0..nodes.len() {
         record_types(mut facts, document, nodes[i], i.to_u32())
     }
     // Children come before their parent in `nodes`, so this meets a local before any use of it.
-    for node in nodes {
-        if node.kind == .Local {
-            infer_local(mut facts, document, node)
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        match node.kind {
+            .Local => infer_local(mut facts, document, node),
+            .Assign => expect_targets(mut facts, document, node),
+            .Call => expect_arguments(mut facts, document, node),
+            .Return => defer_return(mut facts, document, node, i.to_u32()),
+            .FunctionBody => expect_returns(mut facts, document, node, i.to_u32()),
+            _ => {}
+        }
+    }
+    settle_literals(mut facts)
+    let computed = std.mem.take(mut facts.computed)
+    for pending in computed {
+        let value = nodes[pending.expression.to_u64()]
+        if value_type(mut facts, document, value) is .Some(ty)
+            && (!pending.conditional || resists_checks(facts.types.store, ty))
+        {
+            facts.types.bindings[pending.id.raw.to_u64()] = .Value(ty)
         }
     }
     facts.types.store.declarations = []
@@ -52,17 +88,27 @@ priv fn infer_local_types(document: Document) -> LocalTypes {
     facts.types
 }
 
-/// Marks the conditions, the left sides of `and` and `or`, and what `assert` takes.
-priv fn guarded_tokens(document: Document) -> Vec<bool> {
+@derive(Copy, Eq)
+priv enum Guard {
+    None,
+    Test,
+    ShortCircuit,
+}
+
+/// Marks conditions and what `assert` takes. In a logical expression only the right side runs
+/// under the left side's assumptions. Merely using `x or 1` doesn't narrow later reads of x.
+priv fn guarded_tokens(document: Document) -> Vec<Guard> {
     let file = parsed_file(document)
-    let guarded = Vec.filled<bool>(file.tokens.len(), false)
+    let guarded = Vec.filled(file.tokens.len(), Guard.None)
     let at = file.tree.nodes.len()
     // Backwards, the outermost of nested conditions comes first, so no token is marked twice.
     while at > 0 {
         at -= 1
-        if condition_of(file, file.tree.nodes[at]) is .Some(condition) && !guarded[condition.first.to_u64()] {
+        let node = file.tree.nodes[at]
+        if condition_of(file, node) is .Some(condition) && guarded[condition.first.to_u64()] == .None {
+            let guard = if node.kind == .Binary { Guard.ShortCircuit } else { Guard.Test }
             for token in condition.first..condition.end {
-                guarded[token.to_u64()] = true
+                guarded[token.to_u64()] = guard
             }
         }
     }
@@ -76,7 +122,7 @@ priv fn condition_of(file: ParsedFile, node: Node) -> Option<Node> {
         .Binary => {
             let operator = token_before(file.tokens, last_child(file.tree, node).first)
             let checks = file.tokens[operator.to_u64()].kind is .ReservedAnd | .ReservedOr
-            if checks { .Some(first_child(file.tree, node)) } else { .None }
+            if checks { .Some(last_child(file.tree, node)) } else { .None }
         }
         .Call => {
             let callee = first_child(file.tree, node)
@@ -87,13 +133,15 @@ priv fn condition_of(file: ParsedFile, node: Node) -> Option<Node> {
     }
 }
 
-priv fn binding_uses(result: Resolution, guarded: Vec<bool>) -> Vec<BindingUse> {
-    let uses = Vec.filled(result.bindings.len(), BindingUse { written: false, guarded: false })
+priv fn binding_uses(result: Resolution, guarded: Vec<Guard>) -> Vec<BindingUse> {
+    let uses = Vec.filled(result.bindings.len(), BindingUse { written: false, guard: std.u32.MAX })
     for reference in result.references {
         if reference.target is .Bound(id) {
             let i = id.raw.to_u64()
             uses[i].written = uses[i].written || reference.access != .Read
-            uses[i].guarded = uses[i].guarded || guarded[reference.token.to_u64()]
+            if uses[i].guard == std.u32.MAX && guarded[reference.token.to_u64()] == .Test {
+                uses[i].guard = reference.token
+            }
         }
     }
     uses
@@ -114,7 +162,11 @@ priv fn record_types(mut facts: Inference, document: Document, node: Node, id: u
         }
         .LocalFunction => {
             let ty = body_signature(facts, document, node)
-            set_value(mut facts, declared_name(file.tree, node), ty)
+            let name = declared_name(file.tree, node)
+            set_value(mut facts, name, ty)
+            if ty.is_none() && name_binding(facts, name) is .Some(function) {
+                facts.bodies[function.raw.to_u64()] = last_child_index(file.tree, node)
+            }
         }
         .FunctionBody => declare_signature(mut facts, document, node, id),
         .Bindings => {
@@ -163,6 +215,12 @@ priv fn declare_signature(mut facts: Inference, document: Document, node: Node, 
             set_value(mut facts, first_child(file.tree, parameter), declared)
         } else {
             declare_annotated(mut facts, document, parameter)
+            if signature.is_none() && find_child(file.tree, parameter, .TypeVariadic) is .Some(rest) {
+                let item = first_child(file.tree, rest)
+                if annotation_type(mut facts.types.store, document, item) is .Some(ty) {
+                    facts.variadics.push(BodySignature { body: id, ty })
+                }
+            }
         }
     }
 }
@@ -175,6 +233,12 @@ priv fn parameter_type(store: TypeStore, function: TypeId, i: u64) -> Option<Typ
 /// The index of a function type in `store.functions`.
 priv fn signature_of(store: TypeStore, ty: TypeId) -> Option<u64> {
     if store.nodes[ty.raw.to_u64()] is .Function(i) { .Some(i.to_u64()) } else { .None }
+}
+
+/// The same for a function without generics.
+priv fn plain_signature(store: TypeStore, ty: TypeId) -> Option<u64> {
+    let i = signature_of(store, ty)?
+    if store.functions[i].generics.is_empty() { .Some(i) } else { .None }
 }
 
 /// A type that `pack` always has at `i`, which leaves out its tail.
@@ -208,6 +272,11 @@ priv fn set_value(mut facts: Inference, name: Node, ty: Option<TypeId>) {
     }
 }
 
+priv fn declared_value(facts: Inference, name: Node) -> Option<TypeId> {
+    let id = name_binding(facts, name)?
+    if facts.types.bindings[id.raw.to_u64()] is .Value(ty) { .Some(ty) } else { .None }
+}
+
 /// What a declared name binds. A missing name sits on a token that is not its own.
 priv fn name_binding(facts: Inference, name: Node) -> Option<BindingId> {
     if name.kind == .Name { declared_binding(facts.types.store, name.first) } else { .None }
@@ -236,11 +305,23 @@ priv fn infer_local(mut facts: Inference, document: Document, node: Node) {
     } else {
         .Nil
     }
+    if values is .Some(list) {
+        expect_annotations(mut facts, document, names, list)
+    }
     for i in 0..names.child_count {
         let .Some(id) = awaiting_type(facts, document, child_at(file, names, i)) else { continue }
         let ty: Option<TypeId> = if values is .Some(list) && i < count {
             let value = child_at(file, list, i)
             if value.kind != .FunctionExpr && has_syntax_error(file, value.first, value.end) {
+                continue
+            }
+            let expression = ungrouped(file.tree, value)
+            if expression.kind is .Binary | .Unary {
+                facts.computed.push(PendingInitializer {
+                    id,
+                    expression: children_of(file.tree, list)[i.to_u64()],
+                    conditional: facts.guarded[node.first.to_u64()] != .None,
+                })
                 continue
             }
             value_type(mut facts, document, value)
@@ -252,8 +333,22 @@ priv fn infer_local(mut facts: Inference, document: Document, node: Node) {
             }
         }
         // A local that is itself a condition is only visible where it holds.
-        if ty is .Some(known) && (!facts.guarded[node.first.to_u64()] || resists_checks(facts.types.store, known)) {
+        if ty is .Some(known) && (facts.guarded[node.first.to_u64()] == .None || resists_checks(facts.types.store, known)) {
             facts.types.bindings[id.raw.to_u64()] = .Value(known)
+            if values is .Some(list) && i < count {
+                hold_literal(mut facts, document, id, child_at(file, list, i), known)
+            }
+        } else if ty.is_none() && values is .Some(list) && i < count {
+            let value = child_at(file, list, i)
+            if function_body(facts, document, value) is .Some(body) {
+                facts.bodies[id.raw.to_u64()] = body
+            } else if !facts.computed.is_empty() && ungrouped(file.tree, value).kind == .Name {
+                facts.computed.push(PendingInitializer {
+                    id,
+                    expression: children_of(file.tree, list)[i.to_u64()],
+                    conditional: facts.guarded[node.first.to_u64()] != .None,
+                })
+            }
         }
     }
 }
@@ -283,10 +378,8 @@ priv fn value_type(mut facts: Inference, document: Document, node: Node) -> Opti
         .Nil => .Some(primitive_type(mut facts.types.store, .Nil)),
         .Boolean => .Some(primitive_type(mut facts.types.store, .Boolean)),
         .Number => .Some(primitive_type(mut facts.types.store, .Number)),
-        .Unary | .Binary => {
-            let kind = primitive_result(mut facts, document, node)?
-            .Some(primitive_type(mut facts.types.store, kind))
-        }
+        .Unary => unary_result(mut facts, document, node),
+        .Binary => binary_result(mut facts, document, node),
         .String | .Interpolation => .Some(primitive_type(mut facts.types.store, .String)),
         .Name => copied_type(facts, document, node.first),
         .Group if node.child_count == 1 => value_type(mut facts, document, first_child(tree, node)),
@@ -301,33 +394,67 @@ priv fn value_type(mut facts: Inference, document: Document, node: Node) -> Opti
 }
 
 /// Only operations whose result is known without overload resolution or a metatable lookup.
-priv fn primitive_result(mut facts: Inference, document: Document, node: Node) -> Option<Primitive> {
+priv fn unary_result(mut facts: Inference, document: Document, node: Node) -> Option<TypeId> {
     let first = first_child(document.tree, node)
-    if node.kind == .Unary {
-        let op = document.tokens[node.first.to_u64()].kind
-        if op == .ReservedNot && !(first.kind is .Missing | .Error) { return .Some(.Boolean) }
-        let ty = value_type(mut facts, document, first)?
-        let .Primitive(input) = facts.types.store.nodes[ty.raw.to_u64()] else { return .None }
-        return match op {
-            .Minus if input == .Number => .Some(.Number),
-            .Hash if input == .String => .Some(.Number),
-            _ => .None,
-        }
+    let op = document.tokens[node.first.to_u64()].kind
+    if op == .ReservedNot && !(first.kind is .Missing | .Error) {
+        return .Some(primitive_type(mut facts.types.store, .Boolean))
     }
+    let ty = value_type(mut facts, document, first)?
+    let expected = match op {
+        .Minus => primitive_type(mut facts.types.store, .Number),
+        .Hash => primitive_type(mut facts.types.store, .String),
+        _ => return .None,
+    }
+    if ty != expected {
+        if op == .Minus && facts.types.store.nodes[ty.raw.to_u64()] == TypeNode.Primitive(.Never) {
+            return .Some(ty)
+        }
+        let answer = subtype(facts.types, document, ty, expected, mut facts.budget)
+        if answer.suppress || answer.relation != .Yes { return .None }
+    }
+    .Some(primitive_type(mut facts.types.store, .Number))
+}
+
+priv fn binary_result(mut facts: Inference, document: Document, node: Node) -> Option<TypeId> {
     let last = last_child(document.tree, node)
     let op = document.tokens[token_before(document.tokens, last.first).to_u64()].kind
-    if op is .ReservedAnd | .ReservedOr { return .None }
-    let lhs = value_type(mut facts, document, first)?
+    let lhs = value_type(mut facts, document, first_child(document.tree, node))?
     let rhs = value_type(mut facts, document, last)?
-    let .Primitive(a) = facts.types.store.nodes[lhs.raw.to_u64()] else { return .None }
-    let .Primitive(b) = facts.types.store.nodes[rhs.raw.to_u64()] else { return .None }
-    match op {
-        .Equal | .NotEqual => .Some(.Boolean),
-        .Less | .Greater | .LessEqual | .GreaterEqual if a == b && a is .Number | .String => .Some(.Boolean),
-        .Dot2 if a is .Number | .String && b is .Number | .String => .Some(.String),
-        .Plus | .Minus | .Star | .Slash | .FloorDiv | .Percent | .Caret if a == .Number && b == .Number => .Some(.Number),
-        _ => .None,
+    if op is .ReservedAnd | .ReservedOr {
+        // `a and b` keeps the falsy part of a, `a or b` the truthy part. Neither returns a
+        // boolean by definition. Narrowing reads inside b is separate from this result type.
+        let work = ScalarWork {}
+        let a = bounded_scalar(facts.types, document, lhs, mut facts.budget, mut work)?
+        let b = bounded_scalar(facts.types, document, rhs, mut facts.budget, mut work)?
+        let falsy = Scalar { mask: SCALAR_NIL | SCALAR_FALSE }
+        let keep = if op == .ReservedAnd { ScalarOp.Intersection } else { ScalarOp.Exclusion }
+        let selected = combine_scalars(move a, move falsy, keep)
+        let result = combine_scalars(move selected, move b, .Union)
+        return .Some(scalar_type(mut facts.types.store, move result))
     }
+    let a = operand_kind(mut facts, document, lhs)?
+    let b = operand_kind(mut facts, document, rhs)?
+    let result: Primitive = match op {
+        .Equal | .NotEqual => .Boolean,
+        .Less | .Greater | .LessEqual | .GreaterEqual if a == b && a is .Number | .String => .Boolean,
+        .Dot2 if a is .Number | .String && b is .Number | .String => .String,
+        .Plus | .Minus | .Star | .Slash | .FloorDiv | .Percent | .Caret if a == .Number && b == .Number => .Number,
+        _ => return .None,
+    }
+    .Some(primitive_type(mut facts.types.store, result))
+}
+
+priv fn operand_kind(mut facts: Inference, document: Document, id: TypeId) -> Option<Primitive> {
+    if facts.types.store.nodes[id.raw.to_u64()] is .Primitive(kind) { return .Some(kind) }
+    let work = ScalarWork {}
+    let value = bounded_scalar(facts.types, document, id, mut facts.budget, mut work)?
+    if value.suppress { return .None }
+    if value.mask == 0 && (value.excluded || !value.strings.is_empty()) { return .Some(.String) }
+    if value.excluded || !value.strings.is_empty() { return .None }
+    if value.mask == SCALAR_NUMBER { return .Some(.Number) }
+    if value.mask != 0 && value.mask & SCALAR_BOOLEAN == value.mask { return .Some(.Boolean) }
+    .None
 }
 
 /// The type of the variable read at `token`, unless a write or a check may have changed it there.
@@ -336,14 +463,15 @@ priv fn copied_type(facts: Inference, document: Document, token: u32) -> Option<
     let i = id.raw.to_u64()
     let .Value(ty) = facts.types.bindings[i] else { return .None }
     let use = facts.uses[i]
-    if use.written || use.guarded && !resists_checks(facts.types.store, ty) { .None } else { .Some(ty) }
+    let guarded = token > use.guard
+    if use.written || guarded && !resists_checks(facts.types.store, ty) { .None } else { .Some(ty) }
 }
 
 /// Whether no condition can narrow a type to one that reads differently.
 priv fn resists_checks(store: TypeStore, ty: TypeId) -> bool {
     match store.nodes[ty.raw.to_u64()] {
         .Primitive(kind) => !(kind is .Boolean | .Any | .Unknown),
-        .Singleton(_) | .Function(_) => true,
+        .StringLiteral(_) | .BooleanLiteral(_) | .Function(_) => true,
         _ => false,
     }
 }
@@ -355,15 +483,22 @@ priv fn returned_pack(mut facts: Inference, document: Document, node: Node) -> O
     }
     let .Some(callee) = value_type(mut facts, document, first_child(document.tree, node)) else { return .None }
     let store = facts.types.store
-    let .Some(i) = signature_of(store, callee) else { return .None }
-    if store.functions[i].generics.is_empty() { .Some(store.functions[i].returns) } else { .None }
+    let .Some(i) = plain_signature(store, callee) else { return .None }
+    .Some(store.functions[i].returns)
 }
 
 /// The signature of the `FunctionBody` that ends `node`.
 priv fn body_signature(facts: Inference, document: Document, node: Node) -> Option<TypeId> {
-    let children = children_of(document.tree, node)
-    let body = children[children.len() - 1]
-    let signatures = facts.signatures.view_of()
-    let i = std.slice.partition_point(signatures, { signature => signature.body < body })
-    if i < signatures.len() && signatures[i].body == body { .Some(signatures[i].ty) } else { .None }
+    type_of_body(facts.signatures, last_child_index(document.tree, node))
+}
+
+/// The entry for `body` in `types`, which are in increasing order of `body`.
+priv fn type_of_body(types: [BodySignature], body: u32) -> Option<TypeId> {
+    let i = std.slice.partition_point(types, { entry => entry.body < body })
+    if i < types.len() && types[i].body == body { .Some(types[i].ty) } else { .None }
+}
+
+priv fn last_child_index(tree: Tree, node: Node) -> u32 {
+    let children = children_of(tree, node)
+    children[children.len() - 1]
 }
