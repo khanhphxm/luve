@@ -1,0 +1,84 @@
+namespace luau_lsp
+
+priv fn ambient_infers(defs: str, disabled: [str], source: str, expected: [str]) -> bool fails { std.sys.IoError } {
+    provide { std.sys.Random.Fixed } {
+        let store = EnvironmentStore {}
+        prepare_standard(mut store)
+        let .Some(standard) = store.standard else { assert false }
+        let custom = definitions([DefinitionSource { path: "/w/input.d.luau", text: std.bytes.Bytes.from_vec(std.bytes.of_str(defs)) }])
+        let doc = resolved_text(source)?
+        let types = local_arena(doc)
+        install_environment(mut types, doc, standard, custom, disabled)
+        inferred_facts(doc, infer_types(doc, move types, false), expected)
+    }
+}
+
+test "project diagnostics explain missing and broken definition files" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let documents = std.SecureMap.new<str, Document>()?
+        std.sys.Fs.make_dir_all("/w")?
+        let text = r#"{"types":{"definitions":["api.d.luau"]}}"#
+        std.sys.write_text("/w/luau-lsp.json", text)?
+        let missing = config_report(documents, ["/w"], .Some("/w/luau-lsp.json"), text, false)
+        assert missing.len() == 1 && missing[0].message.contains("api.d.luau")
+        std.sys.write_text("/w/api.d.luau", "declare load: NonExistent")?
+        let bad = config_report(documents, ["/w"], .Some("/w/luau-lsp.json"), text, false)
+        assert bad.len() == 1 && bad[0].message.contains("NonExistent")
+        std.sys.write_text("/w/api.d.luau", "declare load: number")?
+        assert config_report(documents, ["/w"], .Some("/w/luau-lsp.json"), text, false).is_empty()
+    }
+}
+
+test "a standalone file can use libraries without importing definitions" {
+    let source = "local function round(n) return math.floor(n) end
+local count = round(3.2)
+local label = tostring(count)
+local loud = label:upper()
+local available = workspace"
+    assert ambient_infers("", [], source, [
+        "round: (n: number) -> number", "count: number", "label: string", "loud: string", "available",
+    ])?
+}
+
+test "a test file's globals do not leak through a require into a production module" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        std.sys.Fs.make_dir_all("/w/src")?
+        std.sys.write_text("/w/luau-lsp.json", r#"{
+            "overrides":[{"files":["**/*.spec.luau"],"types":{"definitions":["./test.d.luau"]}}]
+        }"#)?
+        std.sys.write_text("/w/test.d.luau", "declare function expect(value: number): boolean")?
+        std.sys.write_text("/w/src/Code.luau", "return { value = expect(3), keep = math.abs(-1) }")?
+        let server = server_in(.Running)?
+        server.roots = ["/w"]
+        let spec = "file:///w/src/Code.spec.luau"
+        insert_document(mut server.documents, spec.clone(), 1, "local lib = require('./Code')
+local result = expect(42)
+local missing = lib.value
+local ok = lib.keep")
+        assert imported_hover(mut server, spec, 1, 6)? == .Some("result: boolean")
+        assert imported_hover(mut server, spec, 2, 6)?.is_none()
+        assert imported_hover(mut server, spec, 3, 6)? == .Some("ok: number")
+        let consumer = "file:///w/src/use.luau"
+        insert_document(mut server.documents, consumer.clone(), 1, "local not_here = expect(3)")
+        assert imported_hover(mut server, consumer, 0, 6)?.is_none()
+    }
+}
+
+test "unsaved and on-disk definition edits update a consumer with no require" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        server.roots = ["/w"]
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/luau-lsp.json", r#"{"types":{"definitions":["game.d.lua"]}}"#)?
+        std.sys.write_text("/w/game.d.lua", "declare seed: number")?
+        insert_document(mut server.documents, TYPE_MAIN.clone(), 1, "local result = seed")
+        assert imported_hover(mut server, TYPE_MAIN, 0, 6)? == .Some("result: number")
+        let out = std.bytes.Bytes.new()
+        let defs = "file:///w/game.d.lua"
+        let _ = handle_message(did_open(defs, 1, "declare seed: boolean"), mut server, mut out)
+        assert imported_hover(mut server, TYPE_MAIN, 0, 6)? == .Some("result: boolean")
+        std.sys.write_text("/w/game.d.lua", "declare seed: string")?
+        let _ = handle_message(did_close(defs), mut server, mut out)
+        assert imported_hover(mut server, TYPE_MAIN, 0, 6)? == .Some("result: string")
+    }
+}

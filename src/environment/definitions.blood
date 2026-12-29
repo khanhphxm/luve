@@ -1,0 +1,228 @@
+namespace luau_lsp
+
+/// The type functions that every file can name without declaring them.
+priv const TYPE_FUNCTIONS: [str; 18] = [
+    "setmetatable", "getmetatable", "keyof", "rawkeyof", "index", "rawget", "len", "unm", "add", "sub", "mul", "div",
+    "idiv", "pow", "mod", "concat", "lt", "le",
+]
+
+/// What the definition files read so far declare together.
+priv struct DefinitionLayer {
+    types: LocalTypes,
+    values: Map<str, TypeId> = [],
+    aliases: Map<str, BindingId> = [],
+    /// Types that later files can name but that have no alias to copy, such as extern types.
+    opaque: Set<str> = [],
+    locations: Map<str, Location> = [],
+    items: u64 = 0,
+    bytes: u64 = 0,
+}
+
+/// The public declarations of `sources`. As in Luau, a file sees only the exported types and the
+/// globals of the files before it, the last declaration of a name wins, and a file with an error
+/// declares nothing. `issue` is the first such error.
+priv fn definitions(move sources: Vec<DefinitionSource>) -> DefinitionBundle needs { std.sys.Random } {
+    let layer = DefinitionLayer { types: empty_interface().types }
+    let issue: Option<str> = .None
+    for source in move sources {
+        let problem = declare_source(mut layer, move source)
+        if issue.is_none() { issue = problem }
+    }
+    finish_definitions(move layer, move issue)
+}
+
+/// Returns why `source` was left out, if it was.
+priv fn declare_source(mut layer: DefinitionLayer, move source: DefinitionSource) -> Option<str> needs { std.sys.Random } {
+    let path = move source.path
+    let document = closed_document(move source.text)
+    try {
+        let _ = cached_resolution(mut document, .Definition, false)?
+    } catch {
+        std.sys.IoError { .. } => return .Some("$path: system random source failed"),
+    }
+    if definition_error(layer, document) is .Some(error) {
+        let (offset, message) = error
+        return .Some(located_message(document, path, offset, message))
+    }
+    let types = local_arena(document)
+    if !use_earlier(mut types, layer, document) { return .Some("$path: definitions are too large") }
+    types = infer_types(document, move types, true)
+    if !publish_definitions(mut layer, document, types, path) { return .Some("$path: definitions are too large") }
+    .None
+}
+
+/// The byte offset and message of the first error that makes Luau refuse the whole file.
+priv fn definition_error(layer: DefinitionLayer, document: Document) -> Option<(u32, str)> {
+    if !document.tree.errors.is_empty() {
+        let error: view ParseError = document.tree.errors[0]
+        return .Some((error.start, error.message.clone()))
+    }
+    let file = parsed_file(document)
+    if !document.resolution.errors.is_empty() {
+        let found = binding_diagnostic(file, document.resolution.errors[0], .Error)
+        return .Some((found.span.start, found.message.clone()))
+    }
+    for node in document.tree.nodes {
+        // A definition file requires no module, so no prefix names one.
+        if node.kind == .TypeName && node.child_count > 1 && child_at(file, node, 1).kind == .Name {
+            let member = child_at(file, node, 1).first
+            return .Some((file.tokens[member.to_u64()].start, "Unknown type ${quoted_name(file, member)}."))
+        }
+    }
+    for reference in document.resolution.references {
+        let unknown = match reference.target {
+            .UnresolvedType => !names_type(layer, token_str(file, file.tokens[reference.token.to_u64()])),
+            .UnresolvedPack => true,
+            _ => false,
+        }
+        if unknown {
+            let start = file.tokens[reference.token.to_u64()].start
+            return .Some((start, "Unknown type ${quoted_name(file, reference.token)}."))
+        }
+    }
+    .None
+}
+
+priv fn names_type(layer: DefinitionLayer, name: str) -> bool {
+    if layer.aliases.contains(name) || layer.opaque.contains(name) || primitive_named(name).is_some() { return true }
+    for known in TYPE_FUNCTIONS {
+        if known == name { return true }
+    }
+    false
+}
+
+priv fn located_message(document: Document, path: str, offset: u32, message: str) -> str {
+    let found = try move_cursor(document.text, document.line_starts, TEXT_START, offset.to_u64(), .Utf16)
+    let .Some(cursor) = found.ok() else { return "$path: $message" }
+    "$path:${cursor.position.line + 1}:${cursor.position.character + 1}: $message"
+}
+
+/// Copies what `document` uses of `layer` into `types`. Returns false if that passes the limits.
+priv fn use_earlier(mut types: LocalTypes, layer: DefinitionLayer, document: Document) -> bool {
+    if layer.aliases.is_empty() && layer.values.is_empty() { return true }
+    let file = parsed_file(document)
+    let origin = closed_document(std.bytes.Bytes.new())
+    let work = TypeTransfer {
+        word_base: document.tokens.len().to_u32(),
+        binding_base: document.resolution.bindings.len().to_u32(),
+    }
+    for reference in document.resolution.references {
+        if !(reference.target is .UnresolvedType | .Global) { continue }
+        let name = token_str(file, file.tokens[reference.token.to_u64()])
+        if reference.target == .Global {
+            if types.environment.values.contains(name) { continue }
+            let .Some(value) = layer.values.lookup(name) else { continue }
+            let copy = transfer_type(mut work, layer.types, origin, mut types, value)
+            types.environment.values.insert(move name, copy)
+        } else {
+            if types.store.ambient_types.contains(name) { continue }
+            let .Some(alias) = layer.aliases.lookup(name) else { continue }
+            let copy = transfer_binding(mut work, layer.types, origin, mut types, alias)
+            types.store.ambient_types.insert(move name, copy)
+        }
+    }
+    work.complete
+}
+
+/// Adds the globals and exported types of `document` to `layer`, or none of them if they pass the
+/// limits. Returns false then.
+priv fn publish_definitions(mut layer: DefinitionLayer, document: Document, types: LocalTypes, path: str) -> bool {
+    let file = parsed_file(document)
+    let globals: Map<str, u32> = []
+    let opaque: Vec<str> = []
+    for i in 0..document.resolution.bindings.len() {
+        let binding = document.resolution.bindings[i]
+        let foreign = binding.kind == .Extern && binding.scope.raw == 0
+        let exported = binding.exported && binding.kind is .Alias | .TypeFunction
+        if binding.kind == .Declared {
+            globals.insert(token_str(file, file.tokens[binding.token.to_u64()]), i.to_u32())
+        } else if foreign || exported && !(types.bindings[i] is .Alias(_)) {
+            opaque.push(token_str(file, file.tokens[binding.token.to_u64()]))
+        }
+    }
+    let work = TypeTransfer { word_base: 0, binding_base: 0, items: layer.items, bytes: layer.bytes }
+    let aliases = module_aliases(document)
+    let names = globals.keys_view()
+    let ids = globals.values_view()
+    let types_copied: Vec<BindingId> = []
+    let values_copied: Vec<TypeId> = []
+    for alias in aliases {
+        if !(types.bindings[alias.binding.raw.to_u64()] is .Alias(_)) { continue }
+        let _ = charge_bytes(mut work, alias.name.len() + EXPORT_BYTES)
+        types_copied.push(transfer_binding(mut work, types, document, mut layer.types, alias.binding))
+    }
+    for i in 0..names.len() {
+        let _ = charge_bytes(mut work, names[i].len() + EXPORT_BYTES)
+        values_copied.push(if types.bindings[ids[i].to_u64()] is .Value(ty) {
+            transfer_type(mut work, types, document, mut layer.types, ty)
+        } else {
+            unavailable_type(mut layer.types.store)
+        })
+    }
+    if !work.complete { return false }
+    layer.items = work.items
+    layer.bytes = work.bytes
+    for name in opaque {
+        let _ = layer.aliases.remove(name)
+        let _ = layer.locations.remove("t:$name")
+        let _ = layer.opaque.insert(name.clone())
+    }
+    // Both lists are in the order of the file, so a long line is counted once.
+    let cursor = TEXT_START
+    let next: u64 = 0
+    for alias in aliases {
+        if !(types.bindings[alias.binding.raw.to_u64()] is .Alias(_)) { continue }
+        let token = document.resolution.bindings[alias.binding.raw.to_u64()].token
+        add_location(mut layer.locations, document, path, "t:${alias.name}", token, mut cursor)
+        let _ = layer.opaque.remove(alias.name)
+        layer.aliases.insert(alias.name.clone(), types_copied[next])
+        next += 1
+    }
+    for i in 0..names.len() {
+        let token = document.resolution.bindings[ids[i].to_u64()].token
+        add_location(mut layer.locations, document, path, "v:${names[i]}", token, mut cursor)
+        layer.values.insert(names[i].clone(), values_copied[i])
+    }
+    true
+}
+
+/// Only a real file has a place to go to.
+priv fn add_location(
+    mut locations: Map<str, Location>,
+    document: Document,
+    path: str,
+    move key: str,
+    token: u32,
+    mut cursor: PositionCursor,
+) {
+    if !path.starts_with("/") { return }
+    let found = try name_range(document, .Utf16, token, mut cursor)
+    if found.ok() is .Some(range) { locations.insert(move key, Location { uri: file_uri(path), range }) }
+}
+
+priv fn finish_definitions(move layer: DefinitionLayer, move issue: Option<str>) -> DefinitionBundle {
+    let public = empty_interface()
+    let names = layer.values.keys_view()
+    let values = layer.values.values_view()
+    if !names.is_empty() {
+        let fields: Vec<TypeField> = Vec.with_capacity(names.len())
+        for i in 0..names.len() {
+            let word = layer.types.store.words.len().to_u32()
+            layer.types.store.words.push(TypeWord { kind: .Name, spelling: std.bytes.of_str(names[i]) })
+            fields.push(TypeField { key: .Name(word), access: .Read, value: values[i] })
+        }
+        let index = layer.types.store.tables.len().to_u32()
+        layer.types.store.tables.push(move fields)
+        public.result = .Some(add_type(mut layer.types.store, .Table(index)))
+    }
+    let aliases = layer.aliases.keys_view()
+    let bindings = layer.aliases.values_view()
+    for i in 0..aliases.len() {
+        public.exports.push(PublicType { name: aliases[i].clone(), binding: bindings[i] })
+    }
+    layer.types.store.primitives = []
+    layer.types.store.generic_names = []
+    public.bytes = layer.bytes
+    public.types = move layer.types
+    DefinitionBundle { public, locations: move layer.locations, issue }
+}

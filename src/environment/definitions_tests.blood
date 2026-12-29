@@ -1,0 +1,138 @@
+namespace luau_lsp
+
+/// Definitions from files named `/w/0.d.luau`, `/w/1.d.luau` and so on.
+priv fn defined(files: [str]) -> DefinitionBundle {
+    let sources: Vec<DefinitionSource> = []
+    for i in 0..files.len() {
+        sources.push(DefinitionSource {
+            path: "/w/$i.d.luau",
+            text: std.bytes.Bytes.from_vec(std.bytes.of_str(files[i])),
+        })
+    }
+    provide { std.sys.Random.Fixed } { definitions(move sources) }
+}
+
+/// Each global and its type in the order of declaration, or only its name if the type is unknown.
+priv fn shown_globals(bundle: DefinitionBundle) -> Vec<str> {
+    let out: Vec<str> = []
+    let types: view LocalTypes = bundle.public.types
+    let .Some(result) = bundle.public.result else { return out }
+    let .Table(index) = types.store.nodes[result.raw.to_u64()] else { return out }
+    let origin = closed_document(std.bytes.Bytes.new())
+    for field in types.store.tables[index.to_u64()] {
+        let .Name(word) = field.key else { continue }
+        let name = std.text.from_utf8_lossy(type_word(types.store, parsed_file(origin), word))
+        out.push(if describe(origin, types, .Detail(field.value)) is .Some(text) { "$name: $text" } else { name })
+    }
+    out
+}
+
+priv fn shown_aliases(bundle: DefinitionBundle) -> Vec<str> {
+    let out: Vec<str> = []
+    let types: view LocalTypes = bundle.public.types
+    let origin = closed_document(std.bytes.Bytes.new())
+    for public in bundle.public.exports {
+        let fact = types.bindings[public.binding.raw.to_u64()]
+        out.push(describe_type(origin, types, public.binding, fact) ?? public.name.clone())
+    }
+    out
+}
+
+test "every standard global has a complete type" {
+    let source = DefinitionSource {
+        path: "<standard>",
+        text: std.bytes.Bytes.from_vec(std.bytes.of_str(STANDARD_DEFINITIONS)),
+    }
+    let bundle = provide { std.sys.Random.Fixed } { definitions([move source]) }
+    assert bundle.issue.is_none()
+    assert bundle.locations.is_empty()
+    let globals = shown_globals(bundle)
+    assert globals.len() == 37
+    assert globals.contains("pcall: <A..., R...>(f: (A...) -> R..., A...) -> (boolean, R...)")
+    for node in bundle.public.types.store.nodes { assert node != TypeNode.Unavailable }
+    for pack in bundle.public.types.store.packs { assert pack.tail != PackTail.Unavailable }
+}
+
+test "the last declaration of a global wins, in one file and across files" {
+    let bundle = defined([
+        "declare function f(x: number): number\ndeclare function f(x: string): string\ndeclare v: number",
+        "declare v: string",
+    ])
+    assert bundle.issue.is_none()
+    assert shown_globals(bundle) == ["f: (x: string) -> string", "v: string"]
+}
+
+test "a later file uses exported generics and globals of earlier files" {
+    let bundle = defined([
+        "type Id = number\nexport type Box<T> = { value: T, id: Id }\ndeclare count: number",
+        "declare box: Box<string>\nlocal copy = count\ndeclare same: typeof(copy)",
+    ])
+    assert bundle.issue.is_none()
+    assert shown_aliases(bundle).len() == 1
+    assert shown_globals(bundle) == ["count: number", "box: Box<string>", "same: number"]
+}
+
+test "an alias from a later file leaves earlier uses as they were" {
+    let bundle = defined([
+        "export type A = { x: number }\ndeclare first: A",
+        "export type A = string\ndeclare second: A",
+        "declare third: A",
+    ])
+    assert bundle.issue.is_none()
+    assert shown_aliases(bundle) == ["type A = string"]
+    let store: view TypeStore = bundle.public.types.store
+    let .Some(result) = bundle.public.result else { assert false }
+    let .Table(index) = store.nodes[result.raw.to_u64()] else { assert false }
+    let bodies: Vec<bool> = []
+    for field in store.tables[index.to_u64()] {
+        let body = unaliased(bundle.public.types, field.value)
+        bodies.push(store.nodes[body.raw.to_u64()] is .Table(_))
+    }
+    assert bodies == [true, false, false]
+}
+
+test "a file with an error declares nothing and the others stay" {
+    for (broken, issue) in [
+        ("declare lost: number\ndeclare x:", "/w/1.d.luau:2:"),
+        ("declare lost: number\ndeclare x: Private", "/w/1.d.luau:2:12: Unknown type 'Private'."),
+        ("declare lost: number\ndeclare x: Later", "/w/1.d.luau:2:12: Unknown type 'Later'."),
+        ("declare lost: number\ndeclare x: M.T", "/w/1.d.luau:2:14: Unknown type 'T'."),
+        ("declare lost: number\ndeclare x: (T...) -> ()", "/w/1.d.luau:2:13: Unknown type 'T'."),
+        ("declare lost: number\ntype D = number\ntype D = string", "/w/1.d.luau:3:6: Type 'D' is already declared."),
+    ] {
+        let bundle = defined([
+            "type Private = number\ndeclare before: Private",
+            broken.clone(),
+            "export type Later = number\ndeclare after: string",
+        ])
+        let .Some(found) = bundle.issue else { assert false }
+        assert found.starts_with(issue)
+        let globals = shown_globals(bundle)
+        assert globals.len() == 2
+        assert globals[0].starts_with("before")
+        assert globals[1] == "after: string"
+    }
+}
+
+test "a global of an extern type is declared with an unknown type" {
+    let bundle = defined([
+        "declare extern type Thing with\n    n: number\nend\ndeclare one: Thing",
+        "declare two: Thing\ndeclare three: number",
+    ])
+    assert bundle.issue.is_none()
+    assert shown_globals(bundle) == ["one", "two", "three: number"]
+}
+
+test "locations count UTF-16 units and lead to the winning declaration" {
+    let bundle = defined([
+        "declare x: number\nexport type T = number",
+        "\n--[[😀]] declare x: string",
+    ])
+    let .Some(value) = bundle.locations.lookup("v:x") else { assert false }
+    assert value.uri == "file:///w/1.d.luau"
+    assert value.range.start == Position { line: 1, character: 17 }
+    assert value.range.end == Position { line: 1, character: 18 }
+    let .Some(alias) = bundle.locations.lookup("t:T") else { assert false }
+    assert alias.uri == "file:///w/0.d.luau"
+    assert alias.range.start == Position { line: 1, character: 12 }
+}
