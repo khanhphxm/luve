@@ -1,0 +1,225 @@
+namespace luau_lsp
+
+@derive(std.Json)
+priv struct ImportItem {
+    label: str,
+    textEdit: OfferedEdit,
+    additionalTextEdits: Option<Vec<OfferedEdit>> = .None,
+}
+
+@derive(std.Json)
+priv struct ImportList {
+    isIncomplete: bool,
+    items: Vec<ImportItem>,
+}
+
+priv const IMPORTER: str = "file:///w/Main.luau"
+
+priv fn text_offset(text: str, place: Position) -> u64 {
+    let at: u64 = 0
+    for _ in 0..place.line { at = (text.find_from("\n", at) ?? text.len()) + 1 }
+    at + place.character.to_u64()
+}
+
+priv fn with_edit(text: str, edit: OfferedEdit) -> str {
+    let start = text_offset(text, edit.range.start)
+    let end = text_offset(text, edit.range.end)
+    "${text[..start]}${edit.newText}${text[end..]}"
+}
+
+/// What `marked` becomes with each suggestion called `label` that imports something at the `^`.
+priv fn imported_texts(mut server: Server, uri: str, marked: str, label: str) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { NotFound, jsonrpc.Error, std.json.Bad }
+{
+    let caret = marked.find("^")?
+    let source = "${marked[..caret]}${marked[caret + 1..]}"
+    let row = line_breaks(marked, 0, caret.to_u32())
+    let line_start = if std.bytes.rfind_byte(marked[..caret], '\n') is .Some(at) { at + 1 } else { 0 }
+    let _ = server.documents.remove(uri)
+    server.hover_cache = .None
+    insert_document(mut server.documents, uri.clone(), 1, source.clone())
+    let place = "{\"line\":$row,\"character\":${caret - line_start}}"
+    let .Result { raw } = ask_here(mut server, "completion", uri, place, "{\"triggerKind\":1}")? else { assert false }
+    let texts: Vec<str> = []
+    for item in std.json.decode<ImportList>(raw)?.items {
+        if item.label != label { continue }
+        let result = with_edit(source, item.textEdit)
+        if item.additionalTextEdits is .Some(edits) {
+            assert edits.len() == 1
+            // It lies wholly before the name, so the order does not matter.
+            assert edits[0].range.end < item.textEdit.range.start
+            result = with_edit(result, edits[0])
+        } else if item.textEdit.newText == label {
+            continue
+        }
+        texts.push(result)
+    }
+    texts
+}
+
+priv fn roblox_server() -> Server needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/w")?
+    std.sys.write_text("/w/luau-lsp.json", "{\"environment\":\"roblox\"}")?
+    let server = server_in(.Running)?
+    server.roots = ["/w"]
+    server
+}
+
+priv fn files_server(files: [(str, str)]) -> Server needs { std.sys.Fs } fails { std.sys.IoError } {
+    let server = server_in(.Running)?
+    server.roots = ["/w"]
+    std.sys.Fs.make_dir_all("/w")?
+    for (path, text) in files {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.write_text(path, text)?
+    }
+    server
+}
+
+test "a service import goes after directives and among the other services" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = roblox_server()?
+        for (before, after) in [
+            ("--!strict\nprint(Playe^)", "--!strict\nlocal Players = game:GetService(\"Players\")\nprint(Players)"),
+            ("print(Playe^)", "local Players = game:GetService(\"Players\")\nprint(Players)"),
+            ("Playe^", "local Players = game:GetService(\"Players\")\nPlayers"),
+            ("-- About\n\n-- Why\nprint(Playe^)", "-- About\nlocal Players = game:GetService(\"Players\")\n\n-- Why\nprint(Players)"),
+            (
+                "local Run = game:GetService(\"RunService\"); -- run\r\nlocal x = 1\r\nprint(Playe^)",
+                "local Run = game:GetService(\"RunService\"); -- run\r\nlocal Players = game:GetService(\"Players\")\r\nlocal x = 1\r\nprint(Players)",
+            ),
+            (
+                "local Run = game:GetService(\"RunService\") print(Playe^)",
+                "local Run = game:GetService(\"RunService\")\nlocal Players = game:GetService(\"Players\")\n print(Players)",
+            ),
+        ] {
+            let texts = imported_texts(mut server, IMPORTER, before, "Players")?
+            assert texts.len() == 1 && texts[0] == after
+        }
+    }
+}
+
+test "a service is not imported twice, over another name, or where a local cannot be used" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = roblox_server()?
+        for marked in [
+            "local Plrs = game:GetService(\"Players\")\nprint(Playe^)",
+            "local Players = 1\nprint(Playe^)",
+            "local function f(Players) end\nprint(Playe^)",
+            "local game = {}\nprint(Playe^)",
+            "print(\"Playe^\")",
+            "-- Playe^",
+            "print(x.Playe^)",
+            "local v: Playe^",
+            "local Playe^",
+            "type function f() return Playe^ end",
+            "print(P^)",
+        ] {
+            assert imported_texts(mut server, IMPORTER, marked, "Players")?.is_empty()
+        }
+        let plain = files_server([])?
+        std.sys.write_text("/w/luau-lsp.json", "{\"environment\":\"standard\"}")?
+        assert imported_texts(mut plain, IMPORTER, "print(Playe^)", "Players")?.is_empty()
+    }
+}
+
+test "a file import names the shortest path that loads the module" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([
+            ("/w/Sibling.luau", "return {}"),
+            ("/w/lib/Nested.luau", "return { 1 }"),
+            ("/w/pack/init.luau", "return {}"),
+            ("/w/pack/Inner.luau", "return {}"),
+        ])?
+        assert imported_texts(mut server, IMPORTER, "local a = 1\nprint(Sibl^)", "Sibling")? ==
+            ["local Sibling = require(\"./Sibling\")\nlocal a = 1\nprint(Sibling)"]
+        assert imported_texts(mut server, IMPORTER, "local S = require(\"./Sibling\")\nprint(Nest^)", "Nested")? ==
+            ["local S = require(\"./Sibling\")\nlocal Nested = require(\"./lib/Nested\")\nprint(Nested)"]
+        assert imported_texts(mut server, IMPORTER, "print(pac^)", "pack")? ==
+            ["local pack = require(\"./pack\")\nprint(pack)"]
+        assert imported_texts(mut server, "file:///w/lib/Nested.luau", "return Sibl^", "Sibling")? ==
+            ["local Sibling = require(\"../Sibling\")\nreturn Sibling"]
+        assert imported_texts(mut server, "file:///w/pack/init.luau", "return Inn^", "Inner")? ==
+            ["local Inner = require(\"@self/Inner\")\nreturn Inner"]
+        // An open module needs no file on disk.
+        insert_document(mut server.documents, "file:///w/Fresh.luau", 1, "return 1")
+        assert imported_texts(mut server, IMPORTER, "print(Fres^)", "Fresh")? ==
+            ["local Fresh = require(\"./Fresh\")\nprint(Fresh)"]
+    }
+}
+
+test "a file is not imported if it is loaded, ambiguous, no module, or loads the importer" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([
+            ("/w/Loaded.luau", "return {}"),
+            ("/w/Twice.luau", "return {}"),
+            ("/w/lib/Twice.luau", "return {}"),
+            ("/w/Script.luau", "print(1)"),
+            ("/w/Broken.luau", "return {"),
+            ("/w/Cyclic.luau", "local main = require(\"./Main\")\nreturn main"),
+            ("/w/Tool.server.luau", "return {}"),
+            ("/w/string.luau", "return {}"),
+        ])?
+        for (marked, name) in [
+            ("local L = require(\"./Loaded\")\nprint(Load^)", "Loaded"),
+            ("print(Twic^)", "Twice"),
+            ("print(Scri^)", "Script"),
+            ("print(Brok^)", "Broken"),
+            ("print(Cycl^)", "Cyclic"),
+            ("print(Tool^)", "Tool.server"),
+            ("print(stri^)", "string"),
+            ("print(Mai^)", "Main"),
+        ] {
+            assert imported_texts(mut server, IMPORTER, marked, name)?.is_empty()
+        }
+    }
+}
+
+test "a workspace too large to search still offers the files beside the importer" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([("/w/src/Near.luau", "return 1"), ("/w/other/Nearby.luau", "return 1")])?
+        for i in 0..MAX_IMPORT_ENTRIES { std.sys.write_text("/w/other/f$i.txt", "")? }
+        let uri = "file:///w/src/Main.luau"
+        assert imported_texts(mut server, uri, "print(Nea^)", "Near")? == ["local Near = require(\"./Near\")\nprint(Near)"]
+        assert imported_texts(mut server, uri, "print(Nea^)", "Nearby")?.is_empty()
+    }
+}
+
+priv fn place_server() -> Server needs { std.sys.Fs } fails { std.sys.IoError } {
+    let shared = "${module_json("Shared", "Shared.luau", "")},${instance_json("My Lib", "Folder", module_json("Deep", "Deep.luau", ""))},${instance_json("_Index", "Folder", module_json("Shared", "Hidden.luau", ""))}"
+    let secret = module_json("Secret", "Secret.luau", "")
+    let client = "${module_json("Client", "Client.luau", "")},${module_json("Beside", "Beside.luau", "")}"
+    let player = instance_json("StarterPlayer", "StarterPlayer", instance_json("StarterPlayerScripts", "StarterPlayerScripts", client))
+    let services = "${instance_json("ReplicatedStorage", "ReplicatedStorage", shared)},${instance_json("ServerStorage", "ServerStorage", secret)},$player"
+    let server = mapped_server(instance_json("Place", "DataModel", services))?
+    for name in ["Shared", "Deep", "Hidden", "Secret", "Client", "Beside"] { std.sys.write_text("/w/$name.luau", "return {}")? }
+    server
+}
+
+test "a mapped module is imported through its instance, in the style of the file" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = place_server()?
+        let uri = "file:///w/Client.luau"
+        assert imported_texts(mut server, uri, "print(Besi^)", "Beside")? ==
+            ["local Beside = require(script.Parent.Beside)\nprint(Beside)"]
+        assert imported_texts(mut server, uri, "print(Shar^)", "Shared")? ==
+            ["local Shared = require(game:GetService(\"ReplicatedStorage\").Shared)\nprint(Shared)"]
+        let service = "local RS = game:GetService(\"ReplicatedStorage\")\n"
+        assert imported_texts(mut server, uri, "${service}print(Dee^)", "Deep")? ==
+            ["${service}local Deep = require(RS:WaitForChild(\"My Lib\").Deep)\nprint(Deep)"]
+        let path = "local B = require(\"./Beside\")\n"
+        assert imported_texts(mut server, uri, "${path}print(Shar^)", "Shared")? ==
+            ["${path}local Shared = require(\"@game/ReplicatedStorage/Shared\")\nprint(Shared)"]
+    }
+}
+
+test "a mapped module is not imported from where it does not exist, nor by a guess" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = place_server()?
+        assert imported_texts(mut server, "file:///w/Client.luau", "print(Secr^)", "Secret")?.is_empty()
+        // No place in the map, so nothing says which instance the file is.
+        std.sys.write_text("/w/luau-lsp.json", "{\"environment\":\"roblox\"}")?
+        assert imported_texts(mut server, "file:///w/Loose.luau", "print(Shar^)", "Shared")?.is_empty()
+    }
+}

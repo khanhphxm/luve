@@ -1,0 +1,394 @@
+namespace luau_lsp
+
+/// The most entries of one directory to look through.
+priv const MAX_PATH_ENTRIES: u64 = 16_384
+
+/// The most aliases to resolve for one request. Each one can lead through several configurations.
+priv const MAX_PATH_ALIASES: u64 = 64
+
+/// A string that the cursor is in, without its delimiters.
+@derive(Copy)
+priv struct PathString {
+    token: u32,
+    start: u32,
+    end: u32,
+    /// The byte that opens it: a quote, or `[` for a long bracket.
+    quote: u8,
+    closed: bool,
+}
+
+/// The component at the cursor in the path of a `require`.
+priv struct PathSite {
+    quote: u8,
+    /// The quote that the string lacks, or nothing if it is closed.
+    closing: str,
+    /// The components before it, each with the `/` that ends it.
+    base: str,
+    /// What of it stands before the cursor.
+    partial: str,
+    /// Whether a separator follows it.
+    followed: bool,
+}
+
+/// Offers what can stand at the cursor in the string of a direct call to the global `require`, and
+/// limits `site` to that component of the path. False if the cursor is not in such a string.
+priv fn suggest_paths(
+    mut found: Suggestions,
+    server: Server,
+    document: Document,
+    uri: str,
+    mut site: CompletionSite,
+) -> bool needs { std.sys.Fs, ConfigFiles } {
+    let .Some(text) = path_string(document, site.offset) else { return false }
+    if !is_required(document, text) { return false }
+    let .Some(path) = path_site(document.text, text, mut site) else { return true }
+    try { offer_paths(mut found, server, uri, path)? } catch {
+        // Nothing that was already offered depends on what could not be read.
+        ConfigError.Limit => found.incomplete = true,
+        ConfigError.Invalid | ConfigError.Unsupported | ConfigError.Ambiguous | ConfigError.Cycle
+            | ConfigError.Unavailable => return true,
+        MapError.Invalid | MapError.Unavailable | MapError.Limit => return true,
+    }
+    true
+}
+
+priv fn path_string(document: Document, offset: u32) -> Option<PathString> {
+    let file = parsed_file(document)
+    let at = std.slice.partition_point(file.tokens, { token => token.end < offset })
+    let token = file.tokens[at]
+    if token.start >= offset { return .None }
+    let quote = byte_at(file.source, token.start.to_u64())
+    let start = token.start + 1
+    let end = token.end
+    match token.kind {
+        .QuotedString | .InterpStringSimple => end -= 1,
+        .RawString => {
+            let body = token.start.to_u64()
+            let level = skip_long_separator(file.source, mut body)?
+            start = body.to_u32() + 1
+            end -= level.to_u32() + 2
+        },
+        .BrokenString if quote is '"' | '\'' | '`' => {},
+        _ => return .None,
+    }
+    if offset < start || offset > end { return .None }
+    .Some(PathString { token: at.to_u32(), start, end, quote, closed: token.kind != .BrokenString })
+}
+
+/// Whether the string is what a direct call to the global `require` loads.
+priv fn is_required(document: Document, text: PathString) -> bool {
+    let file = parsed_file(document)
+    let node = file.tree.nodes[file.tree.root.to_u64()]
+    loop {
+        if module_argument(document, node) is .Some(argument)
+            && argument.first == text.token
+            && argument.kind is .String | .Error
+        {
+            return !is_written(document, node.first, .Global)
+        }
+        let .Some(child) = child_over(file.tree, node, text.token) else { break }
+        node = child
+    }
+    // Without parentheses, an unfinished string is not yet an argument of the call.
+    if text.closed || text.quote == '`' { return false }
+    let .Some(callee) = prior_completion_token(file.tokens, text.token) else { return false }
+    file.tokens[callee.to_u64()].kind == .Name
+        && name_text(file, callee) == b"require"
+        && target_at(document, callee) == .Some(.Global)
+        && !is_written(document, callee, .Global)
+}
+
+/// The component at `site.offset`, which `site` is limited to. `.None` if the path before it is
+/// malformed, or the cursor is inside an escape.
+priv fn path_site(source: [u8], text: PathString, mut site: CompletionSite) -> Option<PathSite> {
+    let body = source[..text.end.to_u64()]
+    let offset = site.offset.to_u64()
+    let at = text.start.to_u64()
+    let start = at
+    let base = std.bytes.Bytes.new()
+    let partial = std.bytes.Bytes.new()
+    while at < offset {
+        match path_unit(body, text.quote, mut at)? {
+            .Byte('/' | '\\') => {
+                base.push_bytes(partial)
+                base.push_byte('/')
+                partial.clear()
+                start = at
+            },
+            .Byte(byte) => partial.push_byte(byte),
+            .Scalar(code) => { let _ = partial.push_scalar(code) },
+            .Nothing => {},
+        }
+    }
+    if at != offset || base.len() > MAX_SPECIFIER_BYTES { return .None }
+    let name_end = offset
+    while name_end < body.len() && is_name_continue(body[name_end]) { name_end += 1 }
+    let end = name_end
+    let followed = false
+    while end < body.len() {
+        let next = end
+        let unit = path_unit(body, text.quote, mut next)?
+        if unit is .Byte('/' | '\\') {
+            followed = true
+            break
+        }
+        // The quote that ends the string may be meant to open another one, further down the line.
+        // The code between them has to stay.
+        if !text.closed || unit is .Byte(')') {
+            end = name_end
+            break
+        }
+        end = next
+    }
+    let closing = if text.closed { "" } else {
+        match text.quote {
+            '"' => "\"",
+            '\'' => "'",
+            _ => "`",
+        }
+    }
+    let path = PathSite {
+        quote: text.quote,
+        closing,
+        base: (try std.bytes.Bytes.into_str(move base)).ok()?,
+        partial: (try std.bytes.Bytes.into_str(move partial)).ok()?,
+        followed,
+    }
+    site.start = start.to_u32()
+    site.end = end.to_u32()
+    .Some(path)
+}
+
+/// What the source at `at` adds to the value of the string. `.None` if it is malformed or no path
+/// can hold it.
+priv fn path_unit(body: [u8], quote: u8, mut at: u64) -> Option<Escape> {
+    let byte = body[at]
+    if byte != '\\' || quote == '[' {
+        at += 1
+        return .Some(.Byte(byte))
+    }
+    if at + 1 == body.len() { return .None }
+    let unit = take_escape(body, mut at)?
+    match unit {
+        .Byte(0) | .Scalar(0) => .None,
+        .Scalar(code) => if code < 128 {
+            .Some(.Byte(code.to_u8()))
+        } else if code > 0x10FFFF || code >= 0xD800 && code <= 0xDFFF {
+            .None
+        } else {
+            .Some(unit)
+        },
+        _ => .Some(unit),
+    }
+}
+
+/// Offers what `resolve_import` could follow from the document `uri`.
+priv fn offer_paths(
+    mut found: Suggestions,
+    server: Server,
+    uri: str,
+    path: PathSite,
+) needs { std.sys.Fs, ConfigFiles } fails { ConfigError, MapError } {
+    let .Some(opened) = file_path(uri) else { return }
+    let .Some(importer) = workspace_path(server.roots, opened) else { return }
+    let .Some(index) = enclosing_root(server.roots, importer) else { return }
+    let root = server.roots[index].clone()
+    if importer == root { return }
+    if map_location(server.documents, root, importer)? is .Some(location) {
+        if cached_map(server.maps, root, location) is .Some(map) {
+            if offer_mapped(mut found, map, server.documents, root, importer, path)? { return }
+        } else {
+            let maps = empty_maps()
+            if current_map(mut maps, root, location, false)? is .Some(map)
+                && offer_mapped(mut found, map, server.documents, root, importer, path)?
+            {
+                return
+            }
+        }
+    }
+    offer_files(mut found, server, root, importer, opened, path)?
+}
+
+/// `resolve_file` for every path that differs from this one in the component at the cursor.
+priv fn offer_files(
+    mut found: Suggestions,
+    server: Server,
+    root: str,
+    importer: str,
+    opened: str,
+    path: PathSite,
+) needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let documents: view std.SecureMap<str, Document> = server.documents
+    let .Some(source) = importer_cursor(documents, root, importer, opened, false)? else { return }
+    let .Some(own) = source.located else { return }
+    let .Some(own_uri) = own.uri else { return }
+    if path.base == "" {
+        let module: view str = source.module
+        if parent_module(root, module) is .Some(above) {
+            offer_step(mut found, path, ".")
+            if parent_module(root, above).is_some() { offer_step(mut found, path, "..") }
+        }
+        if own.is_directory { offer_step(mut found, path, "@self") }
+        let names = file_aliases(documents, root, importer, module, path)
+        if names.len() > MAX_PATH_ALIASES { found.incomplete = true }
+        for i in 0..std.num.min(names.len(), MAX_PATH_ALIASES) {
+            let .Ok(.Some(at)) = try enter_path(server.roots, documents, importer, source.clone(), names[i]) else { continue }
+            if at.located.is_none() { at.located = locate(documents, at.root, at.module, false)? }
+            let .Some(here) = at.located else { continue }
+            if !offer_path(mut found, path, names[i], is_other(here, own_uri), here.is_directory) { return }
+        }
+        return
+    }
+    let .Some(at) = enter_path(server.roots, documents, importer, source.clone(), path.base)? else { return }
+    if only_climbs(path.base) && parent_module(at.root, at.module).is_some() { offer_step(mut found, path, "..") }
+    // A directory passed on the way up can be ambiguous, and then has no module of its own.
+    if at.located is .Some(here) && !here.is_directory { return }
+    for name in child_names(server, at.root, at.module, path)? {
+        let .Some(here) = locate(documents, at.root, "${at.module}/$name", false)? else { continue }
+        if !offer_path(mut found, path, name, is_other(here, own_uri), here.is_directory) { return }
+    }
+}
+
+/// Whether a file other than the importer stands for `module`.
+priv fn is_other(module: Module, own_uri: str) -> bool {
+    module.uri is .Some(uri) && uri != own_uri
+}
+
+/// The aliases that fit `path`, each with its `@`, that the configurations around `module` define.
+/// Those above a configuration that cannot be read are out of reach. See `find_alias`.
+priv fn file_aliases(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    importer: str,
+    module: str,
+    path: PathSite,
+) -> Vec<str> needs { std.sys.Fs, ConfigFiles } {
+    let names: Vec<str> = []
+    let unread: Option<str> = if is_below(importer, module) { .Some(module.clone()) } else { .None }
+    let at = module.clone()
+    while parent_module(root, at) is .Some(above) {
+        at = above
+        let .Ok(ambiguous) = try is_ambiguous(documents, root, at, false) else { break }
+        let directory: Option<str> = if ambiguous { unread } else { .Some(at.clone()) }
+        unread = .None
+        if directory is .Some(holder) {
+            let .Ok(aliases) = try directory_aliases(documents, root, holder) else { break }
+            add_aliases(mut names, aliases, path)
+        }
+    }
+    names.sort()
+    names.dedup()
+    names
+}
+
+priv fn add_aliases(mut names: Vec<str>, aliases: [Alias], path: PathSite) {
+    for alias in aliases {
+        let name = "@${alias.name}"
+        // No configuration can redefine it.
+        if name != "@self" && fits_path(name, path) { names.push(name) }
+    }
+}
+
+/// The names in `directory` that fit `path`, on disk or only open. Not all of them are modules.
+priv fn child_names(
+    server: Server,
+    root: str,
+    directory: str,
+    path: PathSite,
+) -> Vec<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let names: Vec<str> = []
+    for entry in path_entries(root, directory)? {
+        if entry.kind is .File | .Dir { add_child(mut names, entry.name, entry.kind == .Dir, path) }
+    }
+    for document in server.documents.values_view() {
+        let .Some(opened) = document.path else { continue }
+        let .Some(placed) = workspace_path(server.roots, opened) else { continue }
+        if !is_below(placed, directory) { continue }
+        let start = directory.len() + 1
+        let end = glob_segment_end(placed, start)
+        // What is on disk is listed already, perhaps in another case, or is a link.
+        if disk_entry(placed[..end]) is .Absent {
+            add_child(mut names, placed[start..end], end < placed.len(), path)
+        }
+    }
+    names.sort()
+    names.dedup()
+    names
+}
+
+priv fn path_entries(root: str, directory: str) -> Vec<std.sys.DirEntry>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let opened = match move open_directory(root, directory)? {
+        .Some(fd) => move fd,
+        .None => return [],
+    }
+    defer std.sys.Fs.close_quiet(move opened)
+    list_directory(opened, directory, MAX_PATH_ENTRIES)?
+}
+
+priv fn add_child(mut names: Vec<str>, entry: str, is_directory: bool, path: PathSite) {
+    if is_directory {
+        if entry == ".git" { return }
+    } else if !source_file_name(entry) || parse_mode(entry) == .Definition {
+        return
+    }
+    let end = if is_directory { entry.len() } else { std.bytes.rfind_byte(entry, '.') ?? 0 }
+    let name = entry[..end].clone()
+    // An `init` file stands for the directory itself.
+    if (is_directory || name != "init") && fits_path(name, path) { names.push(name) }
+}
+
+/// Whether `name` can be the component at the cursor.
+priv fn fits_path(name: str, path: PathSite) -> bool {
+    if name is "" | "." | ".." | ".config" || !prefix_matches(name, path.partial)
+        || name.starts_with(".") && path.partial == ""
+        || path.base.len() + name.len() > MAX_SPECIFIER_BYTES
+    {
+        return false
+    }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        // Luau takes both slashes as separators, and a long bracket has no escapes.
+        if byte < 32 || byte is 127 | '/' | '\\' || byte == ']' && path.quote == '[' { return false }
+    }
+    true
+}
+
+/// Whether `base` is nothing but `../` components, so that another one can follow.
+priv fn only_climbs(base: str) -> bool {
+    base.replace("../", "") == ""
+}
+
+/// Offers a component that is no module itself, but that others can follow.
+priv fn offer_step(mut found: Suggestions, path: PathSite, name: str) {
+    if prefix_matches(name, path.partial) { let _ = offer_path(mut found, path, name, false, true) }
+}
+
+/// A path can end at a module and go on after a directory. False if there is no room for more.
+priv fn offer_path(
+    mut found: Suggestions,
+    path: PathSite,
+    name: str,
+    is_module: bool,
+    is_directory: bool,
+) -> bool {
+    if !is_directory && (path.followed || !is_module) { return true }
+    let label = name.clone()
+    let text = match path.quote {
+        '"' => name.replace("\"", "\\\""),
+        '\'' => name.replace("'", "\\'"),
+        '`' => name.replace("`", "\\`").replace("{", "\\{"),
+        _ => name.clone(),
+    }
+    if !path.followed {
+        if is_module {
+            text.push(path.closing)
+        } else {
+            label.push("/")
+            text.push("/")
+        }
+    }
+    offer(mut found, Suggestion { name: label, kind: .Module, ty: .Unknown, insert: .Some(text) })
+}

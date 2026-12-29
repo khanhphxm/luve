@@ -1,0 +1,418 @@
+namespace luau_lsp
+
+/// How many values may wait for one another, and how much is worked out for one file.
+priv const MAX_GOAL_DEPTH: u64 = 128
+priv const MAX_GOAL_STEPS: u64 = 2_097_152
+
+/// The value of an expression, as far as calls need it. A table is known by the token that creates
+/// it, so every object from one constructor is the same table.
+@derive(Copy, Eq)
+priv enum CallValue {
+    Unknown,
+    /// An index into `HierarchyFacts.functions`.
+    Function(u32),
+    Table(u32),
+    /// Something from another file, by its index in `HierarchyFacts.paths`.
+    Import(u32),
+}
+
+/// Something to find out about a file. The first number is a node, a binding, a name, a function or
+/// the token of a table.
+@derive(Copy, Eq, Ord)
+priv enum CallGoal {
+    Node(u32),
+    Binding(u32),
+    Global(u32),
+    /// What calling a function gives.
+    Result(u32),
+    /// The member of a table that has a name.
+    Member(u32, u32),
+    /// The table that a table looks in for the members it lacks.
+    Parent(u32),
+}
+
+/// One step from another path to what it leads to: the id of a member's name, or `CALL_RESULT`. A
+/// path from `IMPORT_ROOT` is the module that the call to `require` at the node `step` loads.
+@derive(Copy, Eq, Ord)
+priv struct ImportPath {
+    from: u32,
+    step: u32,
+}
+
+priv const IMPORT_ROOT: u32 = std.u32.MAX
+priv const CALL_RESULT: u32 = std.u32.MAX
+
+/// A step of an `ImportPath` that makes sense in another file.
+priv enum ModuleStep {
+    Member(str),
+    Result,
+}
+
+/// A call to something that may have a declaration. `first..=last` are the tokens that name it.
+@derive(Copy)
+priv struct FoundCall {
+    first: u32,
+    last: u32,
+    caller: Option<u32>,
+    value: CallValue,
+}
+
+/// The calls to functions of this file and to what it imports, in source order. `document` must be
+/// the one that `facts` are of, here and below.
+priv fn found_calls(mut facts: HierarchyFacts, document: Document) -> Vec<FoundCall> {
+    let file = parsed_file(document)
+    let found: Vec<FoundCall> = []
+    for i in 0..facts.calls.len() {
+        let callee = child_id(file, file.tree.nodes[facts.calls[i].to_u64()], 0)
+        let value = call_value(mut facts, document, .Node(callee))
+        if value is .Unknown | .Table(_) {
+            continue
+        }
+        let node = file.tree.nodes[callee.to_u64()]
+        while node.kind is .Group | .Cast | .Instantiate {
+            node = first_child(file.tree, node)
+        }
+        let first = node.first
+        let last = node.end - 1
+        if property_key(file, node) is .Some(key) {
+            first = key.first
+            last = key.first
+        }
+        found.push(FoundCall { first, last, caller: calling_function(facts, first), value })
+    }
+    std.slice.sort_by_key(mut found, { call => call.first })
+    found
+}
+
+/// Whether so much depends on so much in the file that some values were given up on.
+priv fn gave_up(facts: HierarchyFacts) -> bool {
+    facts.steps >= MAX_GOAL_STEPS
+}
+
+priv fn call_value(mut facts: HierarchyFacts, document: Document, source: CallSource) -> CallValue {
+    match source {
+        .Node(id) => settle_goal(mut facts, document, .Node(id)),
+        .Function(index) => .Function(index),
+        .Binding(id) => settle_goal(mut facts, document, .Binding(id)),
+        .Opaque => .Unknown,
+    }
+}
+
+priv fn settle_goal(mut facts: HierarchyFacts, document: Document, goal: CallGoal) -> CallValue {
+    let known = facts.goals.get_cloned(goal)
+    if known is .Some(.Some(value)) {
+        return value
+    }
+    facts.steps += 1
+    // What depends on itself has no value there, but it may have one elsewhere.
+    if known.is_some() || facts.depth == MAX_GOAL_DEPTH || gave_up(facts) {
+        facts.cuts += 1
+        return .Unknown
+    }
+    facts.goals.insert(goal, .None)
+    facts.depth += 1
+    let cuts = facts.cuts
+    let value: CallValue = match goal {
+        .Node(id) => node_value(mut facts, document, id),
+        .Binding(id) => binding_value(mut facts, document, id),
+        .Global(name) => sole_value(mut facts, document, facts.names[name.to_u64()].global),
+        .Result(function) => result_value(mut facts, document, function),
+        .Member(table, name) => linked_member(mut facts, document, table, name),
+        .Parent(table) => parent_table(mut facts, document, table),
+    }
+    facts.depth -= 1
+    if facts.cuts == cuts || facts.depth == 0 {
+        facts.goals.insert(goal, .Some(value))
+    } else {
+        let _ = facts.goals.remove(goal)
+    }
+    value
+}
+
+priv fn sole_value(mut facts: HierarchyFacts, document: Document, definitions: Definitions) -> CallValue {
+    if definitions is .One(source) { call_value(mut facts, document, source) } else { .Unknown }
+}
+
+priv fn binding_value(mut facts: HierarchyFacts, document: Document, id: u32) -> CallValue {
+    let binding = document.resolution.bindings[id.to_u64()]
+    let definitions = facts.bindings[id.to_u64()]
+    if definitions is .One(.Opaque) && facts.receivers.get_cloned(binding.token) is .Some(owner) {
+        return settle_goal(mut facts, document, .Node(owner))
+    }
+    sole_value(mut facts, document, definitions)
+}
+
+/// The value that every `return` with one gives, if it is the same.
+priv fn result_value(mut facts: HierarchyFacts, document: Document, function: u32) -> CallValue {
+    let at = std.slice.partition_point(facts.returns, { entry => entry.0 < function })
+    let result: Option<CallValue> = .None
+    while at < facts.returns.len() && facts.returns[at].0 == function {
+        let value = settle_goal(mut facts, document, .Node(facts.returns[at].1))
+        if value == .Unknown || (result is .Some(other) && other != value) {
+            return .Unknown
+        }
+        result = .Some(value)
+        at += 1
+    }
+    result ?? .Unknown
+}
+
+priv fn node_value(mut facts: HierarchyFacts, document: Document, id: u32) -> CallValue {
+    let file = parsed_file(document)
+    let node = file.tree.nodes[id.to_u64()]
+    match node.kind {
+        .Group | .Cast | .Instantiate => settle_goal(mut facts, document, .Node(child_id(file, node, 0))),
+        .Name => match target_at(document, node.first) {
+            .Some(.Bound(binding)) => settle_goal(mut facts, document, .Binding(binding.raw)),
+            .Some(.Global) => {
+                let name = name_id(mut facts, token_str(file, file.tokens[node.first.to_u64()]))
+                settle_goal(mut facts, document, .Global(name))
+            }
+            _ => .Unknown,
+        },
+        .FunctionExpr => if function_of(facts, file, node) is .Some(function) { .Function(function) } else { .Unknown },
+        .Table => .Table(node.first),
+        .Member | .Method | .Index => {
+            let .Some(name) = member_name(file, node) else { return .Unknown }
+            let owner = settle_goal(mut facts, document, .Node(child_id(file, node, 0)))
+            member_value(mut facts, document, owner, name)
+        }
+        .Call => called_value(mut facts, document, id),
+        _ => .Unknown,
+    }
+}
+
+priv fn called_value(mut facts: HierarchyFacts, document: Document, id: u32) -> CallValue {
+    let file = parsed_file(document)
+    let node = file.tree.nodes[id.to_u64()]
+    let callee = first_child(file.tree, node)
+    if module_argument(document, node).is_some() {
+        return if keeps_global(facts, "require") { import_path(mut facts, IMPORT_ROOT, id) } else { .Unknown }
+    }
+    let arguments = last_child(file.tree, node)
+    if arguments.child_count > 0 {
+        let first = child_id(file, arguments, 0)
+        if is_global_named(document, callee, b"setmetatable") && keeps_global(facts, "setmetatable") {
+            // What another constructor made is a table of its own here, with another metatable.
+            let made = bare_value(file.tree, file.tree.nodes[first.to_u64()]).kind == .Call
+            return if made { .Table(node.first) } else { settle_goal(mut facts, document, .Node(first)) }
+        }
+        let freezes = callee.kind == .Member
+            && is_global_named(document, first_child(file.tree, callee), b"table")
+            && name_text(file, last_child(file.tree, callee).first) == b"freeze"
+        if freezes && keeps_global(facts, "table") {
+            return settle_goal(mut facts, document, .Node(first))
+        }
+    }
+    let called = settle_goal(mut facts, document, .Node(child_id(file, node, 0)))
+    value_of_call(mut facts, document, called)
+}
+
+/// Whether the file never assigns to the global `name`.
+priv fn keeps_global(facts: HierarchyFacts, name: str) -> bool {
+    let .Some(id) = facts.name_ids.get_cloned(name) else { return true }
+    facts.names[id.to_u64()].global is .None
+}
+
+priv fn value_of_call(mut facts: HierarchyFacts, document: Document, called: CallValue) -> CallValue {
+    match called {
+        .Function(function) => settle_goal(mut facts, document, .Result(function)),
+        .Import(path) => import_path(mut facts, path, CALL_RESULT),
+        .Unknown | .Table(_) => .Unknown,
+    }
+}
+
+priv fn member_value(mut facts: HierarchyFacts, document: Document, owner: CallValue, name: str) -> CallValue {
+    match owner {
+        .Table(table) => {
+            let id = name_id(mut facts, name)
+            settle_goal(mut facts, document, .Member(table, id))
+        }
+        .Import(path) => {
+            let id = name_id(mut facts, name)
+            import_path(mut facts, path, id)
+        }
+        .Unknown | .Function(_) => .Unknown,
+    }
+}
+
+priv fn import_path(mut facts: HierarchyFacts, from: u32, step: u32) -> CallValue {
+    let path = ImportPath { from, step }
+    if facts.path_ids.get_cloned(path) is .Some(id) {
+        return .Import(id)
+    }
+    let id = facts.paths.len().to_u32()
+    facts.paths.push(path)
+    facts.path_ids.insert(path, id)
+    .Import(id)
+}
+
+/// What is assigned to the member itself comes first, then what is to the objects that look for
+/// their members in `table`: a method sees both through `self`. The tables that `table` itself looks
+/// in come last.
+priv fn linked_member(mut facts: HierarchyFacts, document: Document, table: u32, name: u32) -> CallValue {
+    let definitions = own_member(mut facts, document, table, name)
+    if definitions is .None {
+        definitions = derived_member(mut facts, document, table, name)
+    }
+    if !(definitions is .None) {
+        return sole_value(mut facts, document, definitions)
+    }
+    let parent = settle_goal(mut facts, document, .Parent(table))
+    let wanted = facts.names[name.to_u64()].name.clone()
+    member_value(mut facts, document, parent, wanted)
+}
+
+priv fn own_member(mut facts: HierarchyFacts, document: Document, table: u32, name: u32) -> Definitions {
+    if facts.names[name.to_u64()].own is .Some(known) {
+        return known.get_cloned(table) ?? .None
+    }
+    let cuts = facts.cuts
+    let own: std.BTreeMap<u32, Definitions> = std.BTreeMap.new()
+    for i in 0..facts.names[name.to_u64()].members.len() {
+        let write = facts.names[name.to_u64()].members[i]
+        if written_table(mut facts, document, write) is .Some(owner) {
+            define_for(mut own, owner, write.source)
+        }
+    }
+    let found = own.get_cloned(table) ?? .None
+    // Otherwise an owner may only have been unknown because this was asked for its sake.
+    if facts.cuts == cuts {
+        facts.names[name.to_u64()].own = .Some(move own)
+    }
+    found
+}
+
+priv fn derived_member(mut facts: HierarchyFacts, document: Document, table: u32, name: u32) -> Definitions {
+    if facts.names[name.to_u64()].derived is .Some(known) {
+        return known.get_cloned(table) ?? .None
+    }
+    let cuts = facts.cuts
+    let derived: std.BTreeMap<u32, Definitions> = std.BTreeMap.new()
+    for i in 0..facts.names[name.to_u64()].members.len() {
+        let write = facts.names[name.to_u64()].members[i]
+        if written_table(mut facts, document, write) is .Some(owner)
+            && settle_goal(mut facts, document, .Parent(owner)) is .Table(parent)
+            && parent != owner
+        {
+            define_for(mut derived, parent, write.source)
+        }
+    }
+    let found = derived.get_cloned(table) ?? .None
+    if facts.cuts == cuts {
+        facts.names[name.to_u64()].derived = .Some(move derived)
+    }
+    found
+}
+
+/// The table that a member is assigned to.
+priv fn written_table(mut facts: HierarchyFacts, document: Document, write: MemberWrite) -> Option<u32> {
+    facts.steps += 1
+    if write.owner == MODULE_EXPORTS {
+        return .Some(MODULE_EXPORTS)
+    }
+    if settle_goal(mut facts, document, .Node(write.owner)) is .Table(table) { .Some(table) } else { .None }
+}
+
+/// The `__index` of the only metatable that `table` is given. Luau does not look for it any further
+/// than in the metatable itself.
+priv fn parent_table(mut facts: HierarchyFacts, document: Document, table: u32) -> CallValue {
+    let .One(.Node(node)) = metatable_of(mut facts, document, table) else { return .Unknown }
+    match settle_goal(mut facts, document, .Node(node)) {
+        .Table(metatable) => {
+            let index = name_id(mut facts, "__index")
+            let definitions = own_member(mut facts, document, metatable, index)
+            sole_value(mut facts, document, definitions)
+        }
+        other => member_value(mut facts, document, other, "__index"),
+    }
+}
+
+priv fn metatable_of(mut facts: HierarchyFacts, document: Document, table: u32) -> Definitions {
+    if facts.metatables is .Some(known) {
+        return known.get_cloned(table) ?? .None
+    }
+    let file = parsed_file(document)
+    let cuts = facts.cuts
+    let metatables: std.BTreeMap<u32, Definitions> = std.BTreeMap.new()
+    for i in 0..facts.links.len() {
+        facts.steps += 1
+        let link = facts.links[i]
+        let arguments = last_child(file.tree, file.tree.nodes[link.to_u64()])
+        if arguments.child_count > 1 && settle_goal(mut facts, document, .Node(link)) is .Table(linked) {
+            define_for(mut metatables, linked, .Node(child_id(file, arguments, 1)))
+        }
+    }
+    let found = metatables.get_cloned(table) ?? .None
+    if facts.cuts == cuts {
+        facts.metatables = .Some(move metatables)
+    }
+    found
+}
+
+/// What the module gives to a file that requires it, followed through `steps`.
+priv fn module_member(mut facts: HierarchyFacts, document: Document, steps: [ModuleStep]) -> CallValue {
+    let value: CallValue = if facts.returned is .Some(node) {
+        settle_goal(mut facts, document, .Node(node))
+    } else if facts.has_exports {
+        .Table(MODULE_EXPORTS)
+    } else {
+        .Unknown
+    }
+    for step in steps {
+        value = match step {
+            .Member(name) => member_value(mut facts, document, value, name),
+            .Result => value_of_call(mut facts, document, value),
+        }
+    }
+    value
+}
+
+/// The import that `path` starts from and the steps after it. `.None` if only running the code would
+/// tell which module that is.
+priv fn unwound_path(facts: HierarchyFacts, document: Document, path: u32) -> Option<(ImportSite, Vec<ModuleStep>)> {
+    let steps: Vec<ModuleStep> = []
+    let at = facts.paths[path.to_u64()]
+    while at.from != IMPORT_ROOT {
+        steps.push(if at.step == CALL_RESULT { .Result } else { .Member(facts.names[at.step.to_u64()].name.clone()) })
+        at = facts.paths[at.from.to_u64()]
+    }
+    steps.reverse()
+    let node = document.tree.nodes[at.step.to_u64()]
+    let site = import_site(document, node.first, module_argument(document, node)?)?
+    .Some((site, steps))
+}
+
+/// What the name or string at `token` declares or reads, if that can be a function.
+priv fn source_named(facts: HierarchyFacts, document: Document, token: u32) -> Option<CallSource> {
+    for i in 0..facts.functions.len() {
+        if facts.functions[i].name == token && !(facts.functions[i].label is .None) {
+            return .Some(.Function(i.to_u32()))
+        }
+    }
+    let file = parsed_file(document)
+    let name: Option<u32> = .None
+    for i in 0..file.tree.nodes.len() {
+        let node = file.tree.nodes[i]
+        if token < node.first || token >= node.end {
+            continue
+        }
+        if node.kind is .Member | .Method | .Index && property_key(file, node) is .Some(key) && key.first == token {
+            return .Some(.Node(i.to_u32()))
+        }
+        if node.kind == .Field && node.child_count == 2 && first_child(file.tree, node).first == token {
+            // In `[key] = value`, the name is a variable.
+            if node.first == token || first_child(file.tree, node).kind == .String {
+                return .Some(.Node(child_id(file, node, 1)))
+            }
+        }
+        if node.kind == .Name && node.first == token {
+            name = .Some(i.to_u32())
+        }
+    }
+    let node = name?
+    if target_at(document, token).is_some() {
+        return .Some(.Node(node))
+    }
+    .Some(.Binding(binding_at(document.resolution, token)?.raw))
+}

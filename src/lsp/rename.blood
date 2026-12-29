@@ -2,77 +2,131 @@ namespace luau_lsp
 
 /// Answers `textDocument/prepareRename` with the range of the name at the position, or `null` if it
 /// cannot be renamed, and `textDocument/rename` with a `WorkspaceEdit`, or `null` if the name would
-/// not change.
+/// not change. Other files may use an export, so its edits are left to the search it returns, with
+/// nothing in `out`.
 priv fn respond_rename(
     id: jsonrpc.Id,
-    mut documents: std.SecureMap<str, Document>,
-    encoding: Encoding,
+    mut server: Server,
     kind: RenameRequest,
-    document_changes: bool,
     params: [u8],
     mut out: std.bytes.Bytes,
-) needs { std.sys.Random } {
+) -> Option<WorkspaceSearch> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
     try {
         match kind {
-            .Prepare => prepare_rename(id, mut documents, encoding, params, mut out)?,
-            .Rename => rename(id, mut documents, encoding, document_changes, params, mut out)?,
+            .Prepare => {
+                prepare_rename(id, mut server, params, mut out)?
+                .None
+            },
+            .Rename => rename(id, mut server, params, mut out)?,
         }
     } catch {
-        error => jsonrpc.encode_error_into(id, error, mut out),
+        error => {
+            jsonrpc.encode_error_into(id, error, mut out)
+            .None
+        },
     }
 }
 
 priv fn prepare_rename(
     id: jsonrpc.Id,
-    mut documents: std.SecureMap<str, Document>,
-    encoding: Encoding,
+    mut server: Server,
     params: [u8],
     mut out: std.bytes.Bytes,
-) needs { std.sys.Random } fails { jsonrpc.RpcError } {
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
     let request = rename_params(params, .Prepare) catch {
         std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid prepareRename params"),
     }
-    let document = requested_document(mut documents, request.uri)?
-    let range = renamable_range(document, request.position, encoding)?
+    let encoding = server.encoding
+    let document = requested_document(mut server.documents, request.uri)?
+    let offset = requested_offset(document, request.position, encoding)?
+    let range: Option<Range> = if unexported_name(document, offset) is .Some((name, binding)) {
+        if can_rename(parsed_file(document), document.resolution, binding) {
+            let cursor = TEXT_START
+            .Some(name_range(document, encoding, name, mut cursor)?)
+        } else {
+            .None
+        }
+    } else if server.document_changes {
+        let graph = empty_graph()
+        let found = export_to_rename(mut server, mut graph, request.uri, offset)?
+        if found is .Some((_, range)) { .Some(range) } else { .None }
+    } else {
+        .None
+    }
     let w = begin_result(id, std.mem.take(mut out))
     w.value(range)
     w.end_object()
     out = std.json.Writer.finish_bytes(move w)
 }
 
-priv fn renamable_range(
-    document: Document,
-    position: Position,
-    encoding: Encoding,
-) -> Option<Range> fails { jsonrpc.RpcError } {
-    let .Some(name) = requested_name(document, position, encoding)? else { return .None }
-    let .Some(binding) = binding_at(document.resolution, name) else { return .None }
-    if !can_rename(parsed_file(document), document.resolution, binding) {
-        return .None
-    }
-    let cursor = TEXT_START
-    .Some(name_range(document, encoding, name, mut cursor)?)
+/// The name at `offset` and what it is bound to, unless that is an export or nothing in this file.
+priv fn unexported_name(document: Document, offset: u64) -> Option<(u32, BindingId)> {
+    let name = name_at(document.tokens, offset)?
+    let binding = binding_at(document.resolution, name)?
+    if document.resolution.bindings[binding.raw.to_u64()].exported { .None } else { .Some((name, binding)) }
 }
 
+/// The export that the name or string at `offset` declares or uses, and the range of its name,
+/// without quotes. `.None` if the workspace has no certain source declaration of it, or if the
+/// string spells the name with escapes or as a long string.
+priv fn export_to_rename(
+    mut server: Server,
+    mut graph: ModuleGraph,
+    uri: str,
+    offset: u64,
+) -> Option<(ReferenceTarget, Range)>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let document = requested_document(mut server.documents, uri)?
+    // Modules are not renamed, so whether an import path resolves must not matter.
+    if !document.tree.errors.is_empty()
+        || !document.resolution.errors.is_empty()
+        || require_at(document, offset).is_some()
+    {
+        return .None
+    }
+    let .Some(target) = reference_target(mut server, mut graph, uri, offset)? else { return .None }
+    let .Some(key) = target.member else { return .None }
+    if parse_mode(file_uri(target.path)) == .Definition {
+        return .None
+    }
+    let name: [u8] = key.name
+    let encoding = server.encoding
+    let document = requested_document(mut server.documents, uri)?
+    let spelled = find_key(document.tokens, offset) { token =>
+        let text = name_text(parsed_file(document), token)
+        let quote: u64 = if document.tokens[token.to_u64()].kind == .Name { 0 } else { 1 }
+        if text[quote..text.len() - quote] == name { .Some((token, quote.to_u32())) } else { .None }
+    }
+    let .Some((token, quote)) = spelled else { return .None }
+    let cursor = TEXT_START
+    let range = name_range(document, encoding, token, mut cursor)?
+    range.start.character += quote
+    range.end.character -= quote
+    .Some((target, range))
+}
+
+/// Leaves `out` empty when it fails or returns a search.
 priv fn rename(
     id: jsonrpc.Id,
-    mut documents: std.SecureMap<str, Document>,
-    encoding: Encoding,
-    document_changes: bool,
+    mut server: Server,
     params: [u8],
     mut out: std.bytes.Bytes,
-) needs { std.sys.Random } fails { jsonrpc.RpcError } {
+) -> Option<WorkspaceSearch> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
     let request = rename_params(params, .Rename) catch {
         std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid rename params"),
     }
-    let document = requested_document(mut documents, request.uri)?
-    let target: Option<BindingId> = if requested_name(document, request.position, encoding)? is .Some(name) {
-        binding_at(document.resolution, name)
-    } else {
-        .None
-    }
-    let .Some(binding) = target else {
-        fail jsonrpc.RpcError.new(REQUEST_FAILED, "nothing at this position can be renamed")
+    let encoding = server.encoding
+    let document_changes = server.document_changes
+    let document = requested_document(mut server.documents, request.uri)?
+    let offset = requested_offset(document, request.position, encoding)?
+    let .Some((_, binding)) = unexported_name(document, offset) else {
+        let search = start_workspace_rename(mut server, request, offset)?
+        if search.is_none() {
+            jsonrpc.encode_result_null_into(id, mut out)
+        }
+        return search
     }
     let names = rename_tokens(
         parsed_file(document),
@@ -92,6 +146,41 @@ priv fn rename(
     }
     w.end_object()
     out = std.json.Writer.finish_bytes(move w)
+    .None
+}
+
+/// The search that renames the export at `offset`, or `.None` if that is its name already.
+priv fn start_workspace_rename(
+    mut server: Server,
+    request: RenameParams,
+    offset: u64,
+) -> Option<WorkspaceSearch> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let inputs = rename_inputs(server.roots, server.documents)?
+    let graph = empty_graph()
+    let .Some((target, _)) = export_to_rename(mut server, mut graph, request.uri, offset)? else {
+        fail jsonrpc.RpcError.new(REQUEST_FAILED, "nothing at this position can be renamed")
+    }
+    if target.member is .Some(key) {
+        check_export_name(request.new_name, key.space)?
+        if key.name == request.new_name {
+            return .None
+        }
+    }
+    if !server.document_changes {
+        fail cross_rename_error("the client does not support versioned document changes")
+    }
+    let uris = rename_uris(server.roots, server.documents, target)?
+    let run = RenameRun { new_name: request.new_name.clone(), origin: request.uri.clone(), offset, inputs }
+    .Some(WorkspaceSearch { target, include_declaration: true, rename: .Some(run), uris, graph })
+}
+
+priv fn check_export_name(name: str, space: Space) fails { jsonrpc.RpcError } {
+    if !is_identifier(name) || name_kind(name) != .Name {
+        fail cross_rename_error("the new name is not a valid identifier")
+    }
+    if space == .Type && (name == "typeof" || is_builtin_type(name)) {
+        fail cross_rename_error("a type cannot have the name of a built-in type")
+    }
 }
 
 /// `names` are in source order.

@@ -1,0 +1,377 @@
+namespace luau_lsp
+
+@derive(Copy, Eq)
+priv enum FoldKind {
+    Code,
+    Comment,
+    Imports,
+    Region,
+}
+
+/// The text to hide between the byte offsets `start` and `end`. `tail` tells whether more code
+/// follows on the last line, which then has to stay visible when only whole lines can fold.
+@derive(Copy)
+priv struct FoldSpan {
+    start: u32,
+    end: u32,
+    kind: FoldKind,
+    tail: bool = false,
+}
+
+/// If only whole lines can fold, both characters are 0, and `start`'s line stays visible.
+@derive(Copy)
+priv struct Fold {
+    start: Position,
+    end: Position,
+    kind: FoldKind,
+}
+
+@derive(Copy, Eq)
+priv enum RegionMarker {
+    Open,
+    Close,
+}
+
+/// Answers `textDocument/foldingRange` with the blocks, tables, bracketed lists, comments, runs of
+/// imports and `--#region` sections that span several lines. A client that folds whole lines gets
+/// at most one range for each line, and keeps the line of the closing keyword or bracket.
+priv fn respond_folding(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } {
+    write_folding(id, mut server, params, mut out) catch {
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+/// Leaves `out` empty when it fails.
+priv fn write_folding(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { jsonrpc.RpcError } {
+    let uri = document_uri(params) catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid folding range params"),
+    }
+    let whole_lines = server.line_folding
+    let document = requested_document(mut server.documents, uri)?
+    let spans: Vec<FoldSpan> = []
+    let markers = fold_comments(document, mut spans)
+    fold_imports(document, markers, mut spans)
+    fold_code(document, mut spans)
+    let folds = placed_folds(document, spans, server.encoding, whole_lines) catch {
+        std.Malformed { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "folding ranges have no valid positions"),
+    }
+    let w = begin_result(id, std.mem.take(mut out))
+    w.begin_array()
+    for fold in nested_folds(move folds, whole_lines) {
+        w.begin_object()
+        w.field_u64("startLine", fold.start.line.to_u64())
+        if !whole_lines {
+            w.field_u64("startCharacter", fold.start.character.to_u64())
+        }
+        w.field_u64("endLine", fold.end.line.to_u64())
+        if !whole_lines {
+            w.field_u64("endCharacter", fold.end.character.to_u64())
+        }
+        match fold.kind {
+            .Code => {},
+            .Comment => w.field_str("kind", "comment"),
+            .Imports => w.field_str("kind", "imports"),
+            .Region => w.field_str("kind", "region"),
+        }
+        w.end_object()
+        check_response_size(w, 2)?
+    }
+    w.end_array()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+/// Adds the block comments, the runs of line comments and the regions. Returns the tokens that mark
+/// where a region starts or ends.
+priv fn fold_comments(document: Document, mut spans: Vec<FoldSpan>) -> Vec<u32> {
+    let text: [u8] = document.text
+    let tokens: [Token] = document.tokens
+    let markers: Vec<u32> = []
+    // Where the comment that starts each open region ends.
+    let regions: Vec<u32> = []
+    // The line and the end of the last line comment that can be in a run, and the span of its run.
+    let last: Option<(u64, u32)> = .None
+    let run: Option<u64> = .None
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if token.kind == .BlockComment {
+            // `--[==[` is two longer than the `]==]` that closes it.
+            let body = token.start.to_u64() + 3
+            while text[body] == '=' {
+                body += 1
+            }
+            body += 1
+            let closer = body.to_u32() - token.start - 2
+            let next = tokens[i + 1]
+            spans.push(FoldSpan {
+                start: body.to_u32(),
+                end: token.end - closer,
+                kind: .Comment,
+                tail: next.kind != .Eof && line_index(document, next.start) == line_index(document, token.end),
+            })
+        }
+        if token.kind != .Comment {
+            continue
+        }
+        let line = line_index(document, token.start)
+        if i > 0 && line_index(document, tokens[i - 1].end) == line {
+            continue
+        }
+        let comment = text[token.start.to_u64()..token.end.to_u64()]
+        if region_marker(comment) is .Some(marker) {
+            markers.push(i.to_u32())
+            if marker == .Open {
+                regions.push(token.end)
+            } else if regions.try_pop() is .Some(start) {
+                spans.push(FoldSpan { start, end: token.end, kind: .Region })
+            }
+            continue
+        }
+        // A directive such as `--!strict` stays visible.
+        if comment.starts_with(b"--!") {
+            continue
+        }
+        if last is .Some((above, end)) && above + 1 == line {
+            if run is .Some(at) {
+                spans[at].end = token.end
+            } else {
+                run = .Some(spans.len())
+                spans.push(FoldSpan { start: end, end: token.end, kind: .Comment })
+            }
+        } else {
+            run = .None
+        }
+        last = .Some((line, token.end))
+    }
+    markers
+}
+
+/// What a line comment such as `--#region Name` or `-- #endregion` marks.
+priv fn region_marker(comment: [u8]) -> Option<RegionMarker> {
+    let at: u64 = 2
+    while byte_at(comment, at) is ' ' | '\t' {
+        at += 1
+    }
+    let rest = comment[at..]
+    let (marker, len): (RegionMarker, u64) = if rest.starts_with(b"#region") {
+        (.Open, 7)
+    } else if rest.starts_with(b"#endregion") {
+        (.Close, 10)
+    } else {
+        return .None
+    }
+    if is_name_continue(byte_at(rest, len)) { .None } else { .Some(marker) }
+}
+
+/// Adds the runs of statements at the top of the tree that only load modules. A region marker
+/// between two of them ends a run, so that each region has its own.
+priv fn fold_imports(document: Document, markers: [u32], mut spans: Vec<FoldSpan>) {
+    let tree = parsed_file(document).tree
+    let next: u64 = 0
+    // The end of the import just before, and the span of its run.
+    let last: Option<u32> = .None
+    let run: Option<u64> = .None
+    for id in children_of(tree, tree.nodes[tree.root.to_u64()]) {
+        let node = tree.nodes[id.to_u64()]
+        while next < markers.len() && markers[next] < node.first {
+            next += 1
+            last = .None
+        }
+        if !only_loads_modules(document, node) {
+            last = .None
+            continue
+        }
+        let end = document.tokens[node.end.to_u64() - 1].end
+        if last is .Some(start) {
+            if run is .Some(at) {
+                spans[at].end = end
+            } else {
+                run = .Some(spans.len())
+                spans.push(FoldSpan { start, end, kind: .Imports })
+            }
+        } else {
+            run = .None
+        }
+        last = .Some(end)
+    }
+}
+
+/// Whether `statement` declares locals and each value is a module or a member of one.
+priv fn only_loads_modules(document: Document, statement: Node) -> bool {
+    if statement.kind != .Local {
+        return false
+    }
+    let tree = parsed_file(document).tree
+    let .Some(values) = find_child(tree, statement, .Values) else { return false }
+    for id in children_of(tree, values) {
+        let value = bare_value(tree, tree.nodes[id.to_u64()])
+        while value.kind == .Member {
+            value = bare_value(tree, first_child(tree, value))
+        }
+        if module_argument(document, value).is_none() {
+            return false
+        }
+    }
+    values.child_count > 0
+}
+
+/// Adds the blocks, tables and bracketed lists that are closed. One that is not would hide the
+/// unrelated code after it.
+priv fn fold_code(document: Document, mut spans: Vec<FoldSpan>) {
+    let tokens: [Token] = document.tokens
+    let tree = parsed_file(document).tree
+    for i in 0..tree.nodes.len() {
+        let node = tree.nodes[i]
+        match node.kind {
+            .Block if i != tree.root.to_u64() => {
+                let closer = tokens[skip_comments(tokens, node.end.to_u64())]
+                if closer.kind != .Eof {
+                    push_code(mut spans, end_before(tokens, node.first), closer.start)
+                }
+            },
+            .DeclareExtern => {
+                let closer = tokens[node.end.to_u64() - 1]
+                if closer.kind != .ReservedEnd {
+                    continue
+                }
+                for id in children_of(tree, node) {
+                    let child = tree.nodes[id.to_u64()]
+                    if !(child.kind is .AttributeList | .Name) {
+                        push_code(mut spans, end_before(tokens, child.first), closer.start)
+                        break
+                    }
+                }
+            },
+            .Table | .TypeTable => {
+                if closed_by(tokens, node, .LBrace, .RBrace) {
+                    push_code(mut spans, tokens[node.first.to_u64()].end, tokens[node.end.to_u64() - 1].start)
+                }
+            },
+            .Arguments | .Parameters | .Group | .TypeGroup | .TypePack | .TypeParameterList => {
+                if !closed_by(tokens, node, .LParen, .RParen) {
+                    continue
+                }
+                // What starts beside the `(`, such as a callback, folds on its own.
+                let opener = tokens[node.first.to_u64()]
+                let content = tokens[skip_comments(tokens, node.first.to_u64() + 1)]
+                if line_index(document, content.start) > line_index(document, opener.end) {
+                    push_code(mut spans, opener.end, tokens[node.end.to_u64() - 1].start)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn push_code(mut spans: Vec<FoldSpan>, start: u32, end: u32) {
+    spans.push(FoldSpan { start, end, kind: .Code, tail: true })
+}
+
+priv fn closed_by(tokens: [Token], node: Node, opener: TokenKind, closer: TokenKind) -> bool {
+    node.end > node.first + 1
+        && tokens[node.first.to_u64()].kind == opener
+        && tokens[node.end.to_u64() - 1].kind == closer
+}
+
+/// Where the last token before `token` ends, comments aside. There must be one.
+priv fn end_before(tokens: [Token], token: u32) -> u32 {
+    let at = token.to_u64() - 1
+    while tokens[at].kind is .Comment | .BlockComment {
+        at -= 1
+    }
+    tokens[at].end
+}
+
+/// The document's `line_starts` must be filled.
+priv fn line_index(document: Document, offset: u32) -> u64 {
+    std.slice.partition_point(document.line_starts, { start => start <= offset }) - 1
+}
+
+/// The spans that hide at least a line break, or with `whole_lines` at least a line.
+priv fn placed_folds(
+    document: Document,
+    spans: [FoldSpan],
+    encoding: Encoding,
+    whole_lines: bool,
+) -> Vec<Fold> fails { std.Malformed } {
+    let offsets: Vec<u32> = Vec.with_capacity(spans.len() * 2)
+    for span in spans {
+        offsets.push(span.start)
+        offsets.push(span.end)
+    }
+    // Without characters there is nothing to count in UTF-16.
+    let units = if whole_lines { Encoding.Utf8 } else { encoding }
+    let positions = positions_at(document.text, document.line_starts, offsets, units)?
+    let folds: Vec<Fold> = []
+    for i in 0..spans.len() {
+        let start = positions[i * 2]
+        let end = positions[i * 2 + 1]
+        if start.line == end.line {
+            continue
+        }
+        if whole_lines {
+            start.character = 0
+            end.character = 0
+            if spans[i].tail {
+                end.line -= 1
+            }
+        }
+        if start.line < end.line {
+            folds.push(Fold { start, end, kind: spans[i].kind })
+        }
+    }
+    folds
+}
+
+/// Sorts `folds` from the outside in and drops what clients cannot show: a region that crosses the
+/// bounds of something else and, with `whole_lines`, all but the largest fold of each line.
+priv fn nested_folds(move folds: Vec<Fold>, whole_lines: bool) -> Vec<Fold> {
+    folds.sort_by({ a, b =>
+        if a.start != b.start {
+            return if a.start < b.start { .Less } else { .Greater }
+        }
+        if a.end == b.end { .Equal } else if a.end > b.end { .Less } else { .Greater }
+    })
+    let kept: Vec<Fold> = []
+    // Those in `kept` that may still hold the next one, from the outside in.
+    let open: Vec<u64> = []
+    for fold in folds {
+        let fits = true
+        while !open.is_empty() {
+            let at = open[open.len() - 1]
+            let outer = kept[at]
+            if fold.end <= outer.end {
+                fits = !(whole_lines && fold.start == outer.start)
+                break
+            }
+            if fold.start < outer.end {
+                if fold.kind == .Region {
+                    fits = false
+                    break
+                }
+                // Only regions can cross, so this ends the outer one.
+                kept[at].end = outer.start
+            } else if whole_lines && fold.start == outer.end {
+                // The last import shares its line with whatever starts there.
+                kept[at].end.line -= 1
+            }
+            open.truncate(open.len() - 1)
+        }
+        if fits {
+            open.push(kept.len())
+            kept.push(fold)
+        }
+    }
+    kept.retain() { fold => fold.start.line < fold.end.line }
+    kept
+}

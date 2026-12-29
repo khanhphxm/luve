@@ -1,0 +1,315 @@
+namespace luau_lsp
+
+/// Adds the keywords that the grammar takes at `site`. `found` must already have the names, since
+/// one that is spelled like a keyword, as `type` can be, stands for both.
+priv fn suggest_keywords(mut found: Suggestions, document: Document, site: CompletionSite, prefix: [u8]) {
+    let file = parsed_file(document)
+    let .Some(typed) = typed_word(file, site.offset) else { return }
+    let fresh = typed.word.is_none()
+    for word in keywords_at(file, typed, site) {
+        if !prefix_matches(word, prefix) || has_suggestion(found, word) { continue }
+        // Without a space, the keyword would join the name that follows the cursor.
+        let joins = fresh && is_name_continue(byte_at(file.source, site.offset.to_u64()))
+        if !offer(mut found, keyword_suggestion(word, joins)) {
+            if !is_closer(word) { continue }
+            // Any name can be found with a longer prefix, but a block has just one way to end.
+            let _ = found.entries.pop() catch { NotFound { .. } => return }
+            let _ = offer(mut found, keyword_suggestion(word, joins))
+        }
+    }
+}
+
+priv fn keyword_suggestion(word: str, joins: bool) -> Suggestion {
+    Suggestion {
+        name: word.clone(),
+        kind: .Keyword,
+        ty: .Unknown,
+        rank: if is_closer(word) { 0 } else { 8 },
+        insert: if joins { .Some("$word ") } else { .None },
+    }
+}
+
+priv fn is_closer(word: str) -> bool {
+    word == "end" || word == "else" || word == "elseif" || word == "until"
+}
+
+priv fn has_suggestion(found: Suggestions, name: str) -> bool {
+    for item in found.entries {
+        if item.name == name { return true }
+    }
+    false
+}
+
+priv fn keywords_at(file: ParsedFile, typed: TypedWord, site: CompletionSite) -> Vec<str> {
+    let words: Vec<str> = []
+    if typed.before == 0 {
+        push_statement_words(mut words, [])
+        return words
+    }
+    let previous = typed.before - 1
+    let token = file.tokens[previous]
+    if typed.word.is_none() && token.end == site.offset && touches_operand(token.kind) {
+        return words
+    }
+    // Parsed again without what follows the cursor, which the parser may have joined to what
+    // stands before it. No statement at the top level depends on the ones before it.
+    let base = top_statement_start(file.tree, previous.to_u32()).to_u64()
+    let tokens: Vec<Token> = Vec.with_capacity(typed.before - base + 1)
+    for i in base..typed.before {
+        tokens.push(file.tokens[i])
+    }
+    tokens.push(Token { kind: .Eof, start: site.start, end: site.start })
+    let tree = parse(file.source, tokens, file.tree.mode)
+    let head = ParsedFile { source: file.source, tokens, tree }
+    let last = (previous - base).to_u32()
+    let path = path_over(tree, last)
+    if push_declaration_words(mut words, head, path, last) {
+        return words
+    }
+    let owner = path[path.len() - 1]
+    let expected = expected_after(head, path, last)
+    if expected.is_none() {
+        let next = file.tokens[skip_comments(file.tokens, typed.next)].kind
+        push_continuations(mut words, tree, path, last, next)
+    }
+    let block = open_body(path, token.kind)
+    if block.is_none() {
+        if owner.kind == .Block {
+            block = .Some(path.len() - 1)
+        } else if expected.is_none() {
+            block = ends_statement(tree, path, last)
+        }
+    }
+    if block is .Some(count) {
+        if site.context == .Value {
+            push_statement_words(mut words, path[..count])
+        }
+        push_closers(mut words, file, path[..count], base.to_u32(), typed)
+    } else if expected == .Some(.Value) && !(owner.kind is .Bindings | .Error) {
+        if site.context == .Value {
+            for word in ["false", "function", "if", "nil", "not", "true"] {
+                words.push(word.clone())
+            }
+            if token.kind is .ReservedIf | .ReservedElseif | .ReservedWhile {
+                words.push("local")
+                words.push("const")
+            }
+        }
+        // The values of a `return` are optional.
+        if owner.kind == .Return {
+            push_closers(mut words, file, path[..path.len() - 2], base.to_u32(), typed)
+        }
+    }
+    words
+}
+
+/// The first token of the statement at the top level that `token` belongs to.
+priv fn top_statement_start(tree: Tree, token: u32) -> u32 {
+    let children = children_of(tree, tree.nodes[tree.root.to_u64()])
+    let after = std.slice.partition_point(children, { id => tree.nodes[id.to_u64()].first <= token })
+    if after == 0 { 0 } else { tree.nodes[children[after - 1].to_u64()].first }
+}
+
+/// Whether a keyword right after the token would touch the end of an operand or an attribute.
+priv fn touches_operand(kind: TokenKind) -> bool {
+    match kind {
+        .RParen | .RBracket | .RBrace | .Dot3 | .Greater | .Question | .Attribute => true,
+        .Number | .QuotedString | .RawString | .InterpStringSimple | .InterpStringEnd => true,
+        _ => false,
+    }
+}
+
+/// Adds what can follow the start of a declaration. Returns whether nothing else can.
+priv fn push_declaration_words(mut words: Vec<str>, head: ParsedFile, path: [Node], last: u32) -> bool {
+    let at = path.len() - 1
+    let owner = path[at]
+    let kind = head.tokens[last.to_u64()].kind
+    for i in 0..path.len() {
+        let list = path[i]
+        if list.kind != .AttributeList { continue }
+        if list.end == last + 1 && !lacks_end(head.tree, list) {
+            words.push("function")
+            if path[i - 1].kind != .FunctionExpr {
+                words.push("local")
+                words.push("const")
+                if i == 2 { words.push("export") }
+            }
+        }
+        return true
+    }
+    if owner.kind == .Local && kind is .ReservedLocal | .Name {
+        // A condition can declare a variable, but not a function.
+        if path[at - 1].kind == .Block { words.push("function") }
+        return true
+    }
+    if owner.kind == .TypeAlias && kind == .Name {
+        words.push("function")
+        return true
+    }
+    // With nothing after it, `export` is a variable to the parser.
+    if at == 2 && owner.kind == .Name && path[1].kind == .Error && path[1].first == last
+        && name_text(head, last) == b"export"
+    {
+        for word in ["const", "function", "local", "type"] {
+            words.push(word.clone())
+        }
+        return true
+    }
+    false
+}
+
+/// Adds what can go on with the expression or the loop header that the token `last` ends.
+/// `next` is what follows the cursor, and is not offered again.
+priv fn push_continuations(mut words: Vec<str>, tree: Tree, path: [Node], last: u32, next: TokenKind) {
+    let operator = false
+    let at = path.len() - 1
+    while at > 0 {
+        let child = path[at]
+        if child.kind == .Block || child.end != last + 1 || lacks_end(tree, child) { break }
+        // A method without its arguments is no value.
+        if child.kind == .Call && last_child(tree, child).end == last_child(tree, child).first { return }
+        at -= 1
+        let owner = path[at]
+        match owner.kind {
+            .Values | .Binary | .Unary | .CompoundAssign | .Field | .Repeat => operator = true,
+            .Group | .Arguments | .Index | .Typeof | .Interpolation => {
+                if lacks_end(tree, owner) { operator = true }
+            }
+            .Else => if path[at - 1].kind == .IfExpr { operator = true },
+            .While => {
+                operator = true
+                if next != .ReservedDo { words.push("do") }
+                break
+            }
+            .For | .ForIn => {
+                if child.kind == .Bindings {
+                    if next != .ReservedIn { words.push("in") }
+                } else if next != .ReservedDo {
+                    words.push("do")
+                }
+                break
+            }
+            .If | .ElseIf | .IfExpr if child.kind != .Else => {
+                operator = true
+                let chosen = std.slice.partition_point(children_of(tree, owner), { id =>
+                    tree.nodes[id.to_u64()].end <= last
+                })
+                if chosen == 0 {
+                    if next != .ReservedThen { words.push("then") }
+                } else {
+                    if !(next is .ReservedElse | .ReservedElseif) { words.push("else") }
+                    words.push("elseif")
+                }
+                break
+            }
+            _ => {}
+        }
+    }
+    if operator && !(next is .ReservedAnd | .ReservedOr | .Assign) {
+        words.push("and")
+        words.push("or")
+    }
+}
+
+/// How many nodes of `path` enclose the block that its last token, a `kind`, opens.
+priv fn open_body(path: [Node], kind: TokenKind) -> Option<u64> {
+    let at = path.len() - 1
+    let owner = path[at].kind
+    let opens = match kind {
+        .ReservedDo | .ReservedThen => {
+            // One in place of the other is an error of its own.
+            if owner == .Error {
+                at -= 1
+                owner = path[at].kind
+            }
+            owner is .Do | .While | .For | .ForIn | .If || owner == .ElseIf && path[at - 1].kind == .If
+        }
+        .ReservedElse => owner == .Else && path[at - 1].kind == .If,
+        .ReservedRepeat => owner == .Repeat,
+        .RParen => {
+            let signed = owner == .Parameters && path[at - 1].kind == .FunctionBody
+            if signed { at -= 1 }
+            signed
+        }
+        _ => false,
+    }
+    if opens { .Some(at + 1) } else { .None }
+}
+
+/// Adds the keywords that start a statement in the block inside `around`.
+priv fn push_statement_words(mut words: Vec<str>, around: [Node]) {
+    for word in ["const", "do", "for", "function", "if", "local", "repeat", "return", "type", "while"] {
+        words.push(word.clone())
+    }
+    if around.is_empty() { words.push("export") }
+    let at = around.len()
+    while at > 0 {
+        at -= 1
+        match around[at].kind {
+            .FunctionBody => return,
+            .While | .Repeat | .For | .ForIn => {
+                words.push("break")
+                words.push("continue")
+                return
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Adds what can end the block inside `around`, whose tokens count from `base`.
+priv fn push_closers(mut words: Vec<str>, file: ParsedFile, around: [Node], base: u32, typed: TypedWord) {
+    if around.is_empty() { return }
+    let opener = around[around.len() - 1]
+    let previous = (typed.before - 1).to_u32()
+    let path = path_over(file.tree, previous)
+    let at = path.len()
+    loop {
+        if at == 0 { return }
+        at -= 1
+        if path[at].kind == opener.kind && path[at].first == opener.first + base { break }
+    }
+    let word: TokenKind = if typed.word is .Some(i) { file.tokens[i.to_u64()].kind } else { .Eof }
+    if opener.kind == .Repeat {
+        if word == .ReservedUntil || lacks_closer(file, path[..at + 1], true) { words.push("until") }
+        return
+    }
+    if word == .ReservedEnd || lacks_closer(file, path[..at + 1], false) { words.push("end") }
+    if opener.kind is .If | .ElseIf {
+        words.push("elseif")
+        let whole = if opener.kind == .If { path[at] } else { path[at - 1] }
+        for id in children_of(file.tree, whole) {
+            let branch = file.tree.nodes[id.to_u64()]
+            if branch.kind is .ElseIf | .Else && branch.first > previous && typed.word != .Some(branch.first) {
+                return
+            }
+        }
+        words.push("else")
+    }
+}
+
+/// Whether one more `until` or `end` at the end of `path` closes a block that has none. The parser
+/// gives each closer to the innermost block, so the one that lacks it can be further out.
+priv fn lacks_closer(file: ParsedFile, path: [Node], repeats: bool) -> bool {
+    let at = path.len()
+    while at > 0 {
+        at -= 1
+        let node = path[at]
+        match node.kind {
+            .Repeat => {
+                if !repeats { return false }
+                // Only the condition may be missing.
+                let until = file.tokens[node.end.to_u64() - 1].kind == .ReservedUntil
+                    && first_child(file.tree, node).end < node.end
+                if lacks_end(file.tree, node) && !until { return true }
+            }
+            .If | .While | .For | .ForIn | .Do | .FunctionBody => {
+                if repeats { return false }
+                if lacks_end(file.tree, node) { return true }
+            }
+            .Group | .Arguments | .Index | .Table | .Typeof | .Interpolation | .IfExpr => return false,
+            _ => {}
+        }
+    }
+    false
+}

@@ -1,0 +1,245 @@
+namespace luau_lsp
+
+@derive(Copy, Eq, Show)
+priv enum SemanticKind {
+    None,
+    Namespace,
+    Type,
+    Class,
+    Enum,
+    TypeParameter,
+    Parameter,
+    Variable,
+    Property,
+    EnumMember,
+    Event,
+    Function,
+    Method,
+    Keyword,
+    Comment,
+    String,
+    Number,
+    Operator,
+    Decorator,
+}
+
+/// `modifiers` has the bit `1 << i` for each `SEMANTIC_MODIFIERS[i]`.
+@derive(Copy, Eq, Show)
+priv struct SemanticPaint {
+    kind: SemanticKind = .None,
+    modifiers: u8 = 0,
+}
+
+priv const PAINT_DECLARATION: u8 = 1
+priv const PAINT_DEFINITION: u8 = 2
+priv const PAINT_READONLY: u8 = 4
+priv const PAINT_DEPRECATED: u8 = 8
+priv const PAINT_MODIFICATION: u8 = 16
+priv const PAINT_LIBRARY: u8 = 32
+
+/// What to show for the tokens from `first` on.
+priv struct SemanticPainter {
+    first: u64,
+    paints: Vec<SemanticPaint>,
+}
+
+/// Replaces the kind and adds the modifiers. Ignores tokens that nobody asked for.
+priv fn paint_token(mut p: SemanticPainter, token: u32, kind: SemanticKind, modifiers: u8) {
+    let at = token.to_u64()
+    if at < p.first || at - p.first >= p.paints.len() { return }
+    p.paints[at - p.first].kind = kind
+    p.paints[at - p.first].modifiers |= modifiers
+}
+
+/// What to show for the tokens `first..end`. `configured` are the globals that a configuration
+/// names without a declaration.
+priv fn paint_tokens(
+    document: Document,
+    types: LocalTypes,
+    configured: [str],
+    first: u64,
+    end: u64,
+) -> SemanticPainter {
+    let p = SemanticPainter { first, paints: Vec.with_capacity(end - first) }
+    for i in first..end { p.paints.push(SemanticPaint { kind: lexical_paint(document.tokens[i].kind) }) }
+    if p.paints.is_empty() { return p }
+    let facts = call_facts(document)
+    for node in document.tree.nodes {
+        if node.end.to_u64() > first && node.first.to_u64() < end { paint_node(mut p, document, types, facts, node) }
+    }
+    paint_names(mut p, document, types, configured, facts)
+    p
+}
+
+/// The kind of a token that means the same everywhere. `<` and `>` can also be brackets.
+priv fn lexical_paint(kind: TokenKind) -> SemanticKind {
+    match kind {
+        .Comment | .BlockComment | .BrokenComment => .Comment,
+        .RawString | .QuotedString | .InterpStringSimple | .InterpStringBegin | .InterpStringMid | .InterpStringEnd
+            | .BrokenString | .BrokenInterpDoubleBrace => .String,
+        .Number => .Number,
+        .Attribute => .Decorator,
+        .Assign | .AddAssign | .SubAssign | .MulAssign | .DivAssign | .FloorDivAssign | .ModAssign | .PowAssign
+            | .ConcatAssign => .Operator,
+        .Plus | .Minus | .Star | .Slash | .FloorDiv | .Percent | .Caret | .Dot2 | .Hash => .Operator,
+        .Equal | .NotEqual | .LessEqual | .GreaterEqual => .Operator,
+        .Pipe | .Ampersand | .Question | .SkinnyArrow | .DoubleColon => .Operator,
+        .ReservedAnd | .ReservedBreak | .ReservedDo | .ReservedElse | .ReservedElseif | .ReservedEnd
+            | .ReservedFalse | .ReservedFor | .ReservedFunction | .ReservedIf | .ReservedIn | .ReservedLocal
+            | .ReservedNil | .ReservedNot | .ReservedOr | .ReservedRepeat | .ReservedReturn | .ReservedThen
+            | .ReservedTrue | .ReservedUntil | .ReservedWhile => .Keyword,
+        _ => .None,
+    }
+}
+
+/// Paints the names that only the syntax explains. The kind of a callee and of the parts of a
+/// qualified type is a hint, which `paint_names` replaces if it knows better.
+priv fn paint_node(mut p: SemanticPainter, document: Document, types: LocalTypes, facts: CallFacts, node: Node) {
+    let file = parsed_file(document)
+    let tree = document.tree
+    match node.kind {
+        .Binary => {
+            let operator = skip_comments(file.tokens, first_child(tree, node).end.to_u64())
+            if file.tokens[operator].kind is .Less | .Greater { paint_token(mut p, operator.to_u32(), .Operator, 0) }
+        }
+        .Call => {
+            let callee = plain_callee(tree, node)
+            if callee_token(tree, callee) is .Some(name) {
+                paint_token(mut p, name, if callee.kind == .Method { .Method } else { .Function }, 0)
+            }
+        }
+        .Member | .Method if !facts.deprecated.is_empty() => {
+            let name = last_child(tree, node)
+            if name.kind == .Name && function_key(document, node) is .Some(key) && facts.deprecated.contains(key) {
+                paint_token(mut p, name.first, .None, PAINT_DEPRECATED)
+            }
+        }
+        .Function => {
+            let target = declared_name(tree, node)
+            let name = if target.kind is .Member | .Method { last_child(tree, target) } else { target }
+            if name.kind != .Name { return }
+            // Without `local`, this gives a new value to a variable that already has a declaration.
+            let known = target.kind == .Name && target_at(document, name.first) is .Some(.Bound(_))
+            let modifiers = if known { PAINT_DEFINITION } else { PAINT_DECLARATION | PAINT_DEFINITION }
+            paint_token(mut p, name.first, if target.kind == .Method { .Method } else { .Function }, modifiers)
+        }
+        .Local => {
+            if find_child(tree, node, .Bindings) is .Some(bindings) {
+                paint_word(mut p, file, token_before(file.tokens, bindings.first))
+            }
+        }
+        // `function` can follow `const` or `export`.
+        .LocalFunction | .DeclareFunction => {
+            let keyword = token_before(file.tokens, declared_name(tree, node).first)
+            paint_word(mut p, file, token_before(file.tokens, keyword))
+            if node.kind == .DeclareFunction { paint_labels(mut p, file, node) }
+        }
+        .Export => paint_word(mut p, file, token_before(file.tokens, last_child(tree, node).first)),
+        .DeclareGlobal => paint_word(mut p, file, token_before(file.tokens, declared_name(tree, node).first)),
+        .TypeAlias | .TypeFunction | .Continue | .Typeof => paint_word(mut p, file, node.first),
+        .DeclareExtern => paint_extern(mut p, file, node),
+        .DeclareMethod => {
+            let name = declared_name(tree, node)
+            if name.kind == .Name { paint_token(mut p, name.first, .Method, PAINT_DECLARATION) }
+            paint_labels(mut p, file, node)
+        }
+        .TypeName => {
+            if node.child_count < 2 { return }
+            let member = child_at(file, node, 1)
+            if member.kind == .TypeArguments { return }
+            paint_token(mut p, node.first, .Namespace, 0)
+            if member.kind == .Name { paint_token(mut p, member.first, .Type, 0) }
+        }
+        .TypeProperty | .TypeIndexer => paint_type_field(mut p, file, node),
+        .TypeNamedParameter => paint_token(mut p, first_child(tree, node).first, .Parameter, PAINT_DECLARATION),
+        .Field => paint_field(mut p, document, types, node),
+        .Attribute if file.tokens[node.first.to_u64()].kind == .Name => paint_token(mut p, node.first, .Decorator, 0),
+        _ => {}
+    }
+}
+
+/// Paints a word that is a keyword where it stands but a name to the lexer.
+priv fn paint_word(mut p: SemanticPainter, file: ParsedFile, token: u32) {
+    if file.tokens[token.to_u64()].kind == .Name { paint_token(mut p, token, .Keyword, 0) }
+}
+
+/// Paints the parameters of a function without a body, which the resolver leaves out.
+priv fn paint_labels(mut p: SemanticPainter, file: ParsedFile, node: Node) {
+    let .Some(parameters) = find_child(file.tree, node, .Parameters) else { return }
+    for i in 0..parameters.child_count {
+        let parameter = child_at(file, parameters, i)
+        if parameter.kind != .Binding { continue }
+        let name = first_child(file.tree, parameter)
+        if name.kind == .Name { paint_token(mut p, name.first, .Parameter, PAINT_DECLARATION) }
+    }
+}
+
+/// Paints the words of `declare extern type T extends U with`, but not the two names.
+priv fn paint_extern(mut p: SemanticPainter, file: ParsedFile, node: Node) {
+    let at = node.first
+    for i in 0..node.child_count {
+        let child = child_at(file, node, i)
+        if child.kind is .Name | .Missing {
+            while at < child.first {
+                paint_word(mut p, file, at)
+                at += 1
+            }
+        } else if child.kind != .AttributeList {
+            // The first member. Everything before it is still part of the header.
+            while at < child.first {
+                paint_word(mut p, file, at)
+                at += 1
+            }
+            return
+        }
+        at = std.num.max(at, child.end)
+    }
+    while at < node.end {
+        paint_word(mut p, file, at)
+        at += 1
+    }
+}
+
+priv fn paint_type_field(mut p: SemanticPainter, file: ParsedFile, node: Node) {
+    let key = child_at(file, node, 0)
+    let modifiers = PAINT_DECLARATION
+    if node.first != key.first {
+        let word = name_text(file, node.first)
+        if word == b"read" || word == b"write" { paint_token(mut p, node.first, .Keyword, 0) }
+        if word == b"read" { modifiers |= PAINT_READONLY }
+    }
+    if node.kind != .TypeProperty || key.kind != .Name { return }
+    let value = last_child(file.tree, node)
+    while value.kind == .TypeGroup && value.child_count == 1 { value = first_child(file.tree, value) }
+    if value.kind != .TypeFunctionSignature {
+        paint_token(mut p, key.first, .Property, modifiers)
+        return
+    }
+    let kind = SemanticKind.Function
+    if find_child(file.tree, value, .TypeParameterList) is .Some(list) && list.child_count > 0 {
+        let first = first_child(file.tree, list)
+        if first.kind == .TypeNamedParameter && name_text(file, first.first) == b"self" { kind = .Method }
+    }
+    paint_token(mut p, key.first, kind, PAINT_DECLARATION)
+}
+
+/// Paints the key of `name = value` in a table.
+priv fn paint_field(mut p: SemanticPainter, document: Document, types: LocalTypes, node: Node) {
+    let tree = document.tree
+    let key = first_child(tree, node)
+    if node.child_count != 2 || key.kind != .Name || key.first != node.first { return }
+    let kind = SemanticKind.Property
+    let value = ungrouped(tree, last_child(tree, node))
+    if value.kind == .FunctionExpr {
+        kind = .Function
+        if find_child(tree, last_child(tree, value), .Parameters) is .Some(parameters) && parameters.child_count > 0
+            && first_child(tree, parameters).kind == .Binding
+            && name_text(parsed_file(document), first_child(tree, parameters).first) == b"self"
+        {
+            kind = .Method
+        }
+    } else if types.sites.lookup(key.first) is .Some(site) && callable_suggestion(types, site.ty) {
+        kind = .Function
+    }
+    paint_token(mut p, key.first, kind, PAINT_DECLARATION)
+}

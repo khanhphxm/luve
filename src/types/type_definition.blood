@@ -1,0 +1,300 @@
+namespace luau_lsp
+
+/// The most declarations that one type leads to. A union can have any number of members.
+priv const MAX_TYPE_ORIGINS: u64 = 64
+
+/// Where a type is declared, as far as the arena of one document tells.
+@derive(Eq)
+priv enum TypeOrigin {
+    /// The tokens `first..end` of the document itself.
+    Local(u32, u32),
+    /// An exported type of the module that `site` loads.
+    Exported { site: u32, name: str },
+    /// A type that the definition files of the document's profile share.
+    Ambient(str),
+    /// The class `name` of the definition file `path`, as profile revision `profile` read it.
+    Class { path: str, name: str, profile: u64 },
+    /// An alias of some module or definition file, which its own scope may hide.
+    Hidden(HiddenAlias),
+}
+
+@derive(Eq)
+priv struct HiddenAlias {
+    name: str,
+    generics: u64,
+    body: TypeNode,
+}
+
+priv struct OriginWalk {
+    found: Vec<TypeOrigin> = [],
+    seen: Set<u32> = [],
+    remaining: u64 = 4096,
+}
+
+/// The declarations of the type of the name at `token`, or of that name itself if it is a type.
+/// Empty if nothing in a source file declares it. Leaves the member of a type such as `M.T` to
+/// `imported_type_location`.
+priv fn type_origins(document: Document, types: LocalTypes, token: u32) -> Vec<TypeOrigin> {
+    let walk = OriginWalk {}
+    let target = target_at(document, token)
+    if target == .Some(Target.UnresolvedType) {
+        let file = parsed_file(document)
+        if types.store.ambient_types.lookup(token_str(file, file.tokens[token.to_u64()])) is .Some(id) {
+            add_named_origin(mut walk, document, types, id)
+        }
+        return walk.found
+    }
+    let bound = binding_at(document.resolution, token)
+    if bound is .Some(id) {
+        let binding = document.resolution.bindings[id.raw.to_u64()]
+        if binding.space != .Value {
+            return if binding.visible_from == NEVER_VISIBLE { [] } else { [.Local(binding.token, binding.token + 1)] }
+        }
+    }
+    let .Some(ty) = named_value_type(document, types, bound, target, token) else { return [] }
+    add_origins(mut walk, document, types, ty, 0)
+    if walk.found.is_empty() && bound is .Some(id) && written_shape(document, types, id, ty) is .Some(node) {
+        add_node_origin(mut walk, document, node)
+    }
+    walk.found
+}
+
+priv fn named_value_type(
+    document: Document,
+    types: LocalTypes,
+    bound: Option<BindingId>,
+    target: Option<Target>,
+    token: u32,
+) -> Option<TypeId> {
+    if target == .Some(Target.Global) {
+        let value = ambient_value(types, document, token)?
+        return .Some(if types.sites.lookup(token) is .Some(site) { site.ty } else { value })
+    }
+    if types.sites.lookup(token) is .Some(site) { return .Some(site.ty) }
+    if bound is .Some(id) {
+        return if type_at_token(types, id, token) is .Value(ty) { .Some(ty) } else { .None }
+    }
+    if !names_type_property(document, token) { return .None }
+    // The declaration comes before any copy with other type arguments.
+    for fields in types.store.tables {
+        for field in fields {
+            if field.key == .Name(token) { return .Some(field.value) }
+        }
+    }
+    .None
+}
+
+priv fn names_type_property(document: Document, token: u32) -> bool {
+    let tree: view Tree = document.tree
+    let node = tree.nodes[tree.root.to_u64()]
+    loop {
+        let .Some(child) = child_over(tree, node, token) else { return false }
+        node = child
+        if node.kind == .TypeProperty && first_child(tree, node).first == token { return true }
+    }
+}
+
+/// Follows a type to the names it was written with. Never looks behind the name of an alias.
+priv fn add_origins(mut walk: OriginWalk, document: Document, types: LocalTypes, ty: TypeId, depth: u64) {
+    if walk.remaining == 0 || depth == MAX_TYPE_DEPTH || !walk.seen.insert(ty.raw) { return }
+    walk.remaining -= 1
+    let store: view TypeStore = types.store
+    match store.nodes[ty.raw.to_u64()] {
+        .Named(id) => add_named_origin(mut walk, document, types, id),
+        .Applied(index) => add_named_origin(mut walk, document, types, store.applications[index.to_u64()].alias),
+        .Optional(inner) | .Suppressed(inner) => add_origins(mut walk, document, types, inner, depth + 1),
+        .Union(index) | .Intersection(index) => {
+            for member in store.joins[index.to_u64()] { add_origins(mut walk, document, types, member, depth + 1) }
+        }
+        .Extern(index) => add_class_origin(mut walk, document, store.classes[index.to_u64()]),
+        .Metatable(index) => {
+            // The metatable of an object is its class, and each object has a table of its own.
+            let parts = store.metatables[index.to_u64()]
+            let before = walk.found.len()
+            add_origins(mut walk, document, types, parts.meta, depth + 1)
+            if walk.found.len() == before { add_origins(mut walk, document, types, parts.base, depth + 1) }
+        }
+        .Table(index) => {
+            if fields_literal(document, store.tables[index.to_u64()]) is .Some(node) {
+                add_node_origin(mut walk, document, node)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn add_origin_once(mut walk: OriginWalk, move origin: TypeOrigin) {
+    if walk.found.len() < MAX_TYPE_ORIGINS && !walk.found.contains(origin) { walk.found.push(origin) }
+}
+
+priv fn add_named_origin(mut walk: OriginWalk, document: Document, types: LocalTypes, id: BindingId) {
+    let bindings = document.resolution.bindings.view_of()
+    let store: view TypeStore = types.store
+    if id.raw.to_u64() < bindings.len() {
+        let token = bindings[id.raw.to_u64()].token
+        add_origin_once(mut walk, .Local(token, token + 1))
+        return
+    }
+    let symbol = type_symbol(store, bindings, id)
+    if !(symbol.kind is .Alias | .Extern) { return }
+    let .Alias(index) = types.bindings[id.raw.to_u64()] else { return }
+    let alias: view AliasType = store.aliases[index.to_u64()]
+    let .Some(name) = (try std.text.from_utf8_slice(type_word(store, parsed_file(document), symbol.token))).ok() else { return }
+    let body = store.nodes[alias.body.raw.to_u64()]
+    if body is .Extern(class) && store.classes[class.to_u64()].name == name {
+        add_class_origin(mut walk, document, store.classes[class.to_u64()])
+        return
+    }
+    if store.ambient_types.lookup(name) == .Some(id) {
+        add_origin_once(mut walk, .Ambient(name))
+        return
+    }
+    let sites = types.imports.sites.keys_view()
+    let modules = types.imports.sites.values_view()
+    for i in 0..sites.len() {
+        if types.imports.modules[modules[i].to_u64()].exports.lookup(name) == .Some(id) {
+            add_origin_once(mut walk, .Exported { site: sites[i], name })
+            return
+        }
+    }
+    add_origin_once(mut walk, .Hidden(HiddenAlias { name, generics: alias.generics.len(), body }))
+}
+
+priv fn add_class_origin(mut walk: OriginWalk, document: Document, class: ExternClass) {
+    if class.origin.starts_with("/") {
+        add_origin_once(mut walk, .Class { path: class.origin.clone(), name: class.name.clone(), profile: class.profile })
+        return
+    }
+    // The classes of the document itself have no path.
+    if !class.origin.is_empty() { return }
+    if type_declaration(document, class.name, .DeclareExtern) is .Some(token) {
+        add_origin_once(mut walk, .Local(token, token + 1))
+    }
+}
+
+/// Goes to the name of the alias that `node` is the whole body of, if there is one.
+priv fn add_node_origin(mut walk: OriginWalk, document: Document, node: Node) {
+    let tree: view Tree = document.tree
+    let at = tree.nodes[tree.root.to_u64()]
+    while child_over(tree, at, node.first) is .Some(child) {
+        at = child
+        if at == node { break }
+        if at.kind == .TypeAlias && at.child_count > 1 && lone_type(tree, last_child(tree, at)) == node {
+            let name = declared_name(tree, at).first
+            add_origin_once(mut walk, .Local(name, name + 1))
+            return
+        }
+    }
+    add_origin_once(mut walk, .Local(node.first, node.end))
+}
+
+/// The table type or constructor that the fields come from. Fields that were joined from several
+/// have no one place.
+priv fn fields_literal(document: Document, fields: [TypeField]) -> Option<Node> {
+    let found: Option<Node> = .None
+    for field in fields {
+        let .Name(token) = field.key else { continue }
+        if token.to_u64() >= document.tokens.len() { return .None }
+        let .Some(node) = field_literal(document, token) else { continue }
+        if found is .Some(other) && other != node { return .None }
+        found = .Some(node)
+    }
+    found
+}
+
+/// The table that the key at `token` is written in or, as in `T.key = value`, added to.
+priv fn field_literal(document: Document, token: u32) -> Option<Node> {
+    let tree: view Tree = document.tree
+    let node = tree.nodes[tree.root.to_u64()]
+    loop {
+        let child = child_over(tree, node, token)?
+        if child.kind is .TypeProperty | .Field && node.kind is .TypeTable | .Table
+            && first_child(tree, child).first == token
+        {
+            return .Some(node)
+        }
+        if child.kind is .Member | .Method && last_child(tree, child).first == token {
+            let owner = first_child(tree, child)
+            if owner.kind != .Name { return .None }
+            return local_table(document, bound_target(target_at(document, owner.first)?)?)
+        }
+        node = child
+    }
+}
+
+/// The table constructor that is the only value of a local.
+priv fn local_table(document: Document, id: BindingId) -> Option<Node> {
+    let value = initializer(document, id)?
+    while value.kind == .Group { value = first_child(document.tree, value) }
+    if value.kind != .Table || is_reassigned(document, id) { return .None }
+    .Some(value)
+}
+
+priv fn is_reassigned(document: Document, id: BindingId) -> bool {
+    document.resolution.references.any({ use => use.access != .Read && use.target == Target.Bound(id) })
+}
+
+/// Where the type `ty` of a local is written out, when no field of it says so.
+priv fn written_shape(document: Document, types: LocalTypes, id: BindingId, ty: TypeId) -> Option<Node> {
+    let wanted: NodeKind = match types.store.nodes[ty.raw.to_u64()] {
+        .Table(_) => .TypeTable,
+        .Function(_) => .TypeFunctionSignature,
+        _ => return .None,
+    }
+    let tree: view Tree = document.tree
+    let token = document.resolution.bindings[id.raw.to_u64()].token
+    let node = tree.nodes[tree.root.to_u64()]
+    while node.kind != .Binding || node.first != token { node = child_over(tree, node, token)? }
+    if node.child_count > 1 {
+        let annotation = lone_type(tree, last_child(tree, node))
+        return if annotation.kind == wanted { .Some(annotation) } else { .None }
+    }
+    if wanted == .TypeTable { local_table(document, id) } else { .None }
+}
+
+/// The last statement of the file itself that declares the type `name`, by the token of the name.
+priv fn type_declaration(document: Document, name: str, kind: NodeKind) -> Option<u32> {
+    let file = parsed_file(document)
+    let spelling: [u8] = name
+    let found: Option<u32> = .None
+    for index in children_of(file.tree, file.tree.nodes[file.tree.root.to_u64()]) {
+        let node = file.tree.nodes[index.to_u64()]
+        if node.kind == .Export { node = last_child(file.tree, node) }
+        if node.kind != kind { continue }
+        let label = declared_name(file.tree, node)
+        if label.kind == .Name && name_text(file, label.first) == spelling { found = .Some(label.first) }
+    }
+    found
+}
+
+/// Every alias in `document`, in any scope, that can be `wanted`.
+priv fn matching_aliases(document: Document, wanted: HiddenAlias) -> Vec<u32> {
+    let file = parsed_file(document)
+    let spelling: [u8] = wanted.name
+    let found: Vec<u32> = []
+    for node in file.tree.nodes {
+        if node.kind != .TypeAlias || node.child_count < 2 { continue }
+        let label = declared_name(file.tree, node)
+        if label.kind != .Name || name_text(file, label.first) != spelling { continue }
+        let generics: u64 = if find_child(file.tree, node, .TypeParameters) is .Some(list) { list.child_count.to_u64() } else { 0 }
+        if generics == wanted.generics && may_have_body(file, lone_type(file.tree, last_child(file.tree, node)), wanted.body) {
+            found.push(label.first)
+        }
+    }
+    found
+}
+
+/// False only if the type written at `node` cannot be read as `body`. This tells an alias from
+/// another that hands it on under the same name, as in `export type T = Module.T`.
+priv fn may_have_body(file: ParsedFile, node: Node, body: TypeNode) -> bool {
+    if body == .Unavailable { return true }
+    match node.kind {
+        .TypeTable => body is .Table(_),
+        .TypeFunctionSignature => body is .Function(_),
+        .TypeUnion => body is .Union(_) | .Optional(_),
+        .TypeIntersection => body is .Intersection(_),
+        .TypeName if node.child_count > 1 && child_at(file, node, 1).kind == .Name && name_text(file, node.first) != b"Enum" =>
+            body is .Named(_) | .Applied(_),
+        _ => true,
+    }
+}

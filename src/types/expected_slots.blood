@@ -1,0 +1,209 @@
+namespace luau_lsp
+
+/// The indices of the nodes around a token, from the root to the innermost.
+priv fn nodes_over(tree: Tree, token: u32) -> Vec<u32> {
+    let path: Vec<u32> = [tree.root]
+    loop {
+        let children = children_of(tree, tree.nodes[path[path.len() - 1].to_u64()])
+        let i = std.slice.partition_point(children, { id => tree.nodes[id.to_u64()].end <= token })
+        if i == children.len() || tree.nodes[children[i].to_u64()].first > token { return path }
+        path.push(children[i])
+    }
+}
+
+/// Adds each type that a value starting at token `first` can have to `wanted`. Only what stands
+/// before it decides, since the parser may have taken the next statement for a missing value.
+priv fn expected_at(document: Document, types: LocalTypes, mut work: GenericMatch, first: u32, mut wanted: Vec<Term>, depth: u64) {
+    if !matching_step(mut work, depth) { return }
+    let tree = document.tree
+    if document.tokens[first.to_u64()].kind is .QuotedString | .RawString | .LBrace {
+        // The only argument of a call can go without parentheses.
+        let path = nodes_over(tree, first)
+        for i in 1..path.len() {
+            let node = tree.nodes[path[i].to_u64()]
+            if node.kind == .Arguments && node.first == first {
+                expect_argument(document, types, mut work, tree.nodes[path[i - 1].to_u64()], 0, mut wanted)
+                return
+            }
+        }
+    }
+    let .Some(opener) = prior_completion_token(document.tokens, first) else { return }
+    let path = nodes_over(tree, opener)
+    let at = path.len() - 1
+    if at == 0 { return }
+    let owner = tree.nodes[path[at].to_u64()]
+    let parent = tree.nodes[path[at - 1].to_u64()]
+    let kind = document.tokens[opener.to_u64()].kind
+    match owner.kind {
+        .Arguments if kind is .LParen | .Comma => {
+            expect_argument(document, types, mut work, parent, children_before(tree, owner, opener), mut wanted)
+        }
+        .Values if kind == .Comma => {
+            let index = children_before(tree, owner, opener)
+            if parent.kind == .Return {
+                expect_result(document, types, mut work, path, index, mut wanted, depth)
+            } else {
+                expect_target(document, types, parent, index, mut wanted)
+            }
+        }
+        .Return if kind == .ReservedReturn => expect_result(document, types, mut work, path, 0, mut wanted, depth),
+        .Local | .Assign if kind == .Assign => expect_target(document, types, owner, 0, mut wanted),
+        .Group if kind == .LParen => expected_at(document, types, mut work, owner.first, mut wanted, depth + 1),
+        .Binary if kind is .ReservedAnd | .ReservedOr => {
+            expected_at(document, types, mut work, owner.first, mut wanted, depth + 1)
+        }
+        .Binary if kind is .Equal | .NotEqual => {
+            if known_value(document, types, first_child(tree, owner)) is .Some(ty) { wanted.push(Term { ty }) }
+        }
+        .IfExpr | .ElseIf | .Else if kind is .ReservedThen | .ReservedElse => {
+            let i = at
+            while i > 0 && tree.nodes[path[i].to_u64()].kind is .ElseIf | .Else { i -= 1 }
+            let whole = tree.nodes[path[i].to_u64()]
+            if whole.kind == .IfExpr { expected_at(document, types, mut work, whole.first, mut wanted, depth + 1) }
+        }
+        .Field if kind == .Assign && parent.kind == .Table => {
+            // Any other key does not say which field it stands for.
+            if !names_field(document, owner) { return }
+            let name = field_name(document, first_child(tree, owner).first)
+            if name.is_none() { return }
+            let tables = expected_tables(document, types, mut work, parent, .Some(owner.first), depth)
+            for table in tables {
+                if table_value(document, types, table, name) is .Some(term) { wanted.push(term) }
+            }
+        }
+        .Table if kind is .LBrace | .Comma | .Semicolon => {
+            let tables = expected_tables(document, types, mut work, owner, .None, depth)
+            for table in tables {
+                if table_value(document, types, table, .None) is .Some(term) { wanted.push(term) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// How many children of a list end before the separator at token `at`.
+priv fn children_before(tree: Tree, list: Node, at: u32) -> u64 {
+    std.slice.partition_point(children_of(tree, list), { id => tree.nodes[id.to_u64()].end <= at })
+}
+
+/// The type of a name or a field that is already written, without a guess where it has none.
+priv fn known_value(document: Document, types: LocalTypes, value: Node) -> Option<TypeId> {
+    let node = ungrouped(document.tree, value)
+    let token = callee_token(document.tree, node)?
+    if types.sites.lookup(token) is .Some(site) {
+        // Which overload the unfinished arguments select is not known yet.
+        return if site.choice is .Ambiguous | .NoMatch { .None } else { .Some(site.ty) }
+    }
+    if node.kind != .Name {
+        let owner = types.receivers.lookup(prior_completion_token(document.tokens, token)?)?
+        return property_type(document, types, owner, token)
+    }
+    match target_at(document, token)? {
+        .Global => ambient_value(types, document, token),
+        .Bound(id) => if type_at_token(types, id, token) is .Value(ty) { .Some(ty) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The type of the field that the name at `token` reads from a value of type `owner`. A field that
+/// only this name declares does not count.
+priv fn property_type(document: Document, types: LocalTypes, owner: TypeId, token: u32) -> Option<TypeId> {
+    let name = name_text(parsed_file(document), token)
+    let search = MemberSearch { dot: true, typed: token }
+    let members = FoundMembers {}
+    collect_members(document, types, name, mut search, mut members, owner, 0)
+    let text = (try std.text.from_utf8_slice(name)).ok()?
+    if members.names.lookup(text) is .Some(.Value(ty)) { .Some(ty) } else { .None }
+}
+
+priv fn expect_argument(document: Document, types: LocalTypes, mut work: GenericMatch, call: Node, index: u64, mut wanted: Vec<Term>) {
+    if call.kind != .Call { return }
+    let callee = ungrouped(document.tree, first_child(document.tree, call))
+    let .Some(ty) = known_value(document, types, callee) else { return }
+    let .Some(function) = expected_function(document, types, mut work, Term { ty }) else { return }
+    let .Some(i) = signature_of(types.store, function.ty) else { return }
+    let slot = if callee.kind == .Method { index + 1 } else { index }
+    if expected_item(types.store, types.store.functions[i].parameters, slot) is .Some(item) {
+        wanted.push(Term { ty: item, scope: function.scope })
+    }
+}
+
+/// The one function that a type has besides nil.
+priv fn expected_function(document: Document, types: LocalTypes, mut work: GenericMatch, term: Term) -> Option<Term> {
+    let options: Vec<Operand> = []
+    push_options(types, document, mut work, .Type(term), mut options, 0)
+    let found: Option<Term> = .None
+    for option in options {
+        if option == .Primitive(.Nil) { continue }
+        let .Type(member) = option else { return .None }
+        if found.is_some() || signature_of(types.store, member.ty).is_none() { return .None }
+        found = .Some(member)
+    }
+    found
+}
+
+/// Takes a `Local` or an `Assign`, and the position of a variable in its list.
+priv fn expect_target(document: Document, types: LocalTypes, statement: Node, index: u64, mut wanted: Vec<Term>) {
+    let tree = document.tree
+    let .Some(list) = find_child(tree, statement, .Bindings) else { return }
+    if index >= list.child_count.to_u64() { return }
+    let target = child_node(tree, list, index.to_u32())
+    if statement.kind == .Local {
+        if target.child_count < 2 { return }
+        target = first_child(tree, target)
+    }
+    if target.kind == .Member {
+        if known_field(document, types, target) is .Some(ty) { wanted.push(Term { ty }) }
+        return
+    }
+    if target.kind != .Name { return }
+    let .Some(id) = binding_at(document.resolution, target.first) else { return }
+    // Without an annotation, a variable takes a value of any type.
+    let declared = document.resolution.bindings[id.raw.to_u64()].token
+    if document.tokens[skip_comments(document.tokens, declared.to_u64() + 1)].kind != .Colon { return }
+    if types.bindings[id.raw.to_u64()] is .Value(ty) { wanted.push(Term { ty }) }
+}
+
+/// What an assignment to the field `target` has to fit.
+priv fn known_field(document: Document, types: LocalTypes, target: Node) -> Option<TypeId> {
+    let name = last_child(document.tree, target)
+    if name.kind != .Name { return .None }
+    let owner = types.receivers.lookup(prior_completion_token(document.tokens, name.first)?)?
+    property_type(document, types, owner, name.first)
+}
+
+/// `path` leads to a `Return`. Only an annotation, or what is expected of the function itself, says
+/// what it has to return.
+priv fn expect_result(
+    document: Document,
+    types: LocalTypes,
+    mut work: GenericMatch,
+    path: [u32],
+    index: u64,
+    mut wanted: Vec<Term>,
+    depth: u64,
+) {
+    let tree = document.tree
+    let at = path.len() - 1
+    while at > 0 && tree.nodes[path[at].to_u64()].kind != .FunctionBody { at -= 1 }
+    if at == 0 { return }
+    if find_child(tree, tree.nodes[path[at].to_u64()], .TypeReturn).is_some() {
+        let .Some(ty) = type_of_body(types.signatures, path[at]) else { return }
+        push_result(types, Term { ty }, index, mut wanted)
+        return
+    }
+    let function = tree.nodes[path[at - 1].to_u64()]
+    if function.kind != .FunctionExpr { return }
+    let outer: Vec<Term> = []
+    expected_at(document, types, mut work, function.first, mut outer, depth + 1)
+    for term in outer {
+        if expected_function(document, types, mut work, term) is .Some(known) { push_result(types, known, index, mut wanted) }
+    }
+}
+
+priv fn push_result(types: LocalTypes, function: Term, index: u64, mut wanted: Vec<Term>) {
+    let .Some(i) = signature_of(types.store, function.ty) else { return }
+    if expected_item(types.store, types.store.functions[i].returns, index) is .Some(ty) {
+        wanted.push(Term { ty, scope: function.scope })
+    }
+}

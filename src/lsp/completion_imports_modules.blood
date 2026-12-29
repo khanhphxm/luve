@@ -1,0 +1,302 @@
+namespace luau_lsp
+
+/// How many entries of any kind a workspace may hold for all of it to be searched. In a larger one
+/// only the files beside the importer are suggested.
+priv const MAX_IMPORT_ENTRIES: u64 = 4096
+
+/// How many modules one request may read, and how much text in all.
+priv const MAX_IMPORT_READS: u64 = 16
+priv const MAX_IMPORT_READ_BYTES: u64 = 1_048_576
+
+/// Where the modules that a file can import are looked for.
+priv struct ModuleScope {
+    root: str,
+    /// The importer, as it is spelled below `root`.
+    path: str,
+    uri: str,
+    /// The revision of the sourcemap that places the importer. Zero if only files count.
+    map: u64,
+    /// The files that the importer already requires.
+    imported: Vec<str>,
+    /// Whether the file requires modules by path rather than by instance.
+    by_path: bool,
+}
+
+@derive(Copy)
+priv struct ModuleReads {
+    count: u64 = 0,
+    bytes: u64 = 0,
+    exhausted: bool = false,
+}
+
+/// `.None` if it is unknown what a path in the file at `uri` would lead to. A Roblox file without a
+/// place in a current sourcemap is one such.
+priv fn module_scope(
+    server: Server,
+    document: Document,
+    types: LocalTypes,
+    uri: str,
+) -> Option<ModuleScope> needs { std.sys.Fs, ConfigFiles } {
+    let .Some(active) = server.hover_cache else { return .None }
+    if active.uri != uri || !active.profile.reliable { return .None }
+    let path = workspace_path(server.roots, document.path?.clone())?
+    let root = server.roots[enclosing_root(server.roots, path)?].clone()
+    if path == root { return .None }
+    let scope = ModuleScope { root, path, uri: uri.clone(), map: active.profile.map, imported: [], by_path: false }
+    if types.store.roblox.is_some() {
+        if !stable_global(document, types, "script") { return .None }
+        let _ = scope_script(server, scope, scope.path)?
+    } else {
+        // Where a sourcemap places the file after all, files alone do not settle what a path means.
+        scope.map = 0
+        let .Ok(location) = try map_location(server.documents, scope.root, scope.path) else { return .None }
+        if location is .Some(place) && snapshot_index(server.maps, scope.root, place) is .Some(index) {
+            let .Current(map) = server.maps.snapshots[index].state else { return .None }
+            let .Ok(.None) = try mapped_script(map, path_below(scope.root, scope.path).to_owned()) else { return .None }
+        }
+    }
+    for site in active.sites {
+        if site.import is .Path(_) { scope.by_path = true }
+        if import_file(server, scope, uri, site.import) is .Some(file) { scope.imported.push(file) }
+    }
+    .Some(scope)
+}
+
+priv fn scope_map(server: Server, scope: ModuleScope) -> Option<view SourceMap> from { server } {
+    if scope.map == 0 { return .None }
+    for snapshot in server.maps.snapshots {
+        if snapshot.revision == scope.map && snapshot.root == scope.root {
+            return if snapshot.state is .Current(map) { .Some(map) } else { .None }
+        }
+    }
+    .None
+}
+
+/// The only script that the file at `path` is, in the sourcemap of `scope`.
+priv fn scope_script(server: Server, scope: ModuleScope, path: str) -> Option<u32> {
+    if !is_below(path, scope.root) { return .None }
+    let map = scope_map(server, scope)?
+    match try mapped_script(map, path_below(scope.root, path).to_owned()) {
+        .Ok(script) => script,
+        .Err(_) => .None,
+    }
+}
+
+/// The file that `import` leads to from the one at `importer`, or `.None` if there is any doubt.
+priv fn import_file(server: Server, scope: ModuleScope, importer: str, import: Import) -> Option<str>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let target: Option<str> = if scope.map != 0 {
+        let path = workspace_path(server.roots, file_path(importer)?)?
+        let script = scope_script(server, scope, path)?
+        let map = scope_map(server, scope)?
+        let found: Option<Option<str>> = try mapped_module(map, server.documents, scope.root, script, import, true)
+        found ?? .None
+    } else if import is .Path(specifier) {
+        match try resolve_file(server.roots, server.documents, importer, specifier, true) {
+            .Ok(found) => found,
+            .Err(_) => .None,
+        }
+    } else { .None }
+    file_path(target?)
+}
+
+priv fn module_choices(
+    server: Server,
+    scope: ModuleScope,
+    prefix: [u8],
+    mut choices: Vec<ImportChoice>,
+) needs { std.sys.Fs, ConfigFiles } {
+    if scope.map == 0 {
+        for path in importable_files(server, scope) {
+            let .Some(module) = module_path(path) else { continue }
+            if module == scope.root || path == scope.path { continue }
+            let name = std.path.file_name_view(module) ?? continue
+            if importable_name(name, prefix) {
+                choices.push(ImportChoice { name: name.to_owned(), source: .File(path.clone()) })
+            }
+        }
+        return
+    }
+    let .Some(script) = scope_script(server, scope, scope.path) else { return }
+    let .Some(map) = scope_map(server, scope) else { return }
+    for i in 0..map.nodes.len() {
+        let node: view Instance = map.nodes[i]
+        if node.class_name != "ModuleScript" || node.source.is_none() || !importable_name(node.name, prefix) { continue }
+        let target = i.to_u32()
+        if target == script || in_package_index(map, target) || instance_route(map, script, target).is_none() { continue }
+        choices.push(ImportChoice { name: node.name.clone(), source: .Instance(target) })
+    }
+}
+
+/// A name that a local can have. A file with a further suffix, as in `Main.server.luau`, has none.
+priv fn importable_name(name: str, prefix: [u8]) -> bool {
+    prefix_matches(name, prefix) && is_identifier(name) && name_kind(name) == .Name
+}
+
+/// Wally keeps the insides of packages in `_Index`, beside the modules that are meant for import.
+priv fn in_package_index(map: SourceMap, node: u32) -> bool {
+    let at = map.nodes[node.to_u64()].parent
+    while at is .Some(above) {
+        if map.nodes[above.to_u64()].name == "_Index" { return true }
+        at = map.nodes[above.to_u64()].parent
+    }
+    false
+}
+
+/// The Luau files in the workspace root of `scope`, on disk or open, or just those beside the
+/// importer if that is too much to search.
+priv fn importable_files(server: Server, scope: ModuleScope) -> Vec<str> needs { std.sys.Fs, ConfigFiles } {
+    let all: Option<Vec<str>> = try workspace_files(server, scope.root)
+    let files = if move all is .Some(paths) { move paths } else { sibling_files(scope) }
+    for document in server.documents.values_view() {
+        let .Some(path) = document.path else { continue }
+        if document.synced && source_file_name(path) && is_below(path, scope.root) && !files.contains(path) {
+            files.push(path.clone())
+        }
+    }
+    files.retain() { path => !path.contains("/_Index/") }
+    files
+}
+
+priv fn workspace_files(server: Server, root: str) -> Vec<str>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError, SettingsError }
+{
+    let directory = match move open_directory(root, root)? {
+        .Some(opened) => move opened,
+        .None => return [],
+    }
+    defer std.sys.Fs.close_quiet(move directory)
+    let search = SourceSearch {
+        paths: [],
+        configs: [],
+        path_bytes: 0,
+        entries: MAX_SOURCE_ENTRIES - MAX_IMPORT_ENTRIES,
+        reached: Vec.filled(server.roots.len(), false),
+        heeds_settings: true,
+        open_projects: open_project_directories(server.documents),
+    }
+    let policy = SourcePolicy { root: root.clone(), project: ProjectSettings {} }
+    find_sources(mut search, server.documents, server.roots, policy, directory, root, 0)?
+    search.paths
+}
+
+priv fn sibling_files(scope: ModuleScope) -> Vec<str> needs { std.sys.Fs, ConfigFiles } {
+    let directory = std.path.parent(scope.path) ?? "/"
+    let .Ok(entries) = try list_below(scope.root, directory) else { return [] }
+    let files: Vec<str> = []
+    for entry in entries {
+        if entry.kind == .File && source_file_name(entry.name) { files.push(child_path(directory, entry.name)) }
+    }
+    files
+}
+
+/// What to pass to `require` for `source`, or `.None` unless that is certain to load a module that
+/// the file does not load yet.
+priv fn module_expression(
+    server: Server,
+    document: Document,
+    types: LocalTypes,
+    scope: ModuleScope,
+    header: ImportHeader,
+    source: ImportSource,
+    mut reads: ModuleReads,
+) -> Option<str> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let (text, import, wanted) = match source {
+        .Service => return .None,
+        .File(path) => {
+            let specifier = file_specifier(scope, path)?
+            (quoted_specifier(specifier)?, Import.Path(specifier), path.clone())
+        }
+        .Instance(target) => {
+            let map = scope_map(server, scope)?
+            let script = scope_script(server, scope, scope.path)?
+            let route = instance_route(map, script, target)?
+            let wanted = std.path.join(scope.root, map.nodes[target.to_u64()].source?.clone())
+            if scope.by_path {
+                let specifier = instance_specifier(map, route)?
+                (quoted_specifier(specifier)?, Import.Path(specifier), wanted)
+            } else {
+                let (text, steps) = instance_expression(document, types, map, route, header)?
+                (text, Import.InstancePath(steps), wanted)
+            }
+        }
+    }
+    let file = import_file(server, scope, scope.uri, import)?
+    if file != wanted || scope.imported.contains(file) || !gives_value(server, scope, file, mut reads) { return .None }
+    .Some(text)
+}
+
+/// The path from the importer to the file at `path`. A module above the importer has none, as it
+/// most likely loads the importer itself.
+priv fn file_specifier(scope: ModuleScope, path: str) -> Option<str> {
+    let module = module_path(path)?
+    let own = module_path(scope.path)?
+    if is_below(module, own) {
+        // Only an `init` file stands for the directory that holds it.
+        return if is_below(scope.path, own) { .Some("@self/${path_below(own, module)}") } else { .None }
+    }
+    let base = parent_module(scope.root, own)?
+    if base == module || is_below(base, module) { return .None }
+    let ups = ""
+    while !is_below(module, base) {
+        base = parent_module(scope.root, base)?
+        ups.push("../")
+    }
+    .Some("${if ups == "" { "./" } else { ups }}${path_below(base, module)}")
+}
+
+/// `specifier` as a string literal, if it needs no escapes.
+priv fn quoted_specifier(specifier: str) -> Option<str> {
+    for i in 0..specifier.len() {
+        let byte = specifier.byte(i)
+        if byte < 32 || byte == 127 || byte == '"' || byte == '\\' { return .None }
+    }
+    .Some("\"$specifier\"")
+}
+
+/// Whether the file at `path` is a module that gives a value and does not itself load the importer.
+priv fn gives_value(server: Server, scope: ModuleScope, path: str, mut reads: ModuleReads) -> bool
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+{
+    if reads.count == MAX_IMPORT_READS || reads.bytes >= MAX_IMPORT_READ_BYTES {
+        reads.exhausted = true
+        return false
+    }
+    reads.count += 1
+    let .Some(text) = importable_text(server, scope.root, path) else { return false }
+    reads.bytes += text.len()
+    let module = closed_document(move text)
+    let .Ok(.Some(resolved)) = try cached_resolution(mut module, parse_mode(path), true) else { return false }
+    if !(module_value_state(resolved) is .Returned | .Open) { return false }
+    let uri = file_uri(path)
+    for site in typed_sites(resolved) {
+        if import_file(server, scope, uri, site.import) is .Some(file)
+            && workspace_path(server.roots, file) is .Some(loaded) && loaded == scope.path { return false }
+    }
+    true
+}
+
+priv fn importable_text(server: Server, root: str, path: str) -> Option<std.bytes.Bytes>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    match file_overlay(server.documents, path) {
+        .Open(uri) => {
+            let text = std.bytes.Bytes.new()
+            text.push_bytes(document_text(server.documents, uri)?)
+            return .Some(text)
+        }
+        .Unavailable => return .None,
+        .Absent => {}
+    }
+    let found = try open_module(root, path)
+    let fd = match move found {
+        .Ok(.Some(opened)) => move opened,
+        .Ok(.None) | .Err(_) => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = (try module_stat(fd)).ok()?
+    if stat.kind != .File || stat.len > MAX_IMPORT_READ_BYTES { return .None }
+    (try read_module(fd, stat)).ok()
+}

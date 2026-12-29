@@ -1,0 +1,269 @@
+namespace luau_lsp
+
+priv const QUICK_FIX: str = "quickfix"
+priv const ORGANIZE_IMPORTS: str = "source.organizeImports"
+
+/// The most problems of one request that fixes are looked for. A fix can parse other files.
+priv const MAX_FIXED_PROBLEMS: u64 = 16
+
+priv struct ActionRequest {
+    uri: str,
+    range: Range,
+    /// The kinds that the client wants, or `.None` for whatever fits the range.
+    only: Option<Vec<str>>,
+}
+
+/// Replaces the text at `span`, which is empty for an insertion.
+priv struct TextChange {
+    span: ByteSpan,
+    text: str,
+}
+
+/// `changes` are in source order and do not overlap.
+priv struct CodeAction {
+    title: str,
+    kind: str = QUICK_FIX,
+    changes: Vec<TextChange>,
+    /// The problems that this fixes.
+    fixes: Vec<Diagnostic> = [],
+    preferred: bool = false,
+}
+
+/// Whether the client takes `CodeAction` literals. Without them only commands may be sent, and
+/// there are none here, so the capability must not be offered.
+priv fn offers_action_literals(capabilities: std.json.Cursor) -> bool {
+    try {
+        let .Some(support) = text_document_support(capabilities, "codeAction")? else { return false }
+        support.opt_field("codeActionLiteralSupport")? is .Some(literals) && literals.kind()? == .Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Answers `textDocument/codeAction` with edits to the current text. The problems that the client
+/// sends may be out of date, so those of the current text are found again.
+priv fn respond_actions(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    try {
+        answer_actions(id, mut server, params, mut out)?
+    } catch {
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+priv fn answer_actions(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let request = action_request(params) catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid codeAction params"),
+    }
+    let encoding = server.encoding
+    let document = requested_document(mut server.documents, request.uri)?
+    let start = requested_offset(document, request.range.start, encoding)?
+    let end = requested_offset(document, request.range.end, encoding)?
+    if start > end {
+        fail jsonrpc.RpcError.invalid_params("the range ends before it starts")
+    }
+    let range = ByteSpan { start: start.to_u32(), end: end.to_u32() }
+    let actions = find_actions(mut server, request, range)?
+    let document = requested_document(mut server.documents, request.uri)?
+    let w = begin_result(id, std.mem.take(mut out))
+    w.begin_array()
+    for action in actions {
+        write_action(mut w, server, document, request.uri, action)?
+    }
+    w.end_array()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+priv fn action_request(params: [u8]) -> ActionRequest fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(params)
+    let context = cursor.field("context")?
+    let sent = context.field("diagnostics")?
+    while sent.next_elem()? is .Some(diagnostic) {
+        let _ = diagnostic.field("range")?.decode<Range>()?
+    }
+    let only: Option<Vec<str>> = .None
+    if context.opt_field("only")? is .Some(list) {
+        let kinds = list
+        let wanted: Vec<str> = []
+        while kinds.next_elem()? is .Some(kind) {
+            wanted.push(kind.as_str()?)
+        }
+        only = .Some(move wanted)
+    }
+    ActionRequest { uri: document_uri(params)?, range: cursor.field("range")?.decode<Range>()?, only }
+}
+
+/// Whether the client wants actions of `kind`, by its name or that of a kind around it. Actions
+/// for a whole file are only wanted by name.
+priv fn wants_kind(request: ActionRequest, kind: str) -> bool {
+    let .Some(only) = request.only else { return kind == QUICK_FIX }
+    only.any({ wanted => wanted.is_empty() || wanted == kind || kind.starts_with("$wanted.") })
+}
+
+/// Nothing for a file with syntax errors, as what its names mean is unreliable.
+priv fn find_actions(
+    mut server: Server,
+    request: ActionRequest,
+    range: ByteSpan,
+) -> Vec<CodeAction> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let fixes = wants_kind(request, QUICK_FIX)
+    let organizes = wants_kind(request, ORGANIZE_IMPORTS)
+    if !fixes && !organizes || parse_mode(request.uri) == .Definition { return [] }
+    let document = requested_document(mut server.documents, request.uri)?
+    if !document.tree.errors.is_empty() { return [] }
+    let policy = if document.path is .Some(path) {
+        report_policy(server.documents, server.roots, path) catch {
+            error => fail jsonrpc.RpcError.new(REQUEST_FAILED, settings_message(error)),
+        }
+    } else {
+        ReportPolicy {}
+    }
+    let problems: Vec<Diagnostic> = []
+    if fixes {
+        // The imports of this report are left alone, as they stand for what the client was sent.
+        let (found, _) = source_report(
+            mut server.typed, mut server.maps, mut server.hover_cache, server.roots, server.documents, document,
+            request.uri, policy,
+        )
+        for problem in move found {
+            if problems.len() == MAX_FIXED_PROBLEMS { break }
+            if range_meets(range, problem.span) { problems.push(move problem) }
+        }
+    }
+    if problems.is_empty() && !organizes { return [] }
+    let types = active_types(
+        mut server.hover_cache, mut server.typed, mut server.maps, server.roots, server.documents, document, request.uri,
+    )
+    let actions: Vec<CodeAction> = []
+    let ignore = lint_options(policy).unused_ignore
+    for problem in problems {
+        match problem.code {
+            "unknown-global" | "undefined-variable" => {
+                let spelling = spelling_fix(document, types, problem)
+                let only = spelling.is_none()
+                add_action(mut actions, move spelling)
+                add_action(mut actions, import_fix(server, document, types, request.uri, problem, only))
+            }
+            "unknown-property" | "unknown-type" => add_action(mut actions, spelling_fix(document, types, problem)),
+            "unused-variable" => add_action(mut actions, unused_fix(document, problem, ignore)),
+            _ => {}
+        }
+        add_action(mut actions, statement_filter(document, problem))
+        add_action(mut actions, file_filter(document, problem))
+    }
+    if organizes {
+        let changes = organize_services(document, types)
+        if !changes.is_empty() {
+            actions.push(CodeAction { title: "Sort service imports", kind: ORGANIZE_IMPORTS, changes })
+        }
+    }
+    actions
+}
+
+/// Whether `span` has part of `range` in it. A cursor also counts at either end of `span`.
+priv fn range_meets(range: ByteSpan, span: ByteSpan) -> bool {
+    if range.start == range.end || span.start == span.end {
+        range.start <= span.end && range.end >= span.start
+    } else {
+        range.start < span.end && range.end > span.start
+    }
+}
+
+/// Adds `found`, or if there already is an action with the same edit, notes that it also fixes
+/// what `found` does.
+priv fn add_action(mut actions: Vec<CodeAction>, move found: Option<CodeAction>) {
+    let .Some(action) = move found else { return }
+    for i in 0..actions.len() {
+        if actions[i].title == action.title && same_changes(actions[i].changes, action.changes) {
+            for problem in move action.fixes { actions[i].fixes.push(move problem) }
+            return
+        }
+    }
+    actions.push(move action)
+}
+
+priv fn same_changes(a: [TextChange], b: [TextChange]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].span != b[i].span || a[i].text != b[i].text { return false }
+    }
+    true
+}
+
+priv fn write_action(
+    mut w: std.json.Writer,
+    server: Server,
+    document: Document,
+    uri: str,
+    action: CodeAction,
+) fails { jsonrpc.RpcError } {
+    let encoding = server.encoding
+    w.begin_object()
+    w.field_str("title", action.title)
+    w.field_str("kind", action.kind)
+    if !action.fixes.is_empty() {
+        let positions = report_positions(document.text, document.line_starts, action.fixes, encoding)?
+        w.key("diagnostics")
+        let problems = Problems { version: .None, diagnostics: action.fixes.clone(), positions }
+        write_problems(mut w, problems, uri, server.related_information)?
+    }
+    if action.preferred { w.field_bool("isPreferred", true) }
+    w.key("edit")
+    w.begin_object()
+    if server.document_changes {
+        w.key("documentChanges")
+        w.begin_array()
+        w.begin_object()
+        w.key("textDocument")
+        w.begin_object()
+        w.field_str("uri", uri)
+        w.field_i64("version", document.version.to_i64())
+        w.end_object()
+        w.key("edits")
+    } else {
+        w.key("changes")
+        w.begin_object()
+        w.key(uri)
+    }
+    write_changes(mut w, document, encoding, action.changes)?
+    w.end_object()
+    if server.document_changes { w.end_array() }
+    w.end_object()
+    w.end_object()
+}
+
+priv fn write_changes(
+    mut w: std.json.Writer,
+    document: Document,
+    encoding: Encoding,
+    changes: [TextChange],
+) fails { jsonrpc.RpcError } {
+    let offsets: Vec<u32> = Vec.with_capacity(changes.len() * 2)
+    for change in changes {
+        offsets.push(change.span.start)
+        offsets.push(change.span.end)
+    }
+    let positions = positions_at(document.text, document.line_starts, offsets, encoding) catch {
+        std.Malformed { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "an edit has no valid position"),
+    }
+    w.begin_array()
+    for i in 0..changes.len() {
+        w.begin_object()
+        w.field("range", Range { start: positions[i * 2], end: positions[i * 2 + 1] })
+        w.field_str("newText", changes[i].text)
+        w.end_object()
+        // `]}]}}]}`
+        check_response_size(w, 7)?
+    }
+    w.end_array()
+}

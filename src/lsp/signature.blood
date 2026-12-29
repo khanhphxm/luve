@@ -1,0 +1,140 @@
+namespace luau_lsp
+
+/// Answers `textDocument/signatureHelp` with the ways to call the function whose arguments are at
+/// the position, or `null` if none is known.
+priv fn respond_signature(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    try {
+        signature_help(id, mut server, params, mut out)?
+    } catch {
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+/// A callable and its text. `slot` is its parameter at the cursor, or `.None` past the last one.
+priv struct ShownSignature {
+    label: SignatureLabel,
+    slot: Option<u64>,
+}
+
+priv fn signature_help(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let (uri, position) = try {
+        (document_uri(params)?, std.json.Cursor.new(params).field("position")?.decode<Position>()?)
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid signature help params"),
+    }
+    let document = requested_document(mut server.documents, uri)?
+    let offset = requested_offset(document, position, server.encoding)?
+    let .Some(site) = argument_site(document, offset.to_u32()) else {
+        jsonrpc.encode_result_null_into(id, mut out)
+        return
+    }
+    let types = active_types(mut server.hover_cache, mut server.typed, mut server.maps, server.roots, server.documents, document, uri)
+    let callee = if site.callee.kind == .Instantiate { first_child(document.tree, site.callee) } else { site.callee }
+    let given: u64 = if callee.kind == .Method { 1 } else { 0 }
+    let token = callee_token(document.tree, callee)
+    let name: [u8] = if token is .Some(at) { name_text(parsed_file(document), at) } else { b"function" }
+    let ways: Vec<Callable> = []
+    let shown: Vec<ShownSignature> = []
+    if callee_type(document, types, callee) is .Some(ty) {
+        for way in callables(document, types, ty, given) {
+            let .Some(label) = signature_label(document, types, name, way) else { continue }
+            let count = label.parameters.len()
+            let at = site.active.to_u64()
+            let slot: Option<u64> = if at < count { .Some(at) } else if label.open { .Some(count - 1) } else { .None }
+            ways.push(way)
+            shown.push(ShownSignature { label: move label, slot })
+        }
+    }
+    if shown.is_empty() {
+        jsonrpc.encode_result_null_into(id, mut out)
+        return
+    }
+    let kept: Option<u64> = .None
+    if selected_label(params) is .Some(label) {
+        for i in 0..shown.len() {
+            if shown[i].label.text == label {
+                kept = .Some(i)
+                break
+            }
+        }
+    }
+    let active = active_callable(document, types, site, ways, kept)
+    let docs = profile_docs(server.typed.environments, server.hover_cache)
+    let symbol: Option<str> = if docs.is_some() && token is .Some(at) { hover_symbol(types, document, at) } else { .None }
+    let support = server.signatures
+    let w = begin_result(id, std.mem.take(mut out))
+    w.begin_object()
+    w.key("signatures")
+    w.begin_array()
+    for item in shown {
+        w.begin_object()
+        w.field_str("label", item.label.text)
+        write_parameters(mut w, item.label, support.offsets)
+        if support.each_active { write_slot(mut w, item, support) }
+        if docs is .Some(index) && symbol is .Some(key) { write_documentation(mut w, index, key, support.format) }
+        w.end_object()
+        check_response_size(w, 128)?
+    }
+    w.end_array()
+    w.field_u64("activeSignature", active)
+    write_slot(mut w, shown[active], support)
+    w.end_object()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+/// An index past the last parameter also says that none is active, to clients that do not take
+/// `null`.
+priv fn write_slot(mut w: std.json.Writer, item: ShownSignature, support: SignatureSupport) {
+    if item.slot is .Some(at) {
+        w.field_u64("activeParameter", at)
+    } else if support.none_active {
+        w.key("activeParameter")
+        w.null()
+    } else {
+        w.field_u64("activeParameter", item.label.parameters.len())
+    }
+}
+
+/// The offsets count UTF-16 units, whatever encoding positions have.
+priv fn write_parameters(mut w: std.json.Writer, label: SignatureLabel, offsets: bool) {
+    w.key("parameters")
+    w.begin_array()
+    let at: u64 = 0
+    let units: u64 = 0
+    for span in label.parameters {
+        w.begin_object()
+        if offsets {
+            w.key("label")
+            w.begin_array()
+            units += utf16_units(label.text[at..span.start.to_u64()])
+            w.value(units)
+            units += utf16_units(label.text[span.start.to_u64()..span.end.to_u64()])
+            w.value(units)
+            w.end_array()
+            at = span.end.to_u64()
+        } else {
+            w.field_str("label", label.text[span.start.to_u64()..span.end.to_u64()])
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn utf16_units(text: [u8]) -> u64 {
+    let units: u64 = 0
+    for b in text {
+        if b & 0xC0 != 0x80 { units += if b >= 0xF0 { 2 } else { 1 } }
+    }
+    units
+}

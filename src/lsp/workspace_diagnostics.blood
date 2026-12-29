@@ -1,0 +1,221 @@
+namespace luau_lsp
+
+/// The reports that the client still holds from an earlier `workspace/diagnostic`.
+priv struct PreviousReports {
+    /// The `resultId` for each of the job's `uris`, by index.
+    ids: Vec<Option<str>>,
+    /// The URIs of files that are no longer part of the workspace, as the client wrote them.
+    gone: Vec<str>,
+}
+
+priv struct PreviousReport {
+    uri: str,
+    id: str,
+}
+
+/// Starts `workspace/diagnostic`.
+priv fn start_diagnostics(mut server: Server, params: [u8]) -> WorkspaceJob
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let held = previous_reports(params) catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid workspace diagnostic params"),
+    }
+    let uris = job_uris(server)?
+    let ids: Vec<Option<str>> = Vec.with_capacity(uris.len())
+    for uri in uris {
+        ids.push(if held.remove(report_key(uri)) is .Some(report) { .Some(report.id.clone()) } else { .None })
+    }
+    let gone: Vec<str> = []
+    while held.pop_first() is .Some((_, report)) {
+        // `textDocument/diagnostic` still answers for a document that is open.
+        if server.documents.index_of_str_opt(report.uri).is_none() {
+            gone.push(report.uri.clone())
+        }
+    }
+    WorkspaceJob { kind: .Diagnostics(PreviousReports { ids, gone }), uris }
+}
+
+/// By `report_key`, as a client may escape a URI differently than the server did.
+priv fn previous_reports(params: [u8]) -> std.BTreeMap<str, PreviousReport> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(params)
+    let _ = cursor.opt_str_raw("identifier")?
+    let held: std.BTreeMap<str, PreviousReport> = std.BTreeMap.new()
+    let reports = cursor.field("previousResultIds")?
+    while reports.next_elem()? is .Some(report) {
+        let uri = report.field("uri")?.as_str()?
+        let id = report.field("value")?.as_str()?
+        held.insert(report_key(uri), PreviousReport { uri, id })
+    }
+    held
+}
+
+priv fn report_key(uri: str) -> str {
+    file_path(uri) ?? uri.clone()
+}
+
+/// Writes the report of one file, or in the last step those that clear the files that are gone. Then
+/// it returns true.
+priv fn advance_diagnostics(mut job: WorkspaceJob, mut server: Server, mut w: std.json.Writer) -> bool
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let at = job.next
+    if at == job.uris.len() {
+        let .Diagnostics(previous) = job.kind else { assert false }
+        for uri in previous.gone {
+            write_cleared(mut w, uri)?
+        }
+        return true
+    }
+    job.next += 1
+    let uri = job.uris[at]
+    let found = if server.documents.index_of_str_opt(uri) is .Some(index) {
+        spend_job(mut job.remaining, server.documents.values_view()[index].text.len())?
+        open_problems(mut server, index, uri)?
+    } else {
+        closed_problems(mut server, uri, mut job.remaining)?
+    }
+    let .Diagnostics(previous) = job.kind else { assert false }
+    if found is .Some(problems) {
+        write_file_report(mut w, problems, uri, server.related_information, previous.ids[at])?
+    } else if previous.ids[at].is_some() {
+        write_cleared(mut w, uri)?
+    }
+    false
+}
+
+/// `document_problems` for the document at `index`.
+priv fn open_problems(mut server: Server, index: u64, uri: str) -> Option<Problems>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    // Clients show an open document's own report rather than this one. `imports` must go on to
+    // describe that one, or a change to a dependency would not be noticed.
+    let documents = server.documents.values_view_mut()
+    let imports = std.mem.replace(mut documents[index].imports, ReportInputs {})
+    let active = server.hover_cache is .Some(types) && types.uri == uri
+    // The types of the document that the user is in are kept.
+    let cache: Option<HoverCache> = if active { std.mem.take(mut server.hover_cache) } else { .None }
+    let found = try document_problems(
+        mut server.documents, server.roots, mut server.typed, mut server.maps, mut cache, server.encoding, uri,
+    )
+    if active {
+        server.hover_cache = move cache
+    }
+    if !imports.generations.is_empty() {
+        let documents = server.documents.values_view_mut()
+        documents[index].imports = move imports
+    }
+    let problems = found?
+    if problems.is_none() {
+        fail workspace_error("$uri is out of sync")
+    }
+    problems
+}
+
+/// `.None` if the file was deleted since it was listed. Nothing is kept of the file but what
+/// `server.typed` holds of any module.
+priv fn closed_problems(mut server: Server, uri: str, mut remaining: u64) -> Option<Problems>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let .Some(path) = file_path(uri) else { return .None }
+    let policy = report_policy(server.documents, server.roots, path) catch {
+        error => fail jsonrpc.RpcError.new(REQUEST_FAILED, settings_message(error)),
+    }
+    if policy.file.ignored {
+        return .Some(Problems { version: .None, diagnostics: [], positions: [] })
+    }
+    let source = listed_document(server.roots, path) catch {
+        ModuleError.Unavailable => return .Some(unread_problems("it cannot be read safely")),
+        ModuleError.Limit => return .Some(unread_problems("it is larger than ${MAX_MODULE_BYTES / 1_048_576} MiB")),
+        ModuleError.InvalidText => return .Some(unread_problems("it is not valid UTF-8")),
+    }
+    let .Some(closed) = source else { return .None }
+    spend_job(mut remaining, closed.text.len())?
+    let checked = cached_resolution(mut closed, parse_mode(uri), false) catch {
+        std.sys.IoError { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "system random source failed"),
+    }
+    let .Some(document) = checked else { return .None }
+    let cache: Option<HoverCache> = .None
+    let (diagnostics, _) = source_report(
+        mut server.typed, mut server.maps, mut cache, server.roots, server.documents, document, uri, policy,
+    )
+    let positions = report_positions(document.text, document.line_starts, diagnostics, server.encoding)?
+    .Some(Problems { version: .None, diagnostics, positions })
+}
+
+/// One such file must not hide the problems of all others, and an empty report would call it sound.
+priv fn unread_problems(reason: str) -> Problems {
+    let start = TEXT_START.position
+    Problems {
+        version: .None,
+        source: "luau-lsp",
+        diagnostics: [Diagnostic {
+            span: ByteSpan { start: 0, end: 0 },
+            code: "unreadable-file",
+            severity: .Warning,
+            message: "This file was not checked: $reason",
+            related: .None,
+        }],
+        positions: [start, start],
+    }
+}
+
+/// Writes a `WorkspaceDocumentDiagnosticReport`. Its `resultId` stands for the diagnostics alone, so
+/// a client that still holds the same ones is told only that.
+priv fn write_file_report(
+    mut w: std.json.Writer,
+    problems: Problems,
+    uri: str,
+    related: bool,
+    previous: Option<str>,
+) fails { jsonrpc.RpcError } {
+    let items = std.json.Writer.new()
+    let detailed = related
+    write_problems(mut items, problems, uri, related) catch {
+        error => {
+            if !related {
+                fail error
+            }
+            // Each related location repeats the URI, so the report may fit with inline notes.
+            detailed = false
+            items = std.json.Writer.new()
+            write_problems(mut items, problems, uri, false)?
+        },
+    }
+    let id = "${std.hash.xxh64(items.view_of(), 0)}"
+    let unchanged = previous is .Some(known) && known == id
+    begin_file_report(mut w, uri, if unchanged { "unchanged" } else { "full" }, problems.version)
+    w.field_str("resultId", id)
+    if !unchanged {
+        w.key("items")
+        write_problems(mut w, problems, uri, detailed)?
+    }
+    w.end_object()
+    // `]}}`
+    check_response_size(w, 3)?
+}
+
+/// Without a `resultId`, so the client does not ask about the file again.
+priv fn write_cleared(mut w: std.json.Writer, uri: str) fails { jsonrpc.RpcError } {
+    begin_file_report(mut w, uri, "full", .None)
+    w.key("items")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    // `]}}`
+    check_response_size(w, 3)?
+}
+
+priv fn begin_file_report(mut w: std.json.Writer, uri: str, kind: str, version: Option<i32>) {
+    w.begin_object()
+    w.field_str("uri", uri)
+    if version is .Some(number) {
+        w.field_i64("version", number.to_i64())
+    } else {
+        w.field_null("version")
+    }
+    w.field_str("kind", kind)
+}

@@ -1,0 +1,196 @@
+namespace luau_lsp
+
+/// A statement or function whose block starts right after some token.
+@derive(Copy)
+priv struct OpenedBlock {
+    node: Node,
+    /// The token whose line the closing keyword lines up with.
+    start: u64,
+}
+
+/// Closes the block that starts at the end of the line above `line`, if that block lacks its closing
+/// keyword. `cursor` is on `line`, which was just added.
+///
+/// The parser gives an `end` to the innermost open block, so a new block takes that of the one
+/// around it. Hence some block around the cursor must lack one, and indentation tells which.
+priv fn close_typed_block(
+    document: Document,
+    line: u64,
+    cursor: u64,
+    encoding: Encoding,
+    mut edits: Vec<TypingEdit>,
+) fails { std.Malformed } {
+    let text: [u8] = document.text
+    let starts: [u32] = document.line_starts
+    let tokens: [Token] = document.tokens
+    if line == 0 || !is_blank(text[starts[line].to_u64()..cursor]) {
+        return
+    }
+    let following = std.slice.partition_point(tokens, { token => token.end.to_u64() <= cursor })
+    // The empty `Eof` also ends at a cursor that is at the end of the text.
+    following = std.num.min(following, tokens.len() - 1)
+    let after = tokens[following]
+    if after.start.to_u64() < cursor {
+        return
+    }
+    let opener = following
+    loop {
+        if opener == 0 {
+            return
+        }
+        opener -= 1
+        if !(tokens[opener].kind is .Comment | .BlockComment) {
+            break
+        }
+    }
+    if line_index(document, tokens[opener].end) + 1 != line {
+        return
+    }
+    let next = skip_comments(tokens, following)
+    let path = path_over(document.tree, opener.to_u32())
+    let .Some(block) = opened_block(document, path, opener, next) else { return }
+    let repeats = block.node.kind == .Repeat
+    let lacking = false
+    for node in path {
+        if (node.kind == .Repeat) == repeats && is_unclosed(document, node) {
+            lacking = true
+        }
+    }
+    if !lacking || !is_unclosed(document, block.node) && closes_at_start(document, block) {
+        return
+    }
+    let indent = line_indent(document, tokens[block.start].start)
+    let content_end = line_end(text, starts, line)
+    let inline = after.kind != .Eof && after.start.to_u64() < content_end
+    if inline {
+        // The brackets around a function are not part of its block. Other text may be.
+        if !(after.kind is .RParen | .RBracket | .RBrace | .Comma) {
+            return
+        }
+    } else if after.kind != .Eof {
+        // Text that is deeper than the block is its body, whose end is unknown.
+        if !indent.starts_with(line_indent(document, after.start)) {
+            return
+        }
+        let kind = tokens[next].kind
+        if kind != .Eof && ends_block(kind) && line_indent(document, tokens[next].start) == indent {
+            return
+        }
+    }
+    if repeats && !(ends_block(tokens[next].kind) || starts_no_condition(tokens[next].kind)) {
+        return
+    }
+    let keyword = if repeats { "until" } else { "end" }
+    let margin = std.text.from_utf8_slice(indent)?
+    let above = line_end(text, starts, line - 1)
+    let ending = std.text.from_utf8_slice(text[above..starts[line].to_u64()])?
+    // Below the cursor's line where there is one, as an editor can move a cursor that is where text
+    // is inserted.
+    let below = !inline && line + 1 < starts.len()
+    let place = if below { starts[line + 1].to_u64() } else if inline { after.start.to_u64() } else { content_end }
+    let at = move_cursor(text, starts, TEXT_START, place, encoding)?.position
+    let inserted = if below { "$margin$keyword$ending" } else { "$ending$margin$keyword" }
+    edits.push(TypingEdit { range: Range { start: at, end: at }, text: inserted })
+}
+
+/// The block that starts between the tokens `opener` and `next`, given the nodes around `opener`.
+priv fn opened_block(document: Document, path: [Node], opener: u64, next: u64) -> Option<OpenedBlock> {
+    let tokens: [Token] = document.tokens
+    let at = path.len() - 1
+    if tokens[opener].kind is .ReservedThen | .ReservedElse | .ReservedDo | .ReservedRepeat {
+        if path[at].kind is .ElseIf | .Else {
+            at -= 1
+        }
+        let node = path[at]
+        if !(node.kind is .If | .While | .For | .ForIn | .Do | .Repeat) {
+            return .None
+        }
+        return .Some(OpenedBlock { node, start: node.first.to_u64() })
+    }
+    while path[at].kind != .FunctionBody {
+        if at == 0 {
+            return .None
+        }
+        at -= 1
+    }
+    let node = path[at]
+    for id in children_of(document.tree, node) {
+        let child = document.tree.nodes[id.to_u64()]
+        if child.kind == .Block {
+            if child.first.to_u64() != next {
+                return .None
+            }
+            let start = node.first.to_u64()
+            while tokens[start].kind != .ReservedFunction {
+                start -= 1
+            }
+            return .Some(OpenedBlock { node, start })
+        }
+        if !is_finished(document.tree, child) {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Whether part of a function's header has all it needs at its end.
+priv fn is_finished(tree: Tree, part: Node) -> bool {
+    let node = part
+    while node.child_count > 0 {
+        node = last_child(tree, node)
+    }
+    !(node.kind is .Missing | .Error)
+}
+
+priv fn is_unclosed(document: Document, node: Node) -> bool {
+    match node.kind {
+        .If | .While | .For | .ForIn | .Do | .FunctionBody => lacks_end(document.tree, node),
+        // A condition can be missing too.
+        .Repeat => {
+            let closed = document.tokens[node.end.to_u64() - 1].kind == .ReservedUntil
+                && first_child(document.tree, node).end < node.end
+            lacks_end(document.tree, node) && !closed
+        }
+        _ => false,
+    }
+}
+
+/// Whether the keyword that closes `block` is on a line as deep as the one that starts it.
+priv fn closes_at_start(document: Document, block: OpenedBlock) -> bool {
+    let closer = if block.node.kind == .Repeat {
+        skip_comments(document.tokens, first_child(document.tree, block.node).end.to_u64())
+    } else {
+        block.node.end.to_u64() - 1
+    }
+    let indent = line_indent(document, document.tokens[block.start].start)
+    line_indent(document, document.tokens[closer].start) == indent
+}
+
+/// Whether a token after `until` cannot become its condition, which would change what it means.
+priv fn starts_no_condition(kind: TokenKind) -> bool {
+    match kind {
+        .ReservedLocal | .ReservedFor | .ReservedWhile | .ReservedDo | .ReservedRepeat => true,
+        .ReservedReturn | .ReservedBreak | .RParen | .RBracket | .RBrace | .Comma => true,
+        _ => false,
+    }
+}
+
+/// The spaces and tabs that start the line of `offset`.
+priv fn line_indent(document: Document, offset: u32) -> [u8] from { document } {
+    let text: [u8] = document.text
+    let start = document.line_starts[line_index(document, offset)].to_u64()
+    let end = start
+    while byte_at(text, end) is ' ' | '\t' {
+        end += 1
+    }
+    text[start..end]
+}
+
+priv fn is_blank(text: [u8]) -> bool {
+    for byte in text {
+        if !std.bytes.is_space(byte) {
+            return false
+        }
+    }
+    true
+}

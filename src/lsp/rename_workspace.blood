@@ -1,0 +1,105 @@
+namespace luau_lsp
+
+/// Takes one step of a rename across files: notes the state of one file, or writes the edits to one.
+/// Returns true once all of them are in `w` and no file has changed since. After a failure `search`
+/// cannot go on, and what is in `w` must not be sent.
+priv fn advance_rename(mut search: WorkspaceSearch, mut server: Server, mut w: std.json.Writer) -> bool
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let .Some(run) = std.mem.take(mut search.rename) else { fail cross_rename_error("the rename has already ended") }
+    let done = step_rename(mut run, mut search, mut server, mut w)?
+    search.rename = .Some(move run)
+    done
+}
+
+priv fn step_rename(
+    mut run: RenameRun,
+    mut search: WorkspaceSearch,
+    mut server: Server,
+    mut w: std.json.Writer,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    // Every file is noted before any is read, because what a name means in one can depend on another
+    // whose turn comes later. From here on `snapshots` and `uris` go by the same index.
+    let noted = run.snapshots.len()
+    if noted == 0 {
+        search.uris.dedup()
+    }
+    if noted < search.uris.len() {
+        let snapshot = rename_snapshot(server, search.uris[noted])?
+        remember_snapshot(mut run, move snapshot)?
+        return false
+    }
+    if search.next == 0 {
+        // A forwarding file could have changed between choosing the target and taking its snapshot.
+        search.graph = empty_graph()
+        let .Some((current, _)) = export_to_rename(mut server, mut search.graph, run.origin, run.offset)? else { fail modified_error() }
+        if current.path != search.target.path || current.member != search.target.member { fail modified_error() }
+    }
+    if search.next == search.uris.len() {
+        if !search.seen_owner {
+            fail cross_rename_error("the declaring file is no longer available")
+        }
+        recheck_rename(server, run)?
+        return true
+    }
+    let uri = search.uris[search.next]
+    let version = run.snapshots[search.next].version
+    search.next += 1
+    let owner = target_file(search.target, uri) catch {
+        _ => fail cross_rename_error("the identity of $uri is ambiguous"),
+    }
+    if owner {
+        if search.seen_owner {
+            fail cross_rename_error("several workspace paths identify the declaration")
+        }
+        search.seen_owner = true
+    }
+    let ranges = scan_rename(
+        mut server,
+        mut search.graph,
+        uri,
+        search.target,
+        owner,
+        run.new_name,
+        mut search.remaining,
+    )?
+    if !ranges.is_empty() {
+        write_file_edits(mut w, uri, version, ranges, run.new_name)?
+    } else if owner {
+        fail cross_rename_error("the declaration in $uri cannot be edited")
+    }
+    false
+}
+
+/// Writes a `TextDocumentEdit`. A closed file has no `version`, which the client is told with `null`.
+priv fn write_file_edits(
+    mut w: std.json.Writer,
+    uri: str,
+    version: Option<i32>,
+    ranges: [Range],
+    new_name: str,
+) fails { jsonrpc.RpcError } {
+    w.begin_object()
+    w.key("textDocument")
+    w.begin_object()
+    w.field_str("uri", uri)
+    if version is .Some(number) {
+        w.field_i64("version", number.to_i64())
+    } else {
+        w.field_null("version")
+    }
+    w.end_object()
+    w.key("edits")
+    w.begin_array()
+    for range in ranges {
+        w.begin_object()
+        w.field("range", range)
+        w.field_str("newText", new_name)
+        w.end_object()
+        // `]}]}}`
+        check_response_size(w, 5)?
+    }
+    w.end_array()
+    w.end_object()
+}

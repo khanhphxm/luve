@@ -1,0 +1,152 @@
+namespace luau_lsp
+
+priv const SAVED_MAP: str = "file:///w/sourcemap.json"
+
+/// Sends `settings` the way a client does when the user edits them.
+priv fn configure(mut server: Server, settings: str) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let message = "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":{\"settings\":$settings}}"
+    let out = std.bytes.Bytes.new()
+    assert start_message(message, mut server, mut out) is .Done && out.is_empty()
+}
+
+priv fn did_save(uri: str) -> Turn {
+    .Send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"text\":\"return {value=true}\"}}")
+}
+
+test "each kind of hint follows its own setting, and returns when the client stops mentioning it" {
+    let source = "local function add(first: number, second) return string.upper(second) end\nlocal sum = add(1, 'a')\nadd(2, sum)"
+    let server = server_in(.Running)?
+    insert_document(mut server.documents, DOC.clone(), 1, source.clone())
+    let whole = "local function add(first: number, second: string): string return string.upper(second) end\nlocal sum: string = add(first: 1, second: 'a')\nadd(first: 2, second: sum)"
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for (hints, expected) in [
+            (r#"{"variableTypes":false}"#, whole.replace("sum: string", "sum")),
+            (r#"{"parameterTypes":false}"#, whole.replace("second: string", "second")),
+            (r#"{"functionReturnTypes":false}"#, whole.replace("): string", ")")),
+            (r#"{"parameterNames":"none"}"#, whole.replace("first: 1, second: 'a'", "1, 'a'").replace("first: 2, second: sum", "2, sum")),
+            (r#"{"parameterNames":"literals"}"#, whole.replace("second: sum", "sum")),
+            (r#"{"parameterNames":"all","variableTypes":true,"parameterTypes":true,"functionReturnTypes":true}"#, whole.clone()),
+            (r#"{"parameterNames":"none","variableTypes":false,"parameterTypes":false,"functionReturnTypes":false}"#, source.clone()),
+            ("null", whole.clone()),
+        ] {
+            configure(mut server, "{\"luau-lsp\":{\"inlayHints\":$hints,\"future\":[1]}}")
+            assert hinted_in(mut server, DOC, source, WHOLE_FILE)? == expected
+        }
+        for reset in ["{}", "null", r#"{"other-server":{}}"#, r#"{"luau-lsp":null}"#] {
+            configure(mut server, r#"{"luau-lsp":{"inlayHints":{"variableTypes":false}}}"#)
+            configure(mut server, reset)
+            assert hinted_in(mut server, DOC, source, WHOLE_FILE)? == whole
+        }
+    }
+}
+
+test "each edit made while typing follows its own setting" {
+    let server = server_in(.Running)?
+    for (settings, ended, quoted) in [
+        ("{}", "do\n^\nend\n", "f(`{^`)"),
+        (r#"{"completion":{"autocompleteEnd":false}}"#, "null", "f(`{^`)"),
+        (r#"{"format":{"convertQuotes":false}}"#, "do\n^\nend\n", "null"),
+    ] {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            configure(mut server, "{\"luau-lsp\":$settings}")
+        }
+        assert typing_in(mut server, DOC, "do\n^\n", "\n")? == ended
+        assert typing_in(mut server, DOC, "f('{^')", "{")? == quoted
+    }
+}
+
+test "settings with one malformed value change nothing" {
+    let source = "local n = 1"
+    let server = server_in(.Running)?
+    insert_document(mut server.documents, DOC.clone(), 1, source.clone())
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        configure(mut server, r#"{"luau-lsp":{"inlayHints":{"variableTypes":false}}}"#)
+        for malformed in [
+            r#"{"luau-lsp":{"inlayHints":{"variableTypes":true,"parameterNames":"some"}}}"#,
+            r#"{"luau-lsp":{"inlayHints":{"variableTypes":true,"functionReturnTypes":"yes"}}}"#,
+            r#"{"luau-lsp":{"inlayHints":{"variableTypes":true},"completion":{"imports":[]}}}"#,
+            r#"{"luau-lsp":{"inlayHints":{"variableTypes":true},"format":3}}"#,
+            r#"{"luau-lsp":true}"#,
+            "[]",
+        ] {
+            configure(mut server, malformed)
+            assert hinted_in(mut server, DOC, source, WHOLE_FILE)? == source
+        }
+    }
+}
+
+test "file and service imports are turned off together or one at a time" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let plain = files_server([("/w/Sibling.luau", "return {}")])?
+        for (imports, files) in [
+            ("{}", true),
+            (r#"{"enabled":false}"#, false),
+            (r#"{"enabled":false,"suggestRequires":true}"#, false),
+            (r#"{"suggestRequires":false}"#, false),
+            (r#"{"enabled":true,"suggestServices":false}"#, true),
+        ] {
+            configure(mut plain, "{\"luau-lsp\":{\"completion\":{\"imports\":$imports}}}")
+            assert imported_texts(mut plain, IMPORTER, "print(Sibl^)", "Sibling")?.is_empty() != files
+        }
+        let roblox = roblox_server()?
+        for (imports, services) in [
+            ("{}", true),
+            (r#"{"enabled":false,"suggestServices":true}"#, false),
+            (r#"{"suggestServices":false}"#, false),
+            (r#"{"suggestRequires":false}"#, true),
+        ] {
+            configure(mut roblox, "{\"luau-lsp\":{\"completion\":{\"imports\":$imports}}}")
+            assert imported_texts(mut roblox, IMPORTER, "print(Playe^)", "Players")?.is_empty() != services
+        }
+    }
+}
+
+test "saving an open module or its settings asks for no report again, whatever text comes with it" {
+    let turns = [
+        started("{}"),
+        .Send(did_open(TYPE_API, 1, "return {value='x'}")),
+        .Send(did_open(TYPE_MAIN, 1, LABEL)),
+        .Send(did_open(OPENED_SETTINGS, 1, "{}")),
+        saved("/w/Api.luau", "return {value=true}"),
+        did_save(TYPE_API),
+        did_save(OPENED_SETTINGS),
+        .Send(did_change(TYPE_MAIN, 2, LABEL)),
+    ]
+    assert conversation(turns)? == ["reply 1", "Api: clean", "Main: clean", "luau-lsp.jsonc: clean", "Main: clean"]
+    turns[0] = started(WITH_REFRESH)
+    let opened = conversation(turns[0..4])?
+    assert opened.contains("workspace/diagnostic/refresh")
+    assert conversation(turns)? == opened
+}
+
+test "saving a module that is not open checks only the reports that use it" {
+    let sent = conversation([
+        saved("/w/Api.luau", "return {value='x'}"),
+        started("{}"),
+        .Send(did_open("file:///w/Other.luau", 1, "return 1")),
+        .Send(did_open(TYPE_MAIN, 1, LABEL)),
+        did_save(TYPE_API),
+        saved("/w/Api.luau", "return {value=true}"),
+        did_save(TYPE_API),
+        did_save(TYPE_API),
+        did_save("file:///elsewhere/Api.luau"),
+    ])?
+    assert sent == ["reply 1", "Other: clean", "Main: clean", "Main: Expected 'string', got 'boolean'."]
+}
+
+test "saving an open source map puts the saved one to use" {
+    let partial = modules_map([("Main", "Main.luau")])
+    let sent = conversation([
+        saved("/w/luau-lsp.json", r#"{"environment":"roblox"}"#),
+        saved("/w/Api.luau", "return {value=true}"),
+        saved("/w/sourcemap.json", partial),
+        started("{}"),
+        .Send(did_open(TYPE_MAIN, 1, "--!strict\\nlocal label: string=require(script.Parent.Api).value")),
+        .Send(did_open(SAVED_MAP, 1, "{}")),
+        saved("/w/sourcemap.json", modules_map([("Main", "Main.luau"), ("Api", "Api.luau")])),
+        did_save(SAVED_MAP),
+    ])?
+    let reports = sent.filter({ line => line.starts_with("Main: ") })
+    assert !reports[0].contains("got 'boolean'")
+    assert reports[reports.len() - 1] == "Main: Expected 'string', got 'boolean'."
+}

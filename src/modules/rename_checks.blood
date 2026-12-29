@@ -1,0 +1,481 @@
+namespace luau_lsp
+
+/// What looking up a name through an import comes to.
+@derive(Copy, Eq, Show)
+priv enum Lead {
+    /// The module whose export is renamed, whether or not it has the name yet.
+    Owner,
+    /// Another module that has the name.
+    Other,
+    /// No module on the way has the name.
+    Nowhere,
+    /// Only running the code would tell.
+    Unknown,
+}
+
+/// Where the old and the new name of the export lead through one import.
+@derive(Copy, Eq, Show)
+priv struct NameLeads {
+    old: Lead,
+    new: Lead,
+}
+
+/// The direct calls to `require` in a file. `sites` has what each of `names.calls` loads, if the
+/// source says so. For a value, `nodes` has the index of each call, and the rest of `names` is empty.
+priv struct RenameImports {
+    names: TypeImports,
+    nodes: Vec<u32>,
+    sites: Vec<Option<ImportSite>>,
+}
+
+/// The places in the file at `uri` that spell the export `target`, sorted, without any quotes.
+/// Fails unless replacing them all with `new_name` keeps what every name in the file means, and
+/// unless the file has no other use of the export that the source cannot tell. `owner` says that
+/// this is the file that declares it. `new_name` must be a valid name for it.
+priv fn scan_rename(
+    mut server: Server,
+    mut graph: ModuleGraph,
+    uri: str,
+    target: ReferenceTarget,
+    owner: bool,
+    new_name: str,
+    mut remaining: u64,
+) -> Vec<Range> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Some(key) = target.member else { fail cross_rename_error("a module cannot be renamed") }
+    if server.documents.index_of_str_opt(uri) is .Some(index) {
+        let open = server.documents.values_view_mut()
+        let temporary = open[index].tokens.is_empty()
+        let .Some(imports) = rename_imports(mut open[index], uri, key, new_name, owner, mut remaining)? else { return [] }
+        let leads = import_leads(mut server, mut graph, uri, imports, target, key, new_name)?
+        let encoding = server.encoding
+        let documents = server.documents.values_view_mut()
+        let passed: Vec<PassedTable> = []
+        let ranges = rename_ranges(mut documents[index], mut passed, uri, encoding, imports, leads, key, new_name, owner, mut remaining)?
+        if temporary {
+            drop_syntax(mut documents[index])
+        }
+        check_owner_functions(mut server, passed, uri, target, mut remaining)?
+        return ranges
+    }
+    let document = closed_document(closed_source(server, uri)?)
+    let .Some(imports) = rename_imports(mut document, uri, key, new_name, owner, mut remaining)? else { return [] }
+    let leads = import_leads(mut server, mut graph, uri, imports, target, key, new_name)?
+    let passed: Vec<PassedTable> = []
+    let ranges = rename_ranges(mut document, mut passed, uri, server.encoding, imports, leads, key, new_name, owner, mut remaining)?
+    check_owner_functions(mut server, passed, uri, target, mut remaining)?
+    ranges
+}
+
+/// Fails if a function of the owner that gets its table in the file at `uri` may use it by a name
+/// that the owner's own check does not follow.
+priv fn check_owner_functions(
+    mut server: Server,
+    passed: [PassedTable],
+    uri: str,
+    target: ReferenceTarget,
+    mut remaining: u64,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    if passed.is_empty() {
+        return
+    }
+    let owner = source_uri(server.documents, target.path)?
+    if server.documents.index_of_str_opt(owner) is .Some(index) {
+        let open = server.documents.values_view_mut()
+        spend_source(mut remaining, open[index].text.len())?
+        let source = rename_source(mut open[index], owner)?
+        check_passed(passed, owner_unsafe_keys(source, owner)?, uri)?
+        return
+    }
+    let document = closed_document(closed_source(server, owner)?)
+    spend_source(mut remaining, document.text.len())?
+    let source = rename_source(mut document, owner)?
+    check_passed(passed, owner_unsafe_keys(source, owner)?, uri)?
+}
+
+priv fn closed_source(server: Server, uri: str) -> std.bytes.Bytes
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let .Some(path) = file_path(uri) else { fail cross_rename_error("$uri is not a file") }
+    let .Some(root) = enclosing_root(server.roots, path) else { fail cross_rename_error("$uri is outside the workspace") }
+    try {
+        let .Some(fd) = open_module(server.roots[root], path)? else { fail ModuleError.Unavailable }
+        defer std.sys.Fs.close_quiet(move fd)
+        let stat = module_stat(fd)?
+        if stat.kind != .File { fail ModuleError.Unavailable }
+        if stat.len > MAX_MODULE_BYTES { fail ModuleError.Limit }
+        read_module(fd, stat)?
+    } catch {
+        ModuleError.Limit => fail cross_rename_error("$uri exceeds the file size limit"),
+        _ => fail cross_rename_error("$uri cannot be read safely"),
+    }
+}
+
+/// The document resolved. Fails if its syntax leaves any use in doubt.
+priv fn rename_source(mut document: Document, uri: str) -> view Document from { document }
+    needs { std.sys.Random }
+    fails { jsonrpc.RpcError }
+{
+    let resolved = cached_resolution(mut document, parse_mode(uri), false) catch {
+        std.sys.IoError { .. } => fail cross_rename_error("system random source failed"),
+    }
+    let .Some(source) = resolved else { fail cross_rename_error("$uri is out of sync") }
+    if !source.tree.errors.is_empty() {
+        fail cross_rename_error("$uri has syntax errors")
+    }
+    source
+}
+
+/// `.None` if nothing in the file can be a use of the export.
+priv fn rename_imports(
+    mut document: Document,
+    uri: str,
+    key: ExportName,
+    new_name: str,
+    owner: bool,
+    mut remaining: u64,
+) -> Option<RenameImports> needs { std.sys.Random } fails { jsonrpc.RpcError } {
+    if !document.synced {
+        fail cross_rename_error("$uri is out of sync")
+    }
+    spend_source(mut remaining, document.text.len())?
+    // A module can be handed on without any of its names, so a value needs more than a name to be
+    // ruled out. A type is only ever used by its name, which has no escapes.
+    if !owner
+        && (!has_text(document.text, "require")
+            || key.space == .Type && !has_text(document.text, key.name) && !has_text(document.text, new_name))
+    {
+        return .None
+    }
+    let source = rename_source(mut document, uri)?
+    let nodes: Vec<u32> = []
+    let names = if key.space == .Type { type_imports(source) } else { TypeImports {} }
+    if key.space == .Value {
+        for i in 0..source.tree.nodes.len() {
+            let node = source.tree.nodes[i]
+            if module_argument(source, node) is .Some(argument) {
+                nodes.push(i.to_u32())
+                names.calls.push(RequireCall { token: node.first, argument })
+            }
+        }
+    }
+    // After an assignment to `require`, a call to it may load anything.
+    let certain = written_bindings(source).is_some()
+    let sites: Vec<Option<ImportSite>> = Vec.with_capacity(names.calls.len())
+    let bytes: u64 = 0
+    for call in names.calls {
+        let site: Option<ImportSite> = if certain { import_site(source, call.token, call.argument) } else { .None }
+        if site is .Some(known) {
+            bytes += import_bytes(known)
+            if bytes > MAX_CACHED_BYTES {
+                fail cross_rename_error("the import paths in $uri exceed the search limit")
+            }
+        }
+        sites.push(move site)
+    }
+    .Some(RenameImports { names, nodes, sites })
+}
+
+priv fn spend_source(mut remaining: u64, bytes: u64) fails { jsonrpc.RpcError } {
+    if bytes > remaining {
+        fail cross_rename_error("the workspace source size exceeds the search limit")
+    }
+    remaining -= bytes
+}
+
+priv fn has_text(text: [u8], part: str) -> bool {
+    std.bytes.find(text, 0, text.len(), part) != text.len()
+}
+
+priv fn import_leads(
+    mut server: Server,
+    mut graph: ModuleGraph,
+    importer: str,
+    imports: RenameImports,
+    target: ReferenceTarget,
+    key: ExportName,
+    new_name: str,
+) -> Vec<NameLeads> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let leads: Vec<NameLeads> = Vec.with_capacity(imports.sites.len())
+    for i in 0..imports.sites.len() {
+        if imports.sites[i] is .Some(site) {
+            leads.push(follow_import(mut server, mut graph, importer, site, target, key, new_name)?)
+        } else {
+            // A number is the id of an asset, which no file of the workspace has.
+            let lead: Lead = if imports.names.calls[i].argument.kind == .Number { .Nowhere } else { .Unknown }
+            leads.push(NameLeads { old: lead, new: lead })
+        }
+    }
+    leads
+}
+
+/// Unlike `reference_destination`, this stops at the owner even for a name that it does not have:
+/// once it has the name, the search ends there.
+priv fn follow_import(
+    mut server: Server,
+    mut graph: ModuleGraph,
+    importer: str,
+    first: ImportSite,
+    target: ReferenceTarget,
+    key: ExportName,
+    new_name: str,
+) -> NameLeads needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let old: Option<Lead> = .None
+    let new: Option<Lead> = .None
+    let uri = importer.clone()
+    let site = first.clone()
+    let visited: Vec<str> = []
+    // Every way out of the loop settles the names that no module has settled.
+    let rest = loop {
+        let resolved = resolve_import(mut server.maps, server.roots, server.documents, uri, site.import, true) catch {
+            MapError.Limit | MapError.Invalid | MapError.Unavailable =>
+                fail cross_rename_error("the Rojo sourcemap for $uri is invalid, stale or inaccessible"),
+            error => fail cross_rename_error(config_error_message(error)),
+        }
+        let .Some(next) = resolved else {
+            // Only a relative path says for certain that there is no such file.
+            let certain = site.import is .Path(path) && (path.starts_with("./") || path.starts_with("../"))
+            let lead: Lead = if certain { .Nowhere } else { .Unknown }
+            break lead
+        }
+        uri = next
+        let arrived = target_file(target, uri) catch {
+            _ => fail cross_rename_error("the identity of $uri is ambiguous"),
+        }
+        if arrived {
+            break Lead.Owner
+        }
+        let .Some(path) = file_path(uri) else { break Lead.Unknown }
+        if visited.contains(path) {
+            break Lead.Nowhere
+        }
+        if visited.len() == MAX_MODULE_HOPS {
+            fail cross_rename_error("a dependency of $importer exceeds the forwarding limit")
+        }
+        visited.push(move path)
+        let forward: Option<ImportSite> = .None
+        if old.is_none() {
+            old = lead_here(mut server, mut graph, uri, key.space, key.name, mut forward)?
+        }
+        if new.is_none() {
+            new = lead_here(mut server, mut graph, uri, key.space, new_name, mut forward)?
+        }
+        let .Some(onward) = forward else { break Lead.Nowhere }
+        site = onward
+    }
+    NameLeads { old: old ?? rest, new: new ?? rest }
+}
+
+/// What the module at `uri` settles about `name`, or `.None` if it hands on what `forward` loads.
+priv fn lead_here(
+    mut server: Server,
+    mut graph: ModuleGraph,
+    uri: str,
+    space: Space,
+    name: str,
+    mut forward: Option<ImportSite>,
+) -> Option<Lead> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let hit = lookup_export(mut graph, server.roots, mut server.documents, uri, server.encoding, space, name, true) catch {
+        std.sys.IoError { .. } => fail cross_rename_error("system random source failed"),
+        // Matters only where one of the names is used.
+        ModuleError.Unavailable | ModuleError.Limit | ModuleError.InvalidText => return .Some(.Unknown),
+    }
+    match hit {
+        .Found(_, _) => .Some(.Other),
+        .Missing => .Some(.Nowhere),
+        .Forward(site) => {
+            forward = .Some(site)
+            .None
+        }
+    }
+}
+
+priv fn rename_ranges(
+    mut document: Document,
+    mut passed: Vec<PassedTable>,
+    uri: str,
+    encoding: Encoding,
+    imports: RenameImports,
+    leads: [NameLeads],
+    key: ExportName,
+    new_name: str,
+    owner: bool,
+    mut remaining: u64,
+) -> Vec<Range> needs { std.sys.Random } fails { jsonrpc.RpcError } {
+    let source = rename_source(mut document, uri)?
+    let own = declared_exports(source)
+    let tokens: Vec<u32> = []
+    if owner {
+        tokens = export_tokens(source, own, key, true)
+        if tokens.is_empty() {
+            fail cross_rename_error("$uri no longer declares '${key.name}' exactly once")
+        }
+        if binding_at(source.resolution, tokens[0]) is .Some(id)
+            && is_declared_beside(parsed_file(source), source.resolution, source.resolution.bindings[id.raw.to_u64()], new_name)
+        {
+            fail refused_use(source, uri, tokens[0], "'$new_name' is already declared in the same scope")
+        }
+    }
+    if key.space == .Type {
+        push_type_uses(mut tokens, source, uri, imports.names, leads, key.name, new_name)?
+    } else {
+        push_table_uses(mut tokens, mut passed, source, uri, own, imports, leads, key.name, new_name, owner)?
+    }
+    if tokens.is_empty() {
+        return []
+    }
+    tokens.sort()
+    tokens.dedup()
+    check_renamed(source, uri, own, tokens, key, new_name, owner, mut remaining)?
+
+    let offsets: Vec<u32> = Vec.with_capacity(tokens.len() * 2)
+    for token in tokens {
+        let (start, end) = spelled_span(source.tokens[token.to_u64()])
+        offsets.push(start.to_u32())
+        offsets.push(end.to_u32())
+    }
+    let positions = positions_at(source.text, source.line_starts, offsets, encoding) catch {
+        std.Malformed { .. } => fail cross_rename_error("a name in $uri has no valid position"),
+    }
+    let ranges: Vec<Range> = Vec.with_capacity(tokens.len())
+    for i in 0..tokens.len() {
+        ranges.push(Range { start: positions[i * 2], end: positions[i * 2 + 1] })
+    }
+    ranges
+}
+
+/// Fails unless the file with `new_name` at `tokens` means the same and exports the same, apart
+/// from the new name of `key` in the file that declares it.
+priv fn check_renamed(
+    source: Document,
+    uri: str,
+    own: DeclaredExports,
+    tokens: [u32],
+    key: ExportName,
+    new_name: str,
+    owner: bool,
+    mut remaining: u64,
+) needs { std.sys.Random } fails { jsonrpc.RpcError } {
+    if !source.resolution.errors.is_empty() {
+        fail cross_rename_error("$uri has conflicting declarations")
+    }
+    let old_name: [u8] = key.name
+    for token in tokens {
+        let (start, end) = spelled_span(source.tokens[token.to_u64()])
+        if source.text.view_of()[start..end] != old_name {
+            fail refused_use(source, uri, token, "'${key.name}' is written with escapes or as a long string")
+        }
+    }
+    // The renamed text is analyzed too.
+    spend_source(mut remaining, source.text.len())?
+    let limit = std.num.min(remaining, jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES)
+    let renamed = renamed_document(parsed_file(source), source.resolution, tokens, new_name, limit) catch {
+        RenameError { message } => fail cross_rename_error("in $uri, $message"),
+        std.sys.IoError { .. } => fail cross_rename_error("system random source failed"),
+    }
+    spend_source(mut remaining, tokens.len() * new_name.len())?
+    if !keeps_exports(own, declared_exports(renamed), key, new_name, owner) {
+        fail cross_rename_error("'$new_name' would change what else $uri exports")
+    }
+}
+
+/// Whether `after` is `before`, with `new_name` for `key` if this is the `owner`.
+priv fn keeps_exports(before: DeclaredExports, after: DeclaredExports, key: ExportName, new_name: str, owner: bool) -> bool {
+    if before.exports.len() != after.exports.len() || before.module != after.module || before.forwarded != after.forwarded {
+        return false
+    }
+    for declared in before.exports {
+        let is_key = owner && key.space == declared.space && key.name == declared.name
+        let name = if is_key { new_name } else { declared.name }
+        // At most a value and a type share a name.
+        let first = std.slice.partition_point(after.exports, { e => std.text.cmp(e.name, name) == .Less })
+        let kept = false
+        for i in first..std.num.min(first + 2, after.exports.len()) {
+            let found = after.exports[i]
+            kept = kept || found.token == declared.token && found.space == declared.space && found.name == name
+        }
+        if !kept {
+            return false
+        }
+    }
+    true
+}
+
+/// Adds the types named `old_name` that come from the owner.
+priv fn push_type_uses(
+    mut tokens: Vec<u32>,
+    document: Document,
+    uri: str,
+    imports: TypeImports,
+    leads: [NameLeads],
+    old_name: str,
+    new_name: str,
+) fails { jsonrpc.RpcError } {
+    let file = parsed_file(document)
+    let old_bytes: [u8] = old_name
+    let new_bytes: [u8] = new_name
+    for node in file.tree.nodes {
+        if node.kind != .TypeName {
+            continue
+        }
+        let .Some(name) = property_key(file, node) else { continue }
+        let spelling = name_text(file, name.first)
+        if name.kind != .Name || spelling != old_bytes && spelling != new_bytes {
+            continue
+        }
+        let candidates = type_candidates_in(document, imports, node.first)
+        if candidates.is_empty() {
+            if named_by_call(document, node.first) {
+                fail refused_use(document, uri, name.first, UNIDENTIFIED)
+            }
+            continue
+        }
+        let old = Lead.Nowhere
+        let new = Lead.Nowhere
+        // The nearest namespace with the name wins, so each name has its own.
+        for index in candidates {
+            let lead = leads[index.to_u64()]
+            if old == .Nowhere { old = lead.old }
+            if new == .Nowhere { new = lead.new }
+        }
+        if spelling == new_bytes {
+            match new {
+                .Owner => fail refused_use(document, uri, name.first, "'$new_name' would come from the renamed export instead"),
+                .Unknown => fail refused_use(document, uri, name.first, UNIDENTIFIED),
+                .Other | .Nowhere => {}
+            }
+            continue
+        }
+        match old {
+            .Owner => {
+                if new != .Owner {
+                    fail refused_use(document, uri, name.first, "another module already provides '$new_name' here")
+                }
+                tokens.push(name.first)
+            }
+            .Unknown => fail refused_use(document, uri, name.first, UNIDENTIFIED),
+            .Other | .Nowhere => {}
+        }
+    }
+}
+
+priv const UNIDENTIFIED: str = "the module that is used here cannot be identified"
+
+/// Whether the local that the name at `token` refers to starts as the result of a call.
+priv fn named_by_call(document: Document, token: u32) -> bool {
+    let .Some(target) = target_at(document, token) else { return false }
+    let .Some(id) = bound_target(target) else { return false }
+    let .Some(value) = initializer(document, id) else { return false }
+    bare_value(document.tree, value).kind == .Call
+}
+
+/// A refusal that says where the reason is.
+priv fn refused_use(document: Document, uri: str, token: u32, reason: str) -> jsonrpc.RpcError {
+    cross_rename_error("$reason ($uri, line ${line_of(document, token)})")
+}
+
+/// Counted from 1, as editors show it.
+priv fn line_of(document: Document, token: u32) -> u64 {
+    let start = document.tokens[token.to_u64()].start
+    std.slice.partition_point(document.line_starts.view_of(), { first => first <= start })
+}

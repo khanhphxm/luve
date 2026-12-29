@@ -1,0 +1,333 @@
+namespace luau_lsp
+
+/// Finds the calls to a function, if `incoming`, or those that it makes. The function is known by
+/// where its name starts in the file `uri`. `.None` stands for the code outside any function.
+priv struct CallQuery {
+    incoming: bool,
+    uri: str,
+    name_start: Option<u32>,
+    files: HierarchyFiles,
+    started: bool = false,
+    /// Calls into other files that are still to be followed.
+    pending: Vec<PendingCalls> = [],
+    targets: Vec<CalledItem> = [],
+}
+
+/// The calls from one file that lead to the same thing in another.
+priv struct PendingCalls {
+    site: ImportSite,
+    steps: Vec<ModuleStep>,
+    ranges: Vec<Range>,
+}
+
+priv struct CalledItem {
+    item: HierarchyItem,
+    ranges: Vec<Range>,
+}
+
+/// Starts `callHierarchy/incomingCalls` or `callHierarchy/outgoingCalls`.
+priv fn start_calls(mut server: Server, params: [u8], incoming: bool) -> WorkspaceJob
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let asked = try { asked_item(params)? } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid call hierarchy item"),
+    }
+    let uri = item_uri(server, asked.uri)?
+    let files = HierarchyFiles {}
+    let remaining = MAX_SEARCH_BYTES
+    let opened = analyzed_source(mut files, mut server, uri, mut remaining)?
+    let .Some(index) = opened else { fail hierarchy_error("$uri cannot be read or is out of sync") }
+    let document = hierarchy_source(files.closed[index], server.documents, uri)
+    let function = asked_function(files.facts[index], document, uri, asked, server.encoding)?
+    let start = function.map { move found => name_start(files.facts[index], document, found) }
+    let uris: Vec<str> = []
+    if !incoming {
+        uris.push(uri.clone())
+    } else if function.is_some() {
+        // Nothing can be called from another file unless the module gives something to it.
+        let gives = module_member(mut files.facts[index], document, []) != .Unknown
+        if gives && file_path(uri) is .Some(path) && workspace_path(server.roots, path).is_some() {
+            uris = job_uris(server)?
+        }
+        // Settings may leave the file itself out.
+        if !uris.contains(uri) {
+            uris.push(uri.clone())
+            uris.sort()
+        }
+    }
+    let query = CallQuery { incoming, uri, name_start: start, files }
+    WorkspaceJob { kind: .Calls(move query), uris, remaining }
+}
+
+/// Writes the calls from one more file, or follows one more call into another. Returns true once all
+/// of them are in `w`. After a failure `job` cannot go on, and what is in `w` must not be sent.
+priv fn advance_calls(mut job: WorkspaceJob, mut server: Server, mut w: std.json.Writer) -> bool
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let .Calls(query) = std.mem.replace(mut job.kind, .Symbols("")) else { assert false }
+    let done = if !query.incoming {
+        advance_outgoing(mut query, mut job.remaining, mut server, mut w)?
+    } else if job.next < job.uris.len() {
+        write_callers(mut query, mut job.remaining, mut server, job.uris[job.next], mut w)?
+        job.next += 1
+        false
+    } else {
+        true
+    }
+    job.kind = .Calls(move query)
+    done
+}
+
+/// Adds the functions in the file at `uri` that call the one in question. A file that cannot be read
+/// has none.
+priv fn write_callers(
+    mut query: CallQuery,
+    mut remaining: u64,
+    mut server: Server,
+    uri: str,
+    mut w: std.json.Writer,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let own = uri == query.uri
+    let .Some(opened) = open_source(mut query.files, server, uri, mut remaining)? else { return }
+    if !own {
+        let text = hierarchy_source(query.files.closed[opened], server.documents, uri).text.view_of()
+        if parse_mode(uri) == .Definition || !possible_consumer(text, .None) {
+            return
+        }
+    }
+    let .Some(index) = analyzed_source(mut query.files, mut server, uri, mut remaining)? else { return }
+    let document = hierarchy_source(query.files.closed[index], server.documents, uri)
+    let calls = found_calls(mut query.files.facts[index], document)
+    check_followed(query.files.facts[index], uri)?
+
+    let local: Option<u32> = if own && query.name_start is .Some(start) {
+        function_named_at(query.files.facts[index], document, start)
+    } else {
+        .None
+    }
+    let facts: view HierarchyFacts = query.files.facts[index]
+    calls.retain() { call => call.value is .Import(_) || (local is .Some(function) && call.value == .Function(function)) }
+    // The code outside any function comes last.
+    std.slice.sort_by_key(mut calls, { call => (call.caller ?? std.u32.MAX, call.first) })
+    // Following a path may drop this file, so all that it is needed for is done before.
+    let ranges = call_ranges(document, calls, server.encoding)?
+    let leads: std.BTreeMap<u32, bool> = std.BTreeMap.new()
+    let followed: Vec<(u32, ImportSite, Vec<ModuleStep>)> = []
+    let callers: Vec<HierarchyItem> = []
+    for i in 0..calls.len() {
+        if i == 0 || calls[i].caller != calls[i - 1].caller {
+            callers.push(hierarchy_item(facts, document, uri, calls[i].caller, server.encoding)?)
+        }
+        if calls[i].value is .Import(path) && !leads.contains(path) {
+            leads.insert(path, false)
+            if unwound_path(facts, document, path) is .Some((site, steps)) {
+                followed.push((path, site, steps))
+            }
+        }
+    }
+    for (path, site, steps) in move followed {
+        let found = follow_calls(mut query.files, mut server, uri, move site, move steps, mut remaining)?
+        if found is .Some((at, function)) && same_source(query.files.uris[at], query.uri)? {
+            let target = hierarchy_source(query.files.closed[at], server.documents, query.files.uris[at])
+            if query.name_start == .Some(name_start(query.files.facts[at], target, function)) {
+                leads.insert(path, true)
+            }
+        }
+    }
+    let at: u64 = 0
+    for item in callers {
+        let caller = calls[at].caller
+        let written = false
+        while at < calls.len() && calls[at].caller == caller {
+            let hit = if calls[at].value is .Import(path) { leads.get_cloned(path) == .Some(true) } else { true }
+            if hit {
+                if !written {
+                    written = true
+                    w.begin_object()
+                    w.key("from")
+                    write_item(mut w, item)
+                    w.key("fromRanges")
+                    w.begin_array()
+                }
+                w.value(ranges[at])
+                // `]}]}`
+                check_response_size(w, 4)?
+            }
+            at += 1
+        }
+        if written {
+            w.end_array()
+            w.end_object()
+        }
+    }
+}
+
+priv fn advance_outgoing(
+    mut query: CallQuery,
+    mut remaining: u64,
+    mut server: Server,
+    mut w: std.json.Writer,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    if !query.started {
+        query.started = true
+        note_outgoing(mut query, mut remaining, mut server)?
+        return false
+    }
+    if query.pending.try_pop() is .Some(next) {
+        let PendingCalls { site, steps, ranges } = move next
+        let uri = query.uri.clone()
+        let found = follow_calls(mut query.files, mut server, uri, move site, move steps, mut remaining)?
+        if found is .Some((at, function)) {
+            let target = query.files.uris[at].clone()
+            let document = hierarchy_source(query.files.closed[at], server.documents, target)
+            let item = hierarchy_item(query.files.facts[at], document, target, .Some(function), server.encoding)?
+            add_target(mut query.targets, move item, move ranges)
+        }
+        return false
+    }
+    for target in mut query.targets {
+        target.ranges.sort()
+    }
+    query.targets.sort_by({ a, b => std.Ord.cmp(a.ranges[0], b.ranges[0]) })
+    for target in query.targets {
+        w.begin_object()
+        w.key("to")
+        write_item(mut w, target.item)
+        w.key("fromRanges")
+        w.begin_array()
+        for range in target.ranges {
+            w.value(range)
+            // `]}]}`
+            check_response_size(w, 4)?
+        }
+        w.end_array()
+        w.end_object()
+    }
+    true
+}
+
+/// Finds the calls of the function in question. Those to functions of its own file are done then.
+priv fn note_outgoing(
+    mut query: CallQuery,
+    mut remaining: u64,
+    mut server: Server,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Some(index) = analyzed_source(mut query.files, mut server, query.uri, mut remaining)? else { return }
+    let document = hierarchy_source(query.files.closed[index], server.documents, query.uri)
+    let calls = found_calls(mut query.files.facts[index], document)
+    let facts: view HierarchyFacts = query.files.facts[index]
+    check_followed(facts, query.uri)?
+    calls.retain() { call =>
+        let start = call.caller.map { move caller => name_start(facts, document, caller) }
+        start == query.name_start
+    }
+    let ranges = call_ranges(document, calls, server.encoding)?
+    let local: std.BTreeMap<u32, u64> = std.BTreeMap.new()
+    let imported: std.BTreeMap<u32, u64> = std.BTreeMap.new()
+    for i in 0..calls.len() {
+        match calls[i].value {
+            .Function(function) => {
+                if local.get_cloned(function) is .Some(at) {
+                    query.targets[at].ranges.push(ranges[i])
+                } else if !(facts.functions[function.to_u64()].label is .None) {
+                    let item = hierarchy_item(facts, document, query.uri, .Some(function), server.encoding)?
+                    local.insert(function, query.targets.len())
+                    query.targets.push(CalledItem { item, ranges: [ranges[i]] })
+                }
+            }
+            .Import(path) => {
+                if imported.get_cloned(path) is .Some(at) {
+                    query.pending[at].ranges.push(ranges[i])
+                } else if unwound_path(facts, document, path) is .Some((site, steps)) {
+                    imported.insert(path, query.pending.len())
+                    query.pending.push(PendingCalls { site, steps, ranges: [ranges[i]] })
+                }
+            }
+            .Unknown | .Table(_) => {}
+        }
+    }
+}
+
+/// Different imports can lead to the same function.
+priv fn add_target(mut targets: Vec<CalledItem>, move item: HierarchyItem, move ranges: Vec<Range>) {
+    for i in 0..targets.len() {
+        if targets[i].item.selection == item.selection && targets[i].item.uri == item.uri {
+            targets[i].ranges.append_copy(ranges)
+            return
+        }
+    }
+    targets.push(CalledItem { item, ranges })
+}
+
+/// The function that `steps` from the module `site` names in the file `importer` lead to, as an index
+/// into `files` and one into the functions there. `.None` if that is not certain or has no name.
+priv fn follow_calls(
+    mut files: HierarchyFiles,
+    mut server: Server,
+    importer: str,
+    move site: ImportSite,
+    move steps: Vec<ModuleStep>,
+    mut remaining: u64,
+) -> Option<(u64, u32)> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let uri = importer.clone()
+    for _ in 0..MAX_MODULE_HOPS {
+        let resolved = resolve_import(mut server.maps, server.roots, server.documents, uri, site.import, false) catch {
+            MapError.Limit | MapError.Invalid | MapError.Unavailable =>
+                fail hierarchy_error("the Rojo sourcemap for $uri is invalid or cannot be read"),
+            error => fail hierarchy_error(config_error_message(error)),
+        }
+        let .Some(target) = resolved else { return .None }
+        uri = target
+        let .Some(index) = analyzed_source(mut files, mut server, uri, mut remaining)? else { return .None }
+        let document = hierarchy_source(files.closed[index], server.documents, uri)
+        let value = module_member(mut files.facts[index], document, steps)
+        check_followed(files.facts[index], uri)?
+        match value {
+            .Function(function) => {
+                let named = !(files.facts[index].functions[function.to_u64()].label is .None)
+                return if named { .Some((index, function)) } else { .None }
+            }
+            .Import(path) => {
+                let .Some((next, rest)) = unwound_path(files.facts[index], document, path) else { return .None }
+                site = next
+                steps = rest
+            }
+            .Unknown | .Table(_) => return .None,
+        }
+    }
+    .None
+}
+
+priv fn check_followed(facts: HierarchyFacts, uri: str) fails { jsonrpc.RpcError } {
+    if gave_up(facts) {
+        fail hierarchy_error("$uri is too complex")
+    }
+}
+
+priv fn same_source(uri: str, other: str) -> bool needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    if uri == other {
+        return true
+    }
+    let .Some(path) = file_path(other) else { return false }
+    target_file(ReferenceTarget { path, member: .None }, uri) catch {
+        _ => fail hierarchy_error("the identity of $uri is ambiguous"),
+    }
+}
+
+priv fn call_ranges(document: Document, calls: [FoundCall], encoding: Encoding) -> Vec<Range> fails { jsonrpc.RpcError } {
+    let offsets: Vec<u32> = Vec.with_capacity(calls.len() * 2)
+    for call in calls {
+        offsets.push(document.tokens[call.first.to_u64()].start)
+        offsets.push(document.tokens[call.last.to_u64()].end)
+    }
+    let positions = positions_at(document.text, document.line_starts, offsets, encoding) catch {
+        std.Malformed { .. } => fail hierarchy_error("a call has no valid position"),
+    }
+    let ranges: Vec<Range> = Vec.with_capacity(calls.len())
+    for i in 0..calls.len() {
+        ranges.push(Range { start: positions[i * 2], end: positions[i * 2 + 1] })
+    }
+    ranges
+}

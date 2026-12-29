@@ -1,0 +1,138 @@
+namespace luau_lsp
+
+@derive(std.Json)
+priv struct WireLink {
+    range: Range,
+    target: str,
+}
+
+priv const LINK_MAIN: str = "file:///w/Main.luau"
+
+priv fn ask_links(
+    mut server: Server,
+    params: str,
+) -> jsonrpc.Outcome needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.Error } {
+    let out = std.bytes.Bytes.new()
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/documentLink\",\"params\":$params}"
+    assert handle_message(std.bytes.of_str(body), mut server, mut out).is_none()
+    lifecycle_outcome(out)?
+}
+
+/// Each link of `/w/Main.luau` as `line:start-end target`.
+priv fn links_of(
+    mut server: Server,
+) -> Vec<str> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.Error, std.json.Bad } {
+    let .Result { raw } = ask_links(mut server, "{\"textDocument\":{\"uri\":\"$LINK_MAIN\"}}")? else { assert false }
+    let found: Vec<str> = []
+    for link in std.json.decode<Vec<WireLink>>(raw)? {
+        let Range { start, end } = link.range
+        assert start.line == end.line
+        found.push("${start.line}:${start.character}-${end.character} ${link.target}")
+    }
+    found
+}
+
+test "each string that a require loads a module by links to its file" {
+    let source = "local A = require(\"./A\")
+print('𝜋', require './lib', require((\"./A\") :: any))
+local s = \"./A\"
+require(s)
+require(\"./Missing\")
+require(\"A\")
+require(script.A)
+other(\"./A\")"
+    for encoding in [Encoding.Utf16, .Utf8] {
+        let shift: u32 = if encoding == .Utf8 { 2 } else { 0 }
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let server = server_with_main(source)?
+            server.encoding = encoding
+            std.sys.write_text("/w/A.luau", "return 1")?
+            std.sys.Fs.make_dir_all("/w/lib")?
+            std.sys.write_text("/w/lib/init.luau", "return 1")?
+            assert links_of(mut server)? == [
+                "0:18-23 file:///w/A.luau",
+                "1:${20 + shift}-${27 + shift} file:///w/lib/init.luau",
+                "1:${38 + shift}-${43 + shift} file:///w/A.luau",
+            ]
+        }
+    }
+}
+
+test "only the global require makes links, and not in a type function" {
+    let sources = [
+        "local function require(p) end\nrequire('./A')",
+        "require = f\nrequire('./A')",
+        "require('./A')\nfunction require(p) end",
+        "type function F()\n    require('./A')\n    return types.any\nend",
+        "local t = {}\nt.require('./A')\nt:require('./A')",
+    ]
+    for source in sources {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let server = server_with_main(source)?
+            std.sys.write_text("/w/A.luau", "return 1")?
+            assert links_of(mut server)?.is_empty()
+        }
+    }
+}
+
+test "links follow edits to the file, its aliases and the disk" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_with_main("require('@Lib/A')\nrequire('./A')")?
+        std.sys.write_text("/w/A.luau", "return 1")?
+        let relative = "1:8-13 file:///w/A.luau"
+        assert links_of(mut server)? == [relative.clone()]
+        std.sys.write_text("/w/.luaurc", r#"{"aliases":{"Lib":"./"}}"#)?
+        assert links_of(mut server)? == ["0:8-16 file:///w/A.luau", relative.clone()]
+        // A broken configuration costs only the links that need it.
+        std.sys.write_text("/w/.luaurc", "{\"aliases\":")?
+        assert links_of(mut server)? == [relative.clone()]
+
+        let out = std.bytes.Bytes.new()
+        let change = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///w/Main.luau","version":2},"contentChanges":[{"text":"\nrequire('./B')"}]}}"#
+        assert handle_message(std.bytes.of_str(change), mut server, mut out).is_none()
+        assert links_of(mut server)?.is_empty()
+        std.sys.write_text("/w/B.luau", "return 1")?
+        assert links_of(mut server)? == ["1:8-13 file:///w/B.luau"]
+    }
+}
+
+test "a path outside the workspace folders has no link" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_with_main("require('../out/A')")?
+        std.sys.Fs.make_dir_all("/out")?
+        std.sys.write_text("/out/A.luau", "return 1")?
+        assert links_of(mut server)?.is_empty()
+    }
+}
+
+test "the paths to look up are limited, but not the links to one" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let source = "require('./${"x".repeat(MAX_SPECIFIER_BYTES)}')\n${"require('./A')\n".repeat(MAX_LINK_PATHS + 1)}"
+        for i in 1..MAX_LINK_PATHS {
+            source.push("require('./missing$i')\n")
+        }
+        source.push("require('./B')")
+        let server = server_with_main(source)?
+        std.sys.write_text("/w/A.luau", "return 1")?
+        std.sys.write_text("/w/B.luau", "return 1")?
+        assert links_of(mut server)?.len() == MAX_LINK_PATHS + 1
+    }
+}
+
+test "links need a document that is open" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        let cases: Vec<(str, i32)> = [
+            ("{}", -32602),
+            (r#"{"textDocument":{"uri":""}}"#, -32602),
+            (r#"{"textDocument":{"uri":"file:///closed.luau"}}"#, -32803),
+        ]
+        for (params, code) in cases {
+            let .Error { error } = ask_links(mut server, params)? else { assert false }
+            assert error.code == code
+        }
+        insert_document(mut server.documents, DOC.clone(), 1, "require('./A')")
+        let untitled = "{\"textDocument\":{\"uri\":\"$DOC\"}}"
+        assert ask_links(mut server, untitled)? == .Result { raw: "[]" }
+    }
+}

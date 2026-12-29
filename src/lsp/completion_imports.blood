@@ -1,0 +1,242 @@
+namespace luau_lsp
+
+/// Shorter prefixes fit too many names to be worth a search for modules.
+priv const MIN_IMPORT_PREFIX: u64 = 2
+
+/// Something that a new top-level local can hold.
+priv struct ImportChoice {
+    name: str,
+    source: ImportSource,
+}
+
+priv enum ImportSource {
+    Service,
+    /// The path of a file.
+    File(str),
+    /// A ModuleScript in the sourcemap.
+    Instance(u32),
+}
+
+/// The imports among the top-level statements that end before the cursor. Each `end` is the token
+/// after the last such statement, or zero if there is none.
+priv struct ImportHeader {
+    services_end: u32 = 0,
+    end: u32 = 0,
+    /// The locals that hold a service, by its class.
+    services: Map<str, str> = [],
+}
+
+/// How to write a new line of code among the imports.
+priv struct ImportLine {
+    at: u32,
+    before: str = "",
+    after: str = "",
+}
+
+/// Adds the services and modules that a new local at the top of the file could hold. `found` must
+/// already have every name that is visible at `site`.
+priv fn suggest_imports(
+    mut found: Suggestions,
+    server: Server,
+    document: Document,
+    types: LocalTypes,
+    uri: str,
+    site: CompletionSite,
+    prefix: [u8],
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    if found.incomplete || site.context != .Value || barrier_at(document.resolution, site.start).raw != 0 { return }
+    let services = server.preferences.services && types.store.roblox.is_some() && stable_global(document, types, "game")
+    let modules: Option<ModuleScope> = if server.preferences.imports && stable_global(document, types, "require") {
+        module_scope(server, document, types, uri)
+    } else { .None }
+    if !services && modules.is_none() { return }
+    if prefix.len() < MIN_IMPORT_PREFIX {
+        // Otherwise the client would only filter this answer as the name grows.
+        found.incomplete = true
+        return
+    }
+    let choices: Vec<ImportChoice> = []
+    if services { service_choices(prefix, mut choices) }
+    if modules is .Some(scope) { module_choices(server, scope, prefix, mut choices) }
+    if choices.is_empty() { return }
+
+    let taken = declared_values(document)
+    for item in found.entries { let _ = taken.insert(item.name.clone()) }
+    let counts: Map<str, u32> = []
+    for choice in choices { counts.insert(choice.name.clone(), (counts.lookup(choice.name) ?? 0) + 1) }
+    let header = import_header(document, site.start)
+    let service_line = import_line(document, header.services_end, site.start)
+    let module_line = import_line(document, header.end, site.start)
+    let reads = ModuleReads {}
+    for choice in choices {
+        if taken.contains(choice.name) || types.environment.values.contains(choice.name)
+            || (counts.lookup(choice.name) ?? 0) != 1 { continue }
+        let is_service = choice.source is .Service
+        let value = if is_service {
+            if header.services.contains(choice.name) { continue }
+            "game:GetService(\"${choice.name}\")"
+        } else {
+            let .Some(scope) = modules else { continue }
+            let .Some(expression) = module_expression(server, document, types, scope, header, choice.source, mut reads) else { continue }
+            "require($expression)"
+        }
+        let .Some(line) = (if is_service { service_line } else { module_line }) else { continue }
+        let text = "${line.before}local ${choice.name} = $value${line.after}"
+        let item = Suggestion {
+            name: choice.name.clone(),
+            kind: if is_service { .Variable } else { .Module },
+            ty: if is_service && engine_lookup(types.store, choice.name) is .Some(ty) { .Value(ty) } else { .Unknown },
+            rank: 6,
+        }
+        // Two edits may not touch, so at the very start of the file one edit does it all.
+        if line.at == site.start {
+            item.insert = .Some("$text${choice.name}")
+        } else {
+            item.additional = .Some(ImportEdit { at: line.at, text })
+        }
+        if !offer(mut found, move item) { return }
+    }
+    if reads.exhausted { found.incomplete = true }
+}
+
+priv fn service_choices(prefix: [u8], mut choices: Vec<ImportChoice>) {
+    for row in CLASS_ROWS {
+        let stop = row.find("|") ?? continue
+        if !prefix_matches(row[..stop], prefix) { continue }
+        let name = row[..stop].clone()
+        // The third bit marks a deprecated class.
+        if class_flags(name) is .Some(flags) && flags & 1 != 0 && flags & 4 == 0 {
+            choices.push(ImportChoice { name, source: .Service })
+        }
+    }
+}
+
+/// Whether `name` means the global of the environment everywhere in the file.
+priv fn stable_global(document: Document, types: LocalTypes, name: str) -> bool {
+    types.environment.values.contains(name) && !declares_value(document, name)
+        && !is_written_name(document, name)
+}
+
+priv fn declares_value(document: Document, name: str) -> bool {
+    let file = parsed_file(document)
+    let wanted: [u8] = name
+    document.resolution.bindings.any({ binding => binding.space == .Value && binding_name(file, binding) == wanted })
+}
+
+priv fn is_written_name(document: Document, name: str) -> bool {
+    let file = parsed_file(document)
+    let wanted: [u8] = name
+    document.resolution.references.any({ reference =>
+        reference.access != .Read && reference.target != .Member && name_text(file, reference.token) == wanted
+    })
+}
+
+/// Every name that a value in the file has, in any scope, and every global that it writes. A new
+/// local with one of them would change what some code means, or be hidden from it.
+priv fn declared_values(document: Document) -> Set<str> {
+    let file = parsed_file(document)
+    let names: Set<str> = []
+    for binding in document.resolution.bindings {
+        if binding.space == .Value { let _ = names.insert(std.text.from_utf8_lossy(binding_name(file, binding))) }
+    }
+    for reference in document.resolution.references {
+        if reference.access != .Read && reference.target == .Global {
+            let _ = names.insert(std.text.from_utf8_lossy(name_text(file, reference.token)))
+        }
+    }
+    names
+}
+
+priv fn import_header(document: Document, before: u32) -> ImportHeader {
+    let file = parsed_file(document)
+    let tree = file.tree
+    let header = ImportHeader {}
+    for id in children_of(tree, tree.nodes[tree.root.to_u64()]) {
+        let node = tree.nodes[id.to_u64()]
+        if node.end == node.first { continue }
+        if file.tokens[node.end.to_u64() - 1].end > before { break }
+        if node.kind != .Local { continue }
+        let .Some(names) = find_child(tree, node, .Bindings) else { continue }
+        let .Some(values) = find_child(tree, node, .Values) else { continue }
+        for i in 0..values.child_count {
+            let value = bare_value(tree, child_at(file, values, i))
+            if service_call(file, value) is .Some(class_name) {
+                header.services_end = node.end
+                header.end = node.end
+                if i >= names.child_count { continue }
+                let name = token_str(file, file.tokens[child_at(file, names, i).first.to_u64()])
+                if !is_written_name(document, name) { header.services.insert(class_name, name) }
+                continue
+            }
+            while value.kind == .Member { value = bare_value(tree, first_child(tree, value)) }
+            if module_argument(document, value).is_some() { header.end = node.end }
+        }
+    }
+    header
+}
+
+/// The class that `game:GetService("Class")` names.
+priv fn service_call(file: ParsedFile, value: Node) -> Option<str> {
+    if value.kind != .Call { return .None }
+    let callee = first_child(file.tree, value)
+    if callee.kind != .Method { return .None }
+    let owner = bare_value(file.tree, first_child(file.tree, callee))
+    if owner.kind != .Name || name_text(file, owner.first) != b"game" { return .None }
+    let .Service(name) = method_step(file, value)? else { return .None }
+    .Some(name)
+}
+
+/// Where a line can go after the statement that ends at token `end`, or if that is zero, at the top
+/// of the file, after its directives and any comment that a blank line sets apart. `.None` if no
+/// place is certain to come before the name at byte `start`.
+priv fn import_line(document: Document, end: u32, start: u32) -> Option<ImportLine> {
+    let source = document.text.view_of()
+    let tokens = document.tokens.view_of()
+    let newline = newline_of(source)
+    let next = end.to_u64()
+    let at: u32 = 0
+    if end > 0 {
+        at = tokens[next - 1].end
+        if tokens[next].kind == .Semicolon {
+            at = tokens[next].end
+            next += 1
+        }
+    } else {
+        // Only spaces may come before the first token, not a byte order mark or a `#!` line.
+        if tokens[0].kind is .Error | .Hash { return .None }
+        let i: u64 = 0
+        while tokens[i].kind is .Comment | .BlockComment {
+            let token = tokens[i]
+            let is_directive = source[token.start.to_u64()..token.end.to_u64()].starts_with(b"--!")
+            i += 1
+            if is_directive || line_breaks(source, token.end, tokens[i].start) > 1 {
+                at = token.end
+                next = i
+            }
+        }
+        if next == 0 {
+            return .Some(ImportLine { at: 0, after: newline })
+        }
+    }
+    while tokens[next].kind is .Comment | .BlockComment && line_breaks(source, at, tokens[next].start) == 0 {
+        at = tokens[next].end
+        next += 1
+    }
+    if at >= start { return .None }
+    let after = if line_breaks(source, at, tokens[next].start) == 0 { newline.clone() } else { "" }
+    .Some(ImportLine { at, before: newline, after })
+}
+
+priv fn line_breaks(source: [u8], start: u32, end: u32) -> u64 {
+    let count: u64 = 0
+    for byte in source[start.to_u64()..end.to_u64()] {
+        if byte == '\n' { count += 1 }
+    }
+    count
+}
+
+/// The line ending that the file uses first.
+priv fn newline_of(source: [u8]) -> str {
+    let at = std.bytes.find_byte(source, 0, source.len(), '\n')
+    if at > 0 && at < source.len() && source[at - 1] == '\r' { "\r\n" } else { "\n" }
+}

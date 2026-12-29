@@ -1,0 +1,279 @@
+namespace luau_lsp
+
+@derive(std.Json)
+priv struct WireHint {
+    position: Position,
+    label: str,
+    kind: u64,
+    paddingRight: Option<bool> = .None,
+}
+
+priv const WHOLE_FILE: str = r#"{"start":{"line":0,"character":0},"end":{"line":9999,"character":0}}"#
+
+priv fn ask_hints(mut server: Server, uri: str, range: str) -> jsonrpc.Outcome
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error }
+{
+    let out = std.bytes.Bytes.new()
+    let params = "{\"textDocument\":{\"uri\":\"$uri\"},\"range\":$range}"
+    respond_hints(jsonrpc.Id.Int { value: 1 }, mut server, std.bytes.of_str(params), mut out)
+    lifecycle_outcome(out)?
+}
+
+/// `source` with every hint for `range` written into it.
+priv fn hinted_in(mut server: Server, uri: str, source: str, range: str) -> str
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error, std.json.Bad, std.Malformed }
+{
+    let .Result { raw } = ask_hints(mut server, uri, range)? else { assert false }
+    let text: str = ""
+    let starts: Vec<u32> = []
+    let from: u64 = 0
+    for hint in std.json.decode<Vec<WireHint>>(raw)? {
+        let to = byte_offset(std.bytes.of_str(source), mut starts, hint.position, server.encoding)?
+        assert to >= from
+        assert hint.kind == if hint.paddingRight == .Some(true) { 2 } else { 1 }
+        text.push(source[from..to])
+        text.push(hint.label)
+        if hint.kind == 2 { text.push(" ") }
+        from = to
+    }
+    text.push(source[from..source.len()])
+    text
+}
+
+priv fn hinted(source: str) -> str fails { std.sys.IoError, jsonrpc.Error, std.json.Bad, std.Malformed } {
+    let server = server_in(.Running)?
+    insert_document(mut server.documents, DOC.clone(), 1, source.clone())
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        hinted_in(mut server, DOC, source, WHOLE_FILE)?
+    }
+}
+
+test "variables show the types that their values do not" {
+    let start = "local function pair(): (number, string) return 1, 'a' end\n"
+    assert hinted("${start}local a, b = pair()")? == "${start}local a: number, b: string = pair()"
+    assert hinted("${start}local a: number, b = pair()")? == "${start}local a: number, b: string = pair()"
+    assert hinted("${start}local n = 1\nlocal same = n")? == "${start}local n = 1\nlocal same: number = n"
+    assert hinted("local list: {string} = {}\nfor i, item in ipairs(list) do print(i, item) end")?
+        == "local list: {string} = {}\nfor i: number, item: string in ipairs(list) do print(i, item) end"
+}
+
+test "literals, casts, annotations and numeric loops have no type hints" {
+    for source in [
+        "local a, b, c, d, e = 1, 'a', true, nil, -2",
+        "local text = `a{1}`",
+        "local list = { 1, 2 }",
+        "local grouped = (1)",
+        "local cast = 1 :: any",
+        "local typed: number = #'a' + 1",
+        "local later",
+        "for i = 1, 10 do print(i) end",
+    ] {
+        assert hinted(source)? == source
+    }
+}
+
+test "a type that is not known or tells nothing has no hint" {
+    for source in [
+        "local a = missing()",
+        "local value: any = 1\nlocal copy = value",
+        "local function unused(a) end",
+        "local function same(a) return a end",
+        "local function f(): number return 1 end\nlocal _ = f()",
+        "type Player = { name: string }\nlocal function find(): Player return { name = '' } end\nlocal player = find()",
+        "local module = require('./missing')",
+    ] {
+        assert hinted(source)? == source
+    }
+}
+
+test "a long type is left out and not cut" {
+    let start = "local function make(): { alpha: string, beta: string, gamma: string, delta: string, epsilon: string } return nil :: any end\n"
+    assert hinted("${start}local made = make()")? == "${start}local made = make()"
+}
+
+test "functions show inferred parameters and results" {
+    assert hinted("local function shout(text) return string.upper(text) end")?
+        == "local function shout(text: string): string return string.upper(text) end"
+    assert hinted("local function two() return 1, 'a' end")? == "local function two(): (number, string) return 1, 'a' end"
+    assert hinted("local function none() end")? == "local function none() end"
+    assert hinted("local function typed(a: number): number return a end")? == "local function typed(a: number): number return a end"
+    assert hinted("local t = {}\nfunction t:size() return 1 end")? == "local t = {}\nfunction t:size(): number return 1 end"
+}
+
+test "a callback shows the types that its call expects" {
+    let start = "local function each(list: {number}, visit: (item: number, name: string) -> ()) end\n"
+    assert hinted("${start}each({}, function(item, name) print(item, name) end)")?
+        == "${start}each(list: {}, visit: function(item: number, name: string) print(item, name) end)"
+}
+
+test "arguments show the parameters that they do not name themselves" {
+    let start = "local function move(x: number, speed: number, userId: number) end
+local speed, target = 1, { user_id = 2 }\n"
+    assert hinted("${start}move(1, 2, 3)")? == "${start}move(x: 1, speed: 2, userId: 3)"
+    assert hinted("${start}move(1, speed, target.user_id)")? == "${start}move(x: 1, speed, target.user_id)"
+    assert hinted("${start}move(1, (speed :: any), --[[userId]] 3)")? == "${start}move(x: 1, (speed :: any), --[[userId]] 3)"
+    assert hinted("${start}move(1, 2, 3, 4)")? == "${start}move(x: 1, speed: 2, userId: 3, 4)"
+}
+
+test "the name of a function can say what its one parameter is" {
+    let start = "local function setName(name: string) end
+local function half(n: number) end
+local function open(path: string, ...: any) end
+local function show(visible: boolean) end\n"
+    for call in ["setName('a')", "half(1)", "open(...)", "open 'a'"] {
+        assert hinted("$start$call")? == "$start$call"
+    }
+    assert hinted("${start}show(true)")? == "${start}show(visible: true)"
+    assert hinted("${start}open('a', 1, 2)")? == "${start}open(path: 'a', 1, 2)"
+}
+
+test "argument hints skip the receiver of a colon call, and name it after a dot" {
+    let start = "local t = {}
+function t:set(key: string, value: number) end
+function t.make(count: number, size: number) end\n"
+    assert hinted("${start}t:set('a', 1)")? == "${start}t:set(key: 'a', value: 1)"
+    assert hinted("${start}t.set(t, 'a', 1)")? == "${start}t.set(self: t, key: 'a', value: 1)"
+    assert hinted("${start}t.make(1, 2)")? == "${start}t.make(count: 1, size: 2)"
+    let callable = "local meta = { __call = function(self: any, first: number, second: string) end }
+local obj = setmetatable({}, meta)\n"
+    assert hinted("${callable}obj(1, 'a')")?.ends_with("\nobj(first: 1, second: 'a')")
+}
+
+test "overloads show the names of the one that the arguments select" {
+    let start = "local pick: ((id: number, count: number) -> number) & ((name: string, count: number) -> string) = nil :: any\n"
+    assert hinted("${start}pick(1, 2)")? == "${start}pick(id: 1, count: 2)"
+    assert hinted("${start}pick('a', 2)")? == "${start}pick(name: 'a', count: 2)"
+    let unsure = "${start}local value: any = nil :: any\n"
+    assert hinted("${unsure}pick(value, 2)")? == "${unsure}pick(value, count: 2)"
+    assert hinted("${start}pick(true, 2)")? == "${start}pick(true, 2)"
+}
+
+test "a type function runs on types and has no hints" {
+    let source = "type function same(kind, other)\n    local copy = kind\n    print(copy, other)\n    return copy\nend"
+    assert hinted(source)? == source
+}
+
+test "broken code keeps the hints around it" {
+    let start = "local function add(first: number, second: number): number return first + second end\n"
+    assert hinted("${start}local sum = add(1, 2)\nlocal x = add(1,")?.starts_with("${start}local sum: number = add(first: 1, second: 2)\n")
+    assert hinted("local function open(a, b return 1")? == "local function open(a, b return 1"
+}
+
+test "only the hints in the range are sent" {
+    let source = "local function add(first: number, second: number): number return first + second end
+local one = add(1, 2)
+local two = add(3, 4)"
+    let server = server_in(.Running)?
+    insert_document(mut server.documents, DOC.clone(), 1, source.clone())
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let line = r#"{"start":{"line":1,"character":0},"end":{"line":1,"character":99}}"#
+        assert hinted_in(mut server, DOC, source, line)? == source.replace("one = add(1, 2)", "one: number = add(first: 1, second: 2)")
+        let argument = r#"{"start":{"line":2,"character":18},"end":{"line":2,"character":19}}"#
+        assert hinted_in(mut server, DOC, source, argument)? == source.replace("4", "second: 4")
+    }
+}
+
+priv fn hinted_with(source: str, wanted: EditorPreferences) -> str
+    fails { std.sys.IoError, jsonrpc.Error, std.json.Bad, std.Malformed }
+{
+    let server = server_in(.Running)?
+    server.preferences = wanted
+    insert_document(mut server.documents, DOC.clone(), 1, source.clone())
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        hinted_in(mut server, DOC, source, WHOLE_FILE)?
+    }
+}
+
+test "each kind of hint is turned off alone" {
+    let source = "local function add(first: number, second) return string.upper(second) end
+local sum = add(1, 'a')
+for i, item in ipairs({ sum }) do print(i, item) end"
+    let whole = "local function add(first: number, second: string): string return string.upper(second) end
+local sum: string = add(first: 1, second: 'a')
+for i: number, item: string in ipairs({ sum }) do print(i, item) end"
+    assert hinted_with(source, EditorPreferences {})? == whole
+    assert hinted_with(source, EditorPreferences { type_hints: false })?
+        == whole.replace("sum: string", "sum").replace("i: number, item: string", "i, item")
+    assert hinted_with(source, EditorPreferences { parameter_types: false })? == whole.replace("second: string)", "second)")
+    assert hinted_with(source, EditorPreferences { return_hints: false })? == whole.replace("): string", ")")
+    assert hinted_with(source, EditorPreferences { parameter_names: .None })? == whole.replace("first: 1, second: 'a'", "1, 'a'")
+    let none = EditorPreferences { type_hints: false, parameter_types: false, return_hints: false, parameter_names: .None }
+    assert hinted_with(source, none)? == source
+}
+
+test "argument names can be limited to literals" {
+    let start = "local function put(first: any, second: any, third: any): () end\nlocal value = 1\n"
+    let literals = EditorPreferences { parameter_names: .Literals }
+    for (call, expected) in [
+        ("put(1, 'a', true)", "put(first: 1, second: 'a', third: true)"),
+        ("put(nil, -1, ('a'))", "put(first: nil, second: -1, third: ('a'))"),
+        ("put(value, 2, value + 1)", "put(value, second: 2, value + 1)"),
+        ("put({}, function() end, `{value}`)", "put({}, function() end, `{value}`)"),
+        ("put(-value, 1 :: any, not true)", "put(-value, 1 :: any, not true)"),
+    ] {
+        assert hinted_with("$start$call", literals)? == "$start$expected"
+    }
+    assert hinted_with("${start}put(value, {}, -value)", EditorPreferences {})?
+        == "${start}put(first: value, second: {}, third: -value)"
+}
+
+test "hint positions count in the session's encoding" {
+    let source = "local function f(first: string, second: number): number return second end\nlocal s = '𐐀é' local n = f('𐐀é', 1)"
+    for encoding in [Encoding.Utf16, Encoding.Utf8] {
+        let server = server_in(.Running)?
+        server.encoding = encoding
+        insert_document(mut server.documents, DOC.clone(), 1, source.clone())
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let .Result { raw } = ask_hints(mut server, DOC, WHOLE_FILE)? else { assert false }
+            let columns = [hint.position.character for hint in std.json.decode<Vec<WireHint>>(raw)?]
+            assert columns == if encoding == .Utf16 { [23, 28, 35] } else { [26, 31, 41] }
+        }
+    }
+}
+
+test "malformed hint requests fail, and an edit changes the hints" {
+    let server = server_in(.Running)?
+    insert_document(mut server.documents, DOC.clone(), 1, "local a = '𐐀'")
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for range in [
+            "null",
+            r#"{"start":{"line":0,"character":0}}"#,
+            r#"{"start":{"line":0,"character":-1},"end":{"line":0,"character":1}}"#,
+            r#"{"start":{"line":5,"character":0},"end":{"line":6,"character":0}}"#,
+            r#"{"start":{"line":0,"character":5},"end":{"line":0,"character":1}}"#,
+            r#"{"start":{"line":0,"character":12},"end":{"line":0,"character":13}}"#,
+        ] {
+            let .Error { error } = ask_hints(mut server, DOC, range)? else { assert false }
+            assert error.code == -32602
+        }
+        let .Error { error } = ask_hints(mut server, "file:///closed.luau", WHOLE_FILE)? else { assert false }
+        assert error.code == REQUEST_FAILED
+    }
+    let out = std.bytes.Bytes.new()
+    assert lifecycle_send(did_change(DOC, 2, "local n = 1 local copy = n"), mut server, mut out).is_none()
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert hinted_in(mut server, DOC, "local n = 1 local copy = n", WHOLE_FILE)? == "local n = 1 local copy: number = n"
+    }
+}
+
+test "imported and Roblox functions name their parameters" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let source = "local Api = require('./Api')
+local sent = Api.send('a', 'b')
+local part = Instance.new('Part', workspace)
+local players = game:GetService('Players')
+local child = part:WaitForChild('Child', 5)
+local position = Vector3.new(1, 2, 3)"
+        let server = server_with_main(source)?
+        std.sys.write_text("/w/luau-lsp.json", r#"{"environment":"roblox"}"#)?
+        std.sys.write_text("/w/Api.luau", "local M = {}\nfunction M.send(to: string, body: string): boolean return true end\nreturn M")?
+        assert hinted_in(mut server, "file:///w/Main.luau", source, WHOLE_FILE)? == "local Api = require('./Api')
+local sent: boolean = Api.send(to: 'a', body: 'b')
+local part = Instance.new('Part', parent: workspace)
+local players = game:GetService('Players')
+local child: Instance? = part:WaitForChild('Child', timeOut: 5)
+local position: Vector3 = Vector3.new(x: 1, y: 2, z: 3)"
+    }
+}

@@ -1,0 +1,229 @@
+namespace luau_lsp
+
+/// Where the type at the `|` in `marked` is declared, as `File:line:start-line:end` for each place,
+/// or `null`. The first `|` is not part of the text of `/w/Main.luau`, which `server` has open.
+priv fn type_places_in(mut server: Server, marked: str) -> str
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { NotFound, std.Malformed, jsonrpc.Error, std.json.Bad }
+{
+    let starts: Vec<u32> = []
+    let place = position_at(marked, mut starts, marked.find("|")?, server.encoding)?
+    let position = "{\"line\":${place.line},\"character\":${place.character}}"
+    let .Result { raw } = ask_here(mut server, "typeDefinition", TYPE_MAIN, position, "null")? else { assert false }
+    if raw == "null" { return raw }
+    let places: Vec<ListLocation> = if raw.starts_with("[") {
+        std.json.decode<Vec<ListLocation>>(raw)?
+    } else {
+        [std.json.decode<ListLocation>(raw)?]
+    }
+    let shown: Vec<str> = []
+    for found in places {
+        let file = found.uri.replace("file:///w/", "").replace(".luau", "")
+        let Range { start, end } = found.range
+        shown.push("$file:${start.line}:${start.character}-${end.line}:${end.character}")
+    }
+    std.text.join(shown, " ")
+}
+
+/// `marked` without its first `|`.
+priv fn unmarked(marked: str) -> str fails { NotFound } {
+    let at = marked.find("|")?
+    "${marked[..at]}${marked[at + 1..]}"
+}
+
+priv fn assert_type_places(cases: [(str, str)])
+    fails { std.sys.IoError, NotFound, std.Malformed, jsonrpc.Error, std.json.Bad }
+{
+    for (marked, want) in cases {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let server = server_with_main(unmarked(marked))?
+            std.sys.write_text("/w/Api.luau", API_SOURCE)?
+            std.sys.write_text("/w/Reexport.luau", REEXPORT_SOURCE)?
+            std.sys.write_text("/w/luau-lsp.json", r#"{"types":{"definitions":["a.d.luau","b.d.luau"]}}"#)?
+            std.sys.write_text("/w/a.d.luau", DEFINITIONS)?
+            std.sys.write_text("/w/b.d.luau", LATER_DEFINITIONS)?
+            let found = type_places_in(mut server, marked)?
+            if found != want { dbg((marked.clone(), found.clone())) }
+            assert found == want
+        }
+    }
+}
+
+priv const API_SOURCE: str = "export type Point = { x: number }
+type Secret = { key: string }
+local Api = {}
+function Api.point(): Point return { x = 1 } end
+function Api.secret(): Secret return { key = '' } end
+return Api"
+
+priv const REEXPORT_SOURCE: str = "local Api = require('./Api')
+export type Point = Api.Point
+local M = {}
+function M.own(): Point return Api.point() end
+function M.inner(): Api.Point return Api.point() end
+return M"
+
+priv const DEFINITIONS: str = "export type Mode = { on: boolean }
+declare extern type Actor with
+    name: string
+end
+declare extern type Player extends Actor with
+    mode: Mode
+end
+declare hero: Player
+declare mode: Mode"
+
+priv const LATER_DEFINITIONS: str = "declare second: Player
+declare rival: Mode"
+
+test "a value leads to the alias that its type is written with" {
+    assert_type_places([
+        ("type P = { x: number }\nlocal p|: P = { x = 1 }", "Main:0:5-0:6"),
+        ("type P = { x: number }\nlocal p: P = { x = 1 }\nprint(|p)", "Main:0:5-0:6"),
+        ("type P = { x: number }\nlocal p: P = { x = 1 }\nprint(p|", "Main:0:5-0:6"),
+        ("type P = { x: number }\nlocal function f(p: P?) return p| end", "Main:0:5-0:6"),
+        ("type P<T> = { x: T }\nlocal p|: P<number> = { x = 1 }", "Main:0:5-0:6"),
+        ("type A = { x: number }\ntype B = { a: A }\nlocal function f(b: B) return b.a| end", "Main:0:5-0:6"),
+        ("type A = { x: number }\ntype B = { a|: A }", "Main:0:5-0:6"),
+        ("type A = { x: number }\nlocal function f(): A return { x = 1 } end\nlocal a| = f()", "Main:0:5-0:6"),
+    ])?
+}
+
+test "a type leads to its own declaration, and the nearest scope wins" {
+    assert_type_places([
+        ("type P = number\nlocal p: P| = 1", "Main:0:5-0:6"),
+        ("type P| = number", "Main:0:5-0:6"),
+        ("type P<T> = { T| }", "Main:0:7-0:8"),
+        ("type P = { x: number }\ndo\ntype P = { y: number }\nlocal function f(p: P) return p| end\nend", "Main:2:5-2:6"),
+        ("type P = { x: number }\nlocal function f(P: P) return P| end", "Main:0:5-0:6"),
+    ])?
+}
+
+test "a union leads to each declaration once" {
+    assert_type_places([
+        ("type A = { x: number }\ntype B = { y: number }\nlocal function f(v|: A & B & A) end", "Main:0:5-0:6 Main:1:5-1:6"),
+        ("type A = { x: number }\ntype B = { y: number }\nlocal function f(v|: A | B | nil) end", "Main:0:5-0:6 Main:1:5-1:6"),
+        ("type A = { x: number }\nlocal function f(v|: { a: A }) end", "Main:1:20-1:28"),
+    ])?
+}
+
+test "a type without a name leads to where it is written out" {
+    assert_type_places([
+        ("local p| = { x = 1 }", "Main:0:10-0:19"),
+        ("local p|: { x: number } = { x = 1 }", "Main:0:9-0:22"),
+        ("local p|: { number } = {}", "Main:0:9-0:19"),
+        ("local f|: (number) -> string", "Main:0:9-0:27"),
+        ("local Class = {}\nClass.__index = Class\nfunction Class.new() return setmetatable({}, Class) end\nlocal c| = Class.new()", "Main:0:14-0:16"),
+    ])?
+}
+
+test "a built-in or unknown type is declared nowhere" {
+    assert_type_places([
+        ("local n| = 1", "null"),
+        ("local n: number| = 1", "null"),
+        ("local n|: Missing = 1", "null"),
+        ("local n: Missing| = 1", "null"),
+        ("print(missing|)", "null"),
+        ("print(math|)", "null"),
+        ("local a = 1 |  + 2", "null"),
+        ("local M = require('./Gone')\nlocal m| = M", "null"),
+    ])?
+}
+
+test "an imported type leads to the module that declares it" {
+    assert_type_places([
+        ("local Api = require('./Api')\nlocal p: Api.Point|", "Api:0:12-0:17"),
+        ("local Api = require('./Api')\nlocal p| = Api.point()", "Api:0:12-0:17"),
+        ("local Api = require('./Api')\nlocal s| = Api.secret()", "Api:1:5-1:11"),
+        ("local M = require('./Reexport')\nlocal p| = M.own()", "Reexport:1:12-1:17"),
+        ("local M = require('./Reexport')\nlocal p| = M.inner()", "Api:0:12-0:17"),
+        ("local Api = require('./Api')\nlocal p: Api.Secret|", "null"),
+    ])?
+}
+
+test "two hidden types that fit equally well are not guessed between" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let marked = "local Api = require('./Api')\nlocal s| = Api.secret()"
+        let server = server_with_main(unmarked(marked))?
+        let twice = "do type Secret = { other: number } end\n$API_SOURCE"
+        std.sys.write_text("/w/Api.luau", twice)?
+        assert type_places_in(mut server, marked)? == "null"
+    }
+}
+
+test "a type of the engine is declared in no file" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for marked in ["local p| = Instance.new('Part')", "local p: Part|", "local v| = Vector3.new()", "local m: Enum.Material|"] {
+            let server = server_with_main(unmarked(marked)?)?
+            std.sys.write_text("/w/luau-lsp.json", r#"{"environment":"roblox"}"#)?
+            assert type_places_in(mut server, marked)? == "null"
+        }
+    }
+}
+
+test "globals and classes lead to their definition files" {
+    assert_type_places([
+        ("local h| = hero", "a.d:4:20-4:26"),
+        ("print(hero|)", "a.d:4:20-4:26"),
+        ("local h: Player|", "a.d:4:20-4:26"),
+        ("print(mode|)", "a.d:0:12-0:16"),
+        ("print(hero.mode|)", "a.d:0:12-0:16"),
+        ("print(second|)", "a.d:4:20-4:26"),
+        ("print(rival|)", "a.d:0:12-0:16"),
+        ("print(hero.name|)", "null"),
+        ("type Player = { x: number }\nlocal function f(p: Player) return p| end", "Main:0:5-0:11"),
+    ])?
+}
+
+test "columns are in the encoding of the session, in open and closed files" {
+    for encoding in [Encoding.Utf16, .Utf8] {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let wide: u32 = if encoding == .Utf8 { 2 } else { 0 }
+            let marked = "--[[𝜋]] type P = { x: number } local p|: P = { x = 1 }"
+            let server = server_with_main(unmarked(marked))?
+            server.encoding = encoding
+            assert type_places_in(mut server, marked)? == "Main:0:${14 + wide}-0:${15 + wide}"
+
+            std.sys.write_text("/w/Api.luau", "--[[𝜋]] type S = { x: number } return { s = ({ x = 1 } :: S) }")?
+            std.sys.write_text("/w/luau-lsp.json", r#"{"types":{"definitions":["a.d.luau"]}}"#)?
+            std.sys.write_text("/w/a.d.luau", "--[[𝜋]] export type D = { x: number } declare d: D")?
+            let after = "\nlocal s = require('./Api').s\nprint(s, d)"
+            let _ = handle_message(did_change(TYPE_MAIN, 2, r"\nlocal s = require('./Api').s\nprint(s, d)"), mut server, mut std.bytes.Bytes.new())
+            assert type_places_in(mut server, after.replace("print(s", "print(s|"))? == "Api:0:${14 + wide}-0:${15 + wide}"
+            assert type_places_in(mut server, after.replace(", d", ", d|"))? == "a.d:0:${21 + wide}-0:${22 + wide}"
+        }
+    }
+}
+
+test "the answer follows unsaved edits of the module that declares the type" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let marked = "local Api = require('./Api')\nlocal s| = Api.s"
+        let server = server_with_main(unmarked(marked))?
+        std.sys.write_text("/w/Api.luau", "type S = { x: number }\nreturn { s = ({ x = 1 } :: S) }")?
+        assert type_places_in(mut server, marked)? == "Api:0:5-0:6"
+        let out = std.bytes.Bytes.new()
+        let moved = r"-- moved\ntype S = { x: number }\nreturn { s = ({ x = 1 } :: S) }"
+        let _ = handle_message(did_open(TYPE_API, 1, moved), mut server, mut out)
+        assert type_places_in(mut server, marked)? == "Api:1:5-1:6"
+        let _ = handle_message(did_change(TYPE_API, 2, "return { s = 1 }"), mut server, mut out)
+        assert type_places_in(mut server, marked)? == "null"
+        let _ = handle_message(did_close(TYPE_API), mut server, mut out)
+        assert type_places_in(mut server, marked)? == "Api:0:5-0:6"
+    }
+}
+
+test "a malformed request or a closed document is an error" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_with_main("local x = '𝜋'")?
+        let cases: Vec<(str, str, i32)> = [
+            (TYPE_MAIN, "null", -32602),
+            (TYPE_MAIN, r#"{"line":9,"character":0}"#, -32602),
+            (TYPE_MAIN, r#"{"line":0,"character":12}"#, -32602),
+            ("file:///w/Closed.luau", r#"{"line":0,"character":0}"#, -32803),
+        ]
+        for (uri, position, code) in cases {
+            let .Error { error } = ask_here(mut server, "typeDefinition", uri, position, "null")? else { assert false }
+            assert error.code == code
+        }
+    }
+}

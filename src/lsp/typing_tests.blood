@@ -1,0 +1,251 @@
+namespace luau_lsp
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireTypingEdit {
+    range: Range,
+    new_text: str,
+}
+
+priv fn ask_typing(mut server: Server, uri: str, position: Position, typed: str) -> jsonrpc.Outcome fails { jsonrpc.Error } {
+    let place = std.json.encode(position)
+    let ch = std.json.encode(typed)
+    let options = "{\"tabSize\":4,\"insertSpaces\":true}"
+    let params = "{\"textDocument\":{\"uri\":\"$uri\"},\"position\":$place,\"ch\":$ch,\"options\":$options}"
+    let out = std.bytes.Bytes.new()
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/onTypeFormatting\",\"params\":$params}"
+    assert lifecycle_send(body, mut server, mut out).is_none()
+    lifecycle_outcome(out)?
+}
+
+/// Sends `typed` with the cursor at the `^` of `marked`, and returns the text after the edits with
+/// a `^` at the same position, or `null` without edits. Asking about that text must change nothing.
+priv fn typing_in(
+    mut server: Server,
+    uri: str,
+    marked: str,
+    typed: str,
+) -> str fails { NotFound, jsonrpc.Error, std.json.Bad, std.Malformed } {
+    let caret = marked.find("^")?
+    let source = "${marked[..caret]}${marked[caret + 1..]}"
+    let starts: Vec<u32> = []
+    let position = position_at(std.bytes.of_str(source), mut starts, caret, server.encoding)?
+    let _ = server.documents.remove(uri)
+    insert_document(mut server.documents, uri.clone(), 1, source.clone())
+    let .Result { raw } = ask_typing(mut server, uri, position, typed)? else { assert false }
+    if raw == "null" {
+        return "null"
+    }
+    let edits = std.json.decode<Vec<WireTypingEdit>>(raw)?
+    assert !edits.is_empty()
+    let document = closed_document(std.text.into_bytes(move source))
+    let left = edits.len()
+    while left > 0 {
+        left -= 1
+        let range = edits[left].range
+        edit_text(mut document, server.encoding, range.start, range.end, edits[left].new_text)?
+    }
+    let edited = document.text.to_str()?
+    let _ = server.documents.remove(uri)
+    insert_document(mut server.documents, uri.clone(), 2, move edited)
+    let .Result { raw: again } = ask_typing(mut server, uri, position, typed)? else { assert false }
+    assert again == "null"
+    edit_text(mut document, server.encoding, position, position, "^")?
+    document.text.to_str()?
+}
+
+priv fn typed_text(marked: str, typed: str) -> str
+    fails { std.sys.IoError, NotFound, jsonrpc.Error, std.json.Bad, std.Malformed }
+{
+    let server = server_in(.Running)?
+    typing_in(mut server, DOC, marked, typed)?
+}
+
+priv fn entered(marked: str) -> str fails { std.sys.IoError, NotFound, jsonrpc.Error, std.json.Bad, std.Malformed } {
+    typed_text(marked, "\n")?
+}
+
+priv fn braced(marked: str) -> str fails { std.sys.IoError, NotFound, jsonrpc.Error, std.json.Bad, std.Malformed } {
+    typed_text(marked, "{")?
+}
+
+test "a new line in a block that was just opened adds its end" {
+    for opening in [
+        "if a then",
+        "if a then b() else",
+        "if a then b() elseif c then",
+        "while a do",
+        "for i = 1, 2 do",
+        "for k, v in t do",
+        "do",
+        "function f()",
+        "function a.b:c(x: number, ...: string): (number, string)",
+        "local function f<T>(x: T): T?",
+        "local f = function()",
+        "type function f(t)",
+        "if a then -- why",
+    ] {
+        assert entered("$opening\n    ^\nlocal after = 1\n")? == "$opening\n    ^\nend\nlocal after = 1\n"
+        assert entered("$opening\n    ^")? == "$opening\n    ^\nend"
+    }
+}
+
+test "the end lines up with the line that starts the block" {
+    assert entered("do\n\tif a then\n\t\t^\n\n\tb()\nend\n")? == "do\n\tif a then\n\t\t^\n\tend\n\n\tb()\nend\n"
+    assert entered("  if a\n      and b then\n    ^\n")? == "  if a\n      and b then\n    ^\n  end\n"
+    assert entered("  local function f(\n    a\n  )\n^\n")? == "  local function f(\n    a\n  )\n^\n  end\n"
+    assert entered("if a then\n  b()\nelse\n  ^\n")? == "if a then\n  b()\nelse\n  ^\nend\n"
+}
+
+test "a block whose end the parser gave to an inner one gets it back" {
+    assert entered("function f()\n    if a then\n        ^\nend\n")?
+        == "function f()\n    if a then\n        ^\n    end\nend\n"
+    assert entered("if a then\n    if b then\n        ^\nelse\n    c()\nend\n")?
+        == "if a then\n    if b then\n        ^\n    end\nelse\n    c()\nend\n"
+    assert entered("f(function()\n    while a do\n        ^\nend)\n")?
+        == "f(function()\n    while a do\n        ^\n    end\nend)\n"
+}
+
+test "brackets after the cursor stay behind the end" {
+    assert entered("f(function()\n    ^)\n")? == "f(function()\n    ^\nend)\n"
+    assert entered("local t = { f = function()\n    ^}")? == "local t = { f = function()\n    ^\nend}"
+    assert entered("f(function()\n    ^, 1)\n")? == "f(function()\n    ^\nend, 1)\n"
+    assert entered("a(function()\n    b(function()\n        ^)\nend)\n")?
+        == "a(function()\n    b(function()\n        ^\n    end)\nend)\n"
+}
+
+test "a repeat gets until where nothing below can become its condition" {
+    assert entered("repeat\n    ^\n")? == "repeat\n    ^\nuntil\n"
+    assert entered("do\n    repeat\n        ^\nend\n")? == "do\n    repeat\n        ^\n    until\nend\n"
+    assert entered("repeat\n    ^\nlocal a = 1\n")? == "repeat\n    ^\nuntil\nlocal a = 1\n"
+    assert entered("repeat\n    ^\nf()\n")? == "null"
+    assert entered("repeat\n    ^\nuntil a\n")? == "null"
+    assert entered("repeat\n    if a then\n        ^\nuntil b\n")?
+        == "repeat\n    if a then\n        ^\n    end\nuntil b\n"
+}
+
+test "the end takes the line ending above it" {
+    assert entered("if a then\r\n    ^\r\nb()\r\n")? == "if a then\r\n    ^\r\nend\r\nb()\r\n"
+    assert entered("if a then\r\n    ^")? == "if a then\r\n    ^\r\nend"
+    assert entered("if a then\r    ^\rb()")? == "if a then\r    ^\rend\rb()"
+}
+
+test "no end is added to a block that has one or is not provably open" {
+    for marked in [
+        "if a then\n    ^\nend\n",
+        "if a then\n    ^\nelse\nend\n",
+        "if a then\n    ^\n    b()\nend\n",
+        "if a then\n    ^\n    b()\n",
+        "if a then\n    ^b()\n",
+        "do\nif a then\n^\nend\n",
+        // The missing end is that of another block.
+        "do\n    if a then\n    ^\n    b()\n    end\n",
+        "if a then b() end\n^\n",
+        "if a then\n\n    ^\n",
+        "if a then\n    b()\n    ^\n",
+        "if a then ^\n",
+        "^",
+        "local x = if a then\n    ^\n",
+        "local x = if a then 1 else\n    ^\n",
+        "while a\n    ^\n",
+        "function f(\n    ^\n",
+        "function f(a,\n    ^\n",
+        "function f\n    ^\n",
+        "function f():\n    ^\n",
+        "function f(): (number\n    ^\n",
+        "function f(): A |\n    ^\n",
+        "type F = () -> ()\n    ^\n",
+        "-- if a then\n^\n",
+        "--[[ if a then\n^\n]]\n",
+        "local s = [[ if a then\n^\n]]\n",
+        "local s = 'if a then\n^\n",
+        "f()\n^\n",
+    ] {
+        assert entered(marked)? == "null"
+    }
+}
+
+test "a brace typed in a quoted string makes it interpolated" {
+    assert braced("local s = \"a {^\"\n")? == "local s = `a {^`\n"
+    assert braced("local s = 'a {^} b'\n")? == "local s = `a {^} b`\n"
+    assert braced("f('{^', \"b\")\n")? == "f(`{^`, \"b\")\n"
+    assert braced("f(\"{^\"")? == "f(`{^`"
+    assert braced("return { [\"{^\"] = 'c' }")? == "return { [`{^`] = 'c' }"
+}
+
+test "the rest of the string stays as it is" {
+    assert braced(r#"local s = "\"q\" \{ \` \u{1F600} \z  } {^ 'it' \u{41}\n""#)?
+        == r#"local s = `\"q\" \{ \` \u{1F600} \z  } {^ 'it' \u{41}\n`"#
+    assert braced("local s = 'a\\\n{^'")? == "local s = `a\\\n{^`"
+}
+
+test "a string stays quoted where backticks would change it or break the code" {
+    for marked in [
+        // Other braces and backticks.
+        "local s = '{a} {^'",
+        "local s = '{^ {'",
+        "local s = '{{^'",
+        "local s = '{^ a}'",
+        "local s = '`{^'",
+        // Escapes.
+        r"local s = '\{^'",
+        r"local s = '\u{^'",
+        r"local s = '\u{^41}'",
+        // Only a quoted literal is accepted.
+        "f'{^'",
+        "a:b\"{^\"",
+        "type T = '{^'",
+        "type T = { ['{^']: number }",
+        "local x: '{^' = nil",
+        "@[deprecated { reason = '{^' }]\nlocal function f() end",
+        // Not in a quoted string.
+        "local t = {^",
+        "local s = `{^`",
+        "local s = [[{^]]",
+        "-- '{^'",
+        "local s = '{^",
+        "local s = '{'^",
+        "local s = ^'{'",
+        "local s = 'a^{'",
+        // The quote that closes the string belongs to the next one.
+        "f(\"{^, \"b\")",
+    ] {
+        assert braced(marked)? == "null"
+    }
+}
+
+test "positions count in the encoding of the session" {
+    for encoding in [Encoding.Utf16, Encoding.Utf8] {
+        let server = server_in(.Running)?
+        server.encoding = encoding
+        assert typing_in(mut server, DOC, "f('é😀', '😀{^é')", "{")? == "f('é😀', `😀{^é`)"
+        assert typing_in(mut server, DOC, "f('é😀', function()\n^ --[[😀]]", "\n")? == "null"
+        assert typing_in(mut server, DOC, "--[[\n]] f('😀', function() -- é\n  ^)", "\n")?
+            == "--[[\n]] f('😀', function() -- é\n  ^\nend)"
+    }
+}
+
+test "each preference turns off only its own edit" {
+    let server = server_in(.Running)?
+    server.preferences.autocomplete_end = false
+    assert typing_in(mut server, DOC, "do\n^\n", "\n")? == "null"
+    assert typing_in(mut server, DOC, "f('{^')", "{")? == "f(`{^`)"
+    server.preferences.autocomplete_end = true
+    server.preferences.autocomplete_interpolation = false
+    assert typing_in(mut server, DOC, "do\n^\n", "\n")? == "do\n^\nend\n"
+    assert typing_in(mut server, DOC, "f('{^')", "{")? == "null"
+    assert typing_in(mut server, DOC, "do\n^\n", "x")? == "null"
+}
+
+test "requests that name no valid place are refused" {
+    let server = server_in(.Running)?
+    let .Error { error } = ask_typing(mut server, DOC, at(0, 0), "\n")? else { assert false }
+    assert error.code == REQUEST_FAILED
+    insert_document(mut server.documents, DOC.clone(), 1, "do\n")
+    let .Error { error: outside } = ask_typing(mut server, DOC, at(9, 0), "\n")? else { assert false }
+    assert outside.code == jsonrpc.ERR_INVALID_PARAMS
+    let out = std.bytes.Bytes.new()
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/onTypeFormatting\",\"params\":{}}"
+    assert lifecycle_send(body, mut server, mut out).is_none()
+    assert lifecycle_error_code(out)? == jsonrpc.ERR_INVALID_PARAMS
+}

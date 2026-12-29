@@ -11,6 +11,7 @@ priv const FILES_PER_LOOK: u64 = 8
 @derive(Copy, Eq)
 priv enum Outlook {
     Cancelled,
+    Changed,
     /// A cancellation may still come.
     Open,
     /// Nothing later can cancel the request.
@@ -22,14 +23,14 @@ priv enum Outlook {
 priv fn run_search(
     mut reader: FrameReader,
     id: jsonrpc.Id,
-    mut search: WorkspaceSearch,
+    move search: PendingSearch,
     mut server: Server,
     mut out: std.bytes.Bytes,
     input_ready: () -> bool,
 ) needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, ConfigFiles } fails { std.sys.IoError } {
     // The queue starts the buffer from here on, so going back to it is going back to 0.
     make_room(mut reader)
-    write_search(mut reader, id, mut search, mut server, mut out, input_ready) catch {
+    write_search(mut reader, id, move search, mut server, mut out, input_ready) catch {
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
         error => jsonrpc.encode_error_into(id, error, mut out),
     }
@@ -42,34 +43,63 @@ priv fn run_search(
 priv fn write_search(
     mut reader: FrameReader,
     id: jsonrpc.Id,
-    mut search: WorkspaceSearch,
+    move search: PendingSearch,
     mut server: Server,
     mut out: std.bytes.Bytes,
     input_ready: () -> bool,
 ) needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, ConfigFiles } fails { std.sys.IoError, jsonrpc.RpcError } {
     let w = begin_result(id, std.mem.take(mut out))
+    let rename = search is .References(files) && files.rename.is_some()
+    let reports = search is .Workspace(job) && job.kind is .Diagnostics(_)
+    if rename || reports {
+        w.begin_object()
+        w.key(if rename { "documentChanges" } else { "items" })
+    }
     w.begin_array()
     let outlook = Outlook.Open
     let files: u64 = 0
     let done = false
     while !done {
         if outlook == .Open && files % FILES_PER_LOOK == 0 {
-            outlook = look_ahead(mut reader, id, input_ready)?
-            if outlook == .Cancelled {
-                fail jsonrpc.RpcError.new(REQUEST_CANCELLED, "request cancelled")
-            }
+            outlook = search_outlook(mut reader, id, input_ready, rename)?
         }
         files += 1
-        done = advance_search(mut search, mut server, mut w) catch {
-            error => {
-                encode_search_warning(error.message, mut server.warning)
-                fail error
+        search = match move search {
+            .References(files) => {
+                done = advance_search(mut files, mut server, mut w) catch {
+                    error => {
+                        if !rename { encode_search_warning(error.message, mut server.warning) }
+                        fail error
+                    },
+                }
+                .References(move files)
+            },
+            .Workspace(job) => {
+                done = advance_job(mut job, mut server, mut w)?
+                check_response_size(w, 3)?
+                .Workspace(move job)
             },
         }
     }
+    if rename && outlook == .Open { let _ = search_outlook(mut reader, id, input_ready, true)? }
     w.end_array()
+    if rename || reports { w.end_object() }
     w.end_object()
     out = std.json.Writer.finish_bytes(move w)
+}
+
+priv fn search_outlook(
+    mut reader: FrameReader, id: jsonrpc.Id, input_ready: () -> bool, rename: bool,
+) -> Outlook needs { std.sys.Stdio } fails { std.sys.IoError, jsonrpc.RpcError } {
+    loop {
+        match look_ahead(mut reader, id, input_ready)? {
+            .Cancelled => fail jsonrpc.RpcError.new(REQUEST_CANCELLED, "request cancelled"),
+            .Changed if rename => fail modified_error(),
+            .Changed => continue,
+            .Closed if rename && reader.buf.len() >= MAX_QUEUED_BYTES => fail modified_error(),
+            other => return other,
+        }
+    }
 }
 
 /// Goes on through the queue from where the last look ended, reading what input is ready.
@@ -111,6 +141,7 @@ priv fn outlook_after(body: [u8], running: jsonrpc.Id) -> Outlook {
         let params = body[params_start..params_end]
         match method {
             .Exit if void_params(params) => .Closed,
+            .DidOpen | .DidClose | .DidChange | .DidChangeWatchedFiles | .DidChangeWorkspaceFolders => .Changed,
             .CancelRequest => if cancelled_id(params)? is .Some(target) && target == running { .Cancelled } else { .Open },
             _ => .Open,
         }

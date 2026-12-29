@@ -1,0 +1,273 @@
+namespace luau_lsp
+
+/// The reply to renaming the export `go`, first marked as `@go@` in the first file, to `run`. The
+/// marks are not part of the files. `open` says whether the client has all of them open.
+priv fn renamed_files(files: [(str, str)], open: bool) -> jsonrpc.Outcome
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { std.sys.IoError, std.NotFound, jsonrpc.Error }
+{
+    let written: Vec<(str, str)> = []
+    let paths: Vec<str> = []
+    for (path, marked) in files {
+        written.push((path.clone(), marked.replace("@go@", "go")))
+        if open || paths.is_empty() {
+            paths.push(path.clone())
+        }
+    }
+    let (first, marked) = files[0]
+    let start = marked[..marked.find("@go@")?].clone()
+    let before = start.split("\n")
+    let position = "{\"line\":${before.len() - 1},\"character\":${before[before.len() - 1].len()}}"
+    let server = searched_server(written, paths)?
+    server.document_changes = true
+    rename_reply(mut server, first, position, "run", [], { => {} })?
+}
+
+/// Asserts that the edits turn every `@go@` into `run`, and touch nothing else.
+priv fn assert_renamed(files: [(str, str)]) fails { std.sys.IoError, std.NotFound, jsonrpc.Error, std.json.Bad, std.Malformed } {
+    for open in [false, true] {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let outcome = renamed_files(files, open)?
+            if outcome is .Error { error } {
+                dbg("${files[files.len() - 1].1}\n${error.message}")
+            }
+            let .Result { raw } = outcome else { assert false }
+            let result = std.bytes.of_str(raw)
+            let changes = std.json.Cursor.new(result).field("documentChanges")?
+            let edited: Vec<str> = []
+            while changes.next_elem()? is .Some(change) {
+                let uri = change.field("textDocument")?.field("uri")?.as_str()?
+                for (path, marked) in files {
+                    if uri != "file://$path" {
+                        continue
+                    }
+                    let document = closed_document(std.text.into_bytes(marked.replace("@go@", "go")))
+                    let edits = change.field("edits")?.decode<Vec<RenameEdit>>()?
+                    edits.reverse()
+                    for edit in edits {
+                        edit_text(mut document, .Utf16, edit.range.start, edit.range.end, edit.new_text)?
+                    }
+                    assert document.text.to_str()? == marked.replace("@go@", "run")
+                    edited.push(path.clone())
+                }
+            }
+            for (path, marked) in files {
+                assert edited.contains(path) == marked.contains("@go@")
+            }
+        }
+    }
+}
+
+/// Asserts that the rename is refused for `reason`.
+priv fn assert_refused(files: [(str, str)], reason: str) fails { std.sys.IoError, std.NotFound, jsonrpc.Error } {
+    for open in [false, true] {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let outcome = renamed_files(files, open)?
+            let said = if outcome is .Error { error } { "${error.code} ${error.message}" } else { "renamed" }
+            if !said.contains(reason) {
+                dbg("${files[files.len() - 1].1}\n$said")
+            }
+            assert said.starts_with("-32803 Cannot rename across the workspace: ") && said.contains(reason)
+        }
+    }
+}
+
+priv const GO_MODULE: str = "local M = {}\nfunction M.@go@() end\nreturn M"
+priv const GO_TYPE: str = "export type @go@ = number\nreturn {}"
+priv const GO_RELAY: str = "return require('./Module')"
+priv const GO_USE: str = "local M = require('./Relay')\nM.go()"
+priv const IMPORT_MODULE: str = "local M = require('./Module')\n"
+priv const IMPORT_OTHER: str = "local M = require('./Other')\n"
+priv const LOST: str = "cannot be followed"
+priv const COMPUTED_KEY: str = "a key of the module is computed"
+priv const NO_MODULE: str = "cannot be identified"
+priv const MAYBE_SELF: str = "'self' may or may not"
+
+test "a rename follows the module through every fixed name for it" {
+    let uses: Vec<str> = [
+        "local M = require('./Module')\nlocal N = M\nlocal O = (N :: any)\nO.@go@()\nprint(N['@go@'], O[\"@go@\"], N[`@go@`])",
+        "require('./Module').@go@()",
+        "local M = require('./Module')\nif M ~= nil and type(M) == 'table' then (M).@go@() end\ntable.freeze(M)",
+        "local M: typeof(require('./Module')) = require('./Module')\nlocal f = M and M.@go@\nM[1] = f",
+        "local M = require('./Relay')\nM:@go@()\nlocal s = \"𝜋\" .. M.@go@ .. M.@go@",
+        "local M = require('./Module')\nfunction M:more() self.other = 1 end\nif M then M.@go@ = nil end",
+    ]
+    for use in uses {
+        assert_renamed([("/w/Module.luau", GO_MODULE), ("/w/Relay.luau", "local M = require('./Module')\nreturn M"), ("/w/Use.luau", use.clone())])?
+    }
+}
+
+test "the declaring file is edited wherever it names the export and nowhere else" {
+    let modules: Vec<str> = [
+        "local go = 1\nlocal M = { ['@go@'] = go }\nlocal N = M\nprint(N.@go@, go)\nreturn M",
+        "local function go() end\nreturn { @go@ = go }",
+        "local M = {}\nM.@go@ = 1\nfunction M:get() return self.size end\nif M.@go@ then M.@go@ = 2 end\nreturn M",
+        "local M = { sub = { go = 1, run = 2 } }\nM.@go@ = M.sub.go\nfunction M.sub:f() return self.run end\nreturn M",
+    ]
+    for module in modules {
+        assert_renamed([("/w/Module.luau", module.clone()), ("/w/Use.luau", "print(require('./Module').@go@)")])?
+    }
+}
+
+test "the same names on anything else do not stop a rename" {
+    let uses: Vec<str> = [
+        "local M = require('./Module')\nlocal Other = require('./Other')\nlocal t = { go = 1, run = 2 }\nOther.go(Other.run)\nt.go = t.run\nlocal function go(run) return run end\ngo('run')",
+        "local M = require('./Module')\ndo local M = { run = 1 } print(M.go, M.run) end",
+        "local M = require('./Missing')\nM.go = M.run",
+        "local M = require(123456)\nM.go = M.run",
+        "local M = require(script.Unknown)\nlocal N\nN = if M then M else nil\nif N and type(N) == 'table' then N.other() end\nlocal same = M == N\nreturn { same, M.other }",
+        "local ok, M = pcall(require, script.Unknown)\nif ok then M:other() end\nrequire(script.Unknown)",
+        "return function(value) return value.go, value.run, value[value] end",
+        "local Other = require('./Other')\nsetmetatable({}, { __index = Other })\nfor key in Other do print(Other[key]) end",
+    ]
+    for use in uses {
+        assert_renamed([("/w/Module.luau", GO_MODULE), ("/w/Other.luau", "return { go = 1, run = 2 }"), ("/w/Use.luau", use.clone())])?
+    }
+}
+
+test "a use that takes running the code to find refuses the rename" {
+    let cases: Vec<(str, str)> = [
+        ("${IMPORT_MODULE}local key = 'go'\nprint(M[key])", COMPUTED_KEY),
+        ("${IMPORT_MODULE}for key in M do print(key) end", LOST),
+        ("${IMPORT_MODULE}for key in pairs(M) do print(key) end", LOST),
+        ("${IMPORT_MODULE}print(select(1, M).go)", LOST),
+        ("${IMPORT_MODULE}local N = M or {}\nN.go()", LOST),
+        ("${IMPORT_MODULE}local N\nN = M\nN.go()", LOST),
+        ("${IMPORT_MODULE}M = nil", LOST),
+        ("${IMPORT_MODULE}return { Module = M }", LOST),
+        ("${IMPORT_MODULE}if _G.x then return M end\nreturn {}", LOST),
+        ("${IMPORT_MODULE}return setmetatable({}, { __index = M })", LOST),
+        ("${IMPORT_MODULE}local function get() return M end\nget().go()", LOST),
+        ("${IMPORT_MODULE}type Go = index<typeof(M), 'go'>", LOST),
+        ("${IMPORT_MODULE}local N: { go: () -> () } = M", LOST),
+        ("${IMPORT_MODULE}function M:more() self.go() end", MAYBE_SELF),
+        ("${IMPORT_MODULE}M.more = function(self) return self end", LOST),
+        ("local M = require(script.Unknown)\nM.go()", NO_MODULE),
+        ("local M = require('@nowhere/Module')\nM.go()", NO_MODULE),
+        ("local path = './Module'\nrequire(path).go()", NO_MODULE),
+        ("local ok, M = pcall(require, './Module')\nM.go()", NO_MODULE),
+        ("local load = require\nlocal M = load('./Module')\nM.go()", NO_MODULE),
+        ("local require = _G.load\nlocal M = require('./Module')\nM.go()", NO_MODULE),
+        ("require = _G.load\nlocal M = require('./Module')\nM.go()", NO_MODULE),
+        ("local M\nlocal function f() return M.go end\nM = require(script.Unknown)", NO_MODULE),
+        // An unidentified module that is stored could be used from anywhere.
+        ("local t = {}\nt.M = require(script.Unknown)\nt.M.go()", LOST),
+        ("M = require(script.Unknown)\nM.go()", LOST),
+        ("_G.M = require(script.Unknown)", LOST),
+        ("return { M = require(script.Unknown) }", LOST),
+        ("local t = {}\nlocal ok\nok, t.M = pcall(require, script.Unknown)\nt.M.go()", LOST),
+        ("local function get() return require(script.Unknown) end\nget().go()", LOST),
+        ("table.insert(_G.modules, require(script.Unknown))", LOST),
+        ("local M\nif _G.x then M = require(script.Unknown) end\n_G.M = M", LOST),
+        ("local t = { load = require }\nt.load('./Module').go()", LOST),
+        ("local M = require(script.Unknown)\nprint(M[_G.key])", COMPUTED_KEY),
+        ("${IMPORT_MODULE}M['\\103o']()", "escapes"),
+        ("${IMPORT_MODULE}print(M[ [[go]] ])", "escapes"),
+        ("${IMPORT_MODULE}local = 1", "syntax errors"),
+    ]
+    for (use, reason) in cases {
+        assert_refused([("/w/Module.luau", GO_MODULE), ("/w/Use.luau", use.clone())], reason)?
+    }
+}
+
+test "a declaring file whose table is reached by other means refuses the rename" {
+    let cases: Vec<(str, str)> = [
+        ("local M = {}\nM.__index = M\nfunction M.@go@() end\nreturn M", LOST),
+        ("local M = {}\nfunction M.new() return setmetatable({}, M) end\nfunction M.@go@() end\nreturn M", LOST),
+        ("local M = {}\nfunction M.@go@() end\nfunction M:f() self.go() end\nreturn M", MAYBE_SELF),
+        ("local M = {}\nfunction M.@go@() end\nfunction M:f() self.run = 1 end\nreturn M", MAYBE_SELF),
+        ("return { @go@ = 1, f = function(self) return self.go end }", MAYBE_SELF),
+        ("local function f(self) return self.go end\nreturn { @go@ = 1, f = f }", MAYBE_SELF),
+        ("local M = {}\nM.@go@ = 1\nfor _, key in { 'run' } do M[key] = 2 end\nreturn M", COMPUTED_KEY),
+        ("return { @go@ = 1, [_G.key] = 2 }", COMPUTED_KEY),
+        ("local M: { go: number } = { @go@ = 1 }\nreturn M", "type annotation"),
+        ("return { @go@ = 1 } :: { go: number }", "type annotation"),
+        ("local M = require('./Base')\nM.@go@ = 1\nreturn M", "not made in this file"),
+    ]
+    for (module, reason) in cases {
+        assert_refused([("/w/Module.luau", module.clone()), ("/w/Base.luau", "return {}")], reason)?
+    }
+}
+
+test "a new name that the module or a module on the way already has is refused" {
+    let cases: Vec<(str, str, str, str)> = [
+        // Declared next to the export, or twice and so not exported at all.
+        ("local M = {}\nfunction M.@go@() end\nM.run = 1\nreturn M", GO_RELAY, GO_USE, "already uses the name"),
+        ("local M = {}\nfunction M.@go@() end\nif _G.x then M.run = 1 end\nreturn M", GO_RELAY, GO_USE, "already uses the name"),
+        ("return { @go@ = 1, run = 2, run = 3 }", GO_RELAY, GO_USE, "would change what else"),
+        // Used on the module elsewhere, where nothing declares it yet.
+        (GO_MODULE, GO_RELAY, "local M = require('./Relay')\nprint(M.run)", "already uses the name"),
+        (GO_MODULE, GO_RELAY, "local M = require('./Module')\nM['run'] = 1", "already uses the name"),
+        // The forwarding module puts names on the same table.
+        (GO_MODULE, "local M = require('./Module')\nfunction M.run() end\nreturn M", GO_USE, "already uses the name"),
+        (GO_MODULE, "local M = require('./Module')\nfunction M.go() end\nreturn M", GO_USE, "would change what else"),
+    ]
+    for (module, between, consumer, reason) in cases {
+        assert_refused([("/w/Module.luau", module.clone()), ("/w/Relay.luau", between.clone()), ("/w/Use.luau", consumer.clone())], reason)?
+    }
+}
+
+test "an exported type is renamed in every namespace that reaches it" {
+    let module = "export type @go@ = number\nlocal x: @go@ = 1\nreturn { go = x }"
+    let uses: Vec<str> = [
+        "local M = require('./Module')\nlocal x: M.@go@, go = M.go, 1",
+        // Assigning to the local or shadowing its value leaves the namespace.
+        "local M = require('./Module')\nM = nil\ndo local M = 1 type T = { M.@go@ } end",
+        "local M = require('./Module')\nexport type go = M.@go@\nlocal y: go",
+        "local M = require('./Other')\nlocal x: M.go, y: M.run",
+        "local M = require('./Module')\nreturn { M }",
+    ]
+    for use in uses {
+        assert_renamed([
+            ("/w/Module.luau", module.clone()),
+            ("/w/Other.luau", "export type go = string\nexport type run = string\nreturn {}"),
+            ("/w/Use.luau", use.clone()),
+        ])?
+    }
+}
+
+test "a type is not renamed into the way of another, in the module or a namespace" {
+    let cases: Vec<(str, str, str)> = [
+        ("export type @go@ = number\nlocal function f<run>(x: go) end\nreturn {}", "", "conflicts with another use"),
+        ("export type @go@ = number\nlocal x: run\nreturn {}", "", "conflicts with another use"),
+        ("export type @go@ = number\ntype run = string\nreturn {}", "", "already declared"),
+        // The outer namespace has the name now, and the nearer one would get it.
+        (GO_TYPE, "${IMPORT_OTHER}do ${IMPORT_MODULE}local x: M.run end", "would come from the renamed export"),
+        (GO_TYPE, "${IMPORT_MODULE}local x: M.run", "would come from the renamed export"),
+        // The nearer namespace has the new name, and would take the use that is renamed.
+        (GO_TYPE, "${IMPORT_MODULE}do ${IMPORT_OTHER}local x: M.go end", "another module already provides"),
+        (GO_TYPE, "local M = require(script.Unknown)\nlocal x: M.go", NO_MODULE),
+        (GO_TYPE, "require = _G.load\n${IMPORT_MODULE}local x: M.go", NO_MODULE),
+    ]
+    for (declaring, use, reason) in cases {
+        assert_refused([("/w/Module.luau", declaring.clone()), ("/w/Other.luau", "export type run = string\nreturn {}"), ("/w/Use.luau", use.clone())], reason)?
+    }
+}
+
+test "a function that is called on the module may only know it as self" {
+    let given = "under a name other than 'self'"
+    let refused: Vec<(str, str, str)> = [
+        ("local M = {}\nfunction M.@go@() end\nfunction M.f(this) this.go() end\nreturn M", "${IMPORT_MODULE}M:f()", given.clone()),
+        ("local M = {}\nfunction M.@go@() end\nfunction M.f(...) (...).go() end\nreturn M", "${IMPORT_MODULE}M:f()", given.clone()),
+        ("local M = {}\nfunction M.@go@() end\nfunction M.f(this) this.go() end\nM:f()\nreturn M", "", given.clone()),
+        ("local M = {}\nfunction M.@go@() end\nfunction M.f(this) this.go() end\nM.g = M.f\nreturn M", "${IMPORT_MODULE}M:g()", given.clone()),
+        ("local function f(this) this.go() end\nlocal h = f\nreturn { @go@ = 1, f = h }", "${IMPORT_MODULE}M:f()", given.clone()),
+        ("return { @go@ = 1, f = function(this) this.go() end }", "require('./Module'):f()", given.clone()),
+        ("return { @go@ = 1, f = _G.f }", "${IMPORT_MODULE}M:f()", given.clone()),
+        ("return { @go@ = 1, f = function(this) this.go() end }", "local M = require(script.Unknown)\nM:f()", given.clone()),
+        ("return { @go@ = 1, f = function(this) this.go() end }", "${IMPORT_MODULE}M.g = M.f", given.clone()),
+        ("return { @go@ = 1, f = function(this) this.go() end }", "${IMPORT_MODULE}function M:more() self:f() end", given.clone()),
+        (GO_MODULE, "${IMPORT_MODULE}function M.f(this) this.go() end", "may be a function that is given the module"),
+        (GO_MODULE, "${IMPORT_MODULE}local function f(self) self.go() end\nM.f = f", "may be a function that is given the module"),
+    ]
+    for (module, use, reason) in refused {
+        assert_refused([("/w/Module.luau", module.clone()), ("/w/Use.luau", use.clone())], reason)?
+    }
+    let allowed: Vec<(str, str)> = [
+        ("local M = {}\nfunction M.@go@(value) return value.go end\nfunction M:f() return self.size end\nfunction M.g(self) return self.size end\nfunction M.h() end\nreturn M", "${IMPORT_MODULE}M.@go@({ go = 1 })\nM:f() M:g() M:h()"),
+        ("local function f() end\nreturn { @go@ = f, f = f, n = 1 }", "${IMPORT_MODULE}M:@go@() M:f()\nM.n = M.n + 1\nM.f = M.@go@"),
+    ]
+    for (module, use) in allowed {
+        assert_renamed([("/w/Module.luau", module.clone()), ("/w/Use.luau", use.clone())])?
+    }
+}

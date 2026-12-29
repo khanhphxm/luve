@@ -1,0 +1,457 @@
+namespace luau_lsp
+
+/// What a function is called where it is declared.
+@derive(Copy)
+priv enum FunctionLabel {
+    None,
+    /// The target of a declaration or an assignment, such as `M.a:b`.
+    Path(Node),
+    /// The key of a table field.
+    Key(Node),
+    /// The module itself, because the file returns the function.
+    Module,
+}
+
+/// `body` is its `FunctionBody`, `whole` the declaration that names it, and `name` the token with
+/// that name. `outer` is the index of the function around it.
+@derive(Copy)
+priv struct HierarchyFunction {
+    body: Node,
+    whole: ByteSpan,
+    label: FunctionLabel = .None,
+    name: u32 = 0,
+    outer: Option<u32>,
+}
+
+/// Where a value is written. `Node` and `Function` are indices into the tree and into
+/// `HierarchyFacts.functions`, and `Binding` is the raw id of one.
+@derive(Copy)
+priv enum CallSource {
+    Node(u32),
+    Function(u32),
+    Binding(u32),
+    /// Not known without running the code.
+    Opaque,
+}
+
+@derive(Copy)
+priv enum Definitions {
+    None,
+    One(CallSource),
+    Several,
+}
+
+/// `owner` is the node whose value gets the member, or `MODULE_EXPORTS`.
+@derive(Copy)
+priv struct MemberWrite {
+    owner: u32,
+    source: CallSource,
+}
+
+/// Stands for the table of what a file exports with `export`.
+priv const MODULE_EXPORTS: u32 = std.u32.MAX
+
+/// What a file assigns to a global and to the members with one name. `own` sorts `members` by the
+/// table that has them, and `derived` by the one that looks after that table's missing members. Both
+/// are `.None` until they are known.
+priv struct NameWrites {
+    name: str,
+    global: Definitions = .None,
+    members: Vec<MemberWrite> = [],
+    own: Option<std.BTreeMap<u32, Definitions>> = .None,
+    derived: Option<std.BTreeMap<u32, Definitions>> = .None,
+}
+
+/// The functions of a file, its calls, and what it assigns where. `functions` are in source order, so
+/// one comes before those inside it. `bindings` goes by `BindingId`. `receivers` leads from the token
+/// of a `self` to the node whose value it is taken to be. `links` are the calls to `setmetatable`, and
+/// `returns` the values that each function returns, by function. `metatables` leads from a table to
+/// what `links` give it. `goals` is what `hierarchy_values` has found out, with `.None` for what it is
+/// still working on.
+priv struct HierarchyFacts {
+    functions: Vec<HierarchyFunction> = [],
+    calls: Vec<u32> = [],
+    bindings: Vec<Definitions>,
+    names: Vec<NameWrites> = [],
+    name_ids: std.BTreeMap<str, u32> = std.BTreeMap.new(),
+    receivers: std.BTreeMap<u32, u32> = std.BTreeMap.new(),
+    links: Vec<u32> = [],
+    metatables: Option<std.BTreeMap<u32, Definitions>> = .None,
+    returns: Vec<(u32, u32)> = [],
+    returned: Option<u32> = .None,
+    has_exports: bool = false,
+    goals: std.BTreeMap<CallGoal, Option<CallValue>> = std.BTreeMap.new(),
+    paths: Vec<ImportPath> = [],
+    path_ids: std.BTreeMap<ImportPath, u32> = std.BTreeMap.new(),
+    depth: u64 = 0,
+    cuts: u64 = 0,
+    steps: u64 = 0,
+}
+
+/// A file with syntax errors gives what can be told from the rest of it. The document must be
+/// resolved.
+priv fn hierarchy_facts(document: Document) -> HierarchyFacts {
+    let file = parsed_file(document)
+    let facts = HierarchyFacts { bindings: Vec.with_capacity(document.resolution.bindings.len()) }
+    let declared: std.BTreeMap<u32, u32> = std.BTreeMap.new()
+    for i in 0..document.resolution.bindings.len() {
+        let binding = document.resolution.bindings[i]
+        // Whatever these hold to begin with counts as an assignment.
+        let start: Definitions = match binding.kind {
+            .Local | .Function | .TypeFunction => .None,
+            _ => .One(.Opaque),
+        }
+        facts.bindings.push(start)
+        if binding.kind != .Receiver {
+            declared.insert(binding.token, i.to_u32())
+        }
+    }
+    add_functions(mut facts, file)
+    if returned_value(file.tree).is_some() {
+        let values = first_child(file.tree, last_child(file.tree, file.tree.nodes[file.tree.root.to_u64()]))
+        facts.returned = .Some(child_id(file, values, 0))
+    }
+    for i in 0..file.tree.nodes.len() {
+        add_syntax(mut facts, document, declared, i.to_u32())
+    }
+    if facts.returned is .Some(value) {
+        let whole = bare_value(file.tree, file.tree.nodes[value.to_u64()])
+        if function_of(facts, file, whole) is .Some(function) {
+            label_function(mut facts, file, function, .Module, whole)
+        }
+    }
+    std.slice.sort_by_key(mut facts.returns, { entry => entry })
+    facts
+}
+
+priv fn add_functions(mut facts: HierarchyFacts, file: ParsedFile) {
+    for node in file.tree.nodes {
+        if node.kind == .FunctionBody && node.end > node.first {
+            facts.functions.push(HierarchyFunction { body: node, whole: whole_span(file, node), outer: .None })
+        }
+    }
+    std.slice.sort_by_key(mut facts.functions, { function => function.body.first })
+    for i in 1..facts.functions.len() {
+        let first = facts.functions[i].body.first
+        facts.functions[i].outer = holding_function(facts, .Some(i.to_u32() - 1), first)
+    }
+}
+
+/// The first of `from` and the functions around it that holds `token`.
+priv fn holding_function(facts: HierarchyFacts, from: Option<u32>, token: u32) -> Option<u32> {
+    let at = from
+    while at is .Some(index) {
+        let function = facts.functions[index.to_u64()]
+        if token < function.body.end {
+            return at
+        }
+        at = function.outer
+    }
+    .None
+}
+
+/// The innermost function whose body holds `token`.
+priv fn function_around(facts: HierarchyFacts, token: u32) -> Option<u32> {
+    let after = std.slice.partition_point(facts.functions, { function => function.body.first <= token })
+    if after == 0 { .None } else { holding_function(facts, .Some(after.to_u32() - 1), token) }
+}
+
+/// The function that a call at `token` is counted for, or `.None` for the file itself. A function
+/// without a name belongs to the one around it.
+priv fn calling_function(facts: HierarchyFacts, token: u32) -> Option<u32> {
+    let at = function_around(facts, token)
+    while at is .Some(index) {
+        let function = facts.functions[index.to_u64()]
+        if !(function.label is .None) {
+            return at
+        }
+        at = function.outer
+    }
+    .None
+}
+
+priv fn whole_span(file: ParsedFile, node: Node) -> ByteSpan {
+    ByteSpan { start: node_start(file, node), end: node_end(file, node) }
+}
+
+/// Where the name of `function` starts in the source.
+priv fn name_start(facts: HierarchyFacts, document: Document, function: u32) -> u32 {
+    document.tokens[facts.functions[function.to_u64()].name.to_u64()].start
+}
+
+/// The function with a name that starts at the offset `start`.
+priv fn function_named_at(facts: HierarchyFacts, document: Document, start: u32) -> Option<u32> {
+    for i in 0..facts.functions.len() {
+        if !(facts.functions[i].label is .None) && name_start(facts, document, i.to_u32()) == start {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn function_with_body(facts: HierarchyFacts, first: u32) -> Option<u32> {
+    let i = std.slice.partition_point(facts.functions, { function => function.body.first < first })
+    if i < facts.functions.len() && facts.functions[i].body.first == first { .Some(i.to_u32()) } else { .None }
+}
+
+/// The function that `node`, a declaration or an expression, holds.
+priv fn function_of(facts: HierarchyFacts, file: ParsedFile, node: Node) -> Option<u32> {
+    let body = find_child(file.tree, node, .FunctionBody)?
+    function_with_body(facts, body.first)
+}
+
+priv fn child_id(file: ParsedFile, node: Node, i: u32) -> u32 {
+    children_of(file.tree, node)[i.to_u64()]
+}
+
+priv fn name_id(mut facts: HierarchyFacts, name: str) -> u32 {
+    if facts.name_ids.get_cloned(name) is .Some(id) {
+        return id
+    }
+    let id = facts.names.len().to_u32()
+    facts.names.push(NameWrites { name: name.clone() })
+    facts.name_ids.insert(name.clone(), id)
+    id
+}
+
+priv fn define(mut slot: Definitions, source: CallSource) {
+    slot = if slot is .None { .One(source) } else { .Several }
+}
+
+priv fn define_for(mut tables: std.BTreeMap<u32, Definitions>, table: u32, source: CallSource) {
+    let slot = tables.get_cloned(table) ?? .None
+    define(mut slot, source)
+    tables.insert(table, slot)
+}
+
+/// The parser adds a node after all of its children.
+priv fn add_syntax(mut facts: HierarchyFacts, document: Document, declared: std.BTreeMap<u32, u32>, id: u32) {
+    let file = parsed_file(document)
+    let node = file.tree.nodes[id.to_u64()]
+    match node.kind {
+        .Call => {
+            facts.calls.push(id)
+            if is_global_named(document, first_child(file.tree, node), b"setmetatable") {
+                facts.links.push(id)
+            }
+        }
+        .Local => add_local(mut facts, file, declared, node),
+        .LocalFunction | .TypeFunction => {
+            let name = declared_name(file.tree, node)
+            if function_of(facts, file, node) is .Some(function) {
+                label_function(mut facts, file, function, .Path(name), node)
+                if declared.get_cloned(name.first) is .Some(binding) {
+                    define(mut facts.bindings[binding.to_u64()], .Function(function))
+                }
+            }
+        }
+        .Function => {
+            if function_of(facts, file, node) is .Some(function) {
+                let children = children_of(file.tree, node)
+                let target = if first_child(file.tree, node).kind == .AttributeList { children[1] } else { children[0] }
+                add_assignment(mut facts, document, target, .Some(.Function(function)))
+                name_target(mut facts, file, target, function, node)
+            }
+        }
+        .Assign => {
+            let targets = first_child(file.tree, node)
+            let .Some(values) = find_child(file.tree, node, .Values) else { return }
+            for i in 0..targets.child_count {
+                let target = child_id(file, targets, i)
+                add_assignment(mut facts, document, target, value_source(file, values, i))
+                if i < values.child_count {
+                    let value = bare_value(file.tree, child_at(file, values, i))
+                    if function_of(facts, file, value) is .Some(function) {
+                        name_target(mut facts, file, target, function, node)
+                    }
+                }
+            }
+        }
+        .CompoundAssign => add_assignment(mut facts, document, child_id(file, node, 0), .Some(.Opaque)),
+        .Table => {
+            for field in children_of(file.tree, node) {
+                add_field(mut facts, file, id, file.tree.nodes[field.to_u64()])
+            }
+        }
+        .Return => {
+            let function = function_around(facts, node.first)
+            if function is .Some(index) && node.child_count > 0 {
+                let values = first_child(file.tree, node)
+                if values.child_count > 0 && !is_nil(file, child_at(file, values, 0)) {
+                    facts.returns.push((index, child_id(file, values, 0)))
+                }
+            }
+        }
+        .Export => add_export(mut facts, file, declared, node),
+        _ => {}
+    }
+}
+
+priv fn is_nil(file: ParsedFile, value: Node) -> bool {
+    bare_value(file.tree, value).kind == .Nil
+}
+
+/// What the variable at `i` gets from the list `values`. `.None` for `nil`, which declares nothing.
+priv fn value_source(file: ParsedFile, values: Node, i: u32) -> Option<CallSource> {
+    if i < values.child_count {
+        return if is_nil(file, child_at(file, values, i)) { .None } else { .Some(.Node(child_id(file, values, i))) }
+    }
+    if values.child_count == 0 {
+        return .None
+    }
+    // Only these can give more than one value.
+    if last_child(file.tree, values).kind is .Call | .Vararg { .Some(.Opaque) } else { .None }
+}
+
+priv fn add_local(mut facts: HierarchyFacts, file: ParsedFile, declared: std.BTreeMap<u32, u32>, node: Node) {
+    let .Some(bindings) = find_child(file.tree, node, .Bindings) else { return }
+    let .Some(values) = find_child(file.tree, node, .Values) else { return }
+    for i in 0..bindings.child_count {
+        let name = first_child(file.tree, child_at(file, bindings, i))
+        if value_source(file, values, i) is .Some(source) && declared.get_cloned(name.first) is .Some(binding) {
+            define(mut facts.bindings[binding.to_u64()], source)
+        }
+        if i < values.child_count {
+            let value = bare_value(file.tree, child_at(file, values, i))
+            if function_of(facts, file, value) is .Some(function) {
+                label_function(mut facts, file, function, .Path(name), node)
+            }
+        }
+    }
+}
+
+priv fn add_assignment(mut facts: HierarchyFacts, document: Document, target: u32, value: Option<CallSource>) {
+    let .Some(source) = value else { return }
+    let file = parsed_file(document)
+    let node = file.tree.nodes[target.to_u64()]
+    if node.kind == .Name {
+        match target_at(document, node.first) {
+            .Some(.Bound(id)) => define(mut facts.bindings[id.raw.to_u64()], source),
+            .Some(.Global) => {
+                let id = name_id(mut facts, token_str(file, file.tokens[node.first.to_u64()]))
+                define(mut facts.names[id.to_u64()].global, source)
+            }
+            _ => {}
+        }
+    } else if member_name(file, node) is .Some(name) {
+        let id = name_id(mut facts, name)
+        facts.names[id.to_u64()].members.push(MemberWrite { owner: child_id(file, node, 0), source })
+    }
+}
+
+/// The name of the member that `node` looks up in its first child, if the source says it.
+priv fn member_name(file: ParsedFile, node: Node) -> Option<str> {
+    match node.kind {
+        .Member | .Method => {
+            let key = last_child(file.tree, node)
+            if key.kind == .Name && is_name(file, key.first) {
+                .Some(token_str(file, file.tokens[key.first.to_u64()]))
+            } else {
+                .None
+            }
+        }
+        .Index => static_string(file, last_child(file.tree, node)),
+        _ => .None,
+    }
+}
+
+priv fn add_field(mut facts: HierarchyFacts, file: ParsedFile, table: u32, field: Node) {
+    if field.kind != .Field || field.child_count != 2 {
+        return
+    }
+    let key = first_child(file.tree, field)
+    let .Some(name) = static_key(file, key, key.first == field.first) else { return }
+    let value = child_id(file, field, 1)
+    let node = file.tree.nodes[value.to_u64()]
+    if !is_nil(file, node) {
+        let id = name_id(mut facts, name)
+        facts.names[id.to_u64()].members.push(MemberWrite { owner: table, source: .Node(value) })
+    }
+    if function_of(facts, file, bare_value(file.tree, node)) is .Some(function) {
+        label_function(mut facts, file, function, .Key(bare_value(file.tree, key)), field)
+        add_explicit_self(mut facts, file, function, table)
+    }
+}
+
+/// Names `function` after the variable or member at `target`, which `whole` assigns it to.
+priv fn name_target(mut facts: HierarchyFacts, file: ParsedFile, target: u32, function: u32, whole: Node) {
+    let node = file.tree.nodes[target.to_u64()]
+    label_function(mut facts, file, function, .Path(node), whole)
+    if node.kind == .Method {
+        let colon = token_before(file.tokens, last_child(file.tree, node).first)
+        facts.receivers.insert(colon, child_id(file, node, 0))
+    } else if node.kind is .Member | .Index {
+        add_explicit_self(mut facts, file, function, child_id(file, node, 0))
+    }
+}
+
+/// `function M.go(self)` is a method too, by the name of its first parameter.
+priv fn add_explicit_self(mut facts: HierarchyFacts, file: ParsedFile, function: u32, owner: u32) {
+    let body = facts.functions[function.to_u64()].body
+    let .Some(parameters) = find_child(file.tree, body, .Parameters) else { return }
+    if parameters.child_count > 0 {
+        let first = first_child(file.tree, parameters)
+        if first.kind == .Binding && first.end > first.first && name_text(file, first.first) == b"self" {
+            facts.receivers.insert(first.first, owner)
+        }
+    }
+}
+
+priv fn label_function(mut facts: HierarchyFacts, file: ParsedFile, function: u32, label: FunctionLabel, whole: Node) {
+    let name = match label {
+        .Path(node) if node.kind is .Member | .Method => last_child(file.tree, node).first,
+        .Path(node) if node.kind == .Index => bare_value(file.tree, last_child(file.tree, node)).first,
+        .Path(node) | .Key(node) => node.first,
+        .Module => whole.first,
+        .None => return,
+    }
+    // Without a name, or with a computed one, it stays a part of what is around it.
+    if label is .Module || file.tokens[name.to_u64()].kind is .Name | .QuotedString | .RawString {
+        let slot = facts.functions[function.to_u64()]
+        slot.label = label
+        slot.name = name
+        slot.whole = whole_span(file, whole)
+        facts.functions[function.to_u64()] = slot
+    }
+}
+
+/// The statement inside is already added.
+priv fn add_export(mut facts: HierarchyFacts, file: ParsedFile, declared: std.BTreeMap<u32, u32>, node: Node) {
+    let statement = last_child(file.tree, node)
+    let names: Vec<Node> = []
+    match statement.kind {
+        .LocalFunction => names.push(declared_name(file.tree, statement)),
+        .Local => {
+            if find_child(file.tree, statement, .Bindings) is .Some(bindings) {
+                for i in 0..bindings.child_count {
+                    names.push(first_child(file.tree, child_at(file, bindings, i)))
+                }
+            }
+        }
+        _ => {}
+    }
+    for name in names {
+        if declared.get_cloned(name.first) is .Some(binding) {
+            let id = name_id(mut facts, token_str(file, file.tokens[name.first.to_u64()]))
+            facts.names[id.to_u64()].members.push(MemberWrite { owner: MODULE_EXPORTS, source: .Binding(binding) })
+            facts.has_exports = true
+        }
+    }
+    let from = std.slice.partition_point(facts.functions, { function => function.body.first < node.first })
+    for i in from..facts.functions.len() {
+        if facts.functions[i].body.first >= node.end {
+            break
+        }
+        if facts.functions[i].whole == whole_span(file, statement) {
+            facts.functions[i].whole = whole_span(file, node)
+        }
+    }
+}
+
+/// Whether `callee` is the global `name`, not something else of that name. Whether the file assigns
+/// to the global is for the caller to check.
+priv fn is_global_named(document: Document, callee: Node, name: [u8]) -> bool {
+    callee.kind == .Name
+        && name_text(parsed_file(document), callee.first) == name
+        && target_at(document, callee.first) == .Some(.Global)
+}

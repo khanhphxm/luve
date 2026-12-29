@@ -1,0 +1,221 @@
+namespace luau_lsp
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireFold {
+    start_line: u32,
+    start_character: Option<u32> = .None,
+    end_line: u32,
+    end_character: Option<u32> = .None,
+    kind: Option<str> = .None,
+}
+
+priv fn ask_folding(mut server: Server, params: str) -> jsonrpc.Outcome fails { jsonrpc.Error } {
+    let out = std.bytes.Bytes.new()
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/foldingRange\",\"params\":$params}"
+    assert lifecycle_send(body, mut server, mut out).is_none()
+    lifecycle_outcome(out)?
+}
+
+/// Each fold as `line-line kind`, or as `line:character-line:character kind` unless `whole_lines`.
+priv fn folds_in(
+    uri: str,
+    source: str,
+    encoding: Encoding,
+    whole_lines: bool,
+) -> Vec<str> fails { std.sys.IoError, jsonrpc.Error, std.json.Bad } {
+    let server = server_in(.Running)?
+    server.encoding = encoding
+    server.line_folding = whole_lines
+    insert_document(mut server.documents, uri.clone(), 1, source.clone())
+    let .Result { raw } = ask_folding(mut server, "{\"textDocument\":{\"uri\":\"$uri\"}}")? else { assert false }
+    let found: Vec<str> = []
+    for fold in std.json.decode<Vec<WireFold>>(raw)? {
+        let kind = if fold.kind is .Some(name) { " $name" } else { "" }
+        if whole_lines {
+            assert fold.start_character.is_none() && fold.end_character.is_none()
+            found.push("${fold.start_line}-${fold.end_line}$kind")
+        } else {
+            let .Some(start) = fold.start_character else { assert false }
+            let .Some(end) = fold.end_character else { assert false }
+            found.push("${fold.start_line}:$start-${fold.end_line}:$end$kind")
+        }
+    }
+    found
+}
+
+priv fn line_folds(source: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.Error, std.json.Bad } {
+    folds_in(DOC, source, .Utf16, true)?
+}
+
+test "each branch and block folds up to the line that closes it" {
+    let source = "local function f(a)
+    if a then
+        a()
+    elseif b then
+        b()
+    else
+        c()
+    end
+    for i = 1, 2 do
+        repeat
+            d()
+        until i
+    end
+    while a do
+        do
+            e()
+        end
+    end
+end"
+    assert line_folds(source)? == ["0-17", "1-2", "3-4", "5-6", "8-11", "9-10", "13-16", "14-15"]
+}
+
+test "tables, table types and lists that start on their own line fold" {
+    let source = "type T = {
+    a: number,
+}
+local t = {
+    b = {
+        1,
+    },
+}
+f(
+    1,
+    2
+)
+local function g(
+    a,
+    b
+)
+    return a
+end"
+    assert line_folds(source)? == ["0-1", "3-6", "4-5", "8-10", "12-14", "15-16"]
+}
+
+test "a line has one fold, and neighbours that share a line do not overlap" {
+    let source = "f(function()
+    a()
+end, function()
+    b()
+end)
+g({
+    1
+}, {
+    2
+})
+local function h() return {
+    3
+} end"
+    assert line_folds(source)? == ["0-1", "2-3", "5-6", "7-8", "10-11"]
+}
+
+test "what fits on a line or hides none does not fold" {
+    assert line_folds("local t = { 1 } if t then f() end --[[ a ]] -- b\nlocal function g()\nend\nf(\n)")?.is_empty()
+    assert line_folds("")?.is_empty()
+}
+
+test "characters keep the keywords and brackets visible in the session's encoding" {
+    let source = "--[[𝜋]] local t = {\n    '𝜋', f(function()\n    end)}\n--[=[ a\nb ]=]"
+    assert folds_in(DOC, source, .Utf16, false)? == ["0:20-2:8", "1:22-2:4", "3:5-4:2 comment"]
+    assert folds_in(DOC, source, .Utf8, false)? == ["0:22-2:8", "1:24-2:4", "3:5-4:2 comment"]
+}
+
+test "line endings of either kind count as lines" {
+    assert folds_in(DOC, "do\r\n    f()\r\nend\r\n-- a\r\n-- b", .Utf16, false)? == ["0:2-2:0", "3:4-4:4 comment"]
+}
+
+test "comments fold with their neighbours, but not with directives, code or blank lines between" {
+    let source = "--!strict
+-- a
+-- b
+-- c
+
+-- d
+f() -- e
+-- g
+--[[
+    h
+]]
+--[[
+    i
+]] f()"
+    assert line_folds(source)? == ["1-3 comment", "8-10 comment", "11-12 comment"]
+}
+
+test "a block comment does not hide the code that closes what is around it" {
+    assert line_folds("f({\n    1, --[[\n    a\n]] })")? == ["0-2", "1-2 comment"]
+}
+
+test "consecutive imports fold, and other statements or a shadowed require do not" {
+    let source = "local A = require(\"./A\")
+local B = require(script.B) -- b
+
+local C, D = (require(\"./C\") :: any), require(\"./D\").new
+local x = 1
+local E = require(\"./E\")
+local y = require
+local z = y(\"./Z\")"
+    assert line_folds(source)? == ["0-3 imports"]
+    assert line_folds("local function require(p) return p end\nlocal A = require(1)\nlocal B = require(2)")?.is_empty()
+    let shared = "local A = require('A')\nlocal B = require('B')\nlocal C = require('C') local t = {\n    1,\n}"
+    assert line_folds(shared)? == ["0-1 imports", "2-3"]
+}
+
+test "regions nest, split runs of imports, and are left out where they cross a block" {
+    let source = "--#region Packages
+local A = require('A')
+local B = require('B')
+--#endregion
+-- #region Shared
+local C = require('C')
+local D = require('D')
+--#region Inner
+f()
+--#endregion
+--#endregion Shared
+--#endregion
+--#regional
+--#region Open"
+    let want = ["0-3 region", "1-2 imports", "4-10 region", "5-6 imports", "7-9 region"]
+    assert line_folds(source)? == want
+
+    let crossing = "--#region A
+f()
+do
+    f()
+    --#endregion
+    --#region B
+    f()
+end
+f()
+--#endregion"
+    for whole_lines in [true, false] {
+        let found = folds_in(DOC, crossing, .Utf16, whole_lines)?
+        assert found == if whole_lines { ["2-6"] } else { ["2:2-7:0"] }
+    }
+}
+
+test "a block without its end does not fold over the code after it" {
+    assert line_folds("local function f()\n    if a then\n        b()\n    end\nlocal x = 1\n")? == ["1-2"]
+    assert line_folds("local t = {\n    1,\nlocal x = 1\n")?.is_empty()
+    assert line_folds("do\n    f()\n--[[ a\n")?.is_empty()
+}
+
+test "extern types fold only in definition files" {
+    let source = "declare extern type Part extends Instance with\n    Name: string\n    function f(self): ()\nend"
+    assert folds_in("file:///types.d.luau", source, .Utf16, true)? == ["0-2"]
+}
+
+test "folding needs a document that is open" {
+    let server = server_in(.Running)?
+    let cases: Vec<(str, i32)> = [
+        ("{}", -32602),
+        (r#"{"textDocument":{"uri":""}}"#, -32602),
+        (r#"{"textDocument":{"uri":"file:///closed.luau"}}"#, -32803),
+    ]
+    for (params, code) in cases {
+        let .Error { error } = ask_folding(mut server, params)? else { assert false }
+        assert error.code == code
+    }
+}

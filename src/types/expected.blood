@@ -1,0 +1,157 @@
+namespace luau_lsp
+
+priv const KEY_RANK: u8 = 1
+priv const MATCH_RANK: u8 = 2
+priv const RESULT_RANK: u8 = 3
+
+/// Moves the names that fit the value at the cursor ahead of the others, and adds what only the
+/// expected type can name: the missing fields of a table and the values of a union of literals.
+/// Inside a string, moves `site` to the text between its quotes.
+priv fn rank_expected(mut found: Suggestions, document: Document, types: LocalTypes, mut site: CompletionSite, prefix: [u8]) {
+    // A relation has no arguments, and never reads the last parameter.
+    let work = new_match(0, [], .Closed, TypeId { raw: 0 })
+    work.steps = MAX_MEMBER_STEPS
+    if open_string(document, site.offset) is .Some(token) {
+        suggest_contents(mut found, document, types, mut work, mut site, token)
+        return
+    }
+    let tokens = document.tokens
+    let word = site.start < site.end
+    let next = std.slice.partition_point(tokens, { token => token.start < site.end || token.start < site.offset })
+    let first = (if word { next - 1 } else { next }).to_u32()
+    let after = following(document, next, site.end, word)
+    if site.context == .Silent {
+        // The name of a field that already has its value.
+        if word && after == .Assign { suggest_keys(mut found, document, types, mut work, first, .Some(first), prefix) }
+        return
+    }
+    let method = false
+    if site.context is .Member(separator) {
+        let path = nodes_over(document.tree, separator)
+        let owner = document.tree.nodes[path[path.len() - 1].to_u64()]
+        if !(owner.kind is .Member | .Method) { return }
+        method = tokens[separator.to_u64()].kind == .Colon
+        first = owner.first
+    } else if site.context != .Value {
+        return
+    }
+    let called = method || after == .LParen
+    if !called && !ends_operand(after) { return }
+    let wanted: Vec<Term> = []
+    expected_at(document, types, mut work, first, mut wanted, 0)
+    drop_vague(document, types, mut work, mut wanted)
+    let budget = ScalarBudget {}
+    if !wanted.is_empty() {
+        for i in 0..found.entries.len() {
+            let ty = found.entries[i].ty
+            if !called && fits(document, types, mut work, mut budget, ty, wanted) {
+                found.entries[i].rank = MATCH_RANK
+            } else if result_fits(document, types, mut work, mut budget, ty, wanted) {
+                found.entries[i].rank = RESULT_RANK
+            }
+        }
+    }
+    if called || site.context != .Value { return }
+    suggest_literals(mut found, document, types, mut work, wanted, prefix)
+    suggest_keys(mut found, document, types, mut work, first, .None, prefix)
+}
+
+/// The string that the cursor is inside of, if it has quotes.
+priv fn open_string(document: Document, offset: u32) -> Option<u32> {
+    let at = std.slice.partition_point(document.tokens, { token => token.end < offset })
+    let token = document.tokens[at]
+    if token.start >= offset { return .None }
+    let quote = byte_at(document.text, token.start.to_u64())
+    if quote != '"' && quote != '\'' { return .None }
+    if token.kind == .BrokenString || token.kind == .QuotedString && offset < token.end { .Some(at.to_u32()) } else { .None }
+}
+
+/// What comes after the value at the cursor. `Eof` also stands for the next statement, which can
+/// start on a later line but not with an operator.
+priv fn following(document: Document, next: u64, end: u32, word: bool) -> TokenKind {
+    let at = skip_comments(document.tokens, next)
+    let token = document.tokens[at]
+    let new_line = std.bytes.find_byte(document.text, end.to_u64(), token.start.to_u64(), '\n') < token.start.to_u64()
+    if new_line && (!word || token.kind == .LParen) { .Eof } else { token.kind }
+}
+
+/// Whether a name before a token of this kind is all of an operand that gives its value as it is.
+priv fn ends_operand(after: TokenKind) -> bool {
+    !(after is .Dot | .Colon | .LBracket | .LBrace | .DoubleColon | .QuotedString | .RawString
+        | .InterpStringSimple | .InterpStringBegin | .Assign
+        | .Plus | .Minus | .Star | .Slash | .FloorDiv | .Percent | .Caret | .Dot2
+        | .Less | .LessEqual | .Greater | .GreaterEqual | .Equal | .NotEqual)
+}
+
+/// Every value fits `any` and `unknown`, which says nothing about any of them.
+priv fn drop_vague(document: Document, types: LocalTypes, mut work: GenericMatch, mut wanted: Vec<Term>) {
+    let kept: Vec<Term> = []
+    for term in wanted {
+        let options: Vec<Operand> = []
+        push_options(types, document, mut work, .Type(term), mut options, 0)
+        if !options.any({ option => option is .Primitive(.Any | .Unknown) }) { kept.push(term) }
+    }
+    wanted = move kept
+}
+
+priv fn suggested_type(types: LocalTypes, item: SuggestionType) -> Option<TypeId> {
+    match item {
+        .Value(ty) => .Some(ty),
+        .Binding(id) => if types.bindings[id.raw.to_u64()] is .Value(ty) { .Some(ty) } else { .None },
+        .Primitive(_) | .Unknown => .None,
+    }
+}
+
+priv fn fits(
+    document: Document,
+    types: LocalTypes,
+    mut work: GenericMatch,
+    mut budget: ScalarBudget,
+    item: SuggestionType,
+    wanted: [Term],
+) -> bool {
+    if item is .Primitive(kind) {
+        for term in wanted {
+            let options: Vec<Operand> = []
+            push_options(types, document, mut work, .Type(term), mut options, 0)
+            if options.contains(.Primitive(kind)) { return true }
+        }
+        return false
+    }
+    let .Some(ty) = suggested_type(types, item) else { return false }
+    term_fits(document, types, mut work, mut budget, Term { ty }, wanted)
+}
+
+priv fn term_fits(
+    document: Document,
+    types: LocalTypes,
+    mut work: GenericMatch,
+    mut budget: ScalarBudget,
+    given: Term,
+    wanted: [Term],
+) -> bool {
+    if opened_operand(types, document, mut work, .Type(given)) is .Gap | .Primitive(.Any | .Never) { return false }
+    for term in wanted {
+        let answer = relate_terms(types, document, mut work, mut budget, given, term)
+        if answer.relation == .Yes && !answer.vague { return true }
+    }
+    false
+}
+
+/// Whether `item` is a function whose first result fits.
+priv fn result_fits(
+    document: Document,
+    types: LocalTypes,
+    mut work: GenericMatch,
+    mut budget: ScalarBudget,
+    item: SuggestionType,
+    wanted: [Term],
+) -> bool {
+    let .Some(ty) = suggested_type(types, item) else { return false }
+    let .Some(open) = opened_term(types, document, mut work, Term { ty }) else { return false }
+    let .Some(function) = signature_of(types.store, open.ty) else { return false }
+    let signature: view Signature = types.store.functions[function]
+    if polymorphic(signature) { return false }
+    let .Some(result) = pack_type(types.store, signature.returns, 0) else { return false }
+    term_fits(document, types, mut work, mut budget, Term { ty: result, scope: open.scope }, wanted)
+}

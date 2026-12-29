@@ -1,0 +1,347 @@
+namespace luau_lsp
+
+/// The most bytes of a type in a hint. A longer one is left to hover: it would push the code off
+/// the screen, and a type that is cut short reads as a different type.
+priv const MAX_HINT_TYPE_BYTES: u64 = 60
+
+/// LSP `InlayHintKind`.
+priv const HINT_KIND_TYPE: u64 = 1
+priv const HINT_KIND_PARAMETER: u64 = 2
+
+priv struct InlayHint {
+    offset: u32,
+    label: str,
+    kind: u64,
+}
+
+/// The hints between the bytes of `span`, both included.
+priv struct HintScan {
+    span: ByteSpan,
+    wanted: EditorPreferences,
+    /// The variables that the names in `span` declare, by token.
+    declared: Map<u32, BindingId> = [],
+    hints: Vec<InlayHint> = [],
+}
+
+/// Answers `textDocument/inlayHint` with the types that a range leaves out, and with the names of
+/// the parameters that its arguments fill.
+priv fn respond_hints(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    try {
+        inlay_hints(id, mut server, params, mut out)?
+    } catch {
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+/// Leaves `out` as it was when it fails.
+priv fn inlay_hints(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let (uri, range) = try {
+        (document_uri(params)?, std.json.Cursor.new(params).field("range")?.decode<Range>()?)
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid inlay hint params"),
+    }
+    let encoding = server.encoding
+    let wanted = server.preferences
+    let document = requested_document(mut server.documents, uri)?
+    let span = hinted_span(document, range, encoding)?
+    let types = active_types(mut server.hover_cache, mut server.typed, mut server.maps, server.roots, server.documents, document, uri)
+    let hints = document_hints(document, types, span, wanted)
+    let offsets = [hint.offset for hint in hints]
+    let positions = positions_at(document.text, document.line_starts, offsets, encoding) catch {
+        std.Malformed { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "inlay hints have no valid positions"),
+    }
+    let w = begin_result(id, std.bytes.Bytes.new())
+    w.begin_array()
+    for i in 0..hints.len() {
+        w.begin_object()
+        w.field("position", positions[i])
+        w.field_str("label", hints[i].label)
+        w.field_u64("kind", hints[i].kind)
+        if hints[i].kind == HINT_KIND_PARAMETER { w.field_bool("paddingRight", true) }
+        w.end_object()
+        check_response_size(w, 2)?
+    }
+    w.end_array()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+/// Some clients end the range of a whole file on the line after its last one.
+priv fn hinted_span(document: Document, range: Range, encoding: Encoding) -> ByteSpan fails { jsonrpc.RpcError } {
+    let start = requested_offset(document, range.start, encoding)?
+    let line = range.end.line.to_u64()
+    let end = if line >= document.line_starts.len() && line <= POSITION_MAX {
+        document.text.len()
+    } else {
+        requested_offset(document, range.end, encoding)?
+    }
+    if range.end < range.start { fail jsonrpc.RpcError.invalid_params("range ends before it starts") }
+    ByteSpan { start: start.to_u32(), end: end.to_u32() }
+}
+
+priv fn in_span(span: ByteSpan, offset: u32) -> bool {
+    span.start <= offset && offset <= span.end
+}
+
+/// In the order of the text.
+priv fn document_hints(document: Document, types: LocalTypes, span: ByteSpan, wanted: EditorPreferences) -> Vec<InlayHint> {
+    let names = TypeNames { file: parsed_file(document), bindings: document.resolution.bindings, types }
+    let scan = HintScan { span, wanted }
+    for i in 0..names.bindings.len() {
+        let binding = names.bindings[i]
+        let typed = match binding.kind {
+            .Local | .Loop => wanted.type_hints,
+            .Parameter => wanted.parameter_types,
+            _ => false,
+        }
+        if typed && in_span(span, document.tokens[binding.token.to_u64()].end) {
+            scan.declared.insert(binding.token, BindingId { raw: i.to_u32() })
+        }
+    }
+    let nodes = document.tree.nodes.view_of()
+    // Children come before their parents. So going backwards meets a type function before anything
+    // inside it, and everything after that and outside of it starts before it.
+    let type_function = std.u32.MAX
+    let i = nodes.len()
+    while i > 0 {
+        i -= 1
+        let node = nodes[i]
+        if node.first >= type_function { continue }
+        if node.kind == .TypeFunction {
+            type_function = node.first
+            continue
+        }
+        if !(node.kind is .Local | .ForIn | .FunctionBody | .Call) || !touches(document, node, span) { continue }
+        match node.kind {
+            .FunctionBody => hint_function(mut scan, names, node, i.to_u32()),
+            .Call => if wanted.parameter_names != .None { hint_arguments(mut scan, document, names, node) },
+            _ => if wanted.type_hints { hint_variables(mut scan, document, names, node) },
+        }
+    }
+    std.slice.sort_by_key(mut scan.hints, { hint => hint.offset })
+    std.mem.take(mut scan.hints)
+}
+
+/// Whether some of `node`, which has a token, is in `span`.
+priv fn touches(document: Document, node: Node, span: ByteSpan) -> bool {
+    document.tokens[node.first.to_u64()].start <= span.end && document.tokens[node.end.to_u64() - 1].end >= span.start
+}
+
+/// `node` is a `Local` or a `ForIn`.
+priv fn hint_variables(mut scan: HintScan, document: Document, names: TypeNames, node: Node) {
+    let file = names.file
+    let .Some(list) = find_child(file.tree, node, .Bindings) else { return }
+    let .Some(values) = find_child(file.tree, node, .Values) else { return }
+    if has_syntax_error(file, node.first, values.end) { return }
+    for i in 0..list.child_count {
+        if node.kind == .Local && i < values.child_count && shows_own_type(document, child_at(file, values, i)) { continue }
+        hint_name(mut scan, names, child_at(file, list, i))
+    }
+}
+
+/// Whether `value` is one constant, such as `nil`, `'a'` or `-1`.
+priv fn is_literal(document: Document, value: Node) -> bool {
+    let shown = ungrouped(document.tree, value)
+    if shown.kind == .Unary && document.tokens[shown.first.to_u64()].kind == .Minus {
+        return ungrouped(document.tree, first_child(document.tree, shown)).kind == .Number
+    }
+    shown.kind is .Nil | .Boolean | .Number | .String
+}
+
+/// Whether a reader sees what `value` is without a hint. The type of a module is as long as what
+/// it exports, and its path says more.
+priv fn shows_own_type(document: Document, value: Node) -> bool {
+    if is_literal(document, value) { return true }
+    let shown = ungrouped(document.tree, value)
+    match shown.kind {
+        .Interpolation | .Table | .FunctionExpr | .Cast => true,
+        .Call => module_argument(document, shown).is_some(),
+        _ => false,
+    }
+}
+
+/// Adds the type of the variable that `declaration` leaves without one.
+priv fn hint_name(mut scan: HintScan, names: TypeNames, declaration: Node) {
+    if declaration.kind != .Binding || declaration.child_count != 1 { return }
+    let name = first_child(names.file.tree, declaration)
+    if name.kind != .Name { return }
+    let spelling = name_text(names.file, name.first)
+    if spelling == b"_" { return }
+    let .Some(id) = scan.declared.lookup(name.first) else { return }
+    let .Value(ty) = type_at_token(names.types, id, name.first) else { return }
+    if !shows_type(names, ty) { return }
+    let out = TypeText {}
+    try {
+        write_type(mut out, names, ty, 0)?
+    } catch {
+        DisplayLimit { .. } => return,
+    }
+    let .Some(text) = hint_text(move out) else { return }
+    // `player: Player` says nothing new.
+    if plain_name(text) == plain_name(spelling) { return }
+    scan.hints.push(InlayHint {
+        offset: names.file.tokens[name.first.to_u64()].end,
+        label: ": $text",
+        kind: HINT_KIND_TYPE,
+    })
+}
+
+/// `node` is the `FunctionBody` at the index `id`.
+priv fn hint_function(mut scan: HintScan, names: TypeNames, node: Node, id: u32) {
+    let file = names.file
+    let .Some(list) = find_child(file.tree, node, .Parameters) else { return }
+    if has_syntax_error(file, list.first, list.end) { return }
+    if scan.wanted.parameter_types {
+        for i in 0..list.child_count { hint_name(mut scan, names, child_at(file, list, i)) }
+    }
+    let closer = file.tokens[list.end.to_u64() - 1]
+    if !scan.wanted.return_hints || !in_span(scan.span, closer.end) || find_child(file.tree, node, .TypeReturn).is_some() { return }
+    // An unfinished body can still get another `return`.
+    if has_syntax_error(file, node.first, node.end) { return }
+    let .Some(returns) = body_returns(names.types, id) else { return }
+    let walk = AliasWalk { bindings: names.bindings }
+    if !known_pack(names.types, mut walk, returns, 0, 0) { return }
+    let out = TypeText {}
+    try {
+        write_returns(mut out, names, names.types.store.packs[returns.raw.to_u64()], 0)?
+    } catch {
+        DisplayLimit { .. } => return,
+    }
+    let .Some(text) = hint_text(move out) else { return }
+    scan.hints.push(InlayHint { offset: closer.end, label: ": $text", kind: HINT_KIND_TYPE })
+}
+
+priv fn body_returns(types: LocalTypes, body: u32) -> Option<PackId> {
+    let signatures = types.signatures.view_of()
+    let i = std.slice.partition_point(signatures, { signature => signature.body < body })
+    if i == signatures.len() || signatures[i].body != body { return .None }
+    .Some(types.store.functions[signature_of(types.store, signatures[i].ty)?].returns)
+}
+
+/// `.None` if the type needs more than its own text, or tells nothing. An inferred variable is a
+/// `T` that the source does not declare, and a type that holds itself needs a definition after it.
+priv fn hint_text(move out: TypeText) -> Option<str> {
+    if !out.gaps.is_empty() || !out.cyclic.is_empty() || out.text.len() > MAX_HINT_TYPE_BYTES { return .None }
+    let text = (try std.bytes.Bytes.into_str(move out.text)).ok()?
+    let empty = text == "any" || text == "...any" || text == "unknown" || text == "never" || text == "nil" || text == "()"
+    if empty || text.contains("*error-type*") { .None } else { .Some(move text) }
+}
+
+/// Adds the names of the parameters that the arguments of the call `node` fill.
+priv fn hint_arguments(mut scan: HintScan, document: Document, names: TypeNames, node: Node) {
+    let file = names.file
+    let arguments = last_child(file.tree, node)
+    if arguments.kind != .Arguments || arguments.child_count == 0 { return }
+    // `New { ... }` and `load "..."` read as part of the name.
+    if file.tokens[arguments.first.to_u64()].kind != .LParen || !touches(document, arguments, scan.span) { return }
+    let function = first_child(file.tree, node)
+    let callee = if function.kind == .Instantiate { first_child(file.tree, function) } else { function }
+    let ways = reached_callables(document, names.types, callee, arguments)
+    if ways.is_empty() { return }
+    let lone = !ways.any({ way => parameters_of(names.types, way).len() != way.given + 1 })
+    // `GetService` and the like already say what their first argument names.
+    let engine = ways.any({ way => names.types.store.functions[way.function].engine_call != .None })
+    let token = callee_token(file.tree, callee)
+    let called: [u8] = if token is .Some(at) { name_text(file, at) } else { b"" }
+    let global = if token is .Some(at) { target_at(document, at) == .Some(.Global) } else { false }
+    for i in 0..arguments.child_count {
+        let argument = child_at(file, arguments, i)
+        // A `...` can fill any number of parameters.
+        if argument.kind is .Missing | .Error | .Vararg { continue }
+        if scan.wanted.parameter_names == .Literals && !is_literal(document, argument) { continue }
+        let offset = file.tokens[argument.first.to_u64()].start
+        if !in_span(scan.span, offset) { continue }
+        let .Some(name) = shared_parameter(names, ways, i.to_u64()) else { continue }
+        if name == b"_" || engine && i == 0 || names_itself(file, argument, name) { continue }
+        // As in `ipairs(list)`, `abs(n)` and `setName(name)`.
+        if lone && (global || name.len() == 1 || std.bytes.ends_with(plain_name(called), plain_name(name))) { continue }
+        let label = (try std.text.from_utf8_slice(name)).ok()
+        if label is .Some(text) {
+            scan.hints.push(InlayHint { offset, label: "$text:", kind: HINT_KIND_PARAMETER })
+        }
+    }
+}
+
+priv fn parameters_of(types: LocalTypes, way: Callable) -> [PackItem] from { types } {
+    types.store.packs[types.store.functions[way.function].parameters.raw.to_u64()].head
+}
+
+/// The overloads that the call can reach: the one that inference picked, or else each one that the
+/// arguments do not rule out.
+priv fn reached_callables(document: Document, types: LocalTypes, callee: Node, arguments: Node) -> Vec<Callable> {
+    let .Some(ty) = callee_type(document, types, callee) else { return [] }
+    let ways = callables(document, types, ty, if callee.kind == .Method { 1 } else { 0 })
+    if ways.len() < 2 { return ways }
+    // There can be more of them.
+    if ways.len() == MAX_SIGNATURES { return [] }
+    if selected_callee(document, types, callee) is .Some(chosen) {
+        for way in ways {
+            if way.ty == chosen { return [way] }
+        }
+    }
+    let file = parsed_file(document)
+    let site = ArgumentSite { callee, arguments, active: 0 }
+    let budget = ScalarBudget {}
+    let kept: Vec<Callable> = []
+    for way in ways {
+        if !has_room(document, types, site, way) { continue }
+        let pack = types.store.functions[way.function].parameters
+        let fits = for i in 0..arguments.child_count {
+            let argument = child_at(file, arguments, i)
+            if argument.kind is .Missing | .Error || has_syntax_error(file, argument.first, argument.end) { continue }
+            let .Some(wanted) = expected_item(types.store, pack, i.to_u64() + way.given) else { continue }
+            if excludes(document, types, wanted, argument, mut budget) { break false }
+        } else { true }
+        if fits { kept.push(way) }
+    }
+    kept
+}
+
+/// The name that every one of `ways` has for the parameter that the argument `i` fills.
+priv fn shared_parameter(names: TypeNames, ways: [Callable], i: u64) -> Option<[u8]> from { names } {
+    let found: Option<[u8]> = .None
+    for way in ways {
+        let parameters = parameters_of(names.types, way)
+        let at = i + way.given
+        if at >= parameters.len() { return .None }
+        let .Some(token) = parameters[at].label else { return .None }
+        let name = type_label(names.types.store, names.file, token)
+        if found is .Some(other) && other != name { return .None }
+        found = .Some(name)
+    }
+    found
+}
+
+/// Whether `argument` already says that it is the `parameter`, as in `move(target.position)` or
+/// `move(--[[position]] nil)`.
+priv fn names_itself(file: ParsedFile, argument: Node, parameter: [u8]) -> bool {
+    let before = file.tokens[argument.first.to_u64() - 1]
+    if before.kind == .BlockComment
+        && std.bytes.find(file.source, before.start.to_u64(), before.end.to_u64(), parameter) < before.end.to_u64()
+    {
+        return true
+    }
+    let value = bare_value(file.tree, argument)
+    let name = if value.kind == .Member { last_child(file.tree, value) } else { value }
+    name.kind == .Name && plain_name(name_text(file, name.first)) == plain_name(parameter)
+}
+
+/// Makes `userId`, `UserId` and `user_id` equal.
+priv fn plain_name(name: [u8]) -> Vec<u8> {
+    let plain: Vec<u8> = Vec.with_capacity(name.len())
+    for byte in name {
+        if byte == '_' { continue }
+        plain.push(if byte >= 'A' && byte <= 'Z' { byte + 32 } else { byte })
+    }
+    plain
+}

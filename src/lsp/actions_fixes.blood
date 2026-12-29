@@ -1,0 +1,183 @@
+namespace luau_lsp
+
+/// Replaces a misspelled name with the only known name that is close to it.
+priv fn spelling_fix(document: Document, types: LocalTypes, problem: Diagnostic) -> Option<CodeAction> {
+    let token = misspelled_token(document, problem)?
+    let wrong = name_text(parsed_file(document), token)
+    if wrong.len() > MAX_QUOTED { return .None }
+    let span = token_span(parsed_file(document), token)
+    let name = closest_name(wrong, known_names(document, types, span.end, wrong[..1]))?
+    .Some(CodeAction {
+        title: "Change '${std.text.from_utf8_lossy(wrong)}' to '$name'",
+        changes: [TextChange { span, text: name }],
+        fixes: [problem.clone()],
+        preferred: true,
+    })
+}
+
+/// The name that `problem` is about.
+priv fn misspelled_token(document: Document, problem: Diagnostic) -> Option<u32> {
+    let tokens = document.tokens.view_of()
+    if problem.code == "unknown-property" {
+        for node in document.tree.nodes {
+            if node.kind is .Member | .Method && node_span(document, node) == problem.span {
+                return .Some(last_child(document.tree, node).first)
+            }
+        }
+        return .None
+    }
+    let first = std.slice.partition_point(tokens, { token => token.start < problem.span.start })
+    if tokens[first].kind != .Name || tokens[first].start != problem.span.start { return .None }
+    if problem.code != "unknown-type" { return .Some(first.to_u32()) }
+    // `Module.Type`
+    let dot = skip_comments(tokens, first + 1)
+    if tokens[dot].kind != .Dot || tokens[dot].start >= problem.span.end { return .Some(first.to_u32()) }
+    let member = skip_comments(tokens, dot + 1)
+    if tokens[member].kind == .Name { .Some(member.to_u32()) } else { .None }
+}
+
+/// What could stand in place of the name that ends at byte `end`, among the names that start with
+/// `prefix`.
+priv fn known_names(document: Document, types: LocalTypes, end: u32, prefix: [u8]) -> Suggestions {
+    let site = completion_site(document, end)
+    match site.context {
+        .Member(separator) => if types.receivers.lookup(separator) is .Some(owner) {
+            member_suggestions(document, types, separator, owner, prefix)
+        } else { Suggestions {} },
+        .Qualified(module) => imported_type_suggestions(document, types, module, prefix),
+        .Value | .Type => {
+            let found = lexical_suggestions(document, site, prefix)
+            suggest_ambient(document, types, site, prefix, mut found)
+            found
+        }
+        .Silent => Suggestions {},
+    }
+}
+
+/// The name in `known` that is closest to `wrong`, unless another is as close, or some are left out.
+priv fn closest_name(wrong: [u8], known: Suggestions) -> Option<str> {
+    if known.incomplete { return .None }
+    let limit: u64 = if wrong.len() < 3 { 0 } else if wrong.len() < 6 { 1 } else { 2 }
+    let rows: Vec<u64> = Vec.filled(3 * (wrong.len() + 1), 0)
+    let best = limit + 1
+    let chosen: Option<u64> = .None
+    for i in 0..known.entries.len() {
+        let item: view Suggestion = known.entries[i]
+        let name: [u8] = item.name
+        // `lower` is a field where a method is called.
+        if item.bracket || item.lower || name == wrong { continue }
+        if name.len() > wrong.len() + limit || wrong.len() > name.len() + limit { continue }
+        // `part1` is not a misspelled `part2`.
+        if !same_digits(wrong, name) { continue }
+        let distance = spelling_distance(wrong, name, mut rows)
+        if distance < best {
+            best = distance
+            chosen = .Some(i)
+        } else if distance == best && chosen is .Some(at) && known.entries[at].name != item.name {
+            chosen = .None
+        }
+    }
+    .Some(known.entries[chosen?].name.clone())
+}
+
+priv fn same_digits(a: [u8], b: [u8]) -> bool {
+    let at: u64 = 0
+    for byte in a {
+        if !is_digit(byte) { continue }
+        while at < b.len() && !is_digit(b[at]) { at += 1 }
+        if at == b.len() || b[at] != byte { return false }
+        at += 1
+    }
+    for byte in b[at..] {
+        if is_digit(byte) { return false }
+    }
+    true
+}
+
+priv fn is_digit(byte: u8) -> bool {
+    byte >= '0' && byte <= '9'
+}
+
+/// How many letters have to be added, removed, replaced or swapped with the next one to turn
+/// `wrong` into `name`. Case does not count. `rows` holds three rows of `wrong.len() + 1`.
+priv fn spelling_distance(wrong: [u8], name: [u8], mut rows: Vec<u64>) -> u64 {
+    let width = wrong.len() + 1
+    for j in 0..width { rows[j] = j }
+    for i in 1..=name.len() {
+        let row = i % 3 * width
+        let above = (i - 1) % 3 * width
+        let letter = folded_letter(name[i - 1])
+        rows[row] = i
+        for j in 1..width {
+            let typed = folded_letter(wrong[j - 1])
+            let replaced = rows[above + j - 1] + (if typed == letter { 0 } else { 1 })
+            let best = std.num.min(replaced, std.num.min(rows[above + j], rows[row + j - 1]) + 1)
+            if i > 1 && j > 1 && typed == folded_letter(name[i - 2]) && folded_letter(wrong[j - 2]) == letter {
+                best = std.num.min(best, rows[(i - 2) % 3 * width + j - 2] + 1)
+            }
+            rows[row + j] = best
+        }
+    }
+    rows[name.len() % 3 * width + wrong.len()]
+}
+
+/// Adds the service or module that an unknown global is named after. `only` is whether nothing else
+/// can fix it.
+priv fn import_fix(
+    server: Server,
+    document: Document,
+    types: LocalTypes,
+    uri: str,
+    problem: Diagnostic,
+    only: bool,
+) -> Option<CodeAction> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let token = misspelled_token(document, problem)?
+    let name = name_text(parsed_file(document), token)
+    if name.len() > MAX_QUOTED { return .None }
+    let span = token_span(parsed_file(document), token)
+    let site = completion_site(document, span.end)
+    let found = Suggestions {}
+    suggest_imports(mut found, server, document, types, uri, site, name)
+    for item in found.entries {
+        let known: [u8] = item.name
+        if known != name { continue }
+        let change = if item.additional is .Some(line) {
+            TextChange { span: ByteSpan { start: line.at, end: line.at }, text: line.text.clone() }
+        } else {
+            // The name itself comes last in this edit.
+            let text = item.insert?
+            TextChange {
+                span: ByteSpan { start: span.start, end: span.start },
+                text: text[..text.len() - known.len()].clone(),
+            }
+        }
+        return .Some(CodeAction {
+            title: "Add `${change.text.trim()}`",
+            changes: [move change],
+            fixes: [problem.clone()],
+            preferred: only,
+        })
+    }
+    .None
+}
+
+/// Puts a `_` before the name of an unused variable. `ignore` is the pattern of the names that may
+/// be unused.
+priv fn unused_fix(document: Document, problem: Diagnostic, ignore: str) -> Option<CodeAction>
+    needs { std.sys.Random }
+{
+    let token = misspelled_token(document, problem)?
+    let file = parsed_file(document)
+    let name = "_${std.text.from_utf8_lossy(name_text(file, token))}"
+    if name.len() > MAX_QUOTED || !lint_ignored(ignore, name) { return .None }
+    let binding = binding_at(document.resolution, token)?
+    let names = (try rename_tokens(
+        file, document.resolution, binding, name, jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES,
+    )).ok()?
+    if names.is_empty() { return .None }
+    .Some(CodeAction {
+        title: "Rename to '$name' to mark it as unused",
+        changes: [TextChange { span: token_span(file, at), text: name.clone() } for at in names],
+        fixes: [problem.clone()],
+    })
+}

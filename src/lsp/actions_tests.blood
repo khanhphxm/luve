@@ -1,0 +1,302 @@
+namespace luau_lsp
+
+@derive(std.Json)
+priv struct FixedProblem {
+    code: str,
+    range: Range,
+}
+
+@derive(std.Json)
+priv struct VersionedFile {
+    uri: str,
+    version: i32,
+}
+
+@derive(std.Json)
+priv struct FileChanges {
+    textDocument: VersionedFile,
+    edits: Vec<OfferedEdit>,
+}
+
+@derive(std.Json)
+priv struct ActionEdit {
+    documentChanges: Option<Vec<FileChanges>> = .None,
+    changes: Option<Map<str, Vec<OfferedEdit>>> = .None,
+}
+
+@derive(std.Json)
+priv struct OfferedAction {
+    title: str,
+    kind: str,
+    isPreferred: bool = false,
+    diagnostics: Vec<FixedProblem> = [],
+    edit: ActionEdit,
+}
+
+priv const LINTED: str = "{\"environment\":\"roblox\",\"diagnostics\":{\"severity\":{\"unused-variable\":\"warning\"}}}"
+/// The very start of a file.
+priv const TOP: str = "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}"
+
+priv fn action_outcome(mut server: Server, uri: str, range: str, context: str) -> jsonrpc.Outcome
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error }
+{
+    server.code_actions = true
+    let out = std.bytes.Bytes.new()
+    let params = "{\"textDocument\":{\"uri\":\"$uri\"},\"range\":$range,\"context\":$context}"
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/codeAction\",\"params\":$params}"
+    assert handle_message(std.bytes.of_str(body), mut server, mut out).is_none()
+    lifecycle_outcome(out)?
+}
+
+priv fn offered_actions(mut server: Server, uri: str, range: str, context: str) -> Vec<OfferedAction>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error, std.json.Bad }
+{
+    let .Result { raw } = action_outcome(mut server, uri, range, context)? else { assert false }
+    std.json.decode<Vec<OfferedAction>>(raw)?
+}
+
+/// The text of `marked` without its `^`, and the empty range there in UTF-16.
+priv fn at_caret(marked: str) -> (str, str) fails { NotFound } {
+    let caret = marked.find("^")?
+    let row: u64 = 0
+    let units: u64 = 0
+    for i in 0..caret {
+        let b = marked.byte(i)
+        if b == '\n' {
+            row += 1
+            units = 0
+        } else if b & 0xC0 != 0x80 {
+            units += if b >= 0xF0 { 2 } else { 1 }
+        }
+    }
+    let place = "{\"line\":$row,\"character\":$units}"
+    ("${marked[..caret]}${marked[caret + 1..]}", "{\"start\":$place,\"end\":$place}")
+}
+
+priv fn applied(source: str, action: OfferedAction) -> str fails { std.Malformed } {
+    let .Some(files) = action.edit.changes else { assert false }
+    assert files.len() == 1
+    let edits: view Vec<OfferedEdit> = files.values_view()[0]
+    let starts: Vec<u32> = []
+    let text = ""
+    let at: u64 = 0
+    for edit in edits {
+        let start = byte_offset(source, mut starts, edit.range.start, .Utf16)?
+        assert start >= at
+        text.push(source[at..start])
+        text.push(edit.newText)
+        at = byte_offset(source, mut starts, edit.range.end, .Utf16)?
+    }
+    text.push(source[at..])
+    text
+}
+
+/// What each fix at the `^` whose title starts with `verb` turns `marked` into.
+priv fn fixed(mut server: Server, marked: str, verb: str) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { NotFound, std.Malformed, jsonrpc.Error, std.json.Bad }
+{
+    let (source, range) = at_caret(marked)?
+    let _ = server.documents.remove(IMPORTER)
+    server.hover_cache = .None
+    insert_document(mut server.documents, IMPORTER.clone(), 1, source.clone())
+    let texts: Vec<str> = []
+    for action in offered_actions(mut server, IMPORTER, range, "{\"diagnostics\":[]}")? {
+        assert action.kind == QUICK_FIX && action.diagnostics.len() > 0
+        if action.title.starts_with(verb) { texts.push(applied(source, action)?) }
+    }
+    texts
+}
+
+priv fn organized(mut server: Server, source: str) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { std.Malformed, jsonrpc.Error, std.json.Bad }
+{
+    let _ = server.documents.remove(IMPORTER)
+    server.hover_cache = .None
+    insert_document(mut server.documents, IMPORTER.clone(), 1, source.clone())
+    let context = "{\"diagnostics\":[],\"only\":[\"source\"]}"
+    [applied(source, action)? for action in offered_actions(mut server, IMPORTER, TOP, context)?]
+}
+
+priv fn linted_server() -> Server needs { std.sys.Fs } fails { std.sys.IoError } {
+    let server = roblox_server()?
+    std.sys.write_text("/w/luau-lsp.json", LINTED)?
+    server
+}
+
+test "a misspelled name becomes the only one that is close" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = roblox_server()?
+        for (marked, expected) in [
+            ("--!strict\nlocal t = { health = 1 }\nprint(t.haelth^)", "--!strict\nlocal t = { health = 1 }\nprint(t.health)"),
+            ("--!strict\nlocal s = \"😀\" print(s:uper^())", "--!strict\nlocal s = \"😀\" print(s:upper())"),
+            ("--!strict\nlocal counter = 1\nprint(cuonter^)", "--!strict\nlocal counter = 1\nprint(counter)"),
+            ("--!strict\ntype Player2 = {}\nlocal x: Plyer2^ = {}", "--!strict\ntype Player2 = {}\nlocal x: Player2 = {}"),
+        ] {
+            assert fixed(mut server, marked, "Change")? == [expected.clone()]
+        }
+    }
+}
+
+test "a misspelled name is left alone when the right one is unclear" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = roblox_server()?
+        for marked in [
+            // Two are as close.
+            "--!strict\nlocal t = { cat = 1, car = 2 }\nprint(t.cap^)",
+            "--!strict\nlocal part1 = 1\nprint(part1, part2^)",
+            "--!strict\nlocal t = { health = 1 }\nprint(t.mana^)",
+            // Out of scope.
+            "--!strict\ndo local counter = 1 print(counter) end\nprint(cuonter^)",
+            // Not on the problem.
+            "--!strict\nlocal t = { health = 1 }\nprint(t.haelth)\nlocal^ x = 1",
+            // Broken syntax.
+            "--!strict\nlocal t = { health = 1 }\nprint(t.haelth^) local",
+        ] {
+            assert fixed(mut server, marked, "Change")?.is_empty()
+        }
+    }
+}
+
+test "a missing service is imported" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = roblox_server()?
+        assert fixed(mut server, "--!strict\nprint(Players^)", "Add")?
+            == ["--!strict\nlocal Players = game:GetService(\"Players\")\nprint(Players)"]
+        assert fixed(mut server, "--!strict\nprint(Nowhere^)", "Add")?.is_empty()
+        assert fixed(mut server, "--!strict\nlocal game = {}\nprint(game, Players^)", "Add")?.is_empty()
+    }
+}
+
+test "a missing module is imported if only one has the name" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let files = files_server([("/w/Shared.luau", "return {}"), ("/w/a/Twin.luau", "return {}"), ("/w/b/Twin.luau", "return {}")])?
+        assert fixed(mut files, "--!strict\nprint(Shared^)", "Add")?
+            == ["--!strict\nlocal Shared = require(\"./Shared\")\nprint(Shared)"]
+        assert fixed(mut files, "--!strict\nprint(Twin^)", "Add")?.is_empty()
+    }
+}
+
+test "an unused variable gets an underscore wherever it is written" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = linted_server()?
+        assert fixed(mut server, "local count^ = 1\ncount = 2", "Rename")? == ["local _count = 1\n_count = 2"]
+        // The new name would hide one that is used.
+        assert fixed(mut server, "local _count = 1\ndo local count^ = 2 print(_count) end", "Rename")?.is_empty()
+    }
+}
+
+test "a filter comment silences the lint it was made for" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = linted_server()?
+        let marked = "--!strict\r\ndo\r\n\tlocal count^ = 1\r\nend"
+        let texts = fixed(mut server, marked, "Allow")?
+        assert texts == [
+            "--!strict\r\ndo\r\n\t-- selene: allow(unused_variable)\r\n\tlocal count = 1\r\nend",
+            "--!strict\r\n--# selene: allow(unused_variable)\r\ndo\r\n\tlocal count = 1\r\nend",
+        ]
+        for text in texts {
+            assert fixed(mut server, text.replace("count", "count^"), "")?.is_empty()
+        }
+        // No line of its own, or a filter that says otherwise.
+        assert fixed(mut server, "print(1) local count^ = 1", "Allow unused_variable for")?.is_empty()
+        assert fixed(mut server, "-- selene: warn(unused_variable)\nlocal count^ = 1", "Allow")?.is_empty()
+        // Errors cannot be filtered.
+        assert fixed(mut server, "--!strict\nprint(Nowhere^)", "Allow")?.is_empty()
+    }
+}
+
+test "only adjacent service imports without comments are sorted" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = roblox_server()?
+        let players = "local Players = game:GetService(\"Players\")"
+        let run = "local RunService = game:GetService(\"RunService\")"
+        let debris = "local Debris = game:GetService(\"Debris\")"
+        assert organized(mut server, "--!strict\n$run\n$players\n$debris\nprint(1)")?
+            == ["--!strict\n$debris\n$players\n$run\nprint(1)"]
+        for source in [
+            "$debris\n$players",
+            "$run\n\n$players",
+            "$run\n-- For the players.\n$players",
+            "$run -- first\n$players",
+            "$run\nprint(1)\n$players",
+            "$run; $players",
+            "local game = game\n$run\n$players",
+            "local B = require(\"./B\")\nlocal A = require(\"./A\")",
+        ] {
+            assert organized(mut server, source)?.is_empty()
+        }
+    }
+}
+
+test "the kinds that a client asks for are the ones it gets" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = roblox_server()?
+        let (source, range) = at_caret("--!strict\nlocal t = { health = 1 }\nprint(t.haelth^)")?
+        insert_document(mut server.documents, IMPORTER.clone(), 7, source)
+        let cases: Vec<(str, u64)> = [
+            ("[\"quickfix\"]", 1), ("[\"\"]", 1), ("[\"refactor\"]", 0), ("[\"quick\"]", 0), ("[]", 0),
+        ]
+        for (only, count) in cases {
+            let context = "{\"diagnostics\":[],\"only\":$only}"
+            assert offered_actions(mut server, IMPORTER, range, context)?.len() == count
+        }
+    }
+}
+
+test "edits name the current version for clients that take versioned changes" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = roblox_server()?
+        server.document_changes = true
+        let (source, range) = at_caret("--!strict\nlocal t = { health = 1 }\nprint(t.haelth^)")?
+        insert_document(mut server.documents, IMPORTER.clone(), 7, source)
+        // The problem that the client still has is not in the text any more.
+        let stale = "{\"diagnostics\":[{\"range\":$range,\"code\":\"unknown-global\",\"message\":\"Old\"}]}"
+        let actions = offered_actions(mut server, IMPORTER, range, stale)?
+        assert actions.len() == 1 && actions[0].isPreferred && actions[0].edit.changes.is_none()
+        assert actions[0].diagnostics.len() == 1 && actions[0].diagnostics[0].code == "unknown-property"
+        let .Some(files) = actions[0].edit.documentChanges else { assert false }
+        assert files.len() == 1 && files[0].textDocument.version == 7 && files[0].textDocument.uri == IMPORTER
+        assert files[0].edits.len() == 1 && files[0].edits[0].newText == "health"
+        assert files[0].edits[0].range.start == Position { line: 2, character: 8 }
+        assert files[0].edits[0].range.end == Position { line: 2, character: 14 }
+    }
+}
+
+test "only clients that take action literals count as such" {
+    for (sent, expected) in [
+        ("{\"textDocument\":{\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[]}}}}}", true),
+        ("{\"textDocument\":{\"codeAction\":{\"dynamicRegistration\":true}}}", false),
+        ("{\"textDocument\":{\"codeAction\":{\"codeActionLiteralSupport\":null}}}", false),
+        ("{\"textDocument\":{\"codeAction\":7}}", false),
+        ("{\"textDocument\":[]}", false),
+        ("{}", false),
+    ] {
+        let params = "{\"capabilities\":$sent}"
+        let .Some(capabilities) = client_capabilities(std.bytes.of_str(params)) else { assert false }
+        assert offers_action_literals(capabilities) == expected
+    }
+}
+
+test "malformed requests and closed documents are refused" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = roblox_server()?
+        insert_document(mut server.documents, IMPORTER.clone(), 1, "print('😀')")
+        for (uri, range, context) in [
+            (IMPORTER, TOP, "null"),
+            (IMPORTER, TOP, "{}"),
+            (IMPORTER, TOP, "{\"diagnostics\":[{}]}"),
+            (IMPORTER, TOP, "{\"diagnostics\":[],\"only\":[1]}"),
+            (IMPORTER, "{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":1}}", "{\"diagnostics\":[]}"),
+            // Inside a surrogate pair, and past the last line.
+            (IMPORTER, "{\"start\":{\"line\":0,\"character\":8},\"end\":{\"line\":0,\"character\":8}}", "{\"diagnostics\":[]}"),
+            (IMPORTER, "{\"start\":{\"line\":9,\"character\":0},\"end\":{\"line\":9,\"character\":0}}", "{\"diagnostics\":[]}"),
+            ("file:///w/Closed.luau", TOP, "{\"diagnostics\":[]}"),
+        ] {
+            assert action_outcome(mut server, uri, range, context)? is .Error(_)
+        }
+    }
+}

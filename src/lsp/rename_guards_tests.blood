@@ -1,0 +1,316 @@
+namespace luau_lsp
+
+/// The files a rename of `/Module.luau` below `root` reads, without `root`, or why it is refused.
+priv fn candidates_in(server: Server, root: str) -> str needs { std.sys.Fs, ConfigFiles } {
+    let target = ReferenceTarget {
+        path: "$root/Module.luau",
+        member: .Some(ExportName { name: "go", space: .Value }),
+    }
+    let uris = try { rename_uris(server.roots, server.documents, target)? } catch {
+        error => {
+            assert error.code == -32803
+            return error.message.clone()
+        },
+    }
+    std.text.join(uris, " ").replace("file://$root/", "")
+}
+
+/// Notes every candidate, as a rename does before it reads any.
+priv fn noted_run(server: Server) -> RenameRun
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let run = RenameRun { new_name: "run", origin: "file:///w/Module.luau", offset: 9, inputs: rename_inputs(server.roots, server.documents)? }
+    let sources = rename_sources(server.roots, server.documents)?.paths
+    for uri in rename_candidates(server.roots, server.documents, sources)? {
+        remember_snapshot(mut run, rename_snapshot(server, uri)?)?
+    }
+    run
+}
+
+/// The error code of a rename during which `change` happens, or 0 if it may be answered.
+priv fn code_after<E>(server: Server, change: () -> () fails E) -> i32
+    needs { std.sys.Fs, ConfigFiles }
+    fails E
+{
+    let run = try { noted_run(server)? } catch { error => return error.code }
+    change()?
+    try { recheck_rename(server, run)? } catch { error => return error.code }
+    0
+}
+
+test "a rename reads the files that settings exclude, but not those behind links or in .git" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/luau-lsp.json", r#"{"exclude":["**"]}"#),
+                ("/w/sub/luau-lsp.json", "{"),
+                ("/w/Module.luau", "return { go = 1 }"),
+                ("/w/sub/Use.lua", ""),
+                ("/w/.git/Hook.luau", ""),
+                ("/out/Secret.luau", ""),
+            ],
+            ["/w/sub/Use.lua"],
+        )?
+        std.sys.Fs.symlink("/out", "/w/linked")?
+        std.sys.Fs.symlink("/out/Secret.luau", "/w/Link.luau")?
+        insert_document(mut server.documents, "file:///w/new/Unsaved.luau", 1, "")
+        insert_document(mut server.documents, "file:///w/linked/Secret.luau", 1, "")
+        insert_document(mut server.documents, "file:///out/Other.luau", 1, "")
+        assert candidates_in(server, "/w") == "Module.luau new/Unsaved.luau sub/Use.lua"
+    }
+}
+
+test "a rename is refused when some of the workspace cannot be covered" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server([("/w/Module.luau", "return { go = 1 }"), ("/w/Use.luau", "")], [])?
+        assert candidates_in(server, "/w") == "Module.luau Use.luau"
+        assert candidates_in(server, "/w/none").contains("the declaring file is not in the workspace")
+        insert_document(mut server.documents, "file:///w/Use.luau", 1, "")
+        insert_document(mut server.documents, "file://localhost/w/Use.luau", 1, "")
+        assert candidates_in(server, "/w").contains("/w/Use.luau has conflicting or out-of-sync buffers")
+        server.documents = no_documents()?
+        std.sys.Fs.make_dir_all("/w${std.text.repeat("/d", MAX_SOURCE_DEPTH + 1)}")?
+        assert candidates_in(server, "/w").contains("workspace discovery exceeded its limit")
+    }
+}
+
+test "only an open document has a version, and only an unsaved one has no stamp" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server([("/w/Closed.luau", ""), ("/w/Open.luau", "")], [])?
+        insert_document(mut server.documents, "file:///w/Open.luau", 7, "return 1")
+        insert_document(mut server.documents, "file:///w/Unsaved.luau", 0, "")
+        let shown: Vec<str> = []
+        for snapshot in noted_run(server)?.snapshots {
+            let version = if snapshot.version is .Some(number) { "$number" } else { "closed" }
+            shown.push("${snapshot.path} $version ${snapshot.stamp.is_some()}")
+        }
+        assert shown == ["/w/Closed.luau closed true", "/w/Open.luau 7 true", "/w/Unsaved.luau 0 false"]
+    }
+}
+
+test "a document that changes or closes during a rename fails it" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server([("/w/Module.luau", "return 1")], ["/w/Module.luau"])?
+        let run = noted_run(server)?
+        recheck_rename(server, run)?
+        server.documents = no_documents()?
+        let .Err(closed) = try recheck_rename(server, run) else { assert false }
+        assert closed.code == -32801
+        insert_document(mut server.documents, "file:///w/Module.luau", 2, "return 1")
+        let .Err(changed) = try recheck_rename(server, run) else { assert false }
+        assert changed.code == -32801
+    }
+}
+
+/// `/w` below `base`, with `Module.luau` open and `dir/Use.luau` closed.
+priv fn guarded_server(base: str) -> Server needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "$base/w"
+    std.sys.Fs.remove_tree(root)?
+    put_text("$root/Module.luau", "return { go = 1 }")?
+    put_text("$root/dir/Use.luau", "return 1")?
+    let server = server_in(.Running)?
+    server.roots = [root.clone()]
+    insert_document(mut server.documents, "file://$root/Module.luau", 3, "return { go = 1 }")
+    server
+}
+
+priv fn check_disk_changes(base: str) needs { std.sys.Fs, ConfigFiles } fails { std.sys.IoError } {
+    let module = "$base/w/Module.luau"
+    let directory = "$base/w/dir"
+    let use = "$directory/Use.luau"
+    std.sys.Fs.make_dir_all("$base/w")?
+
+    assert code_after<std.sys.IoError>(guarded_server(base)?, { => {} }) == 0
+    // The document is what gets edited, so saving it changes nothing.
+    assert code_after<std.sys.IoError>(guarded_server(base)?, { => put_text(module, "return {}")? })? == 0
+    assert code_after<std.sys.IoError>(guarded_server(base)?, { => put_text("$directory/notes.txt", "")? })? == 0
+
+    assert code_after<std.sys.IoError>(guarded_server(base)?, { => put_text(use, "return 1000")? })? == -32801
+    // As long as before, and as old.
+    assert code_after<std.sys.IoError>(guarded_server(base)?, { =>
+        let modified = std.sys.Fs.stat(use)?.modified
+        put_text("$base/w/next", "return 2")?
+        std.sys.Fs.set_times("$base/w/next", .Now, .At { value: modified })?
+        std.sys.Fs.rename("$base/w/next", use)?
+    })? == -32801
+    assert code_after<std.sys.IoError>(guarded_server(base)?, { => std.sys.Fs.remove(use)? })? == -32801
+    // This may be another consumer.
+    assert code_after<std.sys.IoError>(guarded_server(base)?, { => put_text("$directory/New.luau", "")? })? == -32801
+    assert code_after<std.sys.IoError>(guarded_server(base)?, { =>
+        std.sys.Fs.rename(use, "$base/w/kept")?
+        std.sys.Fs.symlink("$base/w/kept", use)?
+    })? == -32801
+    // The path still leads to the very same file.
+    assert code_after<std.sys.IoError>(guarded_server(base)?, { =>
+        std.sys.Fs.rename(directory, "$base/moved")?
+        std.sys.Fs.symlink("$base/moved", directory)?
+    })? == -32801
+    std.sys.Fs.remove_tree("$base/moved")?
+}
+
+test "a rename fails if files on disk change before it ends, but not if a document is saved" {
+    provide { std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        let temp = std.r#test.TempDir.with_prefix("rename")?
+        let checked = try check_disk_changes(temp.path())
+        temp.close()?
+        checked?
+    }
+}
+
+/// `guarded_server` with aliases, and a project that extends another, which names a sourcemap.
+priv fn configured_server(base: str) -> Server needs { std.sys.Fs } fails { std.sys.IoError } {
+    let server = guarded_server(base)?
+    put_text("$base/w/.luaurc", luaurc_text("./dir"))?
+    put_text("$base/w/dir/luau-lsp.json", r#"{"extends":"../configs/base.json"}"#)?
+    put_text("$base/w/configs/base.json", r#"{"roblox":{"sourcemap":{"output":"../maps/place.json"}}}"#)?
+    put_text("$base/w/maps/place.json", "{}")?
+    server
+}
+
+priv fn check_input_changes(base: str) needs { std.sys.Fs, ConfigFiles } fails { std.sys.IoError } {
+    let root = "$base/w"
+    std.sys.Fs.make_dir_all(root)?
+    assert code_after<std.sys.IoError>(configured_server(base)?, { => {} }) == 0
+    assert code_after<std.sys.IoError>(configured_server(base)?, { => put_text("$root/dir/package.json", "{}")? })? == 0
+
+    let written = [
+        ("$root/.luaurc", luaurc_text("./configs")),
+        ("$root/dir/.config.luau", "return {}"),
+        ("$root/configs/.luaurc", "{}"),
+        ("$root/luau-lsp.jsonc", "{}"),
+        ("$root/configs/base.json", "{}"),
+        ("$root/maps/place.json", "{ }"),
+        ("$root/sourcemap.json", "{}"),
+    ]
+    for (path, text) in written {
+        assert code_after<std.sys.IoError>(configured_server(base)?, { => put_text(path, text)? })? == -32801
+    }
+    for path in ["$root/.luaurc", "$root/dir/luau-lsp.json", "$root/configs/base.json", "$root/maps/place.json"] {
+        assert code_after<std.sys.IoError>(configured_server(base)?, { => std.sys.Fs.remove(path)? })? == -32801
+    }
+    // The path leads to the very same file, but now through a link, which is never followed.
+    for path in ["$root/.luaurc", "$root/maps"] {
+        assert code_after<std.sys.IoError>(configured_server(base)?, { =>
+            std.sys.Fs.rename(path, "$base/moved")?
+            std.sys.Fs.symlink("$base/moved", path)?
+        })? == -32801
+        std.sys.Fs.remove_tree("$base/moved")?
+    }
+
+    // An open document hides the file, so saving it changes nothing.
+    let server = configured_server(base)?
+    insert_document(mut server.documents, "file://$root/.luaurc", 1, "{}")
+    insert_document(mut server.documents, "file://$root/dir/.luaurc", 1, "{}")
+    assert code_after<std.sys.IoError>(server, { =>
+        put_text("$root/.luaurc", "{}")?
+        put_text("$root/dir/.luaurc", "{}")?
+    })? == 0
+}
+
+test "a rename fails if what require depends on changes on disk, though no source does" {
+    provide { std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        let temp = std.r#test.TempDir.with_prefix("rename")?
+        let checked = try check_input_changes(temp.path())
+        temp.close()?
+        checked?
+    }
+}
+
+/// Renames an export that 20 files reach through an alias, while `path` is written.
+priv fn rename_during_write(path: str, text: str) -> jsonrpc.Outcome
+    fails { std.sys.IoError, std.NotFound, jsonrpc.Error }
+{
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [("/w/Module.luau", "return { go = 1 }"), ("/w/Other.luau", "return { go = 1 }"), ("/w/.luaurc", luaurc_text("./Module"))],
+            ["/w/Module.luau"],
+        )?
+        server.document_changes = true
+        for i in 0..20 {
+            std.sys.write_text("/w/Use$i.luau", "local M = require(\"@a\")\nM.go()")?
+        }
+        let looks: u64 = 0
+        rename_reply(mut server, "/w/Module.luau", r#"{"line":0,"character":9}"#, "run", [], { =>
+            // 22 files are noted, then read, so some uses have been read by now and some have not.
+            if looks == 4 {
+                std.sys.write_text(path, text) catch { _ => assert false }
+            }
+            looks += 1
+        })?
+    }
+}
+
+test "an alias that changes while uses are read returns no edits" {
+    let .Error { error } = rename_during_write("/w/.luaurc", luaurc_text("./Other"))? else { assert false }
+    assert error.code == -32801
+    assert listed_edits(rename_during_write("/w/notes.json", "{}")?, "run")?.len() == 21
+}
+
+priv fn check_aliases(base: str) needs { std.sys.Fs, ConfigFiles } fails { std.sys.IoError } {
+    let use = "$base/w/dir/Use.luau"
+    std.sys.Fs.make_dir_all("$base/w")?
+
+    // Two roots that are one directory, or of which one leads into the other.
+    for target in ["$base/w", "$base/w/dir"] {
+        let server = guarded_server(base)?
+        std.sys.Fs.symlink(target, "$base/alias")?
+        server.roots.push("$base/alias")
+        assert code_after<std.sys.IoError>(server, { => {} }) == -32803
+        std.sys.Fs.remove("$base/alias")?
+    }
+
+    let server = guarded_server(base)?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(use), std.path.OsPath.from_str("$base/w/Twin.luau"))?
+    let .Err(error) = try noted_run(server) else { assert false }
+    assert error.code == -32803
+    assert error.message.contains("Twin.luau") && error.message.contains("Use.luau")
+
+    // A document open from a link in the workspace, and from a hard link outside it.
+    let server = guarded_server(base)?
+    std.sys.Fs.symlink(use, "$base/w/Link.luau")?
+    assert code_after<std.sys.IoError>(server, { => {} }) == 0
+    insert_document(mut server.documents, "file://$base/w/Link.luau", 1, "return 1")
+    assert code_after<std.sys.IoError>(server, { => {} }) == -32803
+    let server = guarded_server(base)?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(use), std.path.OsPath.from_str("$base/Outside.luau"))?
+    assert code_after<std.sys.IoError>(server, { => {} }) == 0
+    insert_document(mut server.documents, "file://$base/Outside.luau", 1, "return 1")
+    assert code_after<std.sys.IoError>(server, { => {} }) == -32803
+}
+
+test "a file that two paths lead to is refused on disk, whether closed or open" {
+    provide { std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        let temp = std.r#test.TempDir.with_prefix("rename")?
+        let checked = try check_aliases(temp.path())
+        temp.close()?
+        checked?
+    }
+}
+
+priv fn check_cancelled(base: str) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { std.sys.IoError, jsonrpc.Error } {
+    std.sys.Fs.make_dir_all("$base/w")?
+    let server = guarded_server(base)?
+    server.document_changes = true
+    put_text("$base/w/dir/Use.luau", "local M = require(\"../Module\")\nM.go()")?
+    let module = "$base/w/Module.luau"
+    let position = r#"{"line":0,"character":9}"#
+    let .Error { error } = rename_reply(mut server, module, position, "run", [cancel("\"rename-1\"")], { => {} })? else {
+        assert false
+    }
+    assert error.code == -32800
+    // Cancelling another request leaves this one alone.
+    let .Result { raw } = rename_reply(mut server, module, position, "run", [cancel("\"rename-2\"")], { => {} })? else {
+        assert false
+    }
+    assert raw.contains("Module.luau") && raw.contains("Use.luau")
+}
+
+test "a cancelled rename of files on disk returns no edits" {
+    provide { std.sys.Random.Fixed, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        let temp = std.r#test.TempDir.with_prefix("rename")?
+        let checked: Option<()> = try check_cancelled(temp.path())
+        temp.close()?
+        assert checked.is_some()
+    }
+}

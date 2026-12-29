@@ -1,0 +1,163 @@
+namespace luau_lsp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireFileReport {
+    kind: str,
+    uri: str,
+    version: Option<i64>,
+    resultId: Option<str> = .None,
+    items: Option<Vec<WireDiagnostic>> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireWorkspaceReport {
+    items: Vec<WireFileReport>,
+}
+
+priv const MISMATCH: str = "--!strict\nlocal n: number = 'a'\nreturn n"
+
+/// `held` lists the URI and `resultId` of each report that the client still has.
+priv fn workspace_reports(
+    mut server: Server,
+    held: [(str, str)],
+) -> Vec<WireFileReport> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.Error, std.json.Bad } {
+    server.pull_diagnostics = true
+    let ids = std.text.join(["{\"uri\":\"$uri\",\"value\":\"$id\"}" for (uri, id) in held], ",")
+    let .Result { raw } = ask_workspace(mut server, "diagnostic", "{\"previousResultIds\":[$ids]}")? else { assert false }
+    std.json.decode<WireWorkspaceReport>(raw)?.items
+}
+
+/// Each report as `path version kind codes`.
+priv fn report_lines(reports: [WireFileReport]) -> Vec<str> {
+    let lines: Vec<str> = []
+    for report in reports {
+        let version = if report.version is .Some(number) { "$number" } else { "closed" }
+        let line = "${report.uri.replace("file://", "")} $version ${report.kind}"
+        if report.items is .Some(items) {
+            for item in items {
+                line.push(" ${item.code}")
+            }
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+priv fn held_reports(reports: [WireFileReport]) -> Vec<(str, str)> {
+    let held: Vec<(str, str)> = []
+    for report in reports {
+        if report.resultId is .Some(id) {
+            held.push((report.uri.clone(), id.clone()))
+        }
+    }
+    held
+}
+
+test "closed files are checked like open ones, by the settings that apply to them" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                (
+                    "/w/luau-lsp.json",
+                    r#"{"exclude":["vendor/**"],"diagnostics":{"ignore":["Ignored.luau"],"severity":{"empty-loop":"warning"}}}"#,
+                ),
+                ("/w/Clean.luau", "return 1"),
+                ("/w/Closed.luau", MISMATCH.clone()),
+                ("/w/Ignored.luau", MISMATCH.clone()),
+                ("/w/Loop.luau", "while true do end"),
+                ("/w/Open.luau", "return 1"),
+                ("/w/Syntax.luau", "local x = 1 +"),
+                ("/w/vendor/Skipped.luau", MISMATCH.clone()),
+            ],
+            [],
+        )?
+        insert_document(mut server.documents, "file:///w/Open.luau", 7, MISMATCH.clone())
+        let reports = workspace_reports(mut server, [])?
+        assert report_lines(reports) == [
+            "/w/Clean.luau closed full",
+            "/w/Closed.luau closed full type-mismatch",
+            "/w/Ignored.luau closed full",
+            "/w/Loop.luau closed full empty-loop",
+            "/w/Open.luau 7 full type-mismatch",
+            "/w/Syntax.luau closed full syntax-error",
+        ]
+        let .Some(closed) = reports[1].items else { assert false }
+        let .Some(open) = reports[4].items else { assert false }
+        assert closed[0].message == open[0].message && closed[0].range == open[0].range
+        assert server.documents.len() == 1
+    }
+}
+
+test "a report the client still holds is not repeated, and one of a file that is gone is cleared once" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [("/w/A.luau", MISMATCH.clone()), ("/w/B (1).luau", MISMATCH.clone()), ("/w/C.luau", "return 1")],
+            ["/w/A.luau"],
+        )?
+        let first = workspace_reports(mut server, [])?
+        let held = held_reports(first)
+        assert report_lines(workspace_reports(mut server, held)?)
+            == ["/w/A.luau 1 unchanged", "${first[1].uri.replace("file://", "")} closed unchanged", "/w/C.luau closed unchanged"]
+
+        // A client may escape more, or less, than the server did.
+        let respelled = [("file:///w/B%20%281%29.luau", held[1].1.clone())]
+        assert workspace_reports(mut server, respelled)?[1].kind == "unchanged"
+
+        std.sys.write_text("/w/C.luau", MISMATCH)?
+        std.sys.Fs.remove("/w/B (1).luau")?
+        let second = workspace_reports(mut server, held)?
+        assert report_lines(second)
+            == ["/w/A.luau 1 unchanged", "/w/C.luau closed full type-mismatch", "${first[1].uri.replace("file://", "")} closed full"]
+        assert second[2].resultId.is_none()
+        assert workspace_reports(mut server, held_reports(second))?.len() == 2
+    }
+}
+
+test "closed files see unsaved modules, and leave the state of the open document alone" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let use = "--!strict\nlocal M = require('./Module')\nlocal n: number = M.value\nreturn n"
+        let server = searched_server(
+            [("/w/Closed.luau", use.clone()), ("/w/Module.luau", "return { value = 1 }"), ("/w/Open.luau", use.clone())],
+            ["/w/Module.luau", "/w/Open.luau"],
+        )?
+        let uri = "file:///w/Open.luau"
+        let .Some(_) = document_problems(
+            mut server.documents, server.roots, mut server.typed, mut server.maps, mut server.hover_cache, server.encoding, uri,
+        )? else { assert false }
+        assert report_lines(workspace_reports(mut server, [])?)
+            == ["/w/Closed.luau closed full", "/w/Module.luau 1 full", "/w/Open.luau 1 full"]
+        assert server.hover_cache is .Some(active) && active.uri == uri
+
+        let out = std.bytes.Bytes.new()
+        let edit = did_change("file:///w/Module.luau", 2, "return { value = 'a' }")
+        assert handle_message(std.bytes.of_str(edit), mut server, mut out).is_none()
+        assert report_lines(workspace_reports(mut server, [])?)
+            == ["/w/Closed.luau closed full type-mismatch", "/w/Module.luau 2 full", "/w/Open.luau 1 full type-mismatch"]
+        // The client has not seen the document's own report change yet.
+        let .Some(document) = server.documents.get_view_str(uri) else { assert false }
+        assert document.imports.stale
+    }
+}
+
+test "a file that cannot be checked says so, unless its problems are ignored" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/luau-lsp.json", r#"{"diagnostics":{"ignore":["gen/**"]}}"#),
+                ("/w/Closed.luau", MISMATCH.clone()),
+                ("/w/Large.luau", std.text.repeat(" ", MAX_MODULE_BYTES + 1)),
+                ("/w/gen/Large.luau", std.text.repeat(" ", MAX_MODULE_BYTES + 1)),
+            ],
+            [],
+        )?
+        std.sys.Fs.write("/w/Bytes.luau", [0xFF, 0xFE])?
+        assert report_lines(workspace_reports(mut server, [])?) == [
+            "/w/Bytes.luau closed full unreadable-file",
+            "/w/Closed.luau closed full type-mismatch",
+            "/w/Large.luau closed full unreadable-file",
+            "/w/gen/Large.luau closed full",
+        ]
+    }
+}

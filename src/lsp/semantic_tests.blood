@@ -1,0 +1,387 @@
+namespace luau_lsp
+
+@derive(std.Json)
+priv struct WireTokens {
+    data: Vec<u64>,
+}
+
+@derive(std.Json)
+priv struct WireLegend {
+    tokenTypes: Vec<str>,
+    tokenModifiers: Vec<str>,
+}
+
+priv const TOKENS_MAIN: str = "file:///w/Main.luau"
+
+priv fn advertised_legend() -> WireLegend fails { std.json.Bad } {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    semantic_provider(mut w)
+    w.end_object()
+    let written = std.json.Writer.finish_bytes(move w)
+    std.json.Cursor.new(written).field("semanticTokensProvider")?.field("legend")?.decode<WireLegend>()?
+}
+
+priv fn ask_tokens(mut server: Server, method: str, params: str) -> jsonrpc.Outcome
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error }
+{
+    let out = std.bytes.Bytes.new()
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/semanticTokens/$method\",\"params\":$params}"
+    assert handle_message(std.bytes.of_str(body), mut server, mut out).is_none()
+    lifecycle_outcome(out)?
+}
+
+/// Each token as its text, type and modifiers. Checks what every client relies on: each token is
+/// inside one line and starts after the end of the one before it.
+priv fn shown_tokens(server: Server, uri: str, move outcome: jsonrpc.Outcome) -> Vec<str>
+    fails { std.json.Bad, std.Malformed }
+{
+    let .Result { raw } = move outcome else { assert false }
+    let data = std.json.decode<WireTokens>(raw)?.data
+    assert data.len() % 5 == 0
+    let legend = advertised_legend()?
+    let .Some(text) = document_text(server.documents, uri) else { assert false }
+    let starts: Vec<u32> = []
+    let shown: Vec<str> = []
+    let line: u64 = 0
+    let character: u64 = 0
+    let last: u64 = 0
+    for i in 0..data.len() / 5 {
+        let item = i * 5
+        character = if data[item] == 0 { character + data[item + 1] } else { data[item + 1] }
+        line += data[item]
+        let start = byte_offset(text, mut starts, at(line.to_u32(), character.to_u32()), server.encoding)?
+        let stop = at(line.to_u32(), (character + data[item + 2]).to_u32())
+        let end = byte_offset(text, mut starts, stop, server.encoding)?
+        assert start >= last && end > start
+        // A column past the end of the line would have been clamped.
+        assert position_at(text, mut starts, end, server.encoding)? == stop
+        last = end
+        let entry = "${std.text.from_utf8_lossy(text[start..end])} ${legend.tokenTypes[data[item + 3]]}"
+        for bit in 0..legend.tokenModifiers.len() {
+            if data[item + 4] >> bit & 1 == 1 { entry.push(" ${legend.tokenModifiers[bit]}") }
+        }
+        assert data[item + 4] >> legend.tokenModifiers.len() == 0
+        shown.push(move entry)
+    }
+    shown
+}
+
+priv fn tokens_in(mut server: Server, uri: str, source: str) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error, std.json.Bad, std.Malformed }
+{
+    insert_document(mut server.documents, uri.clone(), 1, source.clone())
+    let outcome = ask_tokens(mut server, "full", "{\"textDocument\":{\"uri\":\"$uri\"}}")?
+    shown_tokens(server, uri, move outcome)?
+}
+
+/// The tokens of a file on its own, without keywords and operators.
+priv fn named_tokens(uri: str, source: str) -> Vec<str>
+    fails { std.sys.IoError, jsonrpc.Error, std.json.Bad, std.Malformed }
+{
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        without_syntax(tokens_in(mut server, uri, source)?)
+    }
+}
+
+priv fn roblox_tokens(source: str) -> Vec<str>
+    fails { std.sys.IoError, jsonrpc.Error, std.json.Bad, std.Malformed }
+{
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = roblox_server()?
+        without_syntax(tokens_in(mut server, TOKENS_MAIN, source)?)
+    }
+}
+
+priv fn without_syntax(move tokens: Vec<str>) -> Vec<str> {
+    tokens.retain { token => !token.ends_with(" keyword") && !token.ends_with(" operator") }
+    tokens
+}
+
+test "variables, parameters and functions keep their kind at every use" {
+    assert named_tokens(DOC, "local total = 1\nconst LIMIT = 2\nlocal function add(a, b)\n    total += a\n    return b + LIMIT\nend\nadd(total, 3)")? == [
+        "total variable declaration", "1 number",
+        "LIMIT variable declaration readonly", "2 number",
+        "add function declaration definition", "a parameter declaration", "b parameter declaration",
+        "total variable modification", "a parameter",
+        "b parameter", "LIMIT variable readonly",
+        "add function", "total variable", "3 number",
+    ]
+}
+
+test "a variable that holds a function is a function, and an inner name hides it" {
+    assert named_tokens(DOC, "local run = function() end\nrun()\ndo\n    local run = 1\n    print(run)\nend")? == [
+        "run function declaration",
+        "run function",
+        "run variable declaration", "1 number",
+        "print function defaultLibrary", "run variable",
+    ]
+}
+
+test "globals are told apart by who declares them" {
+    assert named_tokens(DOC, "function start() end\nstart()\nstate = 1\nprint(state, math.pi, missing)\nunknown()")? == [
+        "start function declaration definition",
+        "start function",
+        "state variable modification", "1 number",
+        "print function defaultLibrary", "state variable", "math variable defaultLibrary",
+        "pi property readonly defaultLibrary", "missing variable",
+        "unknown function",
+    ]
+    // A file that replaces a global no longer uses the one of the library.
+    assert named_tokens(DOC, "print = 1\nprint()\nlocal math = {}\nmath.floor()")? == [
+        "print variable modification", "1 number",
+        "print function",
+        "math variable declaration",
+        "math variable", "floor function",
+    ]
+}
+
+test "fields and methods are told apart by their types" {
+    let source = "local Box = { size = 1, open = function() end, close = function(self) end }
+function Box:move(x) self.size = x end
+function Box.new() end
+Box:move(Box.size)
+Box.open()
+local text = 'a'
+text:upper()"
+    assert named_tokens(DOC, source)? == [
+        "Box variable declaration", "size property declaration", "1 number",
+        "open function declaration", "close method declaration", "self parameter declaration",
+        "Box variable", "move method declaration definition", "x parameter declaration",
+        "self parameter", "size property modification", "x parameter",
+        "Box variable", "new function declaration definition",
+        "Box variable", "move method", "Box variable", "size property",
+        "Box variable", "open function",
+        "text variable declaration", "'a' string",
+        "text variable", "upper method defaultLibrary",
+    ]
+}
+
+test "types, their parameters and their fields have their own kinds" {
+    let source = "export type Pair<T, U...> = { read first: T, second: (U...) -> number, third: (self: Pair<T>, n: Odd) -> () }
+type function Id(t) return t end
+local pair: Pair<string>
+print(pair.first)"
+    assert named_tokens(DOC, source)? == [
+        "Pair type declaration", "T typeParameter declaration", "U typeParameter declaration",
+        "first property declaration readonly", "T typeParameter",
+        "second function declaration", "U typeParameter", "number type defaultLibrary",
+        "third method declaration", "self parameter declaration", "Pair type", "T typeParameter",
+        "n parameter declaration", "Odd type",
+        "Id function declaration definition", "t parameter declaration", "t parameter",
+        "pair variable declaration", "Pair type", "string type defaultLibrary",
+        "print function defaultLibrary", "pair variable", "first property readonly",
+    ]
+}
+
+test "words that are keywords in some places are names in others" {
+    let source = "export type A = typeof(1)\nfor i = 1, 2 do continue end\nlocal type, continue, export = 1, 2, 3\ntype = continue\nlocal t = { read = 1 }\ntype B = { write: A, write x: A }"
+    let server = server_in(.Running)?
+    let found = provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } { tokens_in(mut server, DOC, source)? }
+    let words: Vec<str> = []
+    for token in found {
+        for word in ["export", "type", "typeof", "continue", "read", "write"] {
+            if token.starts_with("$word ") { words.push(token.clone()) }
+        }
+    }
+    assert words == [
+        "export keyword", "type keyword", "typeof keyword",
+        "continue keyword",
+        "type variable declaration", "continue variable declaration", "export variable declaration",
+        "type variable modification", "continue variable",
+        "read property declaration",
+        "type keyword", "write property declaration", "write keyword",
+    ]
+}
+
+test "angle brackets are operators only in comparisons" {
+    let server = server_in(.Running)?
+    let found = provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        tokens_in(mut server, DOC, "type A<T> = T?\nlocal b = 1 < 2 and 3 --[[ > ]] > 4")?
+    }
+    found.retain { token => token.ends_with(" operator") }
+    assert found == ["= operator", "? operator", "= operator", "< operator", "> operator"]
+}
+
+test "strings and comments are split at line ends and around interpolated expressions" {
+    let source = "--[[ 𝜋\r\n\r\n  é ]] local 😀 = 1\nlocal a = [[x\n𝜋]] -- 𝜋\nlocal b = `𝜋{a}😀{ `{b}` }{a}`\nprint(b)"
+    let want = [
+        "--[[ 𝜋 comment", "  é ]] comment", "1 number",
+        "a variable declaration", "[[x string", "𝜋]] string", "-- 𝜋 comment",
+        "b variable declaration", "`𝜋 string", "a variable", "😀 string", "` string", "b variable", "` string",
+        "a variable", "` string",
+        "print function defaultLibrary", "b variable",
+    ]
+    for encoding in [Encoding.Utf16, .Utf8] {
+        let server = server_in(.Running)?
+        server.encoding = encoding
+        let found = provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } { tokens_in(mut server, DOC, source)? }
+        assert without_syntax(move found) == want
+    }
+}
+
+test "unfinished code still has tokens" {
+    assert named_tokens(DOC, "local x = 1\nx.\nlocal s = `a{x\nlocal function f(p")? == [
+        "x variable declaration", "1 number", "x variable",
+        "s variable declaration", "`a string", "x variable",
+        "f function declaration definition", "p parameter declaration",
+    ]
+    assert named_tokens(DOC, "")?.is_empty()
+    assert named_tokens(DOC, "local s = 'open")? == ["s variable declaration", "'open string"]
+}
+
+test "attributes are decorators and mark deprecated functions" {
+    assert named_tokens(DOC, "@native @deprecated\nlocal function old() end\nold()\nlocal M = {}\n@[deprecated {use = 'x'}]\nfunction M.gone() end\nM.gone()")? == [
+        "@native decorator", "@deprecated decorator",
+        "old function declaration definition deprecated",
+        "old function deprecated",
+        "M variable declaration",
+        "deprecated decorator", "use property declaration", "'x' string",
+        "M variable", "gone function declaration definition deprecated",
+        "M variable", "gone function deprecated",
+    ]
+}
+
+test "a definition file has the names that it declares and its own keywords" {
+    let server = server_in(.Running)?
+    let source = "declare extern type Dog extends Animal with\n    read name: string\n    function bark(self, times: number): ()\nend\ndeclare function adopt(dog: Dog): ()\ndeclare pet: Dog"
+    let found = provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        tokens_in(mut server, "file:///w/types.d.luau", source)?
+    }
+    assert found == [
+        "declare keyword", "extern keyword", "type keyword", "Dog class declaration", "extends keyword", "Animal type",
+        "with keyword",
+        "read keyword", "name property declaration readonly", "string type defaultLibrary",
+        "function keyword", "bark method declaration", "self parameter declaration", "times parameter declaration",
+        "number type defaultLibrary",
+        "end keyword",
+        "declare keyword", "function keyword", "adopt function declaration", "dog parameter declaration", "Dog class",
+        "declare keyword", "pet variable declaration", "Dog class",
+    ]
+}
+
+test "Roblox members show enums, events and what is read-only or deprecated" {
+    let source = "local part: Part = Instance.new('Part')
+part.Touched:Connect(print)
+part.Material = Enum.Material.Grass
+print(part.ClassName, part.Name)
+part:remove()
+task.wait()
+wait()
+local kind: Enum.Material = part.Material"
+    assert roblox_tokens(source)? == [
+        "part variable declaration", "Part class defaultLibrary", "Instance variable defaultLibrary",
+        "new function defaultLibrary", "'Part' string",
+        "part variable", "Touched event readonly defaultLibrary", "Connect method defaultLibrary",
+        "print function defaultLibrary",
+        "part variable", "Material property modification defaultLibrary", "Enum namespace defaultLibrary",
+        "Material enum defaultLibrary", "Grass enumMember readonly defaultLibrary",
+        "print function defaultLibrary", "part variable", "ClassName property readonly defaultLibrary",
+        "part variable", "Name property defaultLibrary",
+        "part variable", "remove method deprecated defaultLibrary",
+        "task variable defaultLibrary", "wait function defaultLibrary",
+        "wait function deprecated defaultLibrary",
+        "kind variable declaration", "Enum namespace defaultLibrary", "Material enum defaultLibrary",
+        "part variable", "Material property defaultLibrary",
+    ]
+}
+
+test "a local that hides a Roblox global has nothing of the library" {
+    assert roblox_tokens("local Enum = { Material = { Grass = 1 } }\nprint(Enum.Material.Grass)")? == [
+        "Enum variable declaration", "Material property declaration", "Grass property declaration", "1 number",
+        "print function defaultLibrary", "Enum variable", "Material property", "Grass property",
+    ]
+}
+
+test "declarations of the project are not the default library" {
+    let source = "print(tool.name)\nlocal d: Dog\nprint(custom)"
+    let found = provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([
+            ("/w/luau-lsp.json", r#"{"environment":"roblox","types":{"definitions":["types.d.luau"]}}"#),
+            ("/w/types.d.luau", "declare extern type Dog with\n    read name: string\nend\ndeclare tool: Dog"),
+            ("/w/.luaurc", r#"{"globals":["custom"]}"#),
+        ])?
+        without_syntax(tokens_in(mut server, TOKENS_MAIN, source)?)
+    }
+    assert found == [
+        "print function defaultLibrary", "tool variable", "name property readonly",
+        "d variable declaration", "Dog class",
+        "print function defaultLibrary", "custom variable",
+    ]
+}
+
+test "types of required modules keep their kind" {
+    let found = provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([("/w/Shapes.luau", "export type Shape = { side: number }\nreturn { make = function() end }")])?
+        without_syntax(tokens_in(mut server, TOKENS_MAIN, "local Shapes = require('./Shapes')\nlocal s: Shapes.Shape = Shapes.make()\nprint(s.side)")?)
+    }
+    assert found == [
+        "Shapes variable declaration", "require function defaultLibrary", "'./Shapes' string",
+        "s variable declaration", "Shapes namespace", "Shape type", "Shapes variable", "make function",
+        "print function defaultLibrary", "s variable", "side property",
+    ]
+}
+
+test "a range has the tokens that overlap it, with positions from the start of the file" {
+    let server = server_in(.Running)?
+    let source = "local a = 1\nlocal 𝜋b = [[one\ntwo\nthree]]\nlocal bee = a"
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        insert_document(mut server.documents, DOC.clone(), 1, source.clone())
+        let cases: Vec<(str, Vec<str>)> = [
+            // From the middle of one token to the middle of another.
+            (r#"{"start":{"line":0,"character":2},"end":{"line":0,"character":7}}"#, ["local keyword", "a variable declaration"]),
+            // Only one line of a token over several.
+            (r#"{"start":{"line":2,"character":0},"end":{"line":2,"character":3}}"#, ["two string"]),
+            // The start of a token is not part of what comes before it.
+            (r#"{"start":{"line":4,"character":5},"end":{"line":4,"character":6}}"#, []),
+            (r#"{"start":{"line":4,"character":7},"end":{"line":4,"character":7}}"#, []),
+            (r#"{"start":{"line":4,"character":6},"end":{"line":4,"character":999}}"#, ["bee variable declaration", "= operator", "a variable"]),
+        ]
+        for (range, want) in cases {
+            let outcome = ask_tokens(mut server, "range", "{\"textDocument\":{\"uri\":\"$DOC\"},\"range\":$range}")?
+            assert shown_tokens(server, DOC, move outcome)? == want
+        }
+    }
+}
+
+test "malformed requests and documents that are not open are refused" {
+    let server = server_in(.Running)?
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        insert_document(mut server.documents, DOC.clone(), 1, "local a = '😀'")
+        let document = "\"textDocument\":{\"uri\":\"$DOC\"}"
+        let cases: Vec<(str, str, i32)> = [
+            ("full", "{}", -32602),
+            ("full", "{\"textDocument\":{\"uri\":\"\"}}", -32602),
+            ("full", "{\"textDocument\":{\"uri\":\"untitled:Closed\"}}", REQUEST_FAILED),
+            ("range", "{$document}", -32602),
+            ("range", "{$document,\"range\":{\"start\":{\"line\":0,\"character\":-1},\"end\":{\"line\":0,\"character\":1}}}", -32602),
+            ("range", "{$document,\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":9,\"character\":0}}}", -32602),
+            // Inside a character.
+            ("range", "{$document,\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":12}}}", -32602),
+            // Both columns are past the end of the line.
+            ("range", "{$document,\"range\":{\"start\":{\"line\":0,\"character\":99},\"end\":{\"line\":0,\"character\":98}}}", -32602),
+        ]
+        for (method, params, code) in cases {
+            let .Error { error } = ask_tokens(mut server, method, params)? else { assert false }
+            assert error.code == code
+        }
+    }
+}
+
+test "tokens follow an edit" {
+    let server = server_in(.Running)?
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert tokens_in(mut server, DOC, "local a = 1")? == ["local keyword", "a variable declaration", "= operator", "1 number"]
+        let changes = r#"[{"range":{"start":{"line":0,"character":10},"end":{"line":0,"character":11}},"text":"print"}]"#
+        let change = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"$DOC\",\"version\":2},\"contentChanges\":$changes}}"
+        let out = std.bytes.Bytes.new()
+        assert handle_message(std.bytes.of_str(change), mut server, mut out).is_none()
+        let outcome = ask_tokens(mut server, "full", "{\"textDocument\":{\"uri\":\"$DOC\"}}")?
+        assert shown_tokens(server, DOC, move outcome)? == [
+            "local keyword", "a function declaration", "= operator", "print function defaultLibrary",
+        ]
+    }
+}

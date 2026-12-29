@@ -1,0 +1,119 @@
+namespace luau_lsp
+
+/// Sends a request for the whole workspace and handles it to its end.
+priv fn ask_workspace(
+    mut server: Server,
+    method: str,
+    params: str,
+) -> jsonrpc.Outcome needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.Error } {
+    let out = std.bytes.Bytes.new()
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace/$method\",\"params\":$params}"
+    assert handle_message(std.bytes.of_str(body), mut server, mut out).is_none()
+    lifecycle_outcome(out)?
+}
+
+/// Each symbol as `path line:start-end container>name`.
+priv fn found_symbols(
+    mut server: Server,
+    query: str,
+) -> Vec<str> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.Error, std.json.Bad } {
+    let .Result { raw } = ask_workspace(mut server, "symbol", "{\"query\":\"$query\"}")? else { assert false }
+    let list = std.json.Cursor.new(std.bytes.of_str(raw))
+    let lines: Vec<str> = []
+    while list.next_elem()? is .Some(symbol) {
+        let place = symbol.field("location")?.decode<ListLocation>()?
+        let Range { start, end } = place.range
+        assert start.line == end.line
+        let holder = if symbol.opt_str("containerName")? is .Some(name) { "$name>" } else { "" }
+        let path = place.uri.replace("file://", "")
+        lines.push("$path ${start.line}:${start.character}-${end.character} $holder${symbol.field("name")?.as_str()?}")
+    }
+    lines
+}
+
+test "symbols are found by their characters in order, in open and closed files" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/luau-lsp.json", r#"{"exclude":["vendor/**"],"diagnostics":{"ignore":["Closed.luau"]}}"#),
+                ("/w/Closed.luau", "local function openDoor()\n  local function onDone() end\nend"),
+                ("/w/Edited.luau", "local function openOld() end"),
+                ("/w/vendor/Skipped.luau", "local function openDoor() end"),
+                ("/x/Outside.luau", "local function openDoor() end"),
+            ],
+            ["/x/Outside.luau"],
+        )?
+        insert_document(mut server.documents, "file:///w/Edited.luau", 1, "local function openDrawer() end")
+        insert_document(mut server.documents, "file:///w/Unsaved.luau", 1, "type OpenDialog = number")
+        let documents = server.documents.len()
+        assert found_symbols(mut server, "od")? == [
+            "/w/Closed.luau 0:15-23 openDoor",
+            "/w/Closed.luau 1:17-23 openDoor>onDone",
+            "/w/Edited.luau 0:15-25 openDrawer",
+            "/w/Unsaved.luau 0:5-15 OpenDialog",
+        ]
+        assert found_symbols(mut server, "OPEN Dr")? == ["/w/Closed.luau 0:15-23 openDoor", "/w/Edited.luau 0:15-25 openDrawer"]
+        assert found_symbols(mut server, "doorOpen")?.is_empty()
+        assert found_symbols(mut server, "")?.len() == 4
+        assert server.documents.len() == documents
+    }
+}
+
+test "symbol positions use the session's encoding, and letters outside ASCII ignore case too" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server([("/w/a b.luau", "--[[𝜋]] return { [\"Größe É\"] = 1 }")], [])?
+        assert found_symbols(mut server, "GRÖé")? == ["/w/a%20b.luau 0:19-28 \"Größe É\""]
+        server.encoding = .Utf8
+        assert found_symbols(mut server, "größe")? == ["/w/a%20b.luau 0:21-33 \"Größe É\""]
+        assert found_symbols(mut server, "grosse")?.is_empty()
+    }
+}
+
+test "a file that cannot be read or parsed does not hide the symbols of others" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/Broken.luau", "local function door() end\nlocal ="),
+                ("/w/Good.luau", "local function door() end"),
+                ("/w/Large.luau", "local function door() end${std.text.repeat(" ", MAX_MODULE_BYTES)}"),
+            ],
+            [],
+        )?
+        std.sys.Fs.write("/w/Bytes.luau", [0xFF, 0xFE])?
+        assert found_symbols(mut server, "door")? == ["/w/Broken.luau 0:15-19 door", "/w/Good.luau 0:15-19 door"]
+    }
+}
+
+test "a workspace request fails on a buffer in doubt, broken settings or malformed params" {
+    for (method, params) in [
+        ("symbol", r#"{"query":""}"#),
+        ("diagnostic", r#"{"previousResultIds":[]}"#),
+    ] {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let server = searched_server([("/w/A.luau", "local a = 1")], ["/w/A.luau"])?
+            server.pull_diagnostics = true
+            for bad in ["{}", r#"{"query":1,"previousResultIds":1}"#, r#"{"query":null,"previousResultIds":[{"uri":"file:///w/A.luau"}]}"#] {
+                let .Error { error } = ask_workspace(mut server, method, bad)? else { assert false }
+                assert error.code == -32602
+            }
+            insert_document(mut server.documents, "file:///w/luau-lsp.json", 1, "{")
+            let .Error { error } = ask_workspace(mut server, method, params)? else { assert false }
+            assert error.code == REQUEST_FAILED && error.message.contains("luau-lsp.json")
+            server.documents.remove("file:///w/luau-lsp.json")
+            assert ask_workspace(mut server, method, params)? is .Result { .. }
+
+            let open = server.documents.values_view_mut()
+            desync(mut open[0])
+            let .Error { error } = ask_workspace(mut server, method, params)? else { assert false }
+            assert error.code == REQUEST_FAILED && error.message.contains("/w/A.luau")
+        }
+    }
+}
+
+test "a symbol search can be cancelled while it runs" {
+    let search = r#"{"jsonrpc":"2.0","id":2,"method":"workspace/symbol","params":{"query":"m"}}"#
+    let (sent, _) = session(framed([search.clone(), cancel("3")]), [])?
+    assert outlines(sent)? == ["2 lists $USES"]
+    let (sent, _) = session(framed([search, request_for(9, "documentSymbol", MODULE)]), ["", framed([cancel("2")])])?
+    assert outlines(sent)? == ["2 failed -32800", "9 lists 1"]
+}

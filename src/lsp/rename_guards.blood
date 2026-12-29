@@ -1,0 +1,286 @@
+namespace luau_lsp
+
+/// The files that a rename of `target` has to read, sorted, each once. Files that settings exclude
+/// count too, since their uses would break all the same.
+priv fn rename_uris(
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    target: ReferenceTarget,
+) -> Vec<str> needs { std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let uris = rename_candidates(roots, documents, rename_sources(roots, documents)?.paths)?
+    for uri in uris {
+        let is_owner = target_file(target, uri) catch {
+            _ => fail cross_rename_error("the identity of $uri is ambiguous"),
+        }
+        if is_owner {
+            return uris
+        }
+    }
+    fail cross_rename_error("the declaring file is not in the workspace")
+}
+
+priv fn rename_sources(roots: [str], documents: std.SecureMap<str, Document>) -> SourceSearch
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    search_sources(documents, roots, false) catch {
+        ConfigError.Limit => fail cross_rename_error("workspace discovery exceeded its limit"),
+        _ => fail cross_rename_error("a workspace directory cannot be read"),
+    }
+}
+
+/// The URIs of `sources`, the source files on disk below `roots`, and of those that are only open,
+/// sorted, each once.
+priv fn rename_candidates(
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    sources: [str],
+) -> Vec<str> needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    let uris: Vec<str> = Vec.with_capacity(sources.len())
+    for source in sources {
+        uris.push(candidate_uri(documents, source)?)
+    }
+    for document in documents.values_view() {
+        let .Some(path) = document.path else { continue }
+        if !source_file_name(std.path.file_name_view(path) ?? "") {
+            continue
+        }
+        let .Some(logical) = workspace_path(roots, path) else { continue }
+        let .Some(index) = enclosing_root(roots, logical) else { continue }
+        let root = roots[index]
+        let below: u64 = if root == "/" { 0 } else { root.len() }
+        let allowed = reachable(root, logical, true) catch {
+            _ => fail cross_rename_error("$logical is inaccessible"),
+        }
+        // One that is a link itself is left to `check_open_aliases`.
+        if logical[below..].contains("/.git/") || !allowed || disk_entry(logical) is .Other | .Directory {
+            continue
+        }
+        uris.push(candidate_uri(documents, logical)?)
+    }
+    uris.sort()
+    uris.dedup()
+    uris
+}
+
+priv fn candidate_uri(documents: std.SecureMap<str, Document>, path: str) -> str
+    needs { std.sys.Fs }
+    fails { jsonrpc.RpcError }
+{
+    source_uri(documents, path) catch {
+        _ => fail cross_rename_error("$path has conflicting or out-of-sync buffers"),
+    }
+}
+
+/// The state of the file at `uri`, one of `rename_uris`, before it is read. Only an open document has
+/// a `version`, and only one that is not on disk has no `stamp`.
+priv fn rename_snapshot(server: Server, uri: str) -> RenameSnapshot
+    needs { std.sys.Fs }
+    fails { jsonrpc.RpcError }
+{
+    let .Some(path) = file_path(uri) else { fail cross_rename_error("$uri is not a file") }
+    let version: Option<i32> = .None
+    if server.documents.get_view_str(uri) is .Some(document) {
+        if !document.synced {
+            fail cross_rename_error("$path is out of sync")
+        }
+        version = .Some(document.version)
+    }
+    let stamp = if_present(try std.sys.Fs.stat(path)) catch {
+        _ => fail cross_rename_error("$path cannot be inspected"),
+    }
+    // It was found as a regular file, or as a document yet to be saved.
+    let as_found = if stamp is .Some(stat) { stat.kind == .File } else { version.is_some() }
+    if !as_found {
+        fail modified_error()
+    }
+    RenameSnapshot { uri: uri.clone(), path, stamp, version }
+}
+
+/// Fails if `snapshot` shows a file that `run` already holds under another path, through a link to
+/// its directory or a hard link. The client would apply the edits to it twice.
+priv fn remember_snapshot(mut run: RenameRun, move snapshot: RenameSnapshot) fails { jsonrpc.RpcError } {
+    if snapshot.stamp is .Some(stat) {
+        let .Some(id) = stat.file_id() else {
+            fail cross_rename_error("the file system does not identify ${snapshot.path}")
+        }
+        if run.identities.contains(id) {
+            for other in run.snapshots {
+                if other.stamp is .Some(known) && known.file_id() == .Some(id) {
+                    fail cross_rename_error("${other.path} and ${snapshot.path} are the same file")
+                }
+            }
+        }
+        let _ = run.identities.insert(id)
+    }
+    run.snapshots.push(move snapshot)
+}
+
+/// The state of whatever says how a `require` in the workspace resolves, besides the source files. A
+/// rename takes this before it looks up its target.
+priv fn rename_inputs(roots: [str], documents: std.SecureMap<str, Document>) -> Vec<RenameSnapshot>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    input_snapshots(roots, documents, rename_sources(roots, documents)?.configs)?
+}
+
+/// The state of `configs`, the configurations on disk below `roots`, of those that are only open, and
+/// of the files that they name, sorted by path. Files that are not there count, as they may appear.
+priv fn input_snapshots(
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    configs: [str],
+) -> Vec<RenameSnapshot> needs { std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let paths: Vec<str> = []
+    for config in configs {
+        paths.push(config.clone())
+    }
+    for document in documents.values_view() {
+        let .Some(path) = document.path else { continue }
+        if config_file_name(std.path.file_name_view(path) ?? "") && workspace_path(roots, path) is .Some(logical) {
+            paths.push(logical)
+        }
+    }
+    let named = named_inputs(roots, documents, paths)?
+    for path in move named {
+        paths.push(move path)
+    }
+    for root in roots {
+        let MapLocation { path, .. } = default_location(root)
+        paths.push(move path)
+    }
+    paths.sort()
+    paths.dedup()
+    let snapshots: Vec<RenameSnapshot> = Vec.with_capacity(paths.len())
+    for path in move paths {
+        // Buffers in conflict are not used, so the file on disk stands for them.
+        if file_overlay(documents, path) is .Open(uri) && documents.get_view_str(uri) is .Some(document) {
+            snapshots.push(RenameSnapshot { version: .Some(document.version), uri, path, stamp: .None })
+        } else {
+            let stamp = config_stamp(roots, path) catch {
+                _ => fail cross_rename_error("$path cannot be read safely"),
+            }
+            snapshots.push(RenameSnapshot { uri: file_uri(path), path, stamp, version: .None })
+        }
+    }
+    snapshots
+}
+
+/// The configurations that the projects among `configs` extend, and the sourcemaps they name. A
+/// project that cannot be loaded names none: once it can be, the inputs are no longer the same.
+priv fn named_inputs(
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    configs: [str],
+) -> Vec<str> needs { std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let named: Vec<str> = []
+    let bytes: u64 = 0
+    for config in configs {
+        if !project_file_name(std.path.file_name_view(config) ?? "") {
+            continue
+        }
+        let .Some(root) = enclosing_root(roots, config) else { continue }
+        let .Ok(project) = try load_project(documents, roots[root], config) else { continue }
+        for layer in project.layers {
+            let from = named.len()
+            named.push(layer.path.clone())
+            if layer.file.settings.output is .Some(output) {
+                named.push(project_path(layer.directory, output))
+            }
+            for rule in layer.file.overrides {
+                if rule.settings.output is .Some(output) {
+                    named.push(project_path(layer.directory, output))
+                }
+            }
+            for i in from..named.len() {
+                bytes += named[i].len()
+            }
+            if bytes > MAX_SOURCE_PATH_BYTES {
+                fail cross_rename_error("the project configurations name too many files")
+            }
+        }
+    }
+    named
+}
+
+/// What is at `path`, or `.None` if nothing is. Fails for a file that is only there through a link
+/// below its root, or that cannot be opened.
+priv fn config_stamp(roots: [str], path: str) -> Option<std.sys.Stat>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let .Some(root) = enclosing_root(roots, path) else { fail .Unavailable }
+    match move (try open_module(roots[root], path)) {
+        .Ok(.Some(fd)) => {
+            defer std.sys.Fs.close_quiet(move fd)
+            .Some(opened_stat(fd)?)
+        },
+        .Ok(.None) => .None,
+        .Err(_) => {
+            // A link is refused by whoever reads it, but it may be replaced.
+            let stat = if_present(try std.sys.Fs.stat(path))?
+            if stat is .Some(found) && found.kind == .File { fail .Unavailable }
+            stat
+        },
+    }
+}
+
+/// Fails unless the workspace still holds exactly the files in `run`, which are in the order of
+/// `rename_uris`, and each is as it was, and so is what `require` depends on. What is on disk below an open document does not matter,
+/// because the edits are to the document.
+priv fn recheck_rename(server: Server, run: RenameRun)
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    // All of this succeeded when the rename began, so a failure now is a change too.
+    let found = rename_sources(server.roots, server.documents) catch { _ => fail modified_error() }
+    let inputs = input_snapshots(server.roots, server.documents, found.configs) catch { _ => fail modified_error() }
+    if inputs.len() != run.inputs.len() {
+        fail modified_error()
+    }
+    for i in 0..inputs.len() {
+        let before: view RenameSnapshot = run.inputs[i]
+        let now: view RenameSnapshot = inputs[i]
+        if now.path != before.path || now.version != before.version || now.stamp != before.stamp {
+            fail modified_error()
+        }
+    }
+    let uris = rename_candidates(server.roots, server.documents, found.paths) catch { _ => fail modified_error() }
+    if uris.len() != run.snapshots.len() {
+        fail modified_error()
+    }
+    for i in 0..uris.len() {
+        let before: view RenameSnapshot = run.snapshots[i]
+        if before.uri != uris[i] {
+            fail modified_error()
+        }
+        let now = rename_snapshot(server, uris[i]) catch { _ => fail modified_error() }
+        if now.version != before.version || (now.version.is_none() && now.stamp != before.stamp) {
+            fail modified_error()
+        }
+    }
+    check_open_aliases(server.documents, run)?
+}
+
+/// Fails if a document that the rename leaves out is open from a path that leads to one of its files,
+/// through a link or from outside the workspace. Its buffer would miss the edits and could undo them.
+priv fn check_open_aliases(documents: std.SecureMap<str, Document>, run: RenameRun)
+    needs { std.sys.Fs }
+    fails { jsonrpc.RpcError }
+{
+    let uris = documents.keys_view()
+    let open = documents.values_view()
+    for i in 0..open.len() {
+        let .Some(path) = open[i].path else { continue }
+        if run.snapshots.any({ snapshot => snapshot.uri == uris[i] }) {
+            continue
+        }
+        let stat = if_present(try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) catch {
+            _ => fail cross_rename_error("$path cannot be inspected"),
+        }
+        if stat is .Some(found) && found.file_id() is .Some(id) && run.identities.contains(id) {
+            fail cross_rename_error("$path is open and leads to a workspace file under another path")
+        }
+    }
+}

@@ -5,16 +5,42 @@ namespace luau_lsp
 priv fn completion_site(document: Document, offset: u32) -> CompletionSite {
     let file = parsed_file(document)
     let site = CompletionSite { start: offset, end: offset, offset, context: .Silent }
+    let .Some(typed) = typed_word(file, offset) else { return site }
+    if typed.word is .Some(at) {
+        site.start = file.tokens[at.to_u64()].start
+        site.end = file.tokens[at.to_u64()].end
+    }
+    site.context = if typed.before == 0 {
+        .Value
+    } else {
+        context_after(file, (typed.before - 1).to_u32(), site.start, typed.word)
+    }
+    site
+}
+
+/// Where a cursor stands among the tokens.
+@derive(Copy)
+priv struct TypedWord {
+    /// The name or keyword to replace.
+    word: Option<u32>,
+    /// How many tokens end before that name, or before the cursor if there is none. Comments right
+    /// before it do not count.
+    before: u64,
+    /// The first token after the name or the cursor.
+    next: u64,
+}
+
+/// Returns `.None` inside a comment, a string or another token that cannot be completed.
+priv fn typed_word(file: ParsedFile, offset: u32) -> Option<TypedWord> {
     let first = std.slice.partition_point(file.tokens, { token => token.end < offset })
     let token = file.tokens[first]
-    // How many tokens end before the name being typed, or before the cursor if there is none.
     let before = first
     let word: Option<u32> = .None
     if token.start < offset {
         if is_word(file.source, token) {
             word = .Some(first.to_u32())
         } else if token.end > offset || token.kind is .Comment | .BrokenComment | .BrokenString {
-            return site
+            return .None
         } else {
             before += 1
             // A name that touches the punctuation before the cursor is the one to replace. After
@@ -25,19 +51,11 @@ priv fn completion_site(document: Document, offset: u32) -> CompletionSite {
             }
         }
     }
-    if word is .Some(at) {
-        site.start = file.tokens[at.to_u64()].start
-        site.end = file.tokens[at.to_u64()].end
-    }
+    let next = if word.is_some() { before + 1 } else { before }
     while before > 0 && file.tokens[before - 1].kind is .Comment | .BlockComment {
         before -= 1
     }
-    site.context = if before == 0 {
-        .Value
-    } else {
-        context_after(file, (before - 1).to_u32(), site.start, word)
-    }
-    site
+    .Some(TypedWord { word, before, next })
 }
 
 /// A name inside the quotes of a string that is a whole argument of a call.
@@ -115,13 +133,12 @@ priv fn is_word(source: [u8], token: Token) -> bool {
 /// that is there already.
 priv fn context_after(file: ParsedFile, previous: u32, start: u32, word: Option<u32>) -> CompletionContext {
     let tree = file.tree
-    let path: Vec<Node> = [tree.nodes[tree.root.to_u64()]]
-    while child_over(tree, path[path.len() - 1], previous) is .Some(child) {
+    let path = path_over(tree, previous)
+    for node in path {
         // Attributes only take literals.
-        if child.kind == .AttributeList {
+        if node.kind == .AttributeList {
             return .Silent
         }
-        path.push(child)
     }
     let owner = path[path.len() - 1]
     let end = file.tokens[previous.to_u64()].end.to_u64()
@@ -139,9 +156,28 @@ priv fn context_after(file: ParsedFile, previous: u32, start: u32, word: Option<
     let .Some(context) = expected_after(file, path, previous) else {
         // An operand ends here, so only the next statement can follow.
         let separate = new_line || word.is_some() && owner.kind != .Error
-        return if separate && ends_statement(tree, path, previous) { .Value } else { .Silent }
+        if !separate { return .Silent }
+        let .Some(count) = ends_statement(tree, path, previous) else { return .Silent }
+        return if follows_jump(tree, path[count], previous) { .Silent } else { .Value }
     }
+    if owner.kind == .Block && follows_jump(tree, owner, previous) { return .Silent }
     if word is .Some(at) && declares_key(file, owner, at) { .Silent } else { context }
+}
+
+/// The nodes around the token, from the root to the innermost.
+priv fn path_over(tree: Tree, token: u32) -> Vec<Node> {
+    let path: Vec<Node> = [tree.nodes[tree.root.to_u64()]]
+    while child_over(tree, path[path.len() - 1], token) is .Some(child) {
+        path.push(child)
+    }
+    path
+}
+
+/// Whether the last statement of `block` up to the token `previous` is one that ends the block.
+priv fn follows_jump(tree: Tree, block: Node, previous: u32) -> bool {
+    let children = children_of(tree, block)
+    let after = std.slice.partition_point(children, { id => tree.nodes[id.to_u64()].first <= previous })
+    after > 0 && tree.nodes[children[after - 1].to_u64()].kind is .Return | .Break | .Continue
 }
 
 /// The context after the separator of the last node of `path`.
@@ -236,22 +272,30 @@ priv fn in_broken_type(path: [Node]) -> bool {
     }
 }
 
-/// Whether a statement can follow the token `previous`: every node around it within its block
-/// ends there, and none lacks its closing part.
-priv fn ends_statement(tree: Tree, path: [Node], previous: u32) -> bool {
+/// How many nodes of `path` enclose the block where a statement can follow the token `previous`.
+/// It can if every node around the token within its block ends there, and none lacks its closing
+/// part.
+priv fn ends_statement(tree: Tree, path: [Node], previous: u32) -> Option<u64> {
     let at = path.len() - 1
     while path[at].kind != .Block {
         let node = path[at]
-        if node.end != previous + 1 || node.child_count > 0 && last_child(tree, node).kind == .Missing {
-            return false
+        if node.end != previous + 1 || lacks_end(tree, node) {
+            return .None
         }
         // The body starts after the return type.
         if node.kind == .TypeReturn && path[at - 1].kind == .FunctionBody {
-            return true
+            break
         }
         at -= 1
     }
-    true
+    .Some(at)
+}
+
+priv fn lacks_end(tree: Tree, node: Node) -> bool {
+    if node.child_count == 0 { return false }
+    let last = last_child(tree, node)
+    // The parser adds the last branch of an `if` expression even where nothing is written.
+    last.kind == .Missing || node.kind == .IfExpr && lacks_end(tree, last)
 }
 
 /// Whether the name at token `word`, in a list that belongs to `owner`, is the key of a field or

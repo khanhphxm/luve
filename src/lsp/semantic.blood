@@ -1,0 +1,200 @@
+namespace luau_lsp
+
+/// The types and modifiers of the legend, all from the LSP specification. `semantic_index` gives
+/// the place of a type, and a modifier is the bit at its own place.
+priv const SEMANTIC_TYPES: [str; 18] = [
+    "namespace", "type", "class", "enum", "typeParameter", "parameter", "variable", "property", "enumMember",
+    "event", "function", "method", "keyword", "comment", "string", "number", "operator", "decorator",
+]
+priv const SEMANTIC_MODIFIERS: [str; 6] = [
+    "declaration", "definition", "readonly", "deprecated", "modification", "defaultLibrary",
+]
+
+/// How many bytes end a response after the last token.
+priv const SEMANTIC_CLOSING: u64 = 3
+
+priv fn semantic_provider(mut w: std.json.Writer) {
+    w.key("semanticTokensProvider")
+    w.begin_object()
+    w.key("legend")
+    w.begin_object()
+    w.key("tokenTypes")
+    w.begin_array()
+    for name in SEMANTIC_TYPES { w.value(name) }
+    w.end_array()
+    w.key("tokenModifiers")
+    w.begin_array()
+    for name in SEMANTIC_MODIFIERS { w.value(name) }
+    w.end_array()
+    w.end_object()
+    w.field_bool("range", true)
+    w.field_bool("full", true)
+    w.end_object()
+}
+
+/// Answers `textDocument/semanticTokens/full` with the tokens of the whole document.
+priv fn respond_semantic(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    try {
+        semantic_tokens(id, mut server, params, false, mut out)?
+    } catch {
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+/// Answers `textDocument/semanticTokens/range` with the tokens that overlap the range.
+priv fn respond_semantic_range(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    try {
+        semantic_tokens(id, mut server, params, true, mut out)?
+    } catch {
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+priv fn semantic_tokens(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    ranged: bool,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let asked: Option<Range> = .None
+    let uri = try {
+        if ranged { asked = .Some(std.json.Cursor.new(params).field("range")?.decode<Range>()?) }
+        document_uri(params)?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid semantic token params"),
+    }
+    let encoding = server.encoding
+    let document = requested_document(mut server.documents, uri)?
+    let span = ByteSpan { start: 0, end: document.text.len().to_u32() }
+    if asked is .Some(range) {
+        // Compared before conversion, which clamps columns past the end of a line to one offset.
+        if range.start > range.end { fail jsonrpc.RpcError.invalid_params("range ends before it starts") }
+        span.start = requested_offset(document, range.start, encoding)?.to_u32()
+        span.end = requested_offset(document, range.end, encoding)?.to_u32()
+    }
+    let types = active_types(mut server.hover_cache, mut server.typed, mut server.maps, server.roots, server.documents, document, uri)
+    let configured: [str] = if server.hover_cache is .Some(active) { active.globals } else { [] }
+    let first = std.slice.partition_point(document.tokens, { token => token.end <= span.start })
+    let end = if span.start == span.end {
+        first
+    } else {
+        std.slice.partition_point(document.tokens, { token => token.start < span.end })
+    }
+    let painter = paint_tokens(document, types, configured, first, std.num.max(first, end))
+    let w = begin_result(id, std.mem.take(mut out))
+    w.begin_object()
+    w.key("data")
+    w.begin_array()
+    write_painted(mut w, document, encoding, painter, span)?
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+/// Writes one entry for each line of each painted token that overlaps `span`. Clients need not
+/// support a token over several lines.
+priv fn write_painted(
+    mut w: std.json.Writer,
+    document: Document,
+    encoding: Encoding,
+    painter: SemanticPainter,
+    span: ByteSpan,
+) fails { jsonrpc.RpcError } {
+    let text = document.text.view_of()
+    let starts = document.line_starts.view_of()
+    let line: u64 = 0
+    let cursor = TEXT_START
+    let previous = TEXT_START.position
+    for i in 0..painter.paints.len() {
+        let paint = painter.paints[i]
+        if paint.kind == .None { continue }
+        let part = painted_part(text, document.tokens[painter.first + i])
+        let at = part.start.to_u64()
+        let end = std.num.min(part.end, span.end).to_u64()
+        while line + 1 < starts.len() && starts[line + 1].to_u64() <= at { line += 1 }
+        while at < end {
+            let stop = std.num.min(part.end.to_u64(), line_end(text, starts, line))
+            if at < stop && stop > span.start.to_u64() {
+                let start = semantic_position(document, cursor, at, encoding)?
+                cursor = semantic_position(document, start, stop, encoding)?
+                let same_line = start.position.line == previous.line
+                w.u64((start.position.line - previous.line).to_u64())
+                w.u64((start.position.character - if same_line { previous.character } else { 0 }).to_u64())
+                w.u64((cursor.position.character - start.position.character).to_u64())
+                w.u64(semantic_index(paint.kind))
+                w.u64(paint.modifiers.to_u64())
+                check_response_size(w, SEMANTIC_CLOSING)?
+                previous = start.position
+            }
+            if line + 1 == starts.len() || starts[line + 1].to_u64() >= end { break }
+            line += 1
+            at = starts[line].to_u64()
+        }
+    }
+}
+
+priv fn semantic_position(
+    document: Document,
+    cursor: PositionCursor,
+    offset: u64,
+    encoding: Encoding,
+) -> PositionCursor fails { jsonrpc.RpcError } {
+    move_cursor(document.text, document.line_starts, cursor, offset, encoding) catch {
+        std.Malformed { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "token has no valid position"),
+    }
+}
+
+/// `token` without the braces around the expressions of an interpolated string.
+priv fn painted_part(text: [u8], token: Token) -> ByteSpan {
+    let part = ByteSpan { start: token.start, end: token.end }
+    match token.kind {
+        .InterpStringBegin => part.end -= 1,
+        .InterpStringMid => {
+            part.start += 1
+            part.end -= 1
+        }
+        .InterpStringEnd => part.start += 1,
+        .BrokenString | .BrokenInterpDoubleBrace => {
+            if text[part.start.to_u64()] == '}' { part.start += 1 }
+            if token.kind == .BrokenInterpDoubleBrace { part.end -= 2 }
+        }
+        _ => {}
+    }
+    part
+}
+
+/// The place of `kind` in `SEMANTIC_TYPES`. A token without a kind is never written.
+priv fn semantic_index(kind: SemanticKind) -> u64 {
+    match kind {
+        .None | .Namespace => 0,
+        .Type => 1,
+        .Class => 2,
+        .Enum => 3,
+        .TypeParameter => 4,
+        .Parameter => 5,
+        .Variable => 6,
+        .Property => 7,
+        .EnumMember => 8,
+        .Event => 9,
+        .Function => 10,
+        .Method => 11,
+        .Keyword => 12,
+        .Comment => 13,
+        .String => 14,
+        .Number => 15,
+        .Operator => 16,
+        .Decorator => 17,
+    }
+}
