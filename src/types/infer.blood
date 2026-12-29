@@ -5,19 +5,18 @@ priv struct Inference {
     types: LocalTypes,
     /// In increasing order of `body`.
     signatures: Vec<BodySignature>,
-    /// The types of an annotated `...` whose function has no signature here, in the same order.
-    variadics: Vec<BodySignature>,
+    used: Vec<bool>,
     /// Only stable locals can pass a later literal expectation back to their initializer.
     written: Vec<bool>,
     annotated: Vec<bool>,
-    /// By binding: the `FunctionBody` of a function that lacks some annotation, or `std.u32.MAX`.
-    bodies: Vec<u32>,
     literals: Literals,
     settled: Vec<TypedRead> = [],
     budget: ScalarBudget = ScalarBudget {},
     flow: Flow = Flow {},
     captures: Captures,
     deferred: DeferredBodies,
+    returns: BodyReturns = BodyReturns {},
+    solver: CallSolver = CallSolver {},
 }
 
 /// A type that belongs to the `FunctionBody` at index `body`.
@@ -32,18 +31,23 @@ priv struct BodySignature {
 priv fn infer_local_types(document: Document) -> LocalTypes {
     let count = document.resolution.bindings.len()
     let written = Vec.filled(count, false)
+    let used = Vec.filled(count, false)
     for reference in document.resolution.references {
-        if reference.access != .Read && reference.target is .Bound(id) {
-            written[id.raw.to_u64()] = true
+        match reference.target {
+            .Bound(id) => {
+                used[id.raw.to_u64()] = true
+                if reference.access != .Read { written[id.raw.to_u64()] = true }
+            }
+            .Forbidden(id) => used[id.raw.to_u64()] = true,
+            _ => {}
         }
     }
     let facts = Inference {
         types: LocalTypes { store: type_store(document), bindings: Vec.filled(count, BindingType.Unavailable) },
         signatures: [],
-        variadics: [],
+        used,
         written,
         annotated: Vec.filled(count, false),
-        bodies: Vec.filled(count, std.u32.MAX),
         literals: no_literals(count),
         captures: new_captures(document),
         deferred: deferred_bodies(document),
@@ -62,6 +66,7 @@ priv fn infer_local_types(document: Document) -> LocalTypes {
     }
     let _ = flow_block(mut facts, document, nodes[document.tree.root.to_u64()])
     resolve_bodies(mut facts, document)
+    solve_calls(mut facts, document)
     std.slice.sort_by_key(mut facts.types.reads, { read => read.token })
     facts.types.store.declarations = []
     facts.types.store.primitives = []
@@ -85,9 +90,6 @@ priv fn record_types(mut facts: Inference, document: Document, node: Node, id: u
             let ty = body_signature(facts, document, node)
             let name = declared_name(file.tree, node)
             set_value(mut facts, name, ty)
-            if ty.is_none() && name_binding(facts, name) is .Some(function) {
-                facts.bodies[function.raw.to_u64()] = last_child_index(file.tree, node)
-            }
         }
         .Function => {
             let target = declared_name(file.tree, node)
@@ -126,37 +128,6 @@ priv fn declare_alias(mut facts: Inference, document: Document, node: Node) {
     facts.types.bindings[id.raw.to_u64()] = add_alias_type(mut facts.types.store, move generics, body)
 }
 
-/// Records the signature of the `FunctionBody` at index `id`, and the types of its parameters. A
-/// parameter keeps its type even if the rest of the signature is not annotated.
-priv fn declare_signature(mut facts: Inference, document: Document, node: Node, id: u32) {
-    let signature = annotated_function(mut facts.types.store, document, node)
-    if signature is .Some(ty) {
-        facts.signatures.push(BodySignature { body: id, ty })
-    }
-    let file = parsed_file(document)
-    let .Some(parameters) = find_child(file.tree, node, .Parameters) else { return }
-    for i in 0..parameters.child_count {
-        let parameter = child_at(file, parameters, i)
-        if signature is .Some(ty) && parameter.kind == .Binding {
-            let declared = parameter_type(facts.types.store, ty, i.to_u64())
-            set_value(mut facts, first_child(file.tree, parameter), declared)
-        } else {
-            declare_annotated(mut facts, document, parameter)
-            if signature.is_none() && find_child(file.tree, parameter, .TypeVariadic) is .Some(rest) {
-                let item = first_child(file.tree, rest)
-                if annotation_type(mut facts.types.store, document, item) is .Some(ty) {
-                    facts.variadics.push(BodySignature { body: id, ty })
-                }
-            }
-        }
-    }
-}
-
-priv fn parameter_type(store: TypeStore, function: TypeId, i: u64) -> Option<TypeId> {
-    let .Some(signature) = signature_of(store, function) else { return .None }
-    pack_type(store, store.functions[signature].parameters, i)
-}
-
 /// The index of a function type in `store.functions`.
 priv fn signature_of(store: TypeStore, ty: TypeId) -> Option<u64> {
     if store.nodes[ty.raw.to_u64()] is .Function(i) { .Some(i.to_u64()) } else { .None }
@@ -176,7 +147,7 @@ priv fn pack_type(store: TypeStore, pack: PackId, i: u64) -> Option<TypeId> {
 
 /// Luau extends a known variadic pack with its element type, but a closed pack with nil.
 priv fn returned_type(mut store: TypeStore, pack: PackId, i: u64) -> Option<TypeId> {
-    if expected_item(store, pack, i) is .Some(ty) { return .Some(ty) }
+    if expected_item(store, pack, i) is .Some(ty) { return available_type(store, ty) }
     if store.packs[pack.raw.to_u64()].tail == .Closed { .Some(primitive_type(mut store, .Nil)) } else { .None }
 }
 
@@ -215,7 +186,11 @@ priv fn unary_result(mut facts: Inference, document: Document, node: Node) -> Op
     if op == .ReservedNot && !(first.kind is .Missing | .Error) {
         return .Some(primitive_type(mut facts.types.store, .Boolean))
     }
-    let ty = input?
+    unary_type(mut facts, document, op, input?)
+}
+
+priv fn unary_type(mut facts: Inference, document: Document, op: TokenKind, ty: TypeId) -> Option<TypeId> {
+    if blocked(facts.types.store, ty).is_some() { return .Some(pending_value(mut facts, .Unary(op, ty))) }
     let expected = match op {
         .Minus => primitive_type(mut facts.types.store, .Number),
         .Hash => primitive_type(mut facts.types.store, .String),
@@ -241,8 +216,18 @@ priv fn binary_result(mut facts: Inference, document: Document, node: Node) -> O
     if op is .Equal | .NotEqual {
         return .Some(primitive_type(mut facts.types.store, .Boolean))
     }
-    let a = operand_kind(mut facts, document, left?)?
-    let b = operand_kind(mut facts, document, right?)?
+    binary_type(mut facts, document, op, left?, right?)
+}
+
+priv fn binary_type(mut facts: Inference, document: Document, op: TokenKind, left: TypeId, right: TypeId) -> Option<TypeId> {
+    if blocked(facts.types.store, left).is_some() || blocked(facts.types.store, right).is_some() {
+        return .Some(pending_value(mut facts, .Binary(op, left, right)))
+    }
+    if op is .ReservedAnd | .ReservedOr {
+        return logical_result(mut facts, document, left, right, op)
+    }
+    let a = operand_kind(mut facts, document, left)?
+    let b = operand_kind(mut facts, document, right)?
     let result: Primitive = match op {
         .Less | .Greater | .LessEqual | .GreaterEqual if a == b && a is .Number | .String => .Boolean,
         .Dot2 if a is .Number | .String && b is .Number | .String => .String,
@@ -270,7 +255,9 @@ priv fn logical_chain(mut facts: Inference, document: Document, node: Node, op: 
         refine_condition(mut facts, document, operand, op == .ReservedAnd)
         operand = rest[at]
         let next = flow_expression(mut facts, document, operand)
-        result = logical_result(mut facts, document, result, next, op)
+        result = if result is .Some(a) && next is .Some(b) {
+            binary_type(mut facts, document, op, a, b)
+        } else { .None }
     }
     flow_restore(mut facts.flow, mark)
     result
@@ -279,12 +266,10 @@ priv fn logical_chain(mut facts: Inference, document: Document, node: Node, op: 
 priv fn logical_result(
     mut facts: Inference,
     document: Document,
-    left: Option<TypeId>,
-    right: Option<TypeId>,
+    lhs: TypeId,
+    rhs: TypeId,
     op: TokenKind,
 ) -> Option<TypeId> {
-    let lhs = left?
-    let rhs = right?
     let work = ScalarWork {}
     let a = bounded_scalar(facts.types, document, lhs, mut facts.budget, mut work)?
     let b = bounded_scalar(facts.types, document, rhs, mut facts.budget, mut work)?

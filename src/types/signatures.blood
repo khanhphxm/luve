@@ -1,0 +1,144 @@
+namespace luau_lsp
+
+/// Records a signature for the `FunctionBody` at index `id`, and the types of its parameters. A
+/// part without a usable type leaves a gap, so that the other parts keep theirs and the whole is
+/// never shown. A missing return annotation is left for the body to fill in.
+priv fn declare_signature(mut facts: Inference, document: Document, node: Node, id: u32) {
+    let file = parsed_file(document)
+    let generics: Vec<TypeParameter> = []
+    let list: Option<Node> = .None
+    let returned: Option<Node> = .None
+    let broken = false
+    let end = node.end
+    for i in 0..node.child_count {
+        let part = child_at(file, node, i)
+        match part.kind {
+            .TypeParameters => generics = named_generics(facts.types.store, file, part),
+            .Parameters => list = .Some(part),
+            .TypeReturn => returned = .Some(part),
+            .Block => {
+                end = part.first
+                break
+            }
+            _ => broken = true,
+        }
+    }
+    let valid = !has_syntax_error(file, node.first, node.end)
+    let parameters = TypePack { head: [], tail: .Unavailable }
+    if list is .Some(names) {
+        // A function expression can get the types of its parameters from what it is passed to.
+        let named = file.tokens[token_before(file.tokens, node.first).to_u64()].kind != .ReservedFunction
+        let finished = valid && last_child(file.tree, node).kind == .Block
+        parameters = declare_parameters(mut facts, document, names, named && finished)
+        // Without its `)`, the list might have taken in the annotation of the result.
+        if names.child_count > 0 && last_child(file.tree, names).kind == .Missing { broken = true }
+    } else {
+        broken = true
+    }
+    let returns = if returned is .Some(annotation) {
+        let pack = declared_returns(mut facts.types.store, document, annotation)
+        if broken && pack.tail == .Closed { pack.tail = .Unavailable }
+        add_pack(mut facts.types.store, move pack)
+    } else if broken {
+        add_pack(mut facts.types.store, TypePack { head: [], tail: .Unavailable })
+    } else {
+        provisional_pack(mut facts)
+    }
+    // An error between the parts leaves no gap of its own.
+    if !valid && has_syntax_error(file, node.first, end)
+        && !has_gap(facts.types.store, parameters)
+        && !has_gap(facts.types.store, facts.types.store.packs[returns.raw.to_u64()])
+    {
+        parameters.tail = .Unavailable
+    }
+    let taken = add_pack(mut facts.types.store, move parameters)
+    let at = facts.types.store.functions.len().to_u32()
+    facts.types.store.functions.push(Signature { generics, parameters: taken, returns })
+    let ty = add_type(mut facts.types.store, .Function(at))
+    facts.signatures.push(BodySignature { body: id, ty })
+}
+
+/// `node` is the `TypeParameters` of a function. Keeps every name that a type can refer to, even
+/// next to an error, so that a generic function never passes for a plain one.
+priv fn named_generics(store: TypeStore, file: ParsedFile, node: Node) -> Vec<TypeParameter> {
+    let generics: Vec<TypeParameter> = Vec.with_capacity(node.child_count.to_u64())
+    for i in 0..node.child_count {
+        let parameter = child_at(file, node, i)
+        if !(parameter.kind is .TypeParameter | .TypeGenericPack) { continue }
+        let name = first_child(file.tree, parameter)
+        if name.kind != .Name { continue }
+        if declared_binding(store, name.first) is .Some(binding) {
+            generics.push(TypeParameter { binding, default: .None })
+        }
+    }
+    generics
+}
+
+/// `list` is a `Parameters`. With `settled`, a parameter that nothing uses is `unknown`.
+priv fn declare_parameters(mut facts: Inference, document: Document, list: Node, settled: bool) -> TypePack {
+    let file = parsed_file(document)
+    let pack = TypePack { head: Vec.with_capacity(list.child_count.to_u64()), tail: .Closed }
+    for i in 0..list.child_count {
+        let parameter = child_at(file, list, i)
+        if parameter.kind == .Vararg {
+            if parameter.child_count == 0 {
+                pack.tail = .Variadic(primitive_type(mut facts.types.store, .Any))
+            } else {
+                read_known_part(mut facts.types.store, document, mut pack, child_at(file, parameter, 0))
+            }
+        } else if parameter.kind == .Binding {
+            let name = first_child(file.tree, parameter)
+            if parameter.child_count > 1 {
+                read_known_part(mut facts.types.store, document, mut pack, parameter)
+                let ty = pack.head[pack.head.len() - 1].ty
+                let known = facts.types.store.nodes[ty.raw.to_u64()] != TypeNode.Unavailable
+                set_value(mut facts, name, if known { .Some(ty) } else { .None })
+                continue
+            }
+            let ty = unavailable_type(mut facts.types.store)
+            if settled && name_binding(facts, name) is .Some(id) && !facts.used[id.raw.to_u64()] {
+                ty = primitive_type(mut facts.types.store, .Unknown)
+                facts.types.bindings[id.raw.to_u64()] = .Value(ty)
+            }
+            pack.head.push(PackItem { label: if name.kind == .Name { .Some(name.first) } else { .None }, ty })
+        }
+    }
+    pack
+}
+
+/// `node` is a `TypeReturn`.
+priv fn declared_returns(mut store: TypeStore, document: Document, node: Node) -> TypePack {
+    let file = parsed_file(document)
+    let pack = TypePack { head: [], tail: .Closed }
+    let list = child_at(file, node, 0)
+    if list.kind != .TypePack {
+        read_known_part(mut store, document, mut pack, list)
+        return pack
+    }
+    for i in 0..list.child_count {
+        read_known_part(mut store, document, mut pack, child_at(file, list, i))
+        // The parts after an error might be out of place.
+        if pack.tail != .Closed { break }
+    }
+    pack
+}
+
+/// Adds `node` to `pack`, with a gap in its place if it has no valid type.
+priv fn read_known_part(mut store: TypeStore, document: Document, mut pack: TypePack, node: Node) {
+    let valid = !has_syntax_error(parsed_file(document), node.first, node.end)
+    if valid && read_pack_part(mut store, document, mut pack, node, 0).is_some() { return }
+    if node.kind is .TypeVariadic | .TypeGenericPack | .Error | .Missing {
+        pack.tail = .Unavailable
+    } else {
+        pack.head.push(PackItem { label: .None, ty: unavailable_type(mut store) })
+    }
+}
+
+/// Whether some type in `pack` is not known, and will not be.
+priv fn has_gap(store: TypeStore, pack: TypePack) -> bool {
+    if pack.tail == .Unavailable { return true }
+    for item in pack.head {
+        if store.nodes[item.ty.raw.to_u64()] == TypeNode.Unavailable { return true }
+    }
+    false
+}

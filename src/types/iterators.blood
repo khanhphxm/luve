@@ -13,16 +13,20 @@ priv fn flow_iterators(mut facts: Inference, document: Document, node: Node) {
         start_variable(mut facts, index, declared_value(facts, index))
         return
     }
-    let values = iterated_values(mut facts, document, node, names.child_count)
+    let source = iterator_source(mut facts, document, node)
     for i in 0..names.child_count {
         let name = first_child(file.tree, child_at(file, names, i))
         let .Some(id) = name_binding(facts, name) else { continue }
-        let annotated = facts.annotated[id.raw.to_u64()]
-        let ty = if annotated { declared_value(facts, name) } else { values[i.to_u64()] }
-        // A nil in the first variable ends the loop, whatever its annotation allows.
-        if i == 0 && ty is .Some(key) {
-            let present = without_nil(mut facts, document, key, 0)
-            if present.is_some() || !annotated { ty = present }
+        let ty: Option<TypeId> = .None
+        if facts.annotated[id.raw.to_u64()] {
+            ty = declared_value(facts, name)
+            // A nil in the first variable ends the loop, whatever its annotation allows.
+            if i == 0 && ty is .Some(key) {
+                let present = without_nil(mut facts, document, key, 0)
+                if present.is_some() { ty = present }
+            }
+        } else if source is .Some(known) {
+            ty = header_item(mut facts, document, known, i)
         }
         start_variable(mut facts, name, ty)
     }
@@ -35,77 +39,110 @@ priv fn start_variable(mut facts: Inference, name: Node, ty: Option<TypeId>) {
     capture_start(mut facts.captures, id, ty)
 }
 
-/// Evaluates every value in the header of a `ForIn` in order, and returns what the first of them
-/// gives each of `count` variables. The others matter only as the table after the global `next`.
-priv fn iterated_values(mut facts: Inference, document: Document, node: Node, count: u32) -> Vec<Option<TypeId>> {
+/// How a loop gets its variables from the type of what it runs over.
+@derive(Copy, Eq)
+priv enum IteratorKind {
+    /// An iterator function, or a table without `pairs`.
+    Value,
+    /// The table given to the global `pairs` or `next`.
+    Table,
+    /// The table given to the global `ipairs`.
+    Array,
+    /// The first variable itself, which only lacks the nil that ends the loop.
+    Present,
+}
+
+@derive(Copy)
+priv struct IteratorSource {
+    ty: TypeId,
+    kind: IteratorKind,
+}
+
+/// Evaluates every value in the header of a `ForIn` in order, and returns what the loop runs over.
+/// That is the first value, but the table for the global `next`, `pairs` and `ipairs`.
+priv fn iterator_source(mut facts: Inference, document: Document, node: Node) -> Option<IteratorSource> {
     let file = parsed_file(document)
-    let types: Vec<Option<TypeId>> = Vec.filled(count.to_u64(), .None)
-    let .Some(list) = find_child(file.tree, node, .Values) else { return types }
+    let list = find_child(file.tree, node, .Values)?
     let first = first_child(file.tree, list)
-    let builtin = builtin_iterator(document, first)
-    let next = list.child_count > 1 && names_global(document, ungrouped(file.tree, first), b"next")
-    let source: Option<TypeId> = .None
-    if builtin is .Some(call) {
-        source = listed_type(mut facts, document, last_child(file.tree, call), 0)
+    if builtin_iterator(document, first) is .Some(call) {
+        let values = adjusted_list(mut facts, document, last_child(file.tree, call), 1)
         for i in 1..list.child_count {
             let _ = flow_expression(mut facts, document, child_at(file, list, i))
         }
-    } else {
-        source = listed_type(mut facts, document, list, if next { 1 } else { 0 })
+        if has_syntax_error(file, first.first, first.end) { return .None }
+        let array = names_global(document, ungrouped(file.tree, first_child(file.tree, call)), b"ipairs")
+        return .Some(IteratorSource { ty: values[0]?, kind: if array { .Array } else { .Table } })
     }
-    let origin = if next { child_at(file, list, 1) } else { first }
-    if origin.kind != .FunctionExpr && has_syntax_error(file, origin.first, origin.end) {
-        return types
+    if list.child_count > 1 && names_global(document, ungrouped(file.tree, first), b"next") {
+        let values = adjusted_list(mut facts, document, list, 2)
+        return .Some(IteratorSource { ty: values[1]?, kind: .Table })
     }
-    let .Some(known) = source else { return types }
-    let ty = unaliased(facts.types, known)
-    if next || builtin.is_some() {
-        let found = table_item(mut facts, ty)
-        // Luau reports an optional table here, but still finds its indexer.
-        if found.is_none() && without_nil(mut facts, document, ty, 0) is .Some(table) {
-            found = table_item(mut facts, unaliased(facts.types, table))
-        }
-        let .Some(item) = found else { return types }
-        let array = builtin is .Some(call)
-            && names_global(document, ungrouped(file.tree, first_child(file.tree, call)), b"ipairs")
-        // Unlike a loop over the table itself, these leave a nil in the type of the value.
-        for i in 0..types.len() {
-            types[i] = .Some(match i {
-                0 if array => primitive_type(mut facts.types.store, .Number),
-                0 => item.key,
-                1 => item.value,
-                _ => primitive_type(mut facts.types.store, .Nil),
-            })
-        }
-        return types
-    }
-    if plain_signature(facts.types.store, ty) is .Some(index) {
-        let returns = facts.types.store.functions[index].returns
-        for i in 0..types.len() {
-            types[i] = returned_type(mut facts.types.store, returns, i)
-        }
-        return types
-    }
-    if facts.types.store.nodes[ty.raw.to_u64()] == TypeNode.Primitive(.Any) {
-        return Vec.filled(count.to_u64(), .Some(ty))
-    }
-    // A table has nothing for a third variable.
-    if table_item(mut facts, ty) is .Some(item) {
-        for i in 0..std.num.min(types.len(), 2) {
-            types[i] = if i == 0 { .Some(item.key) } else { without_nil(mut facts, document, item.value, 0) }
-        }
-    }
-    types
+    let values = adjusted_list(mut facts, document, list, 1)
+    .Some(IteratorSource { ty: values[0]?, kind: .Value })
 }
 
-/// Evaluates every child of `list` in order, and returns the type of the one at `index`.
-priv fn listed_type(mut facts: Inference, document: Document, list: Node, index: u32) -> Option<TypeId> {
-    let listed: Option<TypeId> = .None
-    for i in 0..list.child_count {
-        let ty = flow_expression(mut facts, document, child_at(parsed_file(document), list, i))
-        if i == index { listed = ty }
+/// The type of the loop variable at `index`, or a pending one if that needs an unsolved call.
+priv fn header_item(mut facts: Inference, document: Document, source: IteratorSource, index: u32) -> Option<TypeId> {
+    let ty = unaliased(facts.types, source.ty)
+    if blocked(facts.types.store, ty).is_some() {
+        return .Some(pending_item(mut facts, ty, source.kind, index))
     }
-    listed
+    let item = iterator_item(mut facts, document, ty, source.kind, index)?
+    .Some(if index == 0 && blocked(facts.types.store, item).is_some() {
+        pending_item(mut facts, item, .Present, 0)
+    } else {
+        item
+    })
+}
+
+/// The type that a solved `source` gives the loop variable at `index`. An iterator function can
+/// still have a pending result. The first variable then keeps its nil until the caller removes it
+/// with `.Present`.
+priv fn iterator_item(
+    mut facts: Inference,
+    document: Document,
+    source: TypeId,
+    kind: IteratorKind,
+    index: u32,
+) -> Option<TypeId> {
+    let ty = unaliased(facts.types, source)
+    let item = match kind {
+        .Present => return without_nil(mut facts, document, source, 0),
+        .Value => direct_item(mut facts, document, ty, index)?,
+        .Table | .Array => {
+            let found = table_item(mut facts, ty)
+            // Luau reports an optional table here, but still finds its indexer.
+            if found.is_none() && without_nil(mut facts, document, ty, 0) is .Some(table) {
+                found = table_item(mut facts, unaliased(facts.types, table))
+            }
+            let entry = found?
+            // Unlike a loop over the table itself, these leave a nil in the type of the value.
+            match index {
+                0 if kind == .Array => primitive_type(mut facts.types.store, .Number),
+                0 => entry.key,
+                1 => entry.value,
+                _ => primitive_type(mut facts.types.store, .Nil),
+            }
+        }
+    }
+    if index != 0 || blocked(facts.types.store, item).is_some() { return .Some(item) }
+    without_nil(mut facts, document, item, 0)
+}
+
+/// What a loop over a function or a table of type `ty` gives the variable at `index`.
+priv fn direct_item(mut facts: Inference, document: Document, ty: TypeId, index: u32) -> Option<TypeId> {
+    if plain_signature(facts.types.store, ty) is .Some(function) {
+        let returns = facts.types.store.functions[function].returns
+        return project_type(mut facts, returns, index.to_u64())
+    }
+    if facts.types.store.nodes[ty.raw.to_u64()] == TypeNode.Primitive(.Any) { return .Some(ty) }
+    let item = table_item(mut facts, ty)?
+    // A table has nothing for a third variable.
+    match index {
+        0 => .Some(item.key),
+        1 => without_nil(mut facts, document, item.value, 0),
+        _ => .None,
+    }
 }
 
 /// The call in `value` if it is to the global `pairs` or `ipairs`.

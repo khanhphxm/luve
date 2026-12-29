@@ -11,6 +11,9 @@ priv struct Literals {
     /// By binding then token: a test no longer constrains a value written after it.
     tests: Vec<(u32, u32)> = [],
     returns: Vec<ReturnedLiteral>,
+    /// The token of a `Return`, and the `FunctionBody` of a function it returns that has an
+    /// unannotated `...`.
+    rests: Vec<(u32, u32)> = [],
 }
 
 @derive(Copy)
@@ -37,15 +40,6 @@ priv struct LiteralSource {
 priv struct LiteralDemand {
     literal: TypeId,
     bounds: LiteralBounds,
-}
-
-/// Where a call finds what its arguments have to be.
-@derive(Copy)
-priv enum Callee {
-    Signature(PackId),
-    /// The index of a `FunctionBody` whose signature is only partly annotated.
-    Body(u32),
-    Unknown,
 }
 
 priv fn no_literals(bindings: u64) -> Literals {
@@ -132,12 +126,8 @@ priv fn observe_local(mut facts: Inference, document: Document, node: Node) {
         let at = id.raw.to_u64()
         if literal_origin(mut facts, document, value) is .Some(source) {
             hold_literal(mut facts.literals, id, source, node.end, std.u32.MAX)
-        } else if !facts.written[at] {
-            if function_body(facts, document, value) is .Some(body) {
-                facts.bodies[at] = body
-            } else if value.kind == .Name && signature_value(facts, document, value) is .Some(ty) {
-                facts.types.bindings[at] = .Value(ty)
-            }
+        } else if !facts.written[at] && function_value(facts, document, value) is .Some(ty) {
+            facts.types.bindings[at] = .Value(ty)
         }
     }
 }
@@ -186,6 +176,8 @@ priv fn reached_literal(facts: Inference, document: Document, value: Node) -> Op
 }
 
 priv fn expect_type(mut facts: Inference, document: Document, source: u32, expected: TypeId) {
+    // A type that is not known expects nothing.
+    if facts.types.store.nodes[expected.raw.to_u64()] is .Unavailable | .Pending(_) { return }
     let found = facts.literals.sources[source.to_u64()]
     let at = found.demand.to_u64()
     if found.demand == std.u32.MAX {
@@ -211,12 +203,39 @@ priv fn expect_annotations(mut facts: Inference, document: Document, names: Node
     let file = parsed_file(document)
     for i in 0..std.num.min(names.child_count, values.child_count) {
         let name = child_at(file, names, i)
-        if name.child_count > 1 && reached_literal(facts, document, child_at(file, values, i)) is .Some(source) {
+        if name.child_count < 2 { continue }
+        let value = child_at(file, values, i)
+        if reached_literal(facts, document, value) is .Some(source) {
             if declared_value(facts, first_child(file.tree, name)) is .Some(expected) {
                 expect_type(mut facts, document, source, expected)
             }
+            continue
         }
+        let bodies: Vec<u32> = []
+        find_rests(document.tree, value, mut bodies)
+        for body in bodies { forget_rest(mut facts, body) }
     }
+}
+
+/// Finds each function that `value` can be and that has an unannotated `...`.
+priv fn find_rests(tree: Tree, value: Node, mut bodies: Vec<u32>) {
+    let node = ungrouped(tree, value)
+    if node.kind is .IfExpr | .ElseIf | .Else | .Binary {
+        for child in children_of(tree, node) { find_rests(tree, tree.nodes[child.to_u64()], mut bodies) }
+        return
+    }
+    if node.kind != .FunctionExpr { return }
+    let body = last_child_index(tree, node)
+    let .Some(parameters) = find_child(tree, tree.nodes[body.to_u64()], .Parameters) else { return }
+    if find_child(tree, parameters, .Vararg) is .Some(rest) && rest.child_count == 0 { bodies.push(body) }
+}
+
+/// An annotation that a function has to fit also gives its `...` a type, in place of `any`.
+priv fn forget_rest(mut facts: Inference, body: u32) {
+    let .Some(ty) = type_of_body(facts.signatures, body) else { return }
+    let .Some(i) = signature_of(facts.types.store, ty) else { return }
+    let parameters = facts.types.store.functions[i].parameters
+    facts.types.store.packs[parameters.raw.to_u64()].tail = .Unavailable
 }
 
 priv fn expect_targets(mut facts: Inference, document: Document, node: Node, end: u32) {
@@ -249,17 +268,14 @@ priv fn expect_targets(mut facts: Inference, document: Document, node: Node, end
 priv fn expect_arguments(mut facts: Inference, document: Document, node: Node) {
     let file = parsed_file(document)
     let arguments = last_child(file.tree, node)
-    let callee: Option<Callee> = .None
+    let parameters: Option<PackId> = .None
     for i in 0..arguments.child_count {
         let .Some(source) = reached_literal(facts, document, child_at(file, arguments, i)) else { continue }
-        let known = callee ?? find_callee(facts, document, first_child(file.tree, node))
-        callee = .Some(known)
-        let expected = match known {
-            .Signature(pack) => expected_item(facts.types.store, pack, i.to_u64()),
-            .Body(body) => body_parameter(facts, document, body, i),
-            .Unknown => return,
+        if parameters.is_none() {
+            parameters = callee_parameters(facts, document, first_child(file.tree, node))
         }
-        if expected is .Some(ty) {
+        let .Some(pack) = parameters else { return }
+        if expected_item(facts.types.store, pack, i.to_u64()) is .Some(ty) {
             expect_type(mut facts, document, source, ty)
         }
     }
@@ -273,47 +289,20 @@ priv fn signature_value(facts: Inference, document: Document, node: Node) -> Opt
     if facts.types.store.nodes[ty.raw.to_u64()] is .Function(_) { .Some(ty) } else { .None }
 }
 
-priv fn find_callee(facts: Inference, document: Document, node: Node) -> Callee {
-    let function = ungrouped(document.tree, node)
-    if function.kind == .Name && signature_value(facts, document, function) is .Some(ty) {
-        let store = facts.types.store
-        let .Some(i) = plain_signature(store, ty) else { return .Unknown }
-        return .Signature(store.functions[i].parameters)
-    }
-    let .Some(body) = function_body(facts, document, node) else { return .Unknown }
-    if type_of_body(facts.signatures, body) is .Some(ty) {
-        let .Some(i) = plain_signature(facts.types.store, ty) else { return .Unknown }
-        return .Signature(facts.types.store.functions[i].parameters)
-    }
-    let generic = find_child(document.tree, document.tree.nodes[body.to_u64()], .TypeParameters).is_some()
-    if generic { .Unknown } else { .Body(body) }
+priv fn callee_parameters(facts: Inference, document: Document, node: Node) -> Option<PackId> {
+    let ty = function_value(facts, document, node)?
+    let i = plain_signature(facts.types.store, ty)?
+    .Some(facts.types.store.functions[i].parameters)
 }
 
-/// The `FunctionBody` that `value` always is, if its signature is only partly annotated.
-priv fn function_body(facts: Inference, document: Document, value: Node) -> Option<u32> {
+/// The type of the function that `value` always is.
+priv fn function_value(facts: Inference, document: Document, value: Node) -> Option<TypeId> {
     let function = ungrouped(document.tree, value)
     match function.kind {
-        .FunctionExpr => {
-            let body = last_child_index(document.tree, function)
-            if document.tree.nodes[body.to_u64()].kind == .FunctionBody { .Some(body) } else { .None }
-        }
-        .Name => {
-            let .Some(.Bound(id)) = target_at(document, function.first) else { return .None }
-            let body = facts.bodies[id.raw.to_u64()]
-            if body == std.u32.MAX || facts.written[id.raw.to_u64()] { .None } else { .Some(body) }
-        }
+        .FunctionExpr => body_signature(facts, document, function),
+        .Name => signature_value(facts, document, function),
         _ => .None,
     }
-}
-
-/// What the annotations of the `FunctionBody` at index `body` say about argument `i`.
-priv fn body_parameter(facts: Inference, document: Document, body: u32, i: u32) -> Option<TypeId> {
-    let file = parsed_file(document)
-    let parameters = find_child(file.tree, file.tree.nodes[body.to_u64()], .Parameters)?
-    if i < parameters.child_count && child_at(file, parameters, i).kind == .Binding {
-        return declared_value(facts, first_child(file.tree, child_at(file, parameters, i)))
-    }
-    type_of_body(facts.variadics, body)
 }
 
 /// The type that `pack` expects at `i`.
@@ -333,14 +322,26 @@ priv fn defer_return(mut facts: Inference, document: Document, node: Node) {
     let file = parsed_file(document)
     let values = first_child(file.tree, node)
     for i in 0..values.child_count {
-        if reached_literal(facts, document, child_at(file, values, i)) is .Some(source) {
+        let value = child_at(file, values, i)
+        if reached_literal(facts, document, value) is .Some(source) {
             facts.literals.returns.push(ReturnedLiteral { token: node.first, slot: i, source })
+            continue
         }
+        let bodies: Vec<u32> = []
+        find_rests(document.tree, value, mut bodies)
+        for body in bodies { facts.literals.rests.push((node.first, body)) }
     }
 }
 
 /// `node` is the `FunctionBody` at index `id`. Functions inside it have taken their own returns.
 priv fn expect_returns(mut facts: Inference, document: Document, node: Node, id: u32) {
+    let annotated = find_child(document.tree, node, .TypeReturn).is_some()
+    let rest = facts.literals.rests.len()
+    while rest > 0 && facts.literals.rests[rest - 1].0 >= node.first {
+        rest -= 1
+        if annotated { forget_rest(mut facts, facts.literals.rests[rest].1) }
+    }
+    facts.literals.rests.truncate(rest)
     let first = facts.literals.returns.len()
     while first > 0 && facts.literals.returns[first - 1].token >= node.first {
         first -= 1
@@ -348,7 +349,8 @@ priv fn expect_returns(mut facts: Inference, document: Document, node: Node, id:
     if first == facts.literals.returns.len() {
         return
     }
-    if return_pack(mut facts, document, node, id) is .Some(pack) {
+    if type_of_body(facts.signatures, id) is .Some(ty) && signature_of(facts.types.store, ty) is .Some(i) {
+        let pack = facts.types.store.functions[i].returns
         for at in first..facts.literals.returns.len() {
             let item = facts.literals.returns[at]
             if expected_item(facts.types.store, pack, item.slot.to_u64()) is .Some(expected) {
@@ -357,20 +359,6 @@ priv fn expect_returns(mut facts: Inference, document: Document, node: Node, id:
         }
     }
     facts.literals.returns.truncate(first)
-}
-
-/// The annotated returns of the `FunctionBody` at index `id`, whether or not its parameters are.
-priv fn return_pack(mut facts: Inference, document: Document, node: Node, id: u32) -> Option<PackId> {
-    if type_of_body(facts.signatures, id) is .Some(ty) {
-        let i = signature_of(facts.types.store, ty)?
-        return .Some(facts.types.store.functions[i].returns)
-    }
-    let file = parsed_file(document)
-    let returns = find_child(file.tree, node, .TypeReturn)?
-    if has_syntax_error(file, returns.first, returns.end) {
-        return .None
-    }
-    read_pack(mut facts.types.store, document, first_child(file.tree, returns), 0)
 }
 
 /// Store facts at the producing expression, not at the variable's last assignment.

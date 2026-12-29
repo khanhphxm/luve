@@ -1,0 +1,216 @@
+namespace luau_lsp
+
+/// Each pending type or pack has one producer. A consumer waits on just its first missing input.
+/// The links live only for the current analysis, not in the cached document.
+priv struct CallSolver {
+    tasks: Vec<CallTask> = [],
+    ready: Vec<u32> = [],
+    prefixes: Vec<Vec<PackItem>> = [],
+    guards: Vec<Scalar> = [],
+    remaining_items: u64 = 65_536,
+}
+
+@derive(Copy)
+priv struct CallTask {
+    work: CallWork,
+    waiting: u32 = std.u32.MAX,
+    next: u32 = std.u32.MAX,
+}
+
+@derive(Copy)
+priv enum CallWork {
+    Body(PackId),
+    Forward { target: PackId, source: PackId, prefix: u32 },
+    Invoke { target: PackId, callee: TypeId },
+    Value { target: TypeId, operation: ValueWork },
+}
+
+@derive(Copy)
+priv enum ValueWork {
+    Item(PackId, u64),
+    Iterator(TypeId, IteratorKind, u32),
+    Unary(TokenKind, TypeId),
+    Binary(TokenKind, TypeId, TypeId),
+    Join(TypeId, TypeId),
+    Narrow(TypeId, u32),
+}
+
+priv fn provisional_pack(mut facts: Inference) -> PackId {
+    let task = facts.solver.tasks.len().to_u32()
+    let id = add_pack(mut facts.types.store, TypePack { head: [], tail: .Pending(task) })
+    facts.solver.tasks.push(CallTask { work: .Body(id) })
+    id
+}
+
+/// Keep the target untouched until its entire shape is known. Earlier and later consumers
+/// must index the same slots, including in `return prefix, other()`.
+priv fn finish_pack(mut facts: Inference, target: PackId, move pack: TypePack) {
+    let .Pending(task) = facts.types.store.packs[target.raw.to_u64()].tail else { return }
+    if pack.tail is .Pending(other) {
+        let source = produced_pack(facts.solver, other)
+        let prefix = facts.solver.prefixes.len().to_u32()
+        let TypePack { head, .. } = move pack
+        facts.solver.prefixes.push(move head)
+        facts.solver.tasks[task.to_u64()].work = .Forward { target, source, prefix }
+    } else {
+        facts.types.store.packs[target.raw.to_u64()] = move pack
+    }
+}
+
+priv fn produced_pack(solver: CallSolver, task: u32) -> PackId {
+    match solver.tasks[task.to_u64()].work {
+        .Body(id) => id,
+        .Forward { target, .. } | .Invoke { target, .. } => target,
+        .Value { .. } => assert false,
+    }
+}
+
+priv fn pending_value(mut facts: Inference, operation: ValueWork) -> TypeId {
+    let task = facts.solver.tasks.len().to_u32()
+    let target = add_type(mut facts.types.store, .Pending(task))
+    facts.solver.tasks.push(CallTask { work: .Value { target, operation } })
+    target
+}
+
+priv fn pending_item(mut facts: Inference, source: TypeId, kind: IteratorKind, index: u32) -> TypeId {
+    pending_value(mut facts, .Iterator(source, kind, index))
+}
+
+priv fn project_pending(mut facts: Inference, task: u32, index: u64) -> TypeId {
+    let source = produced_pack(facts.solver, task)
+    pending_value(mut facts, .Item(source, index))
+}
+
+priv fn project_type(mut facts: Inference, pack: PackId, index: u64) -> Option<TypeId> {
+    if facts.types.store.packs[pack.raw.to_u64()].tail is .Pending(task) {
+        return .Some(project_pending(mut facts, task, index))
+    }
+    returned_type(mut facts.types.store, pack, index)
+}
+
+priv fn call_result(mut facts: Inference, callee: TypeId) -> Option<PackId> {
+    if facts.types.store.nodes[callee.raw.to_u64()] is .Pending(_) {
+        let task = facts.solver.tasks.len()
+        let target = provisional_pack(mut facts)
+        facts.solver.tasks[task].work = .Invoke { target, callee }
+        return .Some(target)
+    }
+    signature_result(facts.types, callee)
+}
+
+priv fn signature_result(types: LocalTypes, callee: TypeId) -> Option<PackId> {
+    let index = plain_signature(types.store, unaliased(types, callee))?
+    .Some(types.store.functions[index].returns)
+}
+
+priv fn blocked(store: TypeStore, ty: TypeId) -> Option<u32> {
+    if store.nodes[ty.raw.to_u64()] is .Pending(task) { .Some(task) } else { .None }
+}
+
+priv fn pending_pack(store: TypeStore, pack: PackId) -> Option<u32> {
+    if store.packs[pack.raw.to_u64()].tail is .Pending(task) { .Some(task) } else { .None }
+}
+
+priv fn pending_input(types: LocalTypes, work: CallWork) -> Option<u32> {
+    let store: view TypeStore = types.store
+    match work {
+        .Body(id) => pending_pack(store, id),
+        .Forward { source, .. } => pending_pack(store, source),
+        .Invoke { callee, .. } => {
+            if blocked(store, callee) is .Some(task) { return .Some(task) }
+            pending_pack(store, signature_result(types, callee)?)
+        }
+        .Value { operation, .. } => match operation {
+            .Item(pack, index) => {
+                if pending_pack(store, pack) is .Some(task) { return .Some(task) }
+                blocked(store, expected_item(store, pack, index)?)
+            }
+            .Iterator(ty, kind, i) => {
+                if blocked(store, ty) is .Some(task) { return .Some(task) }
+                if kind != .Value { return .None }
+                let pack = signature_result(types, ty)?
+                if pending_pack(store, pack) is .Some(task) { return .Some(task) }
+                blocked(store, expected_item(store, pack, i.to_u64())?)
+            }
+            .Unary(_, ty) | .Narrow(ty, _) => blocked(store, ty),
+            .Join(a, b) | .Binary(_, a, b) => if blocked(store, a) is .Some(task) { .Some(task) } else { blocked(store, b) },
+        },
+    }
+}
+
+/// Bodies have now supplied all the constraints. An unresolved cycle cannot release its own
+/// waiters. Leave it out of hover, without replaying the document or guessing a type.
+priv fn solve_calls(mut facts: Inference, document: Document) {
+    let count = facts.solver.tasks.len()
+    for i in 0..count {
+        facts.solver.ready.push(i.to_u32())
+    }
+    while facts.solver.ready.try_pop() is .Some(current) {
+        let index = current.to_u64()
+        let work = facts.solver.tasks[index].work
+        if pending_input(facts.types, work) is .Some(blocker) {
+            let at = blocker.to_u64()
+            facts.solver.tasks[index].next = facts.solver.tasks[at].waiting
+            facts.solver.tasks[at].waiting = current
+            continue
+        }
+        finish_call(mut facts, document, work)
+        let next = facts.solver.tasks[index].waiting
+        while next != std.u32.MAX {
+            facts.solver.ready.push(next)
+            next = facts.solver.tasks[next.to_u64()].next
+        }
+    }
+    for i in 0..count {
+        match facts.solver.tasks[i].work {
+            .Value { target, .. } => {
+                if blocked(facts.types.store, target).is_some() {
+                    facts.types.store.nodes[target.raw.to_u64()] = .Unavailable
+                }
+            }
+            _ => {
+                let pack = produced_pack(facts.solver, i.to_u32())
+                if pending_pack(facts.types.store, pack).is_some() {
+                    facts.types.store.packs[pack.raw.to_u64()].tail = .Unavailable
+                }
+            }
+        }
+    }
+}
+
+priv fn finish_call(mut facts: Inference, document: Document, work: CallWork) {
+    match work {
+        .Body(_) => {}
+        .Forward { target, source, prefix } => {
+            let head = std.mem.take(mut facts.solver.prefixes[prefix.to_u64()])
+            append_pack(mut facts, target, source, move head)
+        }
+        .Invoke { target, callee } => {
+            if signature_result(facts.types, callee) is .Some(source) {
+                append_pack(mut facts, target, source, [])
+            } else {
+                facts.types.store.packs[target.raw.to_u64()].tail = .Unavailable
+            }
+        }
+        .Value { target, operation } => {
+            let ty = match operation {
+                .Item(pack, i) => returned_type(mut facts.types.store, pack, i),
+                .Iterator(source, kind, i) => iterator_item(mut facts, document, source, kind, i),
+                .Unary(op, input) => unary_type(mut facts, document, op, input),
+                .Binary(op, a, b) => binary_type(mut facts, document, op, a, b),
+                .Join(a, b) => flow_union(mut facts, document, .Some(a), .Some(b)),
+                .Narrow(input, index) => {
+                    let guard = std.mem.replace(mut facts.solver.guards[index.to_u64()], Scalar {})
+                    narrowed_type(mut facts, document, input, move guard)
+                }
+            }
+            facts.types.store.nodes[target.raw.to_u64()] = if ty is .Some(id) { facts.types.store.nodes[id.raw.to_u64()] } else { TypeNode.Unavailable }
+        }
+    }
+}
+
+priv fn append_pack(mut facts: Inference, target: PackId, source: PackId, move prefix: Vec<PackItem>) {
+    let pack = TypePack { head: move prefix, tail: .Closed }
+    extend_list(mut facts, mut pack, source)
+    facts.types.store.packs[target.raw.to_u64()] = move pack
+}
