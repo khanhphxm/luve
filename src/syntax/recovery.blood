@@ -87,3 +87,224 @@ priv fn is_stray(kind: TokenKind) -> bool {
         _ => true,
     }
 }
+
+/// Statements next to each other that could not be read. `first..end` are token indices. `follows`
+/// tells whether another statement comes before them in the same block.
+@derive(Copy)
+priv struct Damage {
+    first: u32,
+    end: u32,
+    follows: bool,
+}
+
+/// The innermost statements that hold the syntax errors of `file`, in source order. `.None` if an
+/// error is in none, or if there were too many errors to list them all.
+priv fn damaged_statements(file: ParsedFile) -> Option<Vec<Damage>> {
+    let tree = file.tree
+    if tree.errors.len() >= MAX_ERRORS {
+        return .None
+    }
+    // Children come before their parent, so by then it is known which of them are broken.
+    let broken = Vec.filled(tree.nodes.len(), false)
+    let explained: Set<u32> = []
+    let found: Vec<Damage> = []
+    for i in 0..tree.nodes.len() {
+        let node = tree.nodes[i]
+        if node.kind is .Error | .Missing {
+            broken[i] = true
+            let _ = explained.insert(node_start(file, node))
+        }
+        let children = children_of(tree, node)
+        for at in 0..children.len() {
+            if !broken[children[at].to_u64()] {
+                continue
+            }
+            if node.kind != .Block {
+                broken[i] = true
+                break
+            }
+            let damage = damage_at(file, children, at)
+            found.push(damage)
+            // At the start of a block, it may be a piece of the line that opens the block.
+            if !damage.follows && i != tree.root.to_u64() && follows_on_line(file, damage.first) {
+                broken[i] = true
+            }
+        }
+    }
+    for error in tree.errors {
+        // The empty node of a missing part sits on the token after it, often in the next statement.
+        if !explained.contains(error.start) {
+            let token = std.slice.partition_point(file.tokens, { token => token.start < error.start })
+            found.push(damage_over(file, token.to_u32())?)
+        }
+    }
+    std.slice.sort_by_key(mut found, { damage => (damage.first, std.u32.MAX - damage.end) })
+    let apart: Vec<Damage> = []
+    for damage in found {
+        if damage.end <= damage.first {
+            return .None
+        }
+        if !apart.is_empty() {
+            let last = apart.len() - 1
+            if damage.first < apart[last].end {
+                continue
+            }
+            if damage.first.to_u64() == past_statement(file.tokens, apart[last].end) {
+                apart[last].end = damage.end
+                continue
+            }
+        }
+        apart.push(damage)
+    }
+    .Some(apart)
+}
+
+/// The broken statement at index `at` of a block, with all that may be a piece of it. The parser
+/// goes on right after what it cannot read, so the rest of the line can look like more statements.
+priv fn damage_at(file: ParsedFile, statements: [u32], at: u64) -> Damage {
+    let tree = file.tree
+    let first = at
+    if ends_block(file.tokens[tree.nodes[statements[at].to_u64()].first.to_u64()].kind) {
+        first = lost_opener(file, statements, at)
+    }
+    while first > 0 && shares_line(file, statements, first) {
+        first -= 1
+    }
+    let last = at
+    while last + 1 < statements.len() && shares_line(file, statements, last + 1) {
+        last += 1
+    }
+    Damage {
+        first: tree.nodes[statements[first].to_u64()].first,
+        end: tree.nodes[statements[last].to_u64()].end,
+        follows: first > 0,
+    }
+}
+
+/// Whether the statement at index `at` starts on the line where the one before it ends, with no
+/// semicolon in between.
+priv fn shares_line(file: ParsedFile, statements: [u32], at: u64) -> bool {
+    let end = file.tree.nodes[statements[at - 1].to_u64()].end.to_u64()
+    let next = file.tree.nodes[statements[at].to_u64()].first.to_u64()
+    if end == 0 || file.tokens[skip_comments(file.tokens, end)].kind == .Semicolon {
+        return false
+    }
+    let start = file.tokens[end - 1].end.to_u64()
+    let stop = file.tokens[next].start.to_u64()
+    std.bytes.find_byte(file.source, start, stop, '\n') == stop
+}
+
+priv fn follows_on_line(file: ParsedFile, token: u32) -> bool {
+    let start = file.tokens[token.to_u64()].start.to_u64()
+    let before = file.tokens[token_before(file.tokens, token).to_u64()].end.to_u64()
+    std.bytes.find_byte(file.source, before, start, '\n') == start
+}
+
+/// Which statement the closer at index `at` may belong to. Nothing at the top level is open, so a
+/// block before it lost its first line or got one closer too many, and spilled into the file.
+priv fn lost_opener(file: ParsedFile, statements: [u32], at: u64) -> u64 {
+    let tree = file.tree
+    let depth = statement_indentation(file, tree.nodes[statements[at].to_u64()])
+    let outer = at
+    let block = at
+    let i = at
+    while i > 0 && (outer == at || block == at) {
+        i -= 1
+        let node = tree.nodes[statements[i].to_u64()]
+        if outer == at && statement_indentation(file, node) <= depth {
+            outer = i
+        }
+        if block == at && file.tokens[node.end.to_u64() - 1].kind == .ReservedEnd {
+            block = i
+        }
+    }
+    std.num.min(outer, block)
+}
+
+priv fn statement_indentation(file: ParsedFile, node: Node) -> u64 {
+    indentation(file.source, node_start(file, node).to_u64())
+}
+
+/// The innermost statement with an error at `token` that no node stands for.
+priv fn damage_over(file: ParsedFile, token: u32) -> Option<Damage> {
+    let tree = file.tree
+    let node = tree.nodes[tree.root.to_u64()]
+    let found: Option<Damage> = .None
+    loop {
+        let children = children_of(tree, node)
+        let at = std.slice.partition_point(children, { id => tree.nodes[id.to_u64()].end <= token })
+        if at == children.len() {
+            return found
+        }
+        let child = tree.nodes[children[at].to_u64()]
+        if child.first > token {
+            return found
+        }
+        if node.kind == .Block {
+            // The error is on the statement after a `return`, but only the `return` is out of place.
+            if child.first == token && at > 0
+                && tree.nodes[children[at - 1].to_u64()].kind is .Return | .Break | .Continue
+            {
+                return .Some(damage_at(file, children, at - 1))
+            }
+            found = .Some(damage_at(file, children, at))
+        }
+        node = child
+    }
+}
+
+/// The token after a statement that ends at `end`, its semicolon and comments.
+priv fn past_statement(tokens: [Token], end: u32) -> u64 {
+    let next = skip_comments(tokens, end.to_u64())
+    if tokens[next].kind == .Semicolon { skip_comments(tokens, next + 1) } else { next }
+}
+
+/// The tokens of `file` with empty comments in place of `damaged`, so that every other token keeps
+/// its index and its place in the source.
+priv fn without_damage(file: ParsedFile, damaged: [Damage]) -> Vec<Token> {
+    let tokens = file.tokens.to_vec()
+    for damage in damaged {
+        let first = damage.first.to_u64()
+        let next = past_statement(tokens, damage.end)
+        for i in first..next {
+            if i < damage.end.to_u64() || tokens[i].kind == .Semicolon {
+                blank(mut tokens, i)
+            }
+        }
+        // A filter above the statement is not about the one after it.
+        let before = first
+        while before > 0 && tokens[before - 1].kind is .Comment | .BlockComment {
+            before -= 1
+            if lint_filter(file.source, tokens[before]) == .Some(false) {
+                blank(mut tokens, before)
+            }
+        }
+        if before == 0 {
+            // Nothing below the first statement is a header.
+            for i in first..next {
+                let token = tokens[i]
+                if std.bytes.starts_with(file.source[token.start.to_u64()..token.end.to_u64()], b"--!")
+                    || lint_filter(file.source, token) == .Some(true)
+                {
+                    blank(mut tokens, i)
+                }
+            }
+        } else if damage.follows && tokens[before - 1].kind != .Semicolon {
+            // Without it, a `(` on the next line would call what comes before.
+            tokens[first].kind = .Semicolon
+        }
+    }
+    tokens
+}
+
+priv fn blank(mut tokens: Vec<Token>, at: u64) {
+    tokens[at].kind = .Comment
+    tokens[at].end = tokens[at].start
+}
+
+/// Whether the comment `token` may be a filter for the whole file, or `.None` if it is no filter.
+priv fn lint_filter(source: [u8], token: Token) -> Option<bool> {
+    let text = source[token.start.to_u64()..token.end.to_u64()]
+    let at = std.bytes.find(text, 0, text.len(), b"selene")
+    if at == text.len() { .None } else { .Some(std.bytes.find_byte(text, 0, at, '#') < at) }
+}

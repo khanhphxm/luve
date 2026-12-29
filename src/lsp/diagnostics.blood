@@ -13,6 +13,28 @@ priv struct Problems {
     positions: Vec<Position>,
 }
 
+/// The LSP `DiagnosticTag`s that a message may use.
+@derive(Copy)
+priv struct DiagnosticTags {
+    unnecessary: bool = false,
+    deprecated: bool = false,
+}
+
+/// The tags that the client shows.
+priv fn client_tags(server: Server) -> DiagnosticTags {
+    DiagnosticTags { unnecessary: server.diagnostic_unnecessary, deprecated: server.diagnostic_deprecated }
+}
+
+/// The LSP `DiagnosticTag` of the problems with this code, if it is one of `tags`.
+priv fn diagnostic_tag(code: str, tags: DiagnosticTags) -> Option<u64> {
+    match code {
+        "LocalUnused" | "FunctionUnused" | "ImportUnused" | "unused-variable" if tags.unnecessary =>
+            .Some(DIAGNOSTIC_TAG_UNNECESSARY),
+        "DeprecatedApi" | "DeprecatedGlobal" | "deprecated" if tags.deprecated => .Some(DIAGNOSTIC_TAG_DEPRECATED),
+        _ => .None,
+    }
+}
+
 /// Answers `textDocument/diagnostic` with a full report. `related` tells whether the client can
 /// show related locations. If not, the messages name them.
 priv fn respond_diagnostics(
@@ -26,6 +48,7 @@ priv fn respond_diagnostics(
     related: bool,
     params: [u8],
     mut out: std.bytes.Bytes,
+    tags: DiagnosticTags = DiagnosticTags {},
 ) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
     try {
         let uri = diagnostic_uri(params) catch {
@@ -37,7 +60,7 @@ priv fn respond_diagnostics(
         let .Some(problems) = document_problems(mut documents, roots, mut typed, mut maps, mut cache, encoding, uri)? else {
             fail jsonrpc.RpcError.new(REQUEST_FAILED, "document is not open or is out of sync")
         }
-        encode_problems(problems, uri, related, { move buffer => begin_report(id, move buffer) }, mut out)?
+        encode_problems(problems, uri, related, tags, { move buffer => begin_report(id, move buffer) }, mut out)?
     } catch {
         error => jsonrpc.encode_error_into(id, error, mut out),
     }
@@ -71,6 +94,7 @@ priv fn publish_diagnostics(
     uri: str,
     refresh: bool,
     mut out: std.bytes.Bytes,
+    tags: DiagnosticTags = DiagnosticTags {},
 ) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
     let problems = document_problems(mut documents, roots, mut typed, mut maps, mut cache, encoding, uri)?
         ?? Problems { version: .None, diagnostics: [], positions: [] }
@@ -86,7 +110,7 @@ priv fn publish_diagnostics(
     } for item in problems.diagnostics]
     let index = documents.index_of_str_opt(uri)
     if refresh && index is .Some(at) && documents.values_view()[at].published == state { return }
-    encode_problems(problems, uri, related, { move buffer => begin_publish(uri, version, move buffer) }, mut out)?
+    encode_problems(problems, uri, related, tags, { move buffer => begin_publish(uri, version, move buffer) }, mut out)?
     if index is .Some(at) {
         let opened = documents.values_view_mut()
         opened[at].published = move state
@@ -147,8 +171,11 @@ priv fn source_report(
     uri: str,
     policy: ReportPolicy,
 ) -> (Vec<Diagnostic>, ReportInputs) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
-    if policy.file.ignored || !document.tree.errors.is_empty() || parse_mode(uri) == .Definition {
+    if policy.file.ignored || parse_mode(uri) == .Definition {
         return (diagnostic_report(parsed_file(document), document.resolution, policy), ReportInputs {})
+    }
+    if !document.tree.errors.is_empty() {
+        return recovered_report(mut typed, mut maps, roots, documents, document, uri, policy)
     }
     let types = active_types(mut cache, mut typed, mut maps, roots, documents, document, uri)
     let nocheck = types.mode == .Nocheck
@@ -159,6 +186,37 @@ priv fn source_report(
         imports = report_inputs(typed, active.inputs.clone(), active.types.faults.clone())
     }
     (issues, imports)
+}
+
+/// `source_report` for a document with syntax errors: those, and what is wrong in the statements that
+/// they leave alone.
+priv fn recovered_report(
+    mut typed: TypedWorkspace,
+    mut maps: MapCache,
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    document: Document,
+    uri: str,
+    policy: ReportPolicy,
+) -> (Vec<Diagnostic>, ReportInputs) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let report = syntax_report(document.tree.errors, policy)
+    // The syntax errors are worth showing even if the names cannot be resolved.
+    let found = recover(document) catch { std.sys.IoError { .. } => .None }
+    let .Some(recovery) = move found else { return (report, ReportInputs {}) }
+    let doubt = find_doubt(parsed_file(document), recovery)
+    // These types leave out the damage, so they must not answer other requests for the document.
+    let cache: Option<HoverCache> = .None
+    let types = active_types(mut cache, mut typed, mut maps, roots, documents, recovery.document, uri)
+    let nocheck = types.mode == .Nocheck
+    let lints = standing(doubt, recovery.document, editor_lints(recovery.document, types, policy), true)
+    let .Some(solved) = std.mem.take(mut cache) else { assert false }
+    solved.types.issues = standing(doubt, recovery.document, std.mem.take(mut solved.types.issues), false)
+    recovery.document.resolution.errors = standing_errors(doubt, recovery.document)
+    let semantic = binding_report(parsed_file(recovery.document), recovery.document.resolution, policy, nocheck)
+    checked_report(mut semantic, solved.types, policy, move lints)
+    add_semantic(mut report, move semantic, policy)
+    let inputs = report_inputs(typed, std.mem.take(mut solved.inputs), std.mem.take(mut solved.types.faults))
+    (report, inputs)
 }
 
 /// The problems of an open JSON document, which is never Luau. Only a project configuration has
@@ -221,23 +279,34 @@ priv fn encode_problems(
     problems: Problems,
     uri: str,
     related: bool,
+    tags: DiagnosticTags,
     begin: (move std.bytes.Bytes) -> std.json.Writer,
     mut out: std.bytes.Bytes,
 ) fails { jsonrpc.RpcError } {
     let w = begin(std.mem.take(mut out))
-    write_problems(mut w, problems, uri, related) catch {
-        error => {
-            if !related {
-                fail error
-            }
-            // Each related location repeats the URI, so the message may fit with inline notes.
-            w = begin(std.bytes.Bytes.new())
-            write_problems(mut w, problems, uri, false)?
-        },
+    let detailed = related
+    let tagged = tags
+    while (try write_problems(mut w, problems, uri, detailed, tagged)) is .Err(error) {
+        if !drop_detail(mut detailed, mut tagged) {
+            fail error
+        }
+        w = begin(std.bytes.Bytes.new())
     }
     w.end_object()
     w.end_object()
     out = std.json.Writer.finish_bytes(move w)
+}
+
+/// Leaves something out of a message that is too long, if there is anything that it can do without.
+priv fn drop_detail(mut related: bool, mut tags: DiagnosticTags) -> bool {
+    if related {
+        // Each related location repeats the URI, so the message may fit with inline notes.
+        related = false
+        return true
+    }
+    if !tags.unnecessary && !tags.deprecated { return false }
+    tags = DiagnosticTags {}
+    true
 }
 
 priv fn write_problems(
@@ -245,6 +314,7 @@ priv fn write_problems(
     problems: Problems,
     uri: str,
     related: bool,
+    tags: DiagnosticTags,
 ) fails { jsonrpc.RpcError } {
     let positions = problems.positions
     let next_related = problems.diagnostics.len() * 2
@@ -258,6 +328,12 @@ priv fn write_problems(
         w.field_u64("severity", severity_number(diagnostic.severity))
         w.field_str("code", diagnostic.code)
         w.field_str("source", problems.source)
+        if diagnostic_tag(diagnostic.code, tags) is .Some(tag) {
+            w.key("tags")
+            w.begin_array()
+            w.u64(tag)
+            w.end_array()
+        }
         let note = ""
         if diagnostic.related.is_some() {
             let label = diagnostic_note(diagnostic)

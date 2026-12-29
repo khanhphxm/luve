@@ -1,0 +1,227 @@
+namespace luau_lsp
+
+/// What `native_names` finds with the rules in `codes` on, or all of them if it is empty. Each is
+/// the rule, the line and the marked text, in source order. `deprecated` is what a host marks.
+priv fn native_name_issues(
+    source: str,
+    codes: [str] = [],
+    luaurc: str = "{}",
+    deprecated: [(str, str)] = [],
+) -> Vec<Diagnostic> fails { std.sys.IoError, jsonrpc.RpcError } {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        server.roots = ["/w"]
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/luau-lsp.json", "{\"environment\":\"standard\"}")?
+        std.sys.write_text("/w/.luaurc", luaurc)?
+        insert_document(mut server.documents, TYPE_MAIN.clone(), 1, source.clone())
+        let _ = document_problems(
+            mut server.documents, server.roots, mut server.typed, mut server.maps, mut server.hover_cache, server.encoding, TYPE_MAIN,
+        )?
+        let .Some(cache) = std.mem.take(mut server.hover_cache) else { assert false }
+        for (name, instead) in deprecated { cache.types.environment.deprecated.insert(name.clone(), instead.clone()) }
+        let .Some(document) = server.documents.get_view_str(TYPE_MAIN) else { assert false }
+        let state = LintState {}
+        for code in codes { state.levels.insert(code.clone(), .Warning) }
+        if codes.is_empty() {
+            for code in NATIVE_NAME_CODES { state.levels.insert(code.clone(), .Warning) }
+        }
+        native_names(mut state, document, cache.types)
+        std.slice.sort_by_key(mut state.issues, { issue => (issue.span.start, issue.code.clone()) })
+        state.issues
+    }
+}
+
+priv fn native_name_report(
+    source: str,
+    codes: [str] = [],
+    luaurc: str = "{}",
+    deprecated: [(str, str)] = [],
+) -> str fails { std.sys.IoError, jsonrpc.RpcError } {
+    let found: Vec<str> = []
+    for issue in native_name_issues(source, codes, luaurc, deprecated)? {
+        found.push("${issue.code} ${numbered_text(source, issue.span)}")
+    }
+    std.text.join(found, ", ")
+}
+
+test "native unused rules tell variables, functions and imports apart" {
+    for (source, expected) in [
+        ("local a = 1", "LocalUnused 1:a"),
+        ("local a = 1\na = 2", "LocalUnused 1:a"),
+        ("local a = 1\na += 2", ""),
+        ("local _a = 1", ""),
+        ("local a = 1\ntype T = typeof(a)", ""),
+        ("for i = 1, 2 do end\nreturn function(b) end", ""),
+        ("local function f() end", "FunctionUnused 1:f"),
+        ("local function f() f() end", ""),
+        ("local f\nfunction f() end", ""),
+        ("function f() end", "FunctionUnused 1:f"),
+        ("function f() f() end", ""),
+        ("function f() end\ntype T = typeof(f)", "FunctionUnused 1:f"),
+        ("function _f() end\nlocal function _g() end", ""),
+        ("local m = require('./m')", "ImportUnused 1:m"),
+        ("local m = (require('./m'))", "LocalUnused 1:m"),
+        ("local m = require('./m')\ntype T = m.T", ""),
+        ("do local m = require('./m') end\ntype T = m.T", ""),
+        ("type T = m.T\nlocal m = require('./m')", "ImportUnused 2:m"),
+        ("local m = {}\ntype T = m.T", "LocalUnused 1:m"),
+        ("local function require(_) end\nlocal m = require('./m')", "LocalUnused 2:m"),
+    ] {
+        assert native_name_report(source)? == expected
+    }
+}
+
+test "native LocalShadow stays within a function and leaves repeats to their own rules" {
+    for (source, expected) in [
+        ("local a = 1\nlocal a = a\nprint(a)", "LocalShadow 2:a"),
+        ("local a = 1\nprint(a)\nreturn function(a) return a end", ""),
+        ("local a = 1\nprint(a)\ndo local a = 2 print(a) end", "LocalShadow 3:a"),
+        ("do local a = 1 print(a) end\nlocal a = 2\nprint(a)", ""),
+        ("local a = 1\nprint(a)\nlocal a = 2", "LocalUnused 3:a"),
+        ("for i = 1, 2 do for i = 1, 2 do print(i) end end", "LocalShadow 1:i"),
+        ("for i = 1, 2 do print(i) for i = 1, 2 do print(i) end end", ""),
+        ("g = 1\nlocal g = 2\nprint(g)", "LocalShadow 2:g"),
+        ("local print = print\nprint()", ""),
+        ("local t = {}\nfunction t:m() return self end\nself = 1\nprint(self)", "LocalShadow 2:function"),
+    ] {
+        assert native_name_report(source)? == expected
+    }
+    let only = ["LocalShadow"]
+    assert native_name_report("local a, a = 1, 2\nprint(a)", only)? == "LocalShadow 1:a"
+    assert native_name_report("local function f() end\nlocal function f() end\nf()", only)? == "LocalShadow 2:f"
+}
+
+test "native duplicate rules point to the first declaration" {
+    for (source, expected) in [
+        ("local a, a = 1, 2\nprint(a)", "LocalUnused 1:a, DuplicateLocal 1:a"),
+        ("local _, _ = 1, 2", ""),
+        ("return function(a, a) return a end", "DuplicateLocal 1:a"),
+        ("return function(_, _) end", ""),
+        ("return function(a) local a = a return a end", "LocalShadow 1:a"),
+        ("local t = {}\nfunction t:m(self) return self end", "DuplicateLocal 2:self"),
+        ("local t = {}\nfunction t.m(self) return self end", ""),
+        ("local t = {}\nfunction t.m() end\nfunction t:m() end", "DuplicateFunction 3:t:m"),
+        ("local t = { u = {} }\nfunction t.m() end\nfunction t.u.m() end", ""),
+        ("local function f() end\nlocal function f() end\nf()", "FunctionUnused 1:f, DuplicateFunction 2:f"),
+        ("if x then function f() end else function f() end end\nf()", ""),
+        ("type T = typeof(function(a, a) end)", ""),
+    ] {
+        assert native_name_report(source)? == expected
+    }
+    let source = "local t = {}\nfunction t.m() end\nfunction t.m() end\nfunction t.m() end"
+    for issue in native_name_issues(source)? {
+        let .Some(first) = issue.related else { assert false }
+        assert numbered_text(source, first) == "2:t.m"
+    }
+}
+
+test "native UninitializedLocal marks the first read of a variable that never gets a value" {
+    for (source, expected) in [
+        ("local a\nprint(a, a)", "UninitializedLocal 2:a"),
+        ("local a = nil\nprint(a)", ""),
+        ("local a\nreturn function() a = 1 return a end", ""),
+        ("local a\nfunction a() end\na()", ""),
+        ("local a\nfunction a.b() end", "UninitializedLocal 2:a"),
+        ("local a\na.b = 1", "UninitializedLocal 2:a"),
+        ("local a\na += 1", "UninitializedLocal 2:a"),
+        ("local a\ntype T = typeof(a)", ""),
+        ("local a, b = 1\nprint(a, b)", "UninitializedLocal 2:b"),
+        ("local a, b = print()\nprint(a, b)", ""),
+        ("local a, b = ...\nprint(a, b)", ""),
+        ("local a, b = (print())\nprint(a, b)", "UninitializedLocal 2:b"),
+    ] {
+        assert native_name_report(source)? == expected
+    }
+}
+
+test "native PlaceholderRead ignores writes" {
+    for (source, expected) in [
+        ("local _ = 5\nreturn _", "PlaceholderRead 2:_"),
+        ("_ = 5\nprint(_)", "PlaceholderRead 2:_"),
+        ("local _ = 5\n_ = 6", ""),
+        ("for _ in {} do end\nlocal t = {}\nt._ = 1", ""),
+        ("local _ = 5\ntype T = typeof(_)", ""),
+    ] {
+        assert native_name_report(source)? == expected
+    }
+}
+
+test "native UnknownGlobal is only for files that are not type checked" {
+    for (source, expected) in [
+        ("print(gone)", "UnknownGlobal 2:gone"),
+        ("gone.a = 1\ngone += 1", "UnknownGlobal 2:gone, UnknownGlobal 3:gone"),
+        ("print(made)\nmade = 1", ""),
+        ("type T = typeof(gone)", ""),
+        ("local gone = 1\nprint(gone)", ""),
+    ] {
+        assert native_name_report("--!nocheck\n$source")? == expected
+        assert native_name_report("--!strict\n$source")? == ""
+        assert native_name_report("--!nonstrict\n$source")? == ""
+    }
+}
+
+test "native global rules take configured globals for built-in ones" {
+    let source = "--!nocheck\nmine = 1\nfunction mine() end\nprint(mine)\nlocal mine = 2\nprint(mine)"
+    assert native_name_report(source, [], r#"{"globals":["mine"]}"#)?
+        == "BuiltinGlobalWrite 2:mine, BuiltinGlobalWrite 3:mine"
+    assert native_name_report(source)? == "LocalShadow 5:mine"
+}
+
+test "native BuiltinGlobalWrite needs the global itself to be replaced" {
+    for (source, expected) in [
+        ("math = {}", "BuiltinGlobalWrite 1:math"),
+        ("function assert(_) end\nassert(5)", "BuiltinGlobalWrite 1:assert"),
+        ("math.extra = 1", ""),
+        ("local math = {}\nmath = 1\nprint(math)", ""),
+    ] {
+        assert native_name_report(source)? == expected
+    }
+}
+
+test "native GlobalUsedAsLocal follows the functions that use a global" {
+    for (source, expected) in [
+        ("local function f() g = 1 print(g) end\nf()", "GlobalUsedAsLocal 1:g"),
+        ("local function f() g = 1 return function() return g end end\nf()", "GlobalUsedAsLocal 1:g"),
+        ("local function f() g = 1 end\nf()\nprint(g)", "GlobalUsedAsLocal 1:g"),
+        ("g = 1\nprint(g)", ""),
+        ("local function a() g = 1 print(g) end\nlocal function b() g = 2 print(g) end\na() b()", "GlobalUsedAsLocal 1:g"),
+        ("local function a() g = 1 print(g) end\nlocal function b() print(g) end\na() b()", ""),
+        ("local function a() if a then g = 1 end print(g) end\nlocal function b() g = 1 end\na() b()", ""),
+        ("local function a() g = 1 end\nlocal function b() g = g end\na() b()", "GlobalUsedAsLocal 1:g"),
+        ("local function f() repeat g = 1 until g == 2 end\nf()", "GlobalUsedAsLocal 1:g"),
+        ("local function f() _ = 1 end\nf()", ""),
+        ("local function f() local g = 1 g = 2 print(g) end\nf()", ""),
+    ] {
+        assert native_name_report(source)? == expected
+    }
+    for (source, inside) in [
+        ("local function f() g = 1 end\nf()", "function 'f'"),
+        ("local t = {}\nfunction t.a:m() g = 1 end", "function 'm'"),
+        ("return { key = function() g = 1 end }", "function 'key'"),
+        ("return { ['key'] = function() g = 1 end }", "one function"),
+        ("return function<T>(a: T) g = a end", "one function"),
+    ] {
+        let issues = native_name_issues(source, ["GlobalUsedAsLocal"])?
+        assert issues.len() == 1
+        assert issues[0].message == "Global 'g' is only used in $inside. Declare it with 'local'."
+    }
+}
+
+test "native DeprecatedGlobal follows what the host marks, not how a name is spelled" {
+    let marked = [("Wait", "wait"), ("Version", "")]
+    let only = ["DeprecatedGlobal"]
+    let issues = native_name_issues("Wait(5)\nVersion()", only, "{}", marked)?
+    assert issues.len() == 2
+    assert issues[0].message == "Global 'Wait' is deprecated. Use 'wait' instead."
+    assert issues[1].message == "Global 'Version' is deprecated."
+    assert native_name_report("Wait(5)\nVersion()\nwait(1)", only)? == ""
+    let hidden = "local Wait = print\nWait(5)\nlocal t = {}\nt.Version = 1\nreturn function(Version) return Version end"
+    assert native_name_report(hidden, only, "{}", marked)? == ""
+}
+
+test "native name rules report only what is on" {
+    let source = "local a, a = 1, 2\nmath = {}\nlocal function f() end"
+    assert native_name_report(source, ["FunctionUnused"])? == "FunctionUnused 3:f"
+    assert native_name_report(source, ["UnreachableCode"])? == ""
+}

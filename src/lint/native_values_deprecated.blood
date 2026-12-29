@@ -1,0 +1,195 @@
+namespace luau_lsp
+
+/// The deprecated functions that the file declares with a statement.
+priv struct DeprecatedFunctions {
+    /// In order of `first`.
+    bodies: Vec<DeprecatedBody> = [],
+    /// By `function_key`, those that belong to a global of the file. Globals have no known type.
+    globals: Map<str, Deprecation> = [],
+    /// What `deprecated_member` said, by class and name. It reads the whole text of a class.
+    members: Map<str, Option<(str, str)>> = [],
+}
+
+/// A function does not report its own uses of itself.
+priv struct DeprecatedBody {
+    first: u32,
+    end: u32,
+    key: Option<str>,
+    ty: Option<TypeId>,
+}
+
+priv fn deprecated_functions(document: Document, types: LocalTypes) -> DeprecatedFunctions {
+    let file = parsed_file(document)
+    let tree: view Tree = document.tree
+    let facts = DeprecatedFunctions {}
+    for node in tree.nodes {
+        if !(node.kind is .Function | .LocalFunction) { continue }
+        let list = first_child(tree, node)
+        let advice: Option<Deprecation> = if list.kind == .AttributeList { read_deprecation(file, list) } else { .None }
+        // A later function with the same name replaces the one before.
+        if advice.is_none() && facts.globals.is_empty() { continue }
+        let name = declared_name(tree, node)
+        let key: Option<str> = if node.kind == .LocalFunction {
+            if binding_at(document.resolution, name.first) is .Some(id) { .Some("#${id.raw}") } else { .None }
+        } else { function_key(document, name) }
+        if node.kind == .Function && key is .Some(path) && !path.starts_with("#") {
+            if advice is .Some(found) { facts.globals.insert(path.clone(), found) } else { let _ = facts.globals.remove(path) }
+        }
+        if advice.is_none() { continue }
+        let ty = type_of_body(types.signatures, last_child_index(tree, node))
+        facts.bodies.push(DeprecatedBody { first: node.first, end: node.end, key: move key, ty })
+    }
+    facts
+}
+
+/// Reports a name or member that is deprecated or holds a deprecated function.
+priv fn native_deprecated(
+    mut state: LintState, document: Document, types: LocalTypes, mut facts: DeprecatedFunctions, node: Node,
+) {
+    let tree: view Tree = document.tree
+    let file = parsed_file(document)
+    if node.kind == .Name {
+        let .Some(reference) = reference_at(document.resolution, node.first) else { return }
+        if !(reference.target is .Bound(_) | .Global) || reference.access == .Write || is_function_name(document, node) { return }
+        let ty = name_type(document, types, node.first)
+        // Luau looks at each form of a function only where it is a member.
+        if ty is .Some(known) && signature_of(types.store, opened_part(types, known)).is_none() { return }
+        let .Some(advice) = used_deprecation(mut state, document, types, facts, node, ty) else { return }
+        let name = token_str(file, file.tokens[node.first.to_u64()])
+        emit_lint(
+            mut state, "DeprecatedApi", node_span(document, node),
+            "Function '$name' is deprecated${advice_text(document, types, advice)}",
+        )
+        return
+    }
+    let field = last_child(tree, node)
+    if field.kind != .Name || is_function_name(document, node) { return }
+    let owner = first_child(tree, node)
+    let name = token_str(file, file.tokens[field.first.to_u64()])
+    let span = node_span(document, node)
+    let receiver = types.receivers.lookup(token_before(file.tokens, field.first))
+    if name is "getn" | "foreach" | "foreachi" && is_table_library(mut state, document, types, owner, receiver) {
+        let advice = if name == "getn" { ", use '#' instead" } else { "" }
+        emit_lint(mut state, "DeprecatedApi", span, "Member 'table.$name' is deprecated$advice")
+        return
+    }
+    if receiver is .Some(ty) && class_index(types, ty) is .Some(class) {
+        let key = "$class.$name"
+        if !facts.members.contains(key) { facts.members.insert(key.clone(), deprecated_member(types, class, name)) }
+        if facts.members.get_view(key) is .Some(.Some((path, instead))) {
+            let advice = if instead.is_empty() { "" } else { ", use '$instead' instead" }
+            emit_lint(mut state, "DeprecatedApi", span, "Member '$path' is deprecated$advice")
+            return
+        }
+    }
+    // The recorded type can be the one form that a call selects. Finding the others takes longer.
+    let plain = types.sites.lookup(field.first) is .Some(site) && type_deprecation(types, site.ty).is_none()
+    let ty: Option<TypeId> = if plain { .None } else { callee_type(document, types, node) }
+    let .Some(advice) = used_deprecation(mut state, document, types, facts, node, ty) else { return }
+    let path = if owner.kind == .Name && target_at(document, owner.first) == .Some(.Global) {
+        "${token_str(file, file.tokens[owner.first.to_u64()])}.$name"
+    } else { move name }
+    emit_lint(
+        mut state, "DeprecatedApi", span, "Member '$path' is deprecated${advice_text(document, types, advice)}",
+    )
+}
+
+/// Whether `node` is what a `function` statement declares, or the start of it.
+priv fn is_function_name(document: Document, node: Node) -> bool {
+    let at = node.first.to_u64()
+    while at > 0 {
+        at -= 1
+        let kind = document.tokens[at].kind
+        if !(kind is .Comment | .BlockComment) { return kind == .ReservedFunction }
+    }
+    false
+}
+
+/// The deprecation of the function that `node` reads, unless it reads it inside that function.
+priv fn used_deprecation(
+    mut state: LintState, document: Document, types: LocalTypes, facts: DeprecatedFunctions, node: Node, ty: Option<TypeId>,
+) -> Option<Deprecation> {
+    let advice: Option<Deprecation> = if ty is .Some(known) { type_deprecation(types, known) } else { .None }
+    if advice.is_none() && facts.globals.is_empty() { return .None }
+    let key = function_key(document, node)
+    if advice.is_none() { advice = facts.globals.lookup(key.clone()?) }
+    let found = advice?
+    if !lint_step(mut state, facts.bodies.len()) { return .None }
+    for body in facts.bodies {
+        if node.first < body.first || node.first >= body.end { continue }
+        if key.is_some() && body.key == key { return .None }
+        if ty is .Some(used) && body.ty is .Some(own) && signature_of(types.store, opened_part(types, used)) == signature_of(types.store, own) {
+            return .None
+        }
+    }
+    .Some(found)
+}
+
+priv fn advice_text(document: Document, types: LocalTypes, advice: Deprecation) -> str {
+    let text = ""
+    let file = parsed_file(document)
+    if advice.instead is .Some(token) && type_literal(types.store, file, token) is .Some(name) {
+        text.push(", use '${std.text.from_utf8_lossy(name)}' instead")
+    }
+    if advice.reason is .Some(token) && type_literal(types.store, file, token) is .Some(reason) {
+        text.push(". ${std.text.from_utf8_lossy(reason)}")
+    }
+    text
+}
+
+/// Whether `owner` is Luau's own `table`, by its name or through a variable that holds it.
+priv fn is_table_library(
+    mut state: LintState, document: Document, types: LocalTypes, owner: Node, receiver: Option<TypeId>,
+) -> bool {
+    if !builtin_active(types, "table") { return false }
+    if names_global(document, owner, b"table") {
+        return lint_step(mut state, document.resolution.references.len()) && !is_written(document, owner.first, .Global)
+    }
+    receiver.is_some() && types.environment.values.lookup("table") == receiver
+}
+
+/// Reports `getfenv` and `setfenv` for a level of the call stack. Luau accepts them for a function.
+priv fn native_environment_call(mut state: LintState, document: Document, types: LocalTypes, call: Node) {
+    let tree = document.tree
+    let callee = first_child(tree, call)
+    let read = names_global(document, callee, b"getfenv")
+    if !read && !names_global(document, callee, b"setfenv") { return }
+    let arguments = last_child(tree, call)
+    if arguments.child_count == 0 || !is_numeric(document, types, first_child(tree, arguments)) { return }
+    let message = if read {
+        "Function 'getfenv' is deprecated; consider using 'debug.info' instead"
+    } else {
+        "Function 'setfenv' is deprecated"
+    }
+    emit_lint(mut state, "DeprecatedApi", node_span(document, call), message)
+}
+
+/// Whether `node` is known to give a number.
+priv fn is_numeric(document: Document, types: LocalTypes, node: Node) -> bool {
+    let tree: view Tree = document.tree
+    let value = ungrouped(tree, node)
+    loop {
+        let operator = match value.kind {
+            .Number => return true,
+            .Binary => operator_kind(document, value),
+            .Unary => document.tokens[value.first.to_u64()].kind,
+            _ => break,
+        }
+        if value.kind == .Unary {
+            if operator == .Hash { return true }
+            if operator != .Minus { return false }
+        } else {
+            if !(operator is .Plus | .Minus | .Star | .Slash | .FloorDiv | .Percent | .Caret) { return false }
+            if !is_numeric(document, types, last_child(tree, value)) { return false }
+        }
+        value = ungrouped(tree, first_child(tree, value))
+    }
+    if value.kind == .Cast {
+        let name = last_child(tree, value)
+        if name.kind == .TypeName && target_at(document, name.first) == .Some(.UnresolvedType)
+            && name_text(parsed_file(document), name.first) == b"number"
+        { return true }
+    }
+    let .Some(ty) = native_type(document, types, value) else { return false }
+    types.store.nodes[opened_part(types, ty).raw.to_u64()] == TypeNode.Primitive(.Number)
+}

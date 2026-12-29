@@ -1,0 +1,284 @@
+namespace luau_lsp
+
+/// The globals that a file names, and each place where it does, in source order.
+priv struct NativeGlobals {
+    names: Map<str, u32> = [],
+    items: Vec<NativeGlobal> = [],
+    places: Vec<NativeGlobalPlace> = [],
+}
+
+@derive(Copy)
+priv struct NativeGlobal {
+    first: u32,
+    builtin: bool,
+    assigned: bool = false,
+    used: bool = false,
+    /// The name in the last `function` statement that defines the global.
+    function: Option<u32> = .None,
+}
+
+/// `global` is an index into `NativeGlobals.items`.
+@derive(Copy)
+priv struct NativeGlobalPlace {
+    token: u32,
+    global: u32,
+    written: bool,
+}
+
+/// Follows the order in which code runs to see which functions a global stays inside of.
+priv struct NativeGlobalWalk {
+    /// Starts with the whole file.
+    functions: Vec<NativeFunction>,
+    current: u32 = 0,
+    uses: Vec<NativeGlobalUse>,
+    /// Each function with a global that it always assigns before what follows.
+    assigned: Set<(u32, u32)> = [],
+}
+
+@derive(Copy)
+priv struct NativeFunction {
+    parent: u32,
+    depth: u32,
+    /// The name, or the `function` keyword if there is none.
+    token: u32,
+    conditional: bool = false,
+}
+
+@derive(Copy)
+priv struct NativeGlobalUse {
+    first: Option<u32> = .None,
+    /// The innermost function around all uses.
+    function: u32 = 0,
+    /// A function reads the global before it assigns it.
+    read_early: bool = false,
+    file_level: bool = false,
+}
+
+priv fn native_globals(document: Document, types: LocalTypes, facts: NativeNameFacts) -> NativeGlobals {
+    let file = parsed_file(document)
+    let result = NativeGlobals {}
+    for reference in document.resolution.references {
+        if !native_names_a_global(document, facts, reference) { continue }
+        let name = token_str(file, file.tokens[reference.token.to_u64()])
+        let id = if result.names.lookup(name) is .Some(known) {
+            known
+        } else {
+            let added = result.items.len().to_u32()
+            result.items.push(NativeGlobal { first: reference.token, builtin: types.environment.values.contains(name) })
+            result.names.insert(move name, added)
+            added
+        }
+        if in_ranges(facts.typeofs, reference.token) { continue }
+        let at = id.to_u64()
+        let written = reference.access == .Write
+        if written { result.items[at].assigned = true }
+        if facts.sites.functions.contains(reference.token) {
+            result.items[at].function = .Some(reference.token)
+        } else {
+            result.items[at].used = true
+        }
+        result.places.push(NativeGlobalPlace { token: reference.token, global: id, written })
+    }
+    result
+}
+
+/// Luau takes a type that a type function uses as a value for a global.
+priv fn native_names_a_global(document: Document, facts: NativeNameFacts, reference: Reference) -> bool {
+    match reference.target {
+        .Global => !facts.sites.prefixes.contains(reference.token),
+        .Bound(id) => {
+            document.resolution.bindings[id.raw.to_u64()].space == .Type
+                && in_ranges(facts.sites.sandboxes, reference.token)
+                && !facts.type_names.contains(reference.token)
+        }
+        _ => false,
+    }
+}
+
+priv fn native_lint_globals(
+    mut state: LintState,
+    document: Document,
+    types: LocalTypes,
+    facts: NativeNameFacts,
+    globals: NativeGlobals,
+) {
+    let file = parsed_file(document)
+    let known = types.environment.active && types.reliable_globals
+    // In the other modes the type checker reports them.
+    let unknown = known && types.mode == .Nocheck && lint_enabled(state, "UnknownGlobal")
+    let deprecated = !types.environment.deprecated.is_empty() && lint_enabled(state, "DeprecatedGlobal")
+    let local = false
+    for place in globals.places {
+        let global = globals.items[place.global.to_u64()]
+        let span = token_span(file, place.token)
+        if unknown && !global.assigned && !global.builtin {
+            emit_lint(mut state, "UnknownGlobal", span, "Unknown global ${quoted_name(file, place.token)}.")
+        }
+        if deprecated && types.environment.deprecated.lookup(token_str(file, file.tokens[place.token.to_u64()])) is .Some(instead) {
+            let message = "Global ${quoted_name(file, place.token)} is deprecated."
+            if !instead.is_empty() { message.push(" Use '$instead' instead.") }
+            emit_lint(mut state, "DeprecatedGlobal", span, message)
+        }
+        if !place.written { continue }
+        if global.builtin {
+            let message = "This replaces the built-in global ${quoted_name(file, place.token)}. Use a local or another name."
+            emit_lint(mut state, "BuiltinGlobalWrite", span, message)
+        } else {
+            local = true
+        }
+    }
+    if lint_enabled(state, "FunctionUnused") {
+        for global in globals.items {
+            if global.used { continue }
+            let .Some(name) = global.function else { continue }
+            if name_text(file, name)[0] == '_' { continue }
+            let message = "Function ${quoted_name(file, name)} is never used. Start its name with '_' if that is intended."
+            emit_lint(mut state, "FunctionUnused", token_span(file, name), message)
+        }
+    }
+    if local && known && lint_enabled(state, "GlobalUsedAsLocal") { native_lint_local_globals(mut state, document, globals) }
+}
+
+priv fn native_lint_local_globals(mut state: LintState, document: Document, globals: NativeGlobals) {
+    let file = parsed_file(document)
+    let walk = NativeGlobalWalk {
+        functions: [NativeFunction { parent: 0, depth: 0, token: 0 }],
+        uses: Vec.filled(globals.items.len(), NativeGlobalUse {}),
+    }
+    native_walk(mut walk, document, globals, document.tree.nodes[document.tree.root.to_u64()])
+    for i in 0..globals.items.len() {
+        let global = globals.items[i]
+        let use = walk.uses[i]
+        let .Some(first) = use.first else { continue }
+        if !global.assigned || global.builtin || name_text(file, first) == b"_" { continue }
+        let name = quoted_name(file, first)
+        if use.function != 0 {
+            let token = walk.functions[use.function.to_u64()].token
+            let inside = if is_name(file, token) { "function ${quoted_name(file, token)}" } else { "one function" }
+            let message = "Global $name is only used in $inside. Declare it with 'local'."
+            emit_lint(mut state, "GlobalUsedAsLocal", token_span(file, first), message, .Some(token_span(file, token)))
+        } else if !use.read_early && !use.file_level {
+            let message = "Global $name is always assigned before it is read. Declare it with 'local'."
+            emit_lint(mut state, "GlobalUsedAsLocal", token_span(file, first), message)
+        }
+    }
+}
+
+/// The parser's limit on nesting bounds the recursion.
+priv fn native_walk(mut walk: NativeGlobalWalk, document: Document, globals: NativeGlobals, node: Node) {
+    let tree = document.tree
+    match node.kind {
+        .Typeof | .TypeName => {}
+        .Name => native_read_global(mut walk, globals, node.first),
+        .FunctionExpr => native_walk_function(mut walk, document, globals, node, .None),
+        .LocalFunction | .TypeFunction => {
+            native_walk_function(mut walk, document, globals, node, .Some(declared_name(tree, node).first))
+        }
+        .Function => {
+            let target = declared_name(tree, node)
+            if target.kind == .Name { native_write_global(mut walk, globals, target.first, true) }
+            native_walk(mut walk, document, globals, target)
+            let name = if target.kind == .Name { target } else { last_child(tree, target) }
+            native_walk_function(mut walk, document, globals, node, .Some(name.first))
+        }
+        .Field => {
+            let value = last_child(tree, node)
+            if value.kind == .FunctionExpr && node.child_count > 1 && is_name(parsed_file(document), node.first) {
+                native_walk_function(mut walk, document, globals, value, .Some(node.first))
+            } else {
+                native_walk_children(mut walk, document, globals, node)
+            }
+        }
+        .Assign => {
+            for id in children_of(tree, first_child(tree, node)) {
+                let target = tree.nodes[id.to_u64()]
+                if target.kind == .Name {
+                    native_write_global(mut walk, globals, target.first, false)
+                } else {
+                    native_walk(mut walk, document, globals, target)
+                }
+            }
+            native_walk(mut walk, document, globals, last_child(tree, node))
+        }
+        .If | .While | .For | .ForIn | .Repeat => {
+            let current = walk.current.to_u64()
+            let around = walk.functions[current].conditional
+            walk.functions[current].conditional = true
+            if node.kind == .Repeat {
+                // Luau looks at the condition first.
+                native_walk(mut walk, document, globals, last_child(tree, node))
+                native_walk(mut walk, document, globals, first_child(tree, node))
+            } else {
+                native_walk_children(mut walk, document, globals, node)
+            }
+            walk.functions[current].conditional = around
+        }
+        _ => native_walk_children(mut walk, document, globals, node),
+    }
+}
+
+priv fn native_walk_children(mut walk: NativeGlobalWalk, document: Document, globals: NativeGlobals, node: Node) {
+    for id in children_of(document.tree, node) { native_walk(mut walk, document, globals, document.tree.nodes[id.to_u64()]) }
+}
+
+/// `owner` ends with the body of the function.
+priv fn native_walk_function(
+    mut walk: NativeGlobalWalk,
+    document: Document,
+    globals: NativeGlobals,
+    owner: Node,
+    name: Option<u32>,
+) {
+    let body = last_child(document.tree, owner)
+    let around = walk.current
+    walk.current = walk.functions.len().to_u32()
+    walk.functions.push(NativeFunction {
+        parent: around,
+        depth: walk.functions[around.to_u64()].depth + 1,
+        token: name ?? token_before(document.tokens, body.first),
+    })
+    native_walk_children(mut walk, document, globals, body)
+    walk.current = around
+}
+
+priv fn native_read_global(mut walk: NativeGlobalWalk, globals: NativeGlobals, token: u32) {
+    let .Some(id) = native_global_at(globals, token) else { return }
+    if walk.current != 0 && !walk.assigned.contains((walk.current, id)) { walk.uses[id.to_u64()].read_early = true }
+    native_track_global(mut walk, id, token)
+}
+
+priv fn native_write_global(mut walk: NativeGlobalWalk, globals: NativeGlobals, token: u32, function: bool) {
+    let .Some(id) = native_global_at(globals, token) else { return }
+    if function {
+        walk.uses[id.to_u64()].file_level = walk.current == 0
+    } else if walk.current == 0 {
+        walk.uses[id.to_u64()].file_level = true
+    } else if !walk.functions[walk.current.to_u64()].conditional {
+        let _ = walk.assigned.insert((walk.current, id))
+    }
+    native_track_global(mut walk, id, token)
+}
+
+priv fn native_global_at(globals: NativeGlobals, token: u32) -> Option<u32> {
+    let places = globals.places.view_of()
+    let i = std.slice.partition_point(places, { place => place.token < token })
+    if i < places.len() && places[i].token == token { .Some(places[i].global) } else { .None }
+}
+
+priv fn native_track_global(mut walk: NativeGlobalWalk, id: u32, token: u32) {
+    let at = id.to_u64()
+    if walk.uses[at].first.is_none() {
+        walk.uses[at].first = .Some(token)
+        walk.uses[at].function = walk.current
+        return
+    }
+    let a = walk.uses[at].function
+    let b = walk.current
+    while a != b {
+        let one = walk.functions[a.to_u64()]
+        let other = walk.functions[b.to_u64()]
+        if one.depth >= other.depth { a = one.parent }
+        if other.depth >= one.depth { b = other.parent }
+    }
+    walk.uses[at].function = a
+}

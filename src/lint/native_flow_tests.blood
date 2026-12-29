@@ -1,0 +1,295 @@
+namespace luau_lsp
+
+/// What only `code` reports, in the order of the source.
+priv fn flow_issues(document: Document, code: str, mode: CheckMode = .Nonstrict) -> Vec<Diagnostic> {
+    let types = infer_local_types(document)
+    types.mode = mode
+    let state = LintState {}
+    state.levels.insert(code.clone(), .Warning)
+    native_flow(mut state, document, types)
+    std.slice.sort_by_key(mut state.issues, { issue => issue.span.start })
+    state.issues
+}
+
+/// The source under each report, joined by ` | `, with that under its related span after a `<`.
+priv fn flow_spans(source: str, code: str, mode: CheckMode = .Nonstrict) -> str fails { std.sys.IoError } {
+    let texts: Vec<str> = []
+    for issue in flow_issues(resolved_text(source)?, code, mode) {
+        assert issue.code == code
+        let text = source[issue.span.start.to_u64()..issue.span.end.to_u64()].clone()
+        if issue.related is .Some(related) {
+            text = "$text < ${source[related.start.to_u64()..related.end.to_u64()]}"
+        }
+        texts.push(move text)
+    }
+    std.text.join(texts, " | ")
+}
+
+priv fn flow_messages(source: str, code: str) -> str fails { std.sys.IoError } {
+    std.text.join(flow_issues(resolved_text(source)?, code).map { issue => issue.message.clone() }, " | ")
+}
+
+test "code after a statement that always leaves is unreachable" {
+    for (source, expected) in [
+        ("do return 1 end\nprint(1)", "print(1) < do return 1 end"),
+        ("while f() do\ndo break end\nprint(1)\nend\nprint(2)", "print(1) < do break end"),
+        ("for i = 1, 2 do\ndo continue end\nprint(i)\nend", "print(i) < do continue end"),
+        ("error('x')\nprint(1)", "print(1) < error('x')"),
+        ("(error)('x')\nprint(1)", "print(1) < (error)('x')"),
+        ("assert(false)\nprint(1)", "print(1) < assert(false)"),
+        ("assert()\nprint(1)", "print(1) < assert()"),
+        ("f(function() do return end g() end)", "g() < do return end"),
+        // Only the first such statement of a block counts, but a function in the rest is on its own.
+        ("do return end\ndo return end\nf(function() do return end g() end)", "do return end < do return end | g() < do return end"),
+    ] {
+        assert flow_spans(source, "UnreachableCode")? == expected
+    }
+}
+
+test "branches leave only if all of them do, by the way that leaves the least" {
+    for (branches, reason) in [
+        ("if a then return 1 else return 2 end", "returns"),
+        ("if a then return 1 elseif b then error('x') else return 2 end", "returns"),
+        ("if a then error('x') else error('y') end", "errors"),
+        ("if a then break else return 1 end", "breaks"),
+        ("if a then continue else break end", "continues"),
+    ] {
+        let source = "local a, b = ...\nwhile a do\n$branches\nprint(a)\nend"
+        assert flow_messages(source, "UnreachableCode")? == "Unreachable code (previous statement always $reason)"
+    }
+    for branches in ["if a then return 1 end", "if a then return 1 elseif b then return 2 end", "if a then return 1 else print(b) end"] {
+        assert flow_spans("local a, b = ...\n$branches\nprint(a)", "UnreachableCode")? == ""
+    }
+}
+
+test "code that can run, or is there on purpose, is not unreachable" {
+    for source in [
+        "error('x')\nreturn 1",
+        "while true do end\nprint(1)",
+        "repeat do return 1 end until f()\nprint(1)",
+        "assert((false))\nprint(1)",
+        "assert(f())\nprint(1)",
+        // Not the global that never returns.
+        "local error = print\nerror('x')\nprint(1)",
+        "local function report(error)\nerror('x')\nprint(1)\nend",
+        "local assert = print\nassert(false)\nprint(1)",
+        "local t = { error = print }\nt.error('x')\nprint(1)",
+    ] {
+        assert flow_spans(source, "UnreachableCode")? == ""
+    }
+    // Only the call itself goes with a `return`.
+    assert flow_spans("do error('x') end\nreturn 1", "UnreachableCode")? == "return 1 < do error('x') end"
+}
+
+test "a path without a return stands out in a function that returns values" {
+    for (body, expected) in [
+        ("if a then\nreturn 1\nend", "end < return 1"),
+        ("if a then return 1 end", "if a then return 1 end < return 1"),
+        ("if a then\nelse\nreturn 1\nend", "else < return 1"),
+        ("if a then return 1 end\nprint(a)", "print(a) < return 1"),
+        ("while true do\nif a then return 1 end\nif a then break end\nend", "end < return 1"),
+        ("while (true) do\nif a then return 1 end\nend", "end < return 1"),
+        ("repeat\nif a then return 1 end\nuntil 'é'", "'é' < return 1"),
+        ("if a then return 1 end\nif a then return 2 end\ndo end", "do end < return 1"),
+    ] {
+        assert flow_spans("local function f(a)\n$body\nend", "ImplicitReturn")? == expected
+    }
+    for body in [
+        "if a then return end",
+        "if a then return 1 end\nreturn",
+        "if a then return 1 else error('x') end",
+        "if a then return 1 end\nassert(false)",
+        "while true do if a then return 1 end end",
+        "repeat if a then return 1 end until false",
+        "repeat return 1 until a",
+        "while true do if a then return 1 end while a do break end end",
+        "print(function() return 1 end)",
+    ] {
+        assert flow_spans("local function f(a)\n$body\nend", "ImplicitReturn")? == ""
+    }
+}
+
+test "a function without a return is named by the last part of its name" {
+    for (start, subject) in [
+        ("function g(a)", "Function 'g'"),
+        ("local function g(a)", "Function 'g'"),
+        ("function t.a.b(a)", "Function 'b'"),
+        ("function t:m(a)", "Function 'm'"),
+        ("t.f = function(a)", "Function"),
+    ] {
+        assert flow_messages("$start\nif a then return 1 end\nend", "ImplicitReturn")?
+            == "$subject can implicitly return no values even though there's an explicit return at line 2; add explicit return to silence"
+    }
+}
+
+test "strict mode leaves the missing return to the type checker" {
+    let source = "local function f(a)\nif a then return 1 end\nend"
+    for (mode, reported) in [(CheckMode.Nocheck, true), (.Nonstrict, true), (.Strict, false)] {
+        assert flow_spans(source, "ImplicitReturn", mode)?.is_empty() != reported
+        assert !flow_spans("do return end\nprint(1)", "UnreachableCode", mode)?.is_empty()
+    }
+}
+
+test "a second statement on a line is reported once" {
+    for (source, expected) in [
+        ("f() g()", "g()"),
+        ("f() g() h()", "g()"),
+        ("f(); g() h()", "h()"),
+        ("local a = 1 local b = 2", "local b = 2"),
+        ("f([[\n]]) g()", "g()"),
+        ("local a = f() do g() end", ""),
+        ("export local a = f() do g() end", ""),
+        ("f() do g() end", "do g() end"),
+        ("f(); g(); h()", ""),
+        ("f() --[[ c ]] ; g()", ""),
+        ("f()\ng()", ""),
+        ("if a then f() end", ""),
+        // The outer block goes first, and the line of its last report is the one that counts.
+        ("f() if a then g() h() end", "if a then g() h() end"),
+        ("f() if a then g() h() end\nf() g()", "if a then g() h() end | h() | g()"),
+    ] {
+        assert flow_spans(source, "SameLineStatement")? == expected
+    }
+}
+
+test "a statement goes on in a line that is no deeper than its start" {
+    for (source, expected) in [
+        ("local a = 1 +\n2", "2"),
+        ("  f(\n b, c)", "b"),
+        ("f(\na,\nb)", "a"),
+        ("if\na then f(\nb) end", "a | b"),
+        ("if a then\nelseif\nb then end", "b"),
+        ("local a = if b then {\n} elseif c then 1 else 2", ""),
+        ("  local a = if b then {\n} elseif c then 1 else 2", "elseif c then 1"),
+        ("f(function()\nreturn 1\nend,\na)", "a"),
+        ("f(\n\ta)", ""),
+        ("local a =\n\tb", ""),
+        ("f(function()\ng()\nend)", ""),
+        ("local t = {\na,\nb = 1 }", ""),
+        ("repeat\nuntil\na", ""),
+        ("a\n.b\n:c()", ""),
+        ("local a: typeof(\nb) = 1", ""),
+        ("local function f(\na,\n...)\nend", ""),
+    ] {
+        assert flow_spans(source, "MultiLineStatement")? == expected
+    }
+}
+
+test "a loop without a step can miss its end" {
+    for (range, message) in [
+        ("#t, 1", "For loop should iterate backwards; did you forget to specify -1 as step?"),
+        ("8, 1", "For loop should iterate backwards; did you forget to specify -1 as step?"),
+        ("0x10, 1_0", "For loop should iterate backwards; did you forget to specify -1 as step?"),
+        ("1.3, 7.5", "For loop ends at 7.3 instead of 7.5; did you forget to specify step?"),
+        ("0.7, 5.9", "For loop ends at 5.7 instead of 5.9; did you forget to specify step?"),
+        ("1, 1234567.5", "For loop ends at 1234567 instead of 1234567.5; did you forget to specify step?"),
+        ("0, #t", "For loop starts at 0, but arrays start at 1"),
+        (
+            "#t, 0",
+            "For loop should iterate backwards; did you forget to specify -1 as step? Also consider changing 0 to 1 since arrays start at 1",
+        ),
+    ] {
+        assert flow_messages("local t = {}\nfor i = $range do end", "ForRange")? == message
+        assert flow_spans("local t = {}\nfor i = $range do end", "ForRange")? == range
+        assert flow_spans("local t = {}\nfor i = $range, 1 do end", "ForRange")? == ""
+    }
+    for range in ["1, #t", "1, 8", "1, 1", "(0), #t", "#t, 2", "-1, 0.5", "1, 1e999", "0, #t - 1", "a, 1"] {
+        assert flow_spans("local t = {}\nfor i = $range do end", "ForRange")? == ""
+    }
+}
+
+test "values and variables that do not pair up are counted" {
+    for (source, given, wanted) in [
+        ("local a, b, c = f(), 5", "2", "3"),
+        ("a, b = 1", "1", "2"),
+        ("local a, b = (f())", "1", "2"),
+        ("local a, b = f() :: any", "1", "2"),
+    ] {
+        assert flow_messages(source, "UnbalancedAssignment")?
+            == "Assigning $given values to $wanted variables initializes extra variables with nil; add 'nil' to value list to silence"
+        assert flow_spans(source, "UnbalancedAssignment")? == source
+    }
+    assert flow_messages("local a = 1, f()", "UnbalancedAssignment")? == "Assigning 2 values to 1 variables leaves some values unused"
+    for source in [
+        "local a, b", "local a, b = f()", "local a, b, c = 1, t:m()", "local a, b = ...", "a, b, c = 1, nil", "a, b = 1, 2",
+        "if local a = f() then end",
+    ] {
+        assert flow_spans(source, "UnbalancedAssignment")? == ""
+    }
+}
+
+test "a condition repeats an earlier one of its chain" {
+    for (source, expected) in [
+        ("if a then elseif b then elseif a then end", "a < a"),
+        ("if a then elseif b then else if a then end end", ""),
+        ("x = if a then 1 elseif b then 2 elseif a then 3 else 4", "a < a"),
+        ("x = if a then 1 else if a then 2 else 3", "a < a"),
+        ("x = a and b and a", "a < a"),
+        ("x = (a and b) and (c and b)", "b < b"),
+        ("x = (a or b) and a", ""),
+        // `a and a or b` is a common way to choose.
+        ("x = a and a or b", ""),
+        ("x = a and (b or b) or c", "b < b"),
+        ("x = a and (b and b) or c", "b < b"),
+        // Luau does not look inside the operands of a chain.
+        ("x = a and f(b or b)", ""),
+        ("x = f(b or b)", "b < b"),
+        ("x = a or b or c or d or e or a", "a < a"),
+        ("x = a or b or c or d or e or f or a", ""),
+        ("local x: typeof(a and a) = 1", ""),
+        ("if local b = a then elseif local b = a then end", ""),
+        ("if a then elseif local b = a then elseif a then end", "a < a"),
+    ] {
+        assert flow_spans(source, "DuplicateCondition")? == expected
+    }
+}
+
+test "conditions are the same if their parts and values are" {
+    for (a, b, same) in [
+        ("f(1, 'x')", "f ( 1.0, \"\\x78\" )", true),
+        ("f({})", "f{}", true),
+        ("a.b[1]:c()", "a . b[0x1]:c()", true),
+        ("{ a, b = 1; [c] = 2 }", "{ a; b = 1, [c] = 2, }", true),
+        ("`x{a}\\x79`", "`x{a}y`", true),
+        ("not a", "not --[[ c ]] a", true),
+        ("a == b", "a == b", true),
+        ("(if a then 1 else 2)", "(if a then 1 else 2)", true),
+        ("a == b", "a ~= b", false),
+        ("-a", "#a", false),
+        ("a.b", "a['b']", false),
+        ("a.b()", "a:b()", false),
+        ("{ b = 1 }", "{ ['b'] = 1 }", false),
+        ("f(a)", "f((a))", false),
+        ("`x{a}`", "`y{a}`", false),
+        ("f(function() end)", "f(function() end)", false),
+        ("(a :: any)", "(a :: any)", false),
+    ] {
+        assert flow_spans("x = $a and $b", "DuplicateCondition")?.is_empty() != same
+    }
+}
+
+test "a repeated condition says where the first one is" {
+    assert flow_messages("if a then elseif a then end", "DuplicateCondition")? == "Condition has already been checked on column 4"
+    assert flow_messages("if a then\nelseif a then end", "DuplicateCondition")? == "Condition has already been checked on line 1"
+}
+
+test "a native attribute is redundant only in a native module" {
+    let source = "@native local function a() end\n@[deprecated, native] function b() end\nreturn { @native function() end }"
+    for (header, native) in [
+        ("--!native\n", true),
+        ("--!strict\n--[[ c ]]\n--!native on\n", true),
+        ("", false),
+        ("--! native\n", false),
+        ("--!nativex\n", false),
+        ("--[[!native]]\n", false),
+        ("local x = 1\n--!native\n", false),
+    ] {
+        let expected = if native { "@native | native | @native" } else { "" }
+        assert flow_spans("$header$source", "RedundantNativeAttribute")? == expected
+    }
+    assert flow_spans("--!native\n@deprecated local function native() end", "RedundantNativeAttribute")? == ""
+}
+
+test "a file with a syntax error gets no reports about its statements" {
+    assert flow_spans("error('x') print(1)\nlocal a = = 1", "UnreachableCode")? == ""
+}

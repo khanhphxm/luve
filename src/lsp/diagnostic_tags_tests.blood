@@ -1,0 +1,152 @@
+namespace luau_lsp
+
+@derive(std.Json)
+priv struct TaggedProblem {
+    code: str,
+    tags: Option<Vec<u64>> = .None,
+    relatedInformation: Vec<WireRelated> = [],
+}
+
+@derive(std.Json)
+priv struct TaggedPublish {
+    uri: str,
+    version: Option<i32> = .None,
+    diagnostics: Vec<TaggedProblem>,
+}
+
+@derive(std.Json)
+priv struct TaggedReport {
+    items: Vec<TaggedProblem>,
+}
+
+@derive(std.Json)
+priv struct TaggedReports {
+    items: Vec<TaggedReport>,
+}
+
+@derive(std.Json)
+priv struct TaggedAction {
+    title: str,
+    diagnostics: Vec<TaggedProblem> = [],
+}
+
+priv const TAGGED_SOURCE: str = "local spare = 1\\nreturn table.getn({ 1 })"
+
+/// Each problem as its code and tags, with a `+` if it has a related location.
+priv fn tag_lines(problems: [TaggedProblem]) -> str {
+    let lines: Vec<str> = []
+    for problem in problems {
+        let line = problem.code.clone()
+        if problem.tags is .Some(tags) {
+            for tag in tags { line.push(" $tag") }
+        }
+        if !problem.relatedInformation.is_empty() { line.push(" +") }
+        lines.push(line)
+    }
+    std.text.join(lines, ", ")
+}
+
+/// What is published while the client sends `messages`, each only once the server is idle.
+priv fn tagged_reports(offered: str, messages: [str]) -> Vec<str> fails { FrameError, std.Malformed, std.sys.IoError, std.json.Bad } {
+    let capabilities = "{\"textDocument\":{\"publishDiagnostics\":{\"versionSupport\":true,\"tagSupport\":{\"valueSet\":$offered}}}}"
+    let .Send(first) = started(capabilities) else { assert false }
+    let input: Vec<str> = [move first]
+    for message in messages { input.push(message.clone()) }
+    provide { std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Stdio.Capture.feed_text(framed(input))
+        serve_turns([])
+        let r = frame_reader()
+        feed(mut r, std.sys.Stdio.Capture.stdout_bytes())
+        let lines: Vec<str> = []
+        for body in bodies(mut r)? {
+            let message = std.json.Cursor.new(std.bytes.of_str(body))
+            if message.get_field("method")?.is_none() { continue }
+            let report = message.field("params")?.decode<TaggedPublish>()?
+            lines.push("${report.uri.replace("file:///w/", "")} v${report.version ?? 0}: ${tag_lines(report.diagnostics)}")
+        }
+        lines
+    }
+}
+
+test "published problems have the tags that the client offers, and no others" {
+    for (offered, expected) in [
+        ("[1,2]", "x.luau v4: LocalUnused 1, DeprecatedApi 2"),
+        ("[1]", "x.luau v4: LocalUnused 1, DeprecatedApi"),
+        ("[2,9]", "x.luau v4: LocalUnused, DeprecatedApi 2"),
+        ("[]", "x.luau v4: LocalUnused, DeprecatedApi"),
+    ] {
+        assert tagged_reports(offered, [did_open(FILE_WITH_WRITE, 4, TAGGED_SOURCE)])? == [expected.clone()]
+    }
+}
+
+test "reports sent again for new settings keep their tags" {
+    let sent = tagged_reports("[1,2]", [
+        did_open(FILE_WITH_WRITE, 4, TAGGED_SOURCE),
+        did_open(OPENED_SETTINGS, 1, r#"{\"diagnostics\":{\"severity\":{\"LocalUnused\":\"error\"}}}"#),
+    ])?
+    assert sent == [
+        "x.luau v4: LocalUnused 1, DeprecatedApi 2", "luau-lsp.jsonc v1: ", "x.luau v4: LocalUnused 1, DeprecatedApi 2",
+    ]
+}
+
+test "reports sent again for a changed module have tags" {
+    let sent = tagged_reports("[1,2]", [
+        did_open(TYPE_API, 1, "return { value = 'x' }"),
+        did_open(TYPE_MAIN, 7, "--!strict\\nlocal spare = 1\\nlocal label: string = require('./Api').value\\nreturn label"),
+        did_change(TYPE_API, 2, "return { value = 1 }"),
+    ])?
+    assert sent == [
+        "Api.luau v1: ", "Main.luau v7: LocalUnused 1", "Api.luau v2: ", "Main.luau v7: LocalUnused 1, type-mismatch",
+    ]
+}
+
+test "a pulled report and the problems of an action have tags and related locations" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([])?
+        server.pull_diagnostics = true
+        server.diagnostic_unnecessary = true
+        server.diagnostic_deprecated = true
+        server.related_information = true
+        server.code_actions = true
+        let source = "@deprecated\nlocal function old() end\nlocal spare = old()\ndo local old = 1\nprint(old) end"
+        insert_document(mut server.documents, IMPORTER.clone(), 1, source)
+        let out = std.bytes.Bytes.new()
+        let request = request_for(1, "diagnostic", IMPORTER)
+        assert handle_message(std.bytes.of_str(request), mut server, mut out).is_none()
+        let .Result { raw } = lifecycle_outcome(out)? else { assert false }
+        let items = std.json.decode<TaggedReport>(raw)?.items
+        assert tag_lines(items) == "LocalUnused 1, DeprecatedApi 2, LocalShadow +"
+
+        let line = "{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":3,\"character\":16}}"
+        let .Result { raw } = action_outcome(mut server, IMPORTER, line, "{\"diagnostics\":[]}")? else { assert false }
+        let seen: Set<str> = []
+        for action in std.json.decode<Vec<TaggedAction>>(raw)? {
+            for problem in action.diagnostics {
+                let _ = seen.insert(tag_lines([problem.clone()]))
+            }
+        }
+        assert std.text.join([line.clone() for line in seen.items_view()], ", ") == "LocalUnused 1, DeprecatedApi 2, LocalShadow +"
+    }
+}
+
+test "problems of Selene rules get the tags of the lints they stand for" {
+    let tags = DiagnosticTags { unnecessary: true, deprecated: true }
+    assert diagnostic_tag("unused-variable", tags) == .Some(1) && diagnostic_tag("deprecated", tags) == .Some(2)
+    for code in ["UnreachableCode", "LocalShadow", "UnknownGlobal", "type-mismatch", "syntax-error"] {
+        assert diagnostic_tag(code, tags).is_none()
+    }
+}
+
+test "a report that only fits without tags is sent without them" {
+    let problem = Diagnostic { span: ByteSpan { start: 0, end: 0 }, code: "LocalUnused", severity: .Warning, message: "", related: .None }
+    let start = TEXT_START.position
+    let problems = Problems { version: .None, diagnostics: [move problem], positions: [start, start] }
+    let out = std.bytes.Bytes.new()
+    encode_problems(problems, IMPORTER, false, DiagnosticTags {}, { move buffer => begin_publish(IMPORTER, .None, move buffer) }, mut out)?
+    problems.diagnostics[0].message = std.text.repeat("x", jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES - out.len())
+    let tags = DiagnosticTags { unnecessary: true, deprecated: true }
+    out.clear()
+    encode_problems(problems, IMPORTER, false, tags, { move buffer => begin_publish(IMPORTER, .None, move buffer) }, mut out)?
+    assert out.len() == jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES
+}

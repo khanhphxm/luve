@@ -1,0 +1,241 @@
+namespace luau_lsp
+
+/// The code that a pass skips, as sorted token ranges that do not overlap.
+priv struct SkippedCode {
+    /// Luau runs no lint in an attribute.
+    attributes: Vec<(u32, u32)> = [],
+    /// Only `TableLiteral` looks inside a type.
+    typeofs: Vec<(u32, u32)> = [],
+}
+
+/// Runs the warnings of Luau 0.751 about values, with Luau's names and messages.
+priv fn native_values(mut state: LintState, document: Document, types: LocalTypes) {
+    let unknown = lint_enabled(state, "UnknownType")
+    let formats = lint_enabled(state, "FormatString")
+    let literals = lint_enabled(state, "TableLiteral")
+    let deprecated = lint_enabled(state, "DeprecatedApi")
+    let operations = lint_enabled(state, "TableOperations")
+    let choices = lint_enabled(state, "MisleadingAndOr")
+    let numbers = lint_enabled(state, "IntegerParsing")
+    let comparisons = lint_enabled(state, "ComparisonPrecedence")
+    if !(unknown || formats || literals || deprecated || operations || choices || numbers || comparisons) { return }
+    let tree: view Tree = document.tree
+    if !lint_step(mut state, tree.nodes.len()) { return }
+    let skipped = skipped_code(tree)
+    let facts = if deprecated { deprecated_functions(document, types) } else { DeprecatedFunctions {} }
+    let grown = GrownTables {}
+    for node in tree.nodes {
+        match node.kind {
+            .Name | .Number | .Unary | .Binary | .Call | .Member | .Method | .Table | .TypeTable => {}
+            _ => continue,
+        }
+        if in_ranges(skipped.attributes, node.first) { continue }
+        if literals {
+            if node.kind == .Table { native_table(mut state, document, node) }
+            if node.kind == .TypeTable { native_type_table(mut state, document, node) }
+        }
+        if in_ranges(skipped.typeofs, node.first) { continue }
+        match node.kind {
+            .Binary => {
+                if unknown { native_type_test(mut state, document, types, node) }
+                if choices { native_choice(mut state, document, node) }
+                if comparisons { native_comparison(mut state, document, node) }
+            }
+            .Number if numbers => native_number(mut state, document, node),
+            .Unary if operations => native_length(mut state, mut grown, document, types, node),
+            .Call => {
+                if formats { native_format(mut state, document, types, node) }
+                if operations { native_table_call(mut state, mut grown, document, types, node) }
+                if deprecated { native_environment_call(mut state, document, types, node) }
+            }
+            .Name | .Member | .Method if deprecated => native_deprecated(mut state, document, types, mut facts, node),
+            _ => {}
+        }
+    }
+}
+
+priv fn skipped_code(tree: Tree) -> SkippedCode {
+    let skipped = SkippedCode {}
+    for node in tree.nodes {
+        match node.kind {
+            .AttributeList => skipped.attributes.push((node.first, node.end)),
+            .Typeof => skipped.typeofs.push((node.first, node.end)),
+            _ => {}
+        }
+    }
+    join_ranges(mut skipped.attributes)
+    join_ranges(mut skipped.typeofs)
+    skipped
+}
+
+/// The call that `node` compares with a string, and that string. As in Luau, parentheses around
+/// either one hide it.
+priv fn native_type_test(mut state: LintState, document: Document, types: LocalTypes, node: Node) {
+    if !(operator_kind(document, node) is .Equal | .NotEqual) { return }
+    let call = first_child(document.tree, node)
+    let text = last_child(document.tree, node)
+    if text.kind != .String {
+        text = call
+        call = last_child(document.tree, node)
+    }
+    if call.kind != .Call || text.kind != .String { return }
+    let callee = first_child(document.tree, call)
+    let extended = names_global(document, callee, b"typeof")
+    if !extended && !names_global(document, callee, b"type") { return }
+    let .Some(value) = literal_bytes(document.text, document.tokens[text.first.to_u64()]) else { return }
+    if names_primitive(value) { return }
+    let name = std.text.from_utf8_lossy(value)
+    let known = ambient_arity(types, document, name).is_some()
+    if known && extended { return }
+    let expected = if known { " (expected primitive type)" } else { "" }
+    emit_lint(mut state, "UnknownType", node_span(document, text), "Unknown type ${quoted_field(printed(value))}$expected")
+}
+
+/// Whether `type` can return `name`.
+priv fn names_primitive(name: [u8]) -> bool {
+    let names: [[u8]; 10] = [
+        b"nil", b"boolean", b"userdata", b"number", b"string", b"table", b"function", b"thread", b"buffer", b"vector",
+    ]
+    for known in names { if name == known { return true } }
+    false
+}
+
+/// Reports `a and nil or b`, which is always `b`.
+priv fn native_choice(mut state: LintState, document: Document, node: Node) {
+    if operator_kind(document, node) != .ReservedOr { return }
+    let left = first_child(document.tree, node)
+    if left.kind != .Binary || operator_kind(document, left) != .ReservedAnd { return }
+    let first = last_child(document.tree, left)
+    let shown = if first.kind == .Nil {
+        "nil"
+    } else if first.kind == .Boolean && document.tokens[first.first.to_u64()].kind == .ReservedFalse {
+        "false"
+    } else { return }
+    emit_lint(
+        mut state, "MisleadingAndOr", node_span(document, node),
+        "The and-or expression always evaluates to the second alternative because the first alternative is $shown; consider using if-then-else expression instead",
+    )
+}
+
+/// Reports `not a == b` and `a < b < c`, which group to the left.
+priv fn native_comparison(mut state: LintState, document: Document, node: Node) {
+    let kind = operator_kind(document, node)
+    if !is_comparison(kind) { return }
+    let left = first_child(document.tree, node)
+    let right = last_child(document.tree, node)
+    // The operand that is still to be written can make this a comparison of two booleans.
+    if right.kind is .Missing | .Error { return }
+    let op = shown_operator(document, node)
+    if is_not(document, left) {
+        if is_not(document, right) { return }
+        let advice = match kind {
+            .Equal => "consider using X ~= Y, or add parentheses to silence",
+            .NotEqual => "consider using X == Y, or add parentheses to silence",
+            _ => "add parentheses to silence",
+        }
+        emit_lint(
+            mut state, "ComparisonPrecedence", node_span(document, node),
+            "not X $op Y is equivalent to (not X) $op Y; $advice",
+        )
+        return
+    }
+    if left.kind != .Binary { return }
+    let inner = operator_kind(document, left)
+    if !is_comparison(inner) { return }
+    let before = shown_operator(document, left)
+    let equality = inner is .Equal | .NotEqual || kind is .Equal | .NotEqual
+    let advice = if equality { "add parentheses to silence" } else { "did you mean X $before Y and Y $op Z?" }
+    emit_lint(
+        mut state, "ComparisonPrecedence", node_span(document, node),
+        "X $before Y $op Z is equivalent to (X $before Y) $op Z; $advice",
+    )
+}
+
+priv fn is_comparison(kind: TokenKind) -> bool {
+    kind is .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual
+}
+
+priv fn is_not(document: Document, node: Node) -> bool {
+    node.kind == .Unary && document.tokens[node.first.to_u64()].kind == .ReservedNot
+}
+
+priv fn shown_operator(document: Document, node: Node) -> str {
+    let file = parsed_file(document)
+    token_str(file, file.tokens[token_before(file.tokens, last_child(file.tree, node).first).to_u64()])
+}
+
+/// How a number literal loses digits.
+@derive(Copy, Eq, Show)
+priv enum LostDigits {
+    None,
+    Rounded,
+    BinaryOverflow,
+    HexOverflow,
+}
+
+priv fn native_number(mut state: LintState, document: Document, node: Node) {
+    let message = match lost_digits(name_text(parsed_file(document), node.first)) {
+        .None => return,
+        .Rounded => "Number literal exceeded available precision and was truncated to closest representable number",
+        .BinaryOverflow => "Binary number literal exceeded available precision and was truncated to 2^64",
+        .HexOverflow => "Hexadecimal number literal exceeded available precision and was truncated to 2^64",
+    }
+    emit_lint(mut state, "IntegerParsing", node_span(document, node), message)
+}
+
+/// The most digits in a finite number.
+priv const MAX_DECIMAL_DIGITS: u64 = 309
+
+/// Luau only looks at whole numbers without a fraction or an exponent.
+priv fn lost_digits(text: [u8]) -> LostDigits {
+    // No shorter text can need more than 53 bits.
+    if text.len() < 16 { return .None }
+    let radix: u64 = 10
+    let at: u64 = 0
+    if text[0] == '0' {
+        at = 1
+        while byte_at(text, at) == '_' { at += 1 }
+        match byte_at(text, at) {
+            'x' | 'X' => radix = 16,
+            'b' | 'B' => radix = 2,
+            _ => at = 0,
+        }
+        if radix != 10 { at += 1 }
+    }
+    let padded = radix == 10 && text[0] == '0'
+    // The value in groups of 32 bits, from the lowest.
+    let limbs: Vec<u64> = []
+    let digits: u64 = 0
+    let excess = false
+    for i in at..text.len() {
+        if text[i] == '_' { continue }
+        let digit = std.num.digit_value(text[i]).to_u64()
+        if digit >= radix { return .None }
+        if excess || digit == 0 && limbs.is_empty() { continue }
+        let carry = digit
+        for j in 0..limbs.len() {
+            let next = limbs[j] * radix + carry
+            limbs[j] = next & 0xFFFF_FFFF
+            carry = next >> 32
+        }
+        if carry > 0 { limbs.push(carry) }
+        digits += 1
+        excess = if radix == 10 { digits > MAX_DECIMAL_DIGITS } else { limbs.len() > 2 }
+    }
+    if excess { return if radix == 10 { .Rounded } else if radix == 2 { .BinaryOverflow } else { .HexOverflow } }
+    if limbs.is_empty() { return .None }
+    let top = limbs[limbs.len() - 1]
+    let width = limbs.len() * 32
+    while top & 0x8000_0000 == 0 {
+        top = top << 1
+        width -= 1
+    }
+    if width <= 53 { return .None }
+    // Luau compares the digits with those of the value, so zeros before them count as a loss.
+    if padded { return .Rounded }
+    // Luau converts 2^64 back to the largest integer, so that one looks exact to it.
+    if radix != 10 && width == 64 && limbs[0] == 0xFFFF_FFFF && limbs[1] == 0xFFFF_FFFF { return .None }
+    let low: u64 = 0
+    while limbs[low / 32] >> (low % 32) & 1 == 0 { low += 1 }
+    if width - low > 53 || width > 1024 { .Rounded } else { .None }
+}

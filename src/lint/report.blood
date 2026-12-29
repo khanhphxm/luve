@@ -1,18 +1,27 @@
 namespace luau_lsp
 
+/// The most steps of work that the rules of one linter take in a file.
+priv const MAX_LINT_WORK: u64 = 262_144
+
 priv struct LintState {
     issues: Vec<Diagnostic> = [],
-    left: u64 = 262_144,
+    left: u64 = MAX_LINT_WORK,
     options: LintOptions = LintOptions {},
     levels: Map<str, Severity> = [],
     disabled: Set<str> = [],
     directed: Set<str> = [],
     counts: Map<str, u64> = [],
     suppressions: Vec<LintSuppression> = [],
+    /// The lints of Luau that `--!nolint` turns off.
+    nolint: u32 = 0,
+    /// The bits of the lints of Luau for the names that are not `LocalUnused` when unused, by the start
+    /// of the name.
+    identities: Map<u32, u32> = [],
 }
 
 priv struct LintSuppression {
-    /// An empty name suppresses all rules, never a type error.
+    /// The name of a Selene rule, which stands for its twins too. An empty one suppresses all rules,
+    /// never a type error.
     name: str,
     span: ByteSpan,
     level: Severity = .Off,
@@ -30,12 +39,14 @@ priv fn lint_enabled(state: LintState, code: str) -> bool {
 
 priv fn emit_lint(mut state: LintState, code: str, span: ByteSpan, move message: str, related: Option<ByteSpan> = .None) {
     let .Some(default_level) = state.levels.lookup(code) else { return }
-    let severity = if state.directed.contains(code) { Severity.Off } else { default_level }
+    let quiet = state.directed.contains(code) || nolint_covers(state, code, span)
+    let severity = if quiet { Severity.Off } else { default_level }
+    let twin = selene_twin(code)
     let count = state.counts.lookup(code) ?? 0
     if count > MAX_DIAGNOSTICS { return }
     for suppression in state.suppressions {
         if suppression.span.start <= span.start && suppression.span.end > span.start
-            && (suppression.name.is_empty() || suppression.name == code)
+            && (suppression.name.is_empty() || suppression.name == code || twin is .Some(rule) && suppression.name == rule)
         { severity = suppression.level }
     }
     if severity == .Off { return }
@@ -58,6 +69,11 @@ priv fn known_lint(code: str) -> bool {
     false
 }
 
+/// Whether `code` is that of a lint, under either name, and not of an error.
+priv fn is_lint(code: str) -> bool {
+    native_bit(code) != 0 || known_lint(code)
+}
+
 priv fn lint_default(code: str) -> Severity {
     match code {
         "almost-swapped" | "bad-string-escape" | "compare-nan" | "constant-table-comparison" | "divide-by-zero"
@@ -68,17 +84,29 @@ priv fn lint_default(code: str) -> Severity {
     }
 }
 
-priv fn editor_lints(document: Document, types: LocalTypes, policy: ReportPolicy) -> Vec<Diagnostic> {
+/// The lints to look for in a file checked in `mode`, before any comment in the file.
+priv fn lint_state(policy: ReportPolicy, mode: CheckMode) -> LintState {
     let state = LintState { options: lint_options(policy) }
+    for code in NATIVE_LINTS {
+        let level = native_severity(policy, code, mode)
+        if level != .Off { state.levels.insert(code.clone(), level) }
+    }
     for code in LINT_CODES {
-        let level = reported_severity(policy, code, lint_default(code))
+        let chosen = chosen_severity(policy, code)
+        let level = chosen ?? selene_severity(policy, code, mode)
         if level != .Off {
             state.levels.insert(code.clone(), level)
-        } else if reported_severity(policy, code, .Warning) == .Off {
+        } else if chosen.is_some() {
             state.disabled.insert(code.clone())
         }
     }
+    state
+}
+
+priv fn editor_lints(document: Document, types: LocalTypes, policy: ReportPolicy) -> Vec<Diagnostic> {
+    let state = lint_state(policy, types.mode)
     lint_filters(mut state, document)
+    note_identities(mut state, document)
     if reported_severity(policy, "unknown-global", .Error) != .Off { state.levels.remove("undefined-variable") }
     if state.levels.len() == 0 { return state.issues }
     lint_names(mut state, document, types)
@@ -89,6 +117,12 @@ priv fn editor_lints(document: Document, types: LocalTypes, policy: ReportPolicy
         lint_expressions(mut state, document, types, node)
         lint_tables(mut state, document, types, node)
     }
+    // Neither linter can use up the work of the other.
+    state.left = MAX_LINT_WORK
+    native_names(mut state, document, types)
+    native_flow(mut state, document, types)
+    native_values(mut state, document, types)
+    settle_twins(mut state, policy)
     state.issues
 }
 
@@ -96,12 +130,12 @@ priv fn repeats_type_error(lint: Diagnostic, issues: [Diagnostic]) -> bool {
     for issue in issues {
         if issue.span.start >= lint.span.end || issue.span.end <= lint.span.start { continue }
         match lint.code {
-            "unscoped-variables" if issue.code == "unknown-global" => return true,
-            "unbalanced-assignments" if issue.code == "value-count" => return true,
+            "unscoped-variables" | "GlobalUsedAsLocal" if issue.code == "unknown-global" => return true,
+            "unbalanced-assignments" | "UnbalancedAssignment" if issue.code == "value-count" => return true,
             "mismatched-arg-count" | "incorrect-standard-library-use" if issue.code == "argument-count" || issue.code == "checked-call"
                 || issue.code == "type-mismatch" || issue.code == "no-matching-overload" || issue.code == "unknown-property"
                 || issue.code == "cannot-call" || issue.code == "property-access" => return true,
-            "deprecated" if issue.code == "unknown-property" && issue.span.end == lint.span.end => return true,
+            "deprecated" | "DeprecatedApi" if issue.code == "unknown-property" && issue.span.end == lint.span.end => return true,
             _ => {},
         }
     }

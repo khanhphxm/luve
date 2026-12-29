@@ -1,0 +1,193 @@
+namespace luau_lsp
+
+/// Luau compares a condition only with this many before it.
+priv const MAX_CONDITION_DISTANCE: u64 = 5
+
+/// Reports the conditions that a chain of `elseif`, `and` or `or` checks twice.
+///
+/// `choices` has every node that can start or hold a chain, in the order of `Tree.nodes`.
+priv fn lint_repeated_conditions(mut state: LintState, document: Document, choices: [u32]) {
+    let tree: view Tree = document.tree
+    let chains: Vec<u32> = []
+    // Nodes that belong to a chain or an idiom around them, the next one to come up last.
+    let taken: Vec<u32> = []
+    // Going backwards meets a node before those inside it. Luau does not look inside the operands
+    // of a chain, and everything before a chain starts before it.
+    let covered = std.u32.MAX
+    let at = choices.len()
+    while at > 0 {
+        at -= 1
+        let id = choices[at]
+        let node = tree.nodes[id.to_u64()]
+        if node.first >= covered { continue }
+        let own = !taken.is_empty() && taken[taken.len() - 1] == id
+        if own { taken.truncate(taken.len() - 1) }
+        match node.kind {
+            .Typeof => covered = node.first,
+            .If => if node.child_count > 2 && tree.nodes[children_of(tree, node)[2].to_u64()].kind == .ElseIf { chains.push(id) },
+            .IfExpr => {
+                if nested_choice(tree, node) is .Some(inner) { taken.push(inner) }
+                if !own { chains.push(id) }
+            }
+            _ => {
+                let operator = operator_kind(document, node)
+                if own || !(operator is .ReservedAnd | .ReservedOr) { continue }
+                if is_ternary(document, node) {
+                    taken.push(children_of(tree, node)[0])
+                } else {
+                    chains.push(id)
+                    covered = node.first
+                }
+            }
+        }
+    }
+    let conditions: Vec<Node> = []
+    while at < chains.len() {
+        at += 1
+        conditions.clear()
+        let node = tree.nodes[chains[chains.len() - at].to_u64()]
+        if node.kind == .Binary {
+            add_operands(document, node, operator_kind(document, node), mut conditions)
+        } else {
+            add_conditions(tree, node, mut conditions)
+        }
+        lint_conditions(mut state, document, conditions)
+    }
+}
+
+/// The `if` expression right after the `else` of another, which reads like an `elseif`.
+priv fn nested_choice(tree: Tree, node: Node) -> Option<u32> {
+    let inner = children_of(tree, last_child(tree, node))[0]
+    if tree.nodes[inner.to_u64()].kind == .IfExpr { .Some(inner) } else { .None }
+}
+
+/// Whether `node` is `a and b or c`, which people write for a choice between `b` and `c`. Then `a`
+/// can be the same as `b`.
+priv fn is_ternary(document: Document, node: Node) -> bool {
+    let left = first_child(document.tree, node)
+    operator_kind(document, node) == .ReservedOr
+        && is_conjunction(document, left)
+        && !is_conjunction(document, first_child(document.tree, left))
+        && !is_conjunction(document, last_child(document.tree, left))
+}
+
+priv fn is_conjunction(document: Document, node: Node) -> bool {
+    node.kind == .Binary && operator_kind(document, node) == .ReservedAnd
+}
+
+/// Adds what `operator` joins in `node`, through any parentheses.
+priv fn add_operands(document: Document, node: Node, operator: TokenKind, mut conditions: Vec<Node>) {
+    let tree: view Tree = document.tree
+    if node.kind == .Group {
+        add_operands(document, first_child(tree, node), operator, mut conditions)
+    } else if node.kind == .Binary && operator_kind(document, node) == operator {
+        add_operands(document, first_child(tree, node), operator, mut conditions)
+        add_operands(document, last_child(tree, node), operator, mut conditions)
+    } else {
+        conditions.push(node)
+    }
+}
+
+/// Adds the conditions of an `if` statement or expression, except those that declare a variable.
+priv fn add_conditions(tree: Tree, node: Node, mut conditions: Vec<Node>) {
+    let choice = node
+    loop {
+        for id in children_of(tree, choice) {
+            let part = tree.nodes[id.to_u64()]
+            let condition = if part.kind == .ElseIf {
+                first_child(tree, part)
+            } else if part.first == first_child(tree, choice).first {
+                part
+            } else {
+                continue
+            }
+            if condition.kind != .Local { conditions.push(condition) }
+        }
+        if choice.kind != .IfExpr { return }
+        let .Some(inner) = nested_choice(tree, choice) else { return }
+        choice = tree.nodes[inner.to_u64()]
+    }
+}
+
+priv fn lint_conditions(mut state: LintState, document: Document, conditions: [Node]) {
+    for i in 1..conditions.len() {
+        for j in (if i > MAX_CONDITION_DISTANCE { i - MAX_CONDITION_DISTANCE } else { 0 })..i {
+            if !same_expression(mut state, document, conditions[j], conditions[i]) { continue }
+            let span = node_span(document, conditions[i])
+            let earlier = node_span(document, conditions[j])
+            let line = line_at(document.line_starts, earlier.start)
+            let place = if line == line_at(document.line_starts, span.start) {
+                "column ${earlier.start - document.line_starts[line] + 1}"
+            } else {
+                "line ${line + 1}"
+            }
+            emit_lint(mut state, "DuplicateCondition", span, "Condition has already been checked on $place", .Some(earlier))
+            break
+        }
+    }
+}
+
+/// Whether two expressions have the same parts and values, however those are spelled. As in Luau,
+/// this says no to functions and casts. Also no once the budget runs out. All
+/// conditions of a chain see the same variables, so a name is enough to tell those apart.
+priv fn same_expression(mut state: LintState, document: Document, a: Node, b: Node) -> bool {
+    if a.kind != b.kind || a.child_count != b.child_count || !lint_step(mut state, 1) { return false }
+    let tree: view Tree = document.tree
+    let file = parsed_file(document)
+    let left = file.tokens[a.first.to_u64()]
+    let right = file.tokens[b.first.to_u64()]
+    match a.kind {
+        .Nil | .Vararg => return true,
+        .Boolean => return left.kind == right.kind,
+        .Name => return name_text(file, a.first) == name_text(file, b.first),
+        .Number => {
+            return name_text(file, a.first) == name_text(file, b.first)
+                || plain_number(document, a) is .Some(number) && plain_number(document, b) == .Some(number)
+        }
+        .String | .StringPart => return same_string(file, a.first, b.first),
+        .Member | .Method => {
+            if name_text(file, a.end - 1) != name_text(file, b.end - 1) { return false }
+            return same_expression(mut state, document, first_child(tree, a), first_child(tree, b))
+        }
+        // Type arguments make no difference when the code runs.
+        .Instantiate => return same_expression(mut state, document, first_child(tree, a), first_child(tree, b)),
+        .Field if a.child_count == 2 => {
+            if (left.kind == .LBracket) != (right.kind == .LBracket) { return false }
+            if left.kind != .LBracket {
+                return name_text(file, a.first) == name_text(file, b.first)
+                    && same_expression(mut state, document, last_child(tree, a), last_child(tree, b))
+            }
+        }
+        .Unary => if left.kind != right.kind { return false },
+        .Binary => if operator_kind(document, a) != operator_kind(document, b) { return false },
+        .Group | .Call | .Arguments | .Index | .Table | .Field | .Interpolation | .IfExpr | .ElseIf | .Else => {}
+        _ => return false,
+    }
+    let ids = children_of(tree, a)
+    let others = children_of(tree, b)
+    // Backwards because the conditions of a chain tend to differ at the end.
+    let i = ids.len()
+    while i > 0 {
+        i -= 1
+        if !same_expression(mut state, document, tree.nodes[ids[i].to_u64()], tree.nodes[others[i].to_u64()]) { return false }
+    }
+    true
+}
+
+priv fn same_string(file: ParsedFile, a: u32, b: u32) -> bool {
+    let left = name_text(file, a)
+    let right = name_text(file, b)
+    if left == right { return true }
+    let .Some(first) = string_part(file, a) else { return false }
+    string_part(file, b) is .Some(second) && first.view_of() == second.view_of()
+}
+
+/// The value of a string, or of the text of an interpolated one between two of its holes.
+priv fn string_part(file: ParsedFile, at: u32) -> Option<std.bytes.Bytes> {
+    let token = file.tokens[at.to_u64()]
+    if token.kind is .InterpStringBegin | .InterpStringMid | .InterpStringEnd {
+        let text = name_text(file, at)
+        return quoted_bytes(text[1..text.len() - 1])
+    }
+    literal_bytes(file.source, token)
+}
