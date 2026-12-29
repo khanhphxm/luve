@@ -68,6 +68,14 @@ priv struct NameWrites {
 /// `returns` the values that each function returns, by function. `metatables` leads from a table to
 /// what `links` give it. `goals` is what `hierarchy_values` has found out, with `.None` for what it is
 /// still working on.
+///
+/// `annotations` leads from the name of a variable to the node of its type, and `results` from a
+/// function to that of what it returns. `shapes` are the tables that are created where a type is
+/// written for them, each with that type. `queries` are the spans of every `typeof`, and `loads`
+/// leads from the `require` of a call to the call. `instances` are the objects of each table that
+/// answers for the members they lack. `types` has what is written of the types that `CallValue.Table`
+/// can stand for, by its token. `loops` leads from the second variable of a loop to the node of the
+/// only value that the loop goes through. `keys` and `slots` are for `member_slot`, by the id of a name.
 priv struct HierarchyFacts {
     functions: Vec<HierarchyFunction> = [],
     calls: Vec<u32> = [],
@@ -83,6 +91,18 @@ priv struct HierarchyFacts {
     goals: std.BTreeMap<CallGoal, Option<CallValue>> = std.BTreeMap.new(),
     paths: Vec<ImportPath> = [],
     path_ids: std.BTreeMap<ImportPath, u32> = std.BTreeMap.new(),
+    annotations: std.BTreeMap<u32, u32> = std.BTreeMap.new(),
+    results: std.BTreeMap<u32, u32> = std.BTreeMap.new(),
+    shapes: Vec<(u32, u32)> = [],
+    queries: Vec<(u32, u32)> = [],
+    loads: std.BTreeMap<u32, u32> = std.BTreeMap.new(),
+    type_modules: Option<TypeImports> = .None,
+    instances: Option<Vec<(u32, u32)>> = .None,
+    types: std.BTreeMap<u32, WrittenType> = std.BTreeMap.new(),
+    loops: std.BTreeMap<u32, u32> = std.BTreeMap.new(),
+    keys: Vec<MemberKeys> = [],
+    key_ids: std.BTreeMap<u32, u64> = std.BTreeMap.new(),
+    slots: std.BTreeMap<TableMember, Option<OriginSlot>> = std.BTreeMap.new(),
     depth: u64 = 0,
     cuts: u64 = 0,
     steps: u64 = 0,
@@ -98,7 +118,7 @@ priv fn hierarchy_facts(document: Document) -> HierarchyFacts {
         let binding = document.resolution.bindings[i]
         // Whatever these hold to begin with counts as an assignment.
         let start: Definitions = match binding.kind {
-            .Local | .Function | .TypeFunction => .None,
+            .Local | .Function | .Alias | .TypeFunction => .None,
             _ => .One(.Opaque),
         }
         facts.bindings.push(start)
@@ -121,6 +141,8 @@ priv fn hierarchy_facts(document: Document) -> HierarchyFacts {
         }
     }
     std.slice.sort_by_key(mut facts.returns, { entry => entry })
+    std.slice.sort_by_key(mut facts.shapes, { entry => entry })
+    std.slice.sort_by_key(mut facts.queries, { entry => entry })
     facts
 }
 
@@ -233,9 +255,48 @@ priv fn add_syntax(mut facts: HierarchyFacts, document: Document, declared: std.
             facts.calls.push(id)
             if is_global_named(document, first_child(file.tree, node), b"setmetatable") {
                 facts.links.push(id)
+            } else if module_argument(document, node).is_some() {
+                facts.loads.insert(node.first, id)
             }
         }
-        .Local => add_local(mut facts, file, declared, node),
+        .Binding if node.child_count > 1 => facts.annotations.insert(node.first, child_id(file, node, 1)),
+        .Cast => add_shape(mut facts, document, child_at(file, node, 0), child_id(file, node, 1)),
+        .Typeof => facts.queries.push((node.first, node.end)),
+        .TypeAlias => {
+            let whole = child_id(file, node, node.child_count - 1)
+            if node.child_count > 1 && declared.get_cloned(declared_name(file.tree, node).first) is .Some(binding) {
+                define(mut facts.bindings[binding.to_u64()], .Node(whole))
+            }
+        }
+        .TypeTable => {
+            let indexer: Option<Node> = .None
+            for field in children_of(file.tree, node) {
+                let part = file.tree.nodes[field.to_u64()]
+                if part.kind == .TypeIndexer { indexer = .Some(part) }
+                add_property(mut facts, file, id, part)
+            }
+            facts.types.insert(node.first, .Table(indexer, node.child_count == 1))
+        }
+        .TypeFunctionSignature => {
+            if result_type(file, node) is .Some(result) {
+                facts.types.insert(node.first, .Function(.Some(result)))
+            } else {
+                facts.types.insert(node.first, .Function(.None))
+            }
+        }
+        .TypeIntersection if node.child_count > 1 => facts.types.insert(intersection_token(file, node), .Intersection(node)),
+        .ForIn => {
+            let variables = first_child(file.tree, node)
+            if variables.child_count > 1 && find_child(file.tree, node, .Values) is .Some(values) && values.child_count == 1 {
+                facts.loops.insert(child_at(file, variables, 1).first, child_id(file, values, 0))
+            }
+        }
+        .FunctionBody => {
+            if function_with_body(facts, node.first) is .Some(function) && result_type(file, node) is .Some(result) {
+                facts.results.insert(function, result)
+            }
+        }
+        .Local => add_local(mut facts, document, declared, node),
         .LocalFunction | .TypeFunction => {
             let name = declared_name(file.tree, node)
             if function_of(facts, file, node) is .Some(function) {
@@ -279,11 +340,68 @@ priv fn add_syntax(mut facts: HierarchyFacts, document: Document, declared: std.
                 let values = first_child(file.tree, node)
                 if values.child_count > 0 && !is_nil(file, child_at(file, values, 0)) {
                     facts.returns.push((index, child_id(file, values, 0)))
+                    if result_type(file, facts.functions[index.to_u64()].body) is .Some(result) {
+                        add_shape(mut facts, document, child_at(file, values, 0), result)
+                    }
                 }
             }
         }
         .Export => add_export(mut facts, file, declared, node),
         _ => {}
+    }
+}
+
+/// The `&` after the first part. The part itself can be a table, which starts with the same token.
+priv fn intersection_token(file: ParsedFile, node: Node) -> u32 {
+    token_before(file.tokens, child_at(file, node, 1).first)
+}
+
+/// The type of the first value that the function with `body`, or of the type `body`, is said to return.
+priv fn result_type(file: ParsedFile, body: Node) -> Option<u32> {
+    let result = find_child(file.tree, body, .TypeReturn)?
+    if result.child_count == 0 {
+        return .None
+    }
+    let whole = first_child(file.tree, result)
+    if whole.kind != .TypePack {
+        return .Some(child_id(file, result, 0))
+    }
+    if whole.child_count == 0 { .None } else { .Some(child_id(file, whole, 0)) }
+}
+
+/// Notes that the node `whole` is the type of the table that `value` creates, if it creates one.
+priv fn add_shape(mut facts: HierarchyFacts, document: Document, value: Node, whole: u32) {
+    if created_table(document, value) is .Some(table) {
+        facts.shapes.push((table, whole))
+    }
+}
+
+/// The token that `CallValue.Table` knows the table by that `value` itself creates.
+priv fn created_table(document: Document, value: Node) -> Option<u32> {
+    let tree = document.tree
+    let node = bare_value(tree, value)
+    if node.kind == .Call && is_global_named(document, first_child(tree, node), b"setmetatable") {
+        let arguments = last_child(tree, node)
+        if arguments.child_count == 0 {
+            return .None
+        }
+        let first = bare_value(tree, first_child(tree, arguments))
+        if first.kind == .Call {
+            return .Some(node.first)
+        }
+        node = first
+    }
+    if node.kind == .Table { .Some(node.first) } else { .None }
+}
+
+priv fn add_property(mut facts: HierarchyFacts, file: ParsedFile, table: u32, property: Node) {
+    if property.kind != .TypeProperty || property.child_count != 2 {
+        return
+    }
+    let key = first_child(file.tree, property)
+    if static_key(file, key, key.kind == .Name) is .Some(name) {
+        let id = name_id(mut facts, name)
+        facts.names[id.to_u64()].members.push(MemberWrite { owner: table, source: .Node(child_id(file, property, 1)) })
     }
 }
 
@@ -303,15 +421,20 @@ priv fn value_source(file: ParsedFile, values: Node, i: u32) -> Option<CallSourc
     if last_child(file.tree, values).kind is .Call | .Vararg { .Some(.Opaque) } else { .None }
 }
 
-priv fn add_local(mut facts: HierarchyFacts, file: ParsedFile, declared: std.BTreeMap<u32, u32>, node: Node) {
+priv fn add_local(mut facts: HierarchyFacts, document: Document, declared: std.BTreeMap<u32, u32>, node: Node) {
+    let file = parsed_file(document)
     let .Some(bindings) = find_child(file.tree, node, .Bindings) else { return }
     let .Some(values) = find_child(file.tree, node, .Values) else { return }
     for i in 0..bindings.child_count {
-        let name = first_child(file.tree, child_at(file, bindings, i))
+        let variable = child_at(file, bindings, i)
+        let name = first_child(file.tree, variable)
         if value_source(file, values, i) is .Some(source) && declared.get_cloned(name.first) is .Some(binding) {
             define(mut facts.bindings[binding.to_u64()], source)
         }
         if i < values.child_count {
+            if variable.child_count > 1 {
+                add_shape(mut facts, document, child_at(file, values, i), child_id(file, variable, 1))
+            }
             let value = bare_value(file.tree, child_at(file, values, i))
             if function_of(facts, file, value) is .Some(function) {
                 label_function(mut facts, file, function, .Path(name), node)
@@ -415,9 +538,8 @@ priv fn label_function(mut facts: HierarchyFacts, file: ParsedFile, function: u3
     }
 }
 
-/// The statement inside is already added.
-priv fn add_export(mut facts: HierarchyFacts, file: ParsedFile, declared: std.BTreeMap<u32, u32>, node: Node) {
-    let statement = last_child(file.tree, node)
+/// The names of the values that the statement after an `export` declares.
+priv fn exported_names(file: ParsedFile, statement: Node) -> Vec<Node> {
     let names: Vec<Node> = []
     match statement.kind {
         .LocalFunction => names.push(declared_name(file.tree, statement)),
@@ -430,7 +552,13 @@ priv fn add_export(mut facts: HierarchyFacts, file: ParsedFile, declared: std.BT
         }
         _ => {}
     }
-    for name in names {
+    names
+}
+
+/// The statement inside is already added.
+priv fn add_export(mut facts: HierarchyFacts, file: ParsedFile, declared: std.BTreeMap<u32, u32>, node: Node) {
+    let statement = last_child(file.tree, node)
+    for name in exported_names(file, statement) {
         if declared.get_cloned(name.first) is .Some(binding) {
             let id = name_id(mut facts, token_str(file, file.tokens[name.first.to_u64()]))
             facts.names[id.to_u64()].members.push(MemberWrite { owner: MODULE_EXPORTS, source: .Binding(binding) })

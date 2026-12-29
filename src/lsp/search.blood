@@ -41,14 +41,26 @@ priv struct SiteRanges {
     ranges: Vec<Range>,
 }
 
+/// Uses of the member of what `lead` leads to. If that lacks it, they are uses of the key at `local`.
+priv struct LeadRanges {
+    lead: MemberLead,
+    local: Option<u32>,
+    ranges: Vec<Range>,
+}
+
 priv struct FileReferences {
     direct: Vec<Range> = [],
     imports: Vec<SiteRanges> = [],
+    leads: Vec<LeadRanges> = [],
 }
 
+/// `origin` is the declaration of the member to find the uses of. Then `target.member` is only there
+/// if it is an export too. Without an `origin`, it is a type, or `.None` for the module itself.
 priv struct WorkspaceSearch {
     rename: Option<RenameRun> = .None,
     target: ReferenceTarget,
+    origin: Option<MemberOrigin> = .None,
+    files: HierarchyFiles = HierarchyFiles { purpose: .References },
     include_declaration: bool,
     uris: Vec<str>,
     next: u64 = 0,
@@ -64,9 +76,35 @@ priv fn start_workspace_search(
     offset: u64,
 ) -> Option<WorkspaceSearch> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
     let graph = empty_graph()
-    let .Some(target) = reference_target(mut server, mut graph, request.uri, offset)? else { return .None }
-    let uris = search_uris(server.roots, server.documents, target)?
-    .Some(WorkspaceSearch { target, include_declaration: request.include_declaration, uris, graph })
+    let files = HierarchyFiles { purpose: .References }
+    let remaining = MAX_SEARCH_BYTES
+    let include_declaration = request.include_declaration
+    if reference_target(mut server, mut graph, request.uri, offset)? is .Some(target) {
+        let uris = search_uris(server.roots, server.documents, target)?
+        let origin: Option<MemberOrigin> = if target.member is .Some(key) && key.space == .Value {
+            exported_origin(mut files, mut server, target.path, key, mut remaining)?
+        } else {
+            .None
+        }
+        return .Some(WorkspaceSearch { target, origin, files, include_declaration, uris, remaining, graph })
+    }
+    let found = member_origin_at(mut files, mut server, request.uri, offset, mut remaining)?
+    let origin = found?
+    let opened = analyzed_source(mut files, mut server, origin.uri, mut remaining)?
+    let index = opened?
+    let document = hierarchy_source(files.closed[index], server.documents, origin.uri)
+    let member = own_export_named(document, declared_exports(document), origin.token)
+    let shared = member.is_some() || gives_tables(mut files.facts[index], document)
+    let target = ReferenceTarget { path: file_path(origin.uri) ?? "", member }
+    let uris: Vec<str> = [origin.uri.clone()]
+    if shared {
+        // Without the files around it, there is no telling who else uses the member.
+        if workspace_path(server.roots, target.path).is_none() {
+            return .None
+        }
+        uris = search_uris(server.roots, server.documents, target)?
+    }
+    .Some(WorkspaceSearch { target, origin: .Some(origin), files, include_declaration, uris, remaining, graph })
 }
 
 /// Writes one file's matches into the pending response. Nothing reaches the client until this
@@ -87,16 +125,30 @@ priv fn advance_search(mut search: WorkspaceSearch, mut server: Server, mut w: s
     while search.next < search.uris.len() && search.uris[search.next] == uri {
         search.next += 1
     }
-    let owner = target_file(search.target, uri)?
+    let declares = if search.origin is .Some(origin) { origin.uri == uri } else { false }
+    let owner = declares || target_file(search.target, uri)?
     if owner {
         if search.seen_owner {
             fail incomplete_search("several workspace paths identify the declaration")
         }
         search.seen_owner = true
     }
-    let found = scan_source(mut server, uri, search.target, owner, search.include_declaration, mut search.remaining)?
-    if owner && search.target.member.is_none() && search.include_declaration {
+    let found = scan_source(mut search, mut server, uri, owner)?
+    if owner && search.target.member.is_none() && search.origin.is_none() && search.include_declaration {
         found.direct.push(Range { start: TEXT_START.position, end: TEXT_START.position })
+    }
+    if std.mem.take(mut search.origin) is .Some(origin) {
+        let leads = std.mem.take(mut found.leads)
+        for group in move leads {
+            let LeadRanges { lead, local, ranges } = move group
+            let MemberLead { site, steps } = move lead
+            let reached = followed_origin(mut search.files, mut server, uri, move site, move steps, origin.name, mut search.remaining)?
+            let same = if reached is .Some(other) { same_origin(other, origin)? } else { owner && local == .Some(origin.token) }
+            if same {
+                found.direct.append_copy(ranges)
+            }
+        }
+        search.origin = .Some(origin)
     }
     for group in found.imports {
         if nearest_destination(mut server, mut search.graph, uri, group.sites, search.target.member)? is .Some(dest)
@@ -290,22 +342,143 @@ priv fn search_uris(
     uris
 }
 
+/// The uses of what `search` is for in the file at `uri`. `owner` tells whether that is the one that
+/// declares it.
 priv fn scan_source(
+    mut search: WorkspaceSearch,
     mut server: Server,
     uri: str,
-    target: ReferenceTarget,
     owner: bool,
-    include_declaration: bool,
-    mut remaining: u64,
 ) -> FileReferences needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
-    if server.documents.index_of_str_opt(uri) is .Some(index) {
-        let open = server.documents.values_view_mut()
-        return scan_document(mut open[index], uri, server.encoding, target.member, owner, include_declaration, mut remaining)?
+    let key: Option<ExportName> = if search.origin is .Some(origin) {
+        .Some(ExportName { name: origin.name.clone(), space: .Value })
+    } else {
+        search.target.member.clone()
     }
+    let held = search.files.indices.get_cloned(uri)
+    if held.is_none() {
+        let closed = if server.documents.get_view_str(uri).is_some() {
+            closed_document(std.bytes.Bytes.new())
+        } else {
+            unopened_document(server.roots, uri)?
+        }
+        let text = hierarchy_source(closed, server.documents, uri).text.view_of()
+        let len = text.len()
+        spend_followed(search.files, mut search.remaining, len)?
+        if !(owner && key.is_some()) && !possible_consumer(text, key) {
+            return FileReferences {}
+        }
+        held = .Some(hold_source(mut search.files, uri, move closed, len))
+    }
+    let .Some(index) = held else { return FileReferences {} }
+    let analyzed = analyzed_source(mut search.files, mut server, uri, mut search.remaining)?
+    if analyzed.is_none() {
+        fail incomplete_search("$uri is out of sync")
+    }
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    if !document.tree.errors.is_empty() {
+        fail incomplete_search("$uri has syntax errors")
+    }
+    let groups: Vec<Vec<(u32, u32)>> = [[]]
+    if owner && search.target.member is .Some(member) {
+        for token in own_export_tokens(document, member, search.include_declaration) {
+            groups[0].push((token, token))
+        }
+    }
+    let imports: Vec<Vec<ImportSite>> = []
+    // For a member that is no export, there is no export to look for either.
+    if possible_consumer(document.text, key) && (search.origin.is_none() || search.target.member.is_some()) {
+        let occurrences = import_occurrences(document, search.target.member) catch {
+            ModuleError.Limit => fail incomplete_search("the import paths in $uri exceed the search limit"),
+            _ => fail incomplete_search("cannot analyze the imports in $uri"),
+        }
+        for occurrence in move occurrences {
+            let ImportOccurrence { sites, spans } = move occurrence
+            imports.push(sites)
+            groups.push(spans)
+        }
+    }
+    let leads: Vec<(MemberLead, Option<u32>)> = []
+    if search.origin is .Some(origin) {
+        let uses = member_uses(mut search.files.facts[index], document, origin.name)
+        check_analyzed(search.files, index)?
+        let facts: view HierarchyFacts = search.files.facts[index]
+        let hidden: Option<u32> = if owner && !search.include_declaration { .Some(origin.token) } else { .None }
+        uses.retain() { found => hidden != .Some(found.token) }
+        let first = groups.len()
+        let paths: std.BTreeMap<(u32, u32), u64> = std.BTreeMap.new()
+        for found in uses {
+            let span = (found.token, found.token)
+            let (local, lead) = split_slot(facts, document, found.slot)
+            if lead is .Some(next) {
+                let .Import(path, _) = found.slot else { continue }
+                let at = paths.get_cloned((path, local ?? std.u32.MAX)) ?? leads.len()
+                if at == leads.len() {
+                    paths.insert((path, local ?? std.u32.MAX), at)
+                    leads.push((next, local))
+                    groups.push([])
+                }
+                groups[first + at].push(span)
+            } else if owner && local == .Some(origin.token) {
+                groups[0].push(span)
+            }
+        }
+    }
+    let ranges = grouped_ranges(document, uri, groups, server.encoding)?
+    let found = FileReferences {}
+    let at: u64 = 1
+    for sites in move imports {
+        found.imports.push(SiteRanges { sites, ranges: std.mem.take(mut ranges[at]) })
+        at += 1
+    }
+    for (lead, local) in move leads {
+        found.leads.push(LeadRanges { lead, local, ranges: std.mem.take(mut ranges[at]) })
+        at += 1
+    }
+    found.direct = std.mem.take(mut ranges[0])
+    found
+}
+
+/// The range of each span of tokens in `groups`. They are found together because groups follow what
+/// they lead to, not the order in which their uses occur on a line.
+priv fn grouped_ranges(
+    document: Document,
+    uri: str,
+    groups: [Vec<(u32, u32)>],
+    encoding: Encoding,
+) -> Vec<Vec<Range>> fails { jsonrpc.RpcError } {
+    let offsets: Vec<u32> = []
+    for group in groups {
+        for (first, last) in group {
+            offsets.push(document.tokens[first.to_u64()].start)
+            offsets.push(document.tokens[last.to_u64()].end)
+        }
+    }
+    let positions = positions_at(document.text, document.line_starts, offsets, encoding) catch {
+        std.Malformed { .. } => fail incomplete_search("a reference in $uri has no valid position"),
+    }
+    let grouped: Vec<Vec<Range>> = Vec.with_capacity(groups.len())
+    let at: u64 = 0
+    for group in groups {
+        let ranges: Vec<Range> = Vec.with_capacity(group.len())
+        for _ in 0..group.len() {
+            ranges.push(Range { start: positions[at], end: positions[at + 1] })
+            at += 2
+        }
+        grouped.push(ranges)
+    }
+    grouped
+}
+
+/// The file at `uri`, which no client has open.
+priv fn unopened_document(
+    roots: [str],
+    uri: str,
+) -> Document needs { std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
     let .Some(path) = file_path(uri) else { fail incomplete_search("invalid file URI") }
-    let .Some(root) = enclosing_root(server.roots, path) else { fail incomplete_search("$uri is outside the workspace") }
+    let .Some(root) = enclosing_root(roots, path) else { fail incomplete_search("$uri is outside the workspace") }
     let text = try {
-        let .Some(fd) = open_module(server.roots[root], path)? else { fail ModuleError.Unavailable }
+        let .Some(fd) = open_module(roots[root], path)? else { fail ModuleError.Unavailable }
         defer std.sys.Fs.close_quiet(move fd)
         let stat = module_stat(fd)?
         if stat.kind != .File { fail ModuleError.Unavailable }
@@ -315,8 +488,7 @@ priv fn scan_source(
         ModuleError.Limit => fail incomplete_search("$uri exceeds the file size limit"),
         _ => fail incomplete_search("$uri cannot be read safely"),
     }
-    let document = closed_document(move text)
-    scan_document(mut document, uri, server.encoding, target.member, owner, include_declaration, mut remaining)?
+    closed_document(move text)
 }
 
 /// A static import needs a literal `require`, but an escaped key need not contain its decoded name.
@@ -329,69 +501,4 @@ priv fn possible_consumer(text: [u8], member: Option<ExportName>) -> bool {
     key.name.is_empty() || std.bytes.find_any2(key.name, '\r', '\n').is_some()
         || std.bytes.find(text, 0, text.len(), key.name) != text.len()
         || std.bytes.find_byte_opt(text, '\\').is_some()
-}
-
-priv fn scan_document(
-    mut document: Document,
-    uri: str,
-    encoding: Encoding,
-    member: Option<ExportName>,
-    owner: bool,
-    include_declaration: bool,
-    mut remaining: u64,
-) -> FileReferences needs { std.sys.Random } fails { jsonrpc.RpcError } {
-    if document.text.len() > remaining {
-        fail incomplete_search("the workspace source size exceeds the search limit")
-    }
-    remaining -= document.text.len()
-    let possible = possible_consumer(document.text, member)
-    if !(owner && member.is_some()) && !possible {
-        return FileReferences {}
-    }
-    let temporary = document.tokens.is_empty()
-    defer {
-        if temporary { drop_syntax(mut document) }
-    }
-    let resolved = cached_resolution(mut document, parse_mode(uri), false) catch {
-        std.sys.IoError { .. } => fail incomplete_search("system random source failed"),
-    }
-    let .Some(source) = resolved else { fail incomplete_search("$uri is out of sync") }
-    if !source.tree.errors.is_empty() {
-        fail incomplete_search("$uri has syntax errors")
-    }
-    let found = FileReferences {}
-    let cursor = TEXT_START
-    if owner && member is .Some(key) {
-        for token in own_export_tokens(source, key, include_declaration) {
-            found.direct.push(name_range(source, encoding, token, mut cursor)?)
-        }
-    }
-    if possible {
-        let occurrences = import_occurrences(source, member) catch {
-            ModuleError.Limit => fail incomplete_search("the import paths in $uri exceed the search limit"),
-            _ => fail incomplete_search("cannot analyze the imports in $uri"),
-        }
-        // Groups follow their imports, not the order in which their uses occur on the line.
-        let offsets: Vec<u32> = []
-        for group in occurrences {
-            for (first, last) in group.spans {
-                offsets.push(source.tokens[first.to_u64()].start)
-                offsets.push(source.tokens[last.to_u64()].end)
-            }
-        }
-        let positions = positions_at(source.text, source.line_starts, offsets, encoding) catch {
-            std.Malformed { .. } => fail incomplete_search("a reference in $uri has no valid position"),
-        }
-        let at: u64 = 0
-        for group in move occurrences {
-            let ranges: Vec<Range> = Vec.with_capacity(group.spans.len())
-            for _ in 0..group.spans.len() {
-                ranges.push(Range { start: positions[at], end: positions[at + 1] })
-                at += 2
-            }
-            let ImportOccurrence { sites, .. } = move group
-            found.imports.push(SiteRanges { sites, ranges })
-        }
-    }
-    found
 }

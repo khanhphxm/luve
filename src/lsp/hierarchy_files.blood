@@ -3,10 +3,20 @@ namespace luau_lsp
 /// How much source `HierarchyFiles` holds before it starts over.
 priv const MAX_HIERARCHY_BYTES: u64 = 4_194_304
 
+/// What a request follows values for. A search for references has to refuse what a jump to a
+/// definition can do without, because its list would be incomplete.
+@derive(Copy, Eq)
+priv enum FollowPurpose {
+    Calls,
+    Definition,
+    References,
+}
+
 /// The files that one request has read. All four lists go by the same index, which holds until the
-/// next `open_source`. `closed` has the text of a file that no client has open, and is empty for one
-/// that is open. `analyzed` tells whether `facts` are there.
+/// next `open_source` or `hold_source`. `closed` has the text of a file that no client has open, and
+/// is empty for one that is open. `analyzed` tells whether `facts` are there.
 priv struct HierarchyFiles {
+    purpose: FollowPurpose = .Calls,
     indices: std.BTreeMap<str, u64> = std.BTreeMap.new(),
     uris: Vec<str> = [],
     closed: Vec<Document> = [],
@@ -17,6 +27,29 @@ priv struct HierarchyFiles {
 
 priv fn hierarchy_error(reason: str) -> jsonrpc.RpcError {
     jsonrpc.RpcError.new(REQUEST_FAILED, "Cannot follow the calls: $reason")
+}
+
+priv fn follow_error(files: HierarchyFiles, reason: str) -> jsonrpc.RpcError {
+    match files.purpose {
+        .Calls => hierarchy_error(reason),
+        .Definition => jsonrpc.RpcError.new(REQUEST_FAILED, "cannot find the member: $reason"),
+        .References => incomplete_search(reason),
+    }
+}
+
+/// Fails if so much depends on so much in a file that some of its values were given up on.
+priv fn check_analyzed(files: HierarchyFiles, index: u64) fails { jsonrpc.RpcError } {
+    if gave_up(files.facts[index]) {
+        fail follow_error(files, "${files.uris[index]} is too complex")
+    }
+}
+
+/// Takes the text of one more file from what a request may still read.
+priv fn spend_followed(files: HierarchyFiles, mut remaining: u64, len: u64) fails { jsonrpc.RpcError } {
+    if len > remaining {
+        fail follow_error(files, "the workspace source size exceeds the limit")
+    }
+    remaining -= len
 }
 
 /// The index of the file at `uri`, which is not analyzed yet unless it was before. `.None` if its
@@ -39,12 +72,15 @@ priv fn open_source(
     }
     let .Some(closed) = move source else { return .None }
     let len = hierarchy_source(closed, server.documents, uri).text.len()
-    if len > remaining {
-        fail hierarchy_error("the workspace source size exceeds the limit")
-    }
-    remaining -= len
+    spend_followed(files, mut remaining, len)?
+    .Some(hold_source(mut files, uri, move closed, len))
+}
+
+/// Adds the file at `uri`, which must not be there, and gives its index. `closed` is as in
+/// `HierarchyFiles`, and `len` is the size of the text either way.
+priv fn hold_source(mut files: HierarchyFiles, uri: str, move closed: Document, len: u64) -> u64 {
     if files.bytes + len > MAX_HIERARCHY_BYTES {
-        files = HierarchyFiles {}
+        files = HierarchyFiles { purpose: files.purpose }
     }
     files.bytes += len
     let index = files.uris.len()
@@ -53,7 +89,7 @@ priv fn open_source(
     files.closed.push(move closed)
     files.facts.push(HierarchyFacts { bindings: [] })
     files.analyzed.push(false)
-    .Some(index)
+    index
 }
 
 /// `open_source`, analyzed.
@@ -76,7 +112,7 @@ priv fn analyzed_source(
             cached_resolution(mut files.closed[index], mode, true)?.is_some()
         }
     } catch {
-        std.sys.IoError { .. } => fail hierarchy_error("system random source failed"),
+        std.sys.IoError { .. } => fail follow_error(files, "system random source failed"),
     }
     if !resolved {
         return .None
@@ -84,6 +120,47 @@ priv fn analyzed_source(
     files.facts[index] = hierarchy_facts(hierarchy_source(files.closed[index], server.documents, uri))
     files.analyzed[index] = true
     .Some(index)
+}
+
+/// What `steps` from the module that `site` names in the file `importer` lead to, which is never
+/// `.Import`, and the index in `files` of the file that has it. Both only hold until the next file is
+/// opened, so what is needed of them must be taken before. `.None` if it is not certain.
+priv fn follow_value(
+    mut files: HierarchyFiles,
+    mut server: Server,
+    importer: str,
+    move site: ImportSite,
+    move steps: Vec<ModuleStep>,
+    mut remaining: u64,
+) -> Option<(u64, CallValue)> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let uri = importer.clone()
+    let strict = files.purpose == .References
+    for _ in 0..MAX_MODULE_HOPS {
+        let resolved = resolve_import(mut server.maps, server.roots, server.documents, uri, site.import, strict) catch {
+            MapError.Limit | MapError.Invalid | MapError.Unavailable =>
+                fail follow_error(files, "the Rojo sourcemap for $uri is invalid or cannot be read"),
+            error => fail follow_error(files, config_error_message(error)),
+        }
+        let .Some(target) = resolved else { return .None }
+        uri = target
+        let .Some(index) = analyzed_source(mut files, mut server, uri, mut remaining)? else {
+            if files.purpose == .Calls {
+                return .None
+            }
+            fail follow_error(files, "$uri cannot be read or is out of sync")
+        }
+        let document = hierarchy_source(files.closed[index], server.documents, uri)
+        if strict && !document.tree.errors.is_empty() {
+            fail follow_error(files, "$uri has syntax errors")
+        }
+        let value = module_member(mut files.facts[index], document, steps)
+        check_analyzed(files, index)?
+        let .Import(path) = value else { return if value == .Unknown { .None } else { .Some((index, value)) } }
+        let .Some((next, rest)) = unwound_path(files.facts[index], document, path) else { return .None }
+        site = next
+        steps = rest
+    }
+    .None
 }
 
 /// The document at `uri`: the one a client has open, or else `closed`.

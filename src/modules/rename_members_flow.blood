@@ -1,0 +1,779 @@
+namespace luau_lsp
+
+/// A call that hands on a value which gives the renamed member or a list of such, or that runs a
+/// method which counts on its `self` to have it. `given` are the nodes of what the function gets, first
+/// the one before a `:`, as `by_colon` tells.
+priv struct MemberCall {
+    callee: u32,
+    name: str,
+    line: u64,
+    by_colon: bool,
+    given: Vec<u32>,
+}
+
+/// A member that the file gives to a table: `owner` is the node of the table, `kept` what a lookup
+/// of the member finds, and `value` the node of what is assigned, or the function that is declared.
+priv struct MemberStore {
+    token: u32,
+    owner: u32,
+    name: Option<str>,
+    kept: CallValue,
+    value: CallSource,
+    in_literal: bool,
+}
+
+priv fn refused_line(uri: str, line: u64, reason: str) -> jsonrpc.RpcError {
+    cross_rename_error("$reason ($uri, line $line)")
+}
+
+/// Fails if a function that gets a value with the member may use it in a way that this cannot see,
+/// or if a method that needs the member is run on something else.
+priv fn check_member_calls(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    values: MemberValues,
+    sights: MemberSights,
+    flow: TableFlow,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let index = member_file(mut server, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    for call in member_calls(document, search.files.facts[index], values, sights, flow) {
+        let callee = sights.nodes[call.callee.to_u64()].place
+        if callee.is_none() && values.nodes[call.callee.to_u64()] is .Import(path) && values.leads[path.to_u64()] is .Some(lead) {
+            callee = followed_place(mut server, mut search, mut run, uri, lead)?
+        }
+        for i in 0..call.given.len() {
+            let sight = sights.nodes[call.given[i].to_u64()]
+            // A method that only a type tells of takes the table that the type is for.
+            let is_own = i == 0 && call.by_colon && callee is .Some(known) && known.value is .Table(_)
+            if !sight.gives && (!sight.lists || is_own) {
+                continue
+            }
+            let safe = if callee is .Some(function) && sight.place is .Some(place) {
+                accepts(mut server, mut search, mut run, function, i.to_u32(), place)?
+            } else {
+                false
+            }
+            if !safe && i == 0 && call.by_colon {
+                fail refused_line(uri, call.line, "'${call.name}' may be given the module under a name other than 'self'")
+            }
+            if !safe {
+                fail refused_line(uri, call.line, UNFOLLOWED)
+            }
+        }
+        if callee is .Some(function)
+            && !(call.given.len() > 0 && sights.nodes[call.given[0].to_u64()].holds)
+            && counts_on_self(mut server, mut search, mut run, function)?
+        {
+            fail refused_line(uri, call.line, "'self' may or may not be the module that has '${run.origin.name}'")
+        }
+    }
+}
+
+priv fn member_calls(
+    document: Document,
+    facts: HierarchyFacts,
+    values: MemberValues,
+    sights: MemberSights,
+    flow: TableFlow,
+) -> Vec<MemberCall> {
+    let file = parsed_file(document)
+    let calls: Vec<MemberCall> = []
+    for id in facts.calls {
+        let node = file.tree.nodes[id.to_u64()]
+        let callee = child_id(file, node, 0)
+        let from = file.tree.nodes[callee.to_u64()]
+        let arguments = last_child(file.tree, node)
+        if is_global_named(document, from, b"setmetatable")
+            || module_argument(document, node).is_some()
+            || reads_no_keys(document, flow, id)
+            || arguments.child_count > 0 && gives_back(document, values, id, child_id(file, arguments, 0))
+        {
+            continue
+        }
+        let kept = kept_lists(document, flow, id)
+        let by_colon = from.kind == .Method
+        let given: Vec<u32> = if by_colon { [child_id(file, from, 0)] } else { [] }
+        for argument in children_of(file.tree, arguments) {
+            given.push(argument)
+        }
+        let matters = sights.nodes[callee.to_u64()].gives
+        for i in 0..given.len() {
+            let sight = sights.nodes[given[i].to_u64()]
+            matters = matters || sight.gives || sight.lists && i >= kept
+        }
+        if matters {
+            let name = member_name(file, from) ?? ""
+            calls.push(MemberCall { callee, name, line: line_of(document, from.end - 1), by_colon, given })
+        }
+    }
+    calls
+}
+
+/// How many of its first arguments the function of Luau that the call at `id` is to, if it is to one,
+/// takes without handing what is in them to anything but a loop, where `push_written_node` finds it.
+priv fn kept_lists(document: Document, flow: TableFlow, id: u32) -> u64 {
+    let file = parsed_file(document)
+    let call = file.tree.nodes[id.to_u64()]
+    let callee = first_child(file.tree, call)
+    if !flow.library || target_at(document, callee.first) != .Some(.Global) {
+        return 0
+    }
+    if callee.kind == .Name {
+        let global = name_text(file, callee.first)
+        let is_kept = global == b"print" || global == b"tostring" || (global == b"ipairs" || global == b"pairs") && is_looped(file, flow, id)
+        return if is_kept { std.u64.MAX } else { 0 }
+    }
+    if callee.kind != .Member || first_child(file.tree, callee).kind != .Name || name_text(file, callee.first) != b"table" {
+        return 0
+    }
+    let name = name_text(file, last_child(file.tree, callee).first)
+    let is_kept = name == b"insert" || name == b"clear" || name == b"find" || name == b"concat"
+        || name == b"sort" && last_child(file.tree, call).child_count == 1
+        || name == b"remove" && file.tree.nodes[flow.parents[id.to_u64()].to_u64()].kind == .CallStatement
+    if is_kept { 1 } else { 0 }
+}
+
+/// Whether the value of the node `id` is all that a loop goes through, which `MemberLinks.loops` has.
+priv fn is_looped(file: ParsedFile, flow: TableFlow, id: u32) -> bool {
+    let parent = flow.parents[id.to_u64()]
+    let values = file.tree.nodes[parent.to_u64()]
+    values.kind == .Values && values.child_count == 1 && file.tree.nodes[flow.parents[parent.to_u64()].to_u64()].kind == .ForIn
+}
+
+/// Whether the call at `id` is one of `table.freeze`, which returns its argument.
+priv fn gives_back(document: Document, values: MemberValues, id: u32, argument: u32) -> bool {
+    let file = parsed_file(document)
+    let callee = first_child(file.tree, file.tree.nodes[id.to_u64()])
+    let value = values.nodes[argument.to_u64()]
+    callee.kind == .Member
+        && is_global_named(document, first_child(file.tree, callee), b"table")
+        && name_text(file, last_child(file.tree, callee).first) == b"freeze"
+        && value != .Unknown
+        && values.nodes[id.to_u64()] == value
+}
+
+priv fn member_stores(document: Document, facts: HierarchyFacts, values: MemberValues, flow: TableFlow) -> Vec<MemberStore> {
+    let file = parsed_file(document)
+    let stores: Vec<MemberStore> = []
+    for i in 0..file.tree.nodes.len() {
+        let node = file.tree.nodes[i]
+        match node.kind {
+            .Function => {
+                let at: u32 = if first_child(file.tree, node).kind == .AttributeList { 1 } else { 0 }
+                if function_of(facts, file, node) is .Some(function) {
+                    push_store(mut stores, file, values, child_id(file, node, at), .Function(function))
+                }
+            }
+            .Assign => {
+                let targets = first_child(file.tree, node)
+                let from = last_child(file.tree, node)
+                for j in 0..targets.child_count {
+                    let value = value_source(file, from, j)
+                    if value is .Some(source) {
+                        push_store(mut stores, file, values, child_id(file, targets, j), source)
+                    }
+                }
+            }
+            .Field if node.child_count == 2 => {
+                let key = first_child(file.tree, node)
+                stores.push(MemberStore {
+                    token: bare_value(file.tree, key).first,
+                    owner: flow.parents[i],
+                    name: static_key(file, key, key.first == node.first),
+                    kept: values.nodes[i],
+                    value: .Node(child_id(file, node, 1)),
+                    in_literal: true,
+                })
+            }
+            _ => {}
+        }
+    }
+    stores
+}
+
+priv fn push_store(mut stores: Vec<MemberStore>, file: ParsedFile, values: MemberValues, target: u32, value: CallSource) {
+    let place = file.tree.nodes[target.to_u64()]
+    if place.kind is .Member | .Method | .Index {
+        stores.push(MemberStore {
+            token: bare_value(file.tree, last_child(file.tree, place)).first,
+            owner: child_id(file, place, 0),
+            name: member_name(file, place),
+            kept: values.nodes[target.to_u64()],
+            value,
+            in_literal: false,
+        })
+    }
+}
+
+/// Fails unless a lookup finds whatever the file puts in a table and gives the member, and unless
+/// what it puts in a table with the member leaves that as it is.
+priv fn check_stores(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    values: MemberValues,
+    sights: MemberSights,
+    flow: TableFlow,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let index = linked_file(mut server, mut search, mut run, uri)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    let stores = member_stores(document, search.files.facts[index], values, flow)
+    for store in stores {
+        let index = linked_file(mut server, mut search, mut run, uri)?
+        let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+        let owner = sights.nodes[store.owner.to_u64()]
+        let table = values.nodes[store.owner.to_u64()]
+        let (value, sight): (CallValue, Sight) = match store.value {
+            .Node(id) => (values.nodes[id.to_u64()], sights.nodes[id.to_u64()]),
+            .Function(function) => (.Function(function), sights.functions[function.to_u64()]),
+            .Binding(_) | .Opaque => (.Unknown, Sight {}),
+        }
+        let line = line_of(document, store.token)
+        let is_hook = store.name is .Some(name) && name.starts_with("__")
+        if owner.gives && is_hook && value is .Function(function) {
+            check_metamethod(document, run, search.files.facts[index], sights, function, uri, line)?
+        } else if owner.gives && (table is .Import(_) && store.name.is_some() || is_hook && !sight.gives) {
+            let is_data = !is_hook
+                && owner.place is .Some(place)
+                && store.name is .Some(name)
+                && replaces_data(mut server, mut search, mut run, place, name)?
+            if !is_data || sight.gives {
+                check_patch(mut server, mut search, mut run, uri, value, store.value, sight, line)?
+            }
+        }
+        if carries(sight) {
+            let made = place_of(mut run, uri, table)
+            let is_expected = store.in_literal
+                || sight.lists
+                || value is .Function(_)
+                || owner.holds
+                || table == values.module
+                || table == value
+                || made is .Some(object) && parent_place(mut server, mut search, mut run, object)?.is_some()
+            // A list that takes the place of another one is as good as long as a lookup leads to the member.
+            let is_kept = store.kept == value
+                || sight.lists
+                    && made is .Some(object)
+                    && store.name is .Some(name)
+                    && finds_list(mut server, mut search, mut run, object, name)?
+            if !(table is .Table(_) && is_kept && store.name.is_some() && is_expected) {
+                fail refused_line(uri, line, UNFOLLOWED)
+            }
+        }
+        let known = if owner.gives { owner.place } else { place_of(mut run, uri, table) }
+        let .Some(place) = known else { continue }
+        // The function there gets the value instead of the table.
+        if carries(sight) && has_metamethod(mut server, mut search, mut run, place, "__newindex")? {
+            fail refused_line(uri, line, UNFOLLOWED)
+        }
+        if carries(sight)
+            && store.name is .Some(name)
+            && name != "__index"
+            && sight.place is .Some(held)
+            && held.value is .Table(_)
+            && !seen_by_methods(mut server, mut search, mut run, place, name, held, sight.lists)?
+        {
+            fail refused_line(uri, line, UNFOLLOWED)
+        }
+        if store.name == .Some(run.origin.name.clone())
+            && overrides(mut server, mut search, mut run, place, owner.holds)?
+        {
+            fail refused_line(uri, line, "another table takes the place of '${run.origin.name}'")
+        }
+    }
+}
+
+/// Whether the methods that the table at `place` inherits find `held` as the member `name` of their
+/// `self` too. Those in another file cannot see what this one adds.
+priv fn seen_by_methods(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+    name: str,
+    held: MemberPlace,
+    lists: bool,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let uri = run.uris[place.file.to_u64()].clone()
+    let at = place
+    for _ in 0..MAX_PARENTS {
+        let above = parent_place(mut server, mut search, mut run, at)?
+        let .Some(parent) = above else { return true }
+        if parent == at {
+            return true
+        }
+        if parent.file != place.file {
+            return false
+        }
+        let index = member_file(mut server, mut search, uri)?
+        let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+        let value = member_value(mut search.files.facts[index], document, value_at(parent), name)
+        if valued_place(mut server, mut search, mut run, uri, value)? != .Some(held)
+            && !(lists && finds_list(mut server, mut search, mut run, parent, name)?)
+        {
+            return false
+        }
+        at = parent
+    }
+    false
+}
+
+/// Whether the member `name` of the table at `place` is known to lead to the renamed one, as that of a
+/// list does.
+priv fn finds_list(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+    name: str,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Table(table) = place.value else { return false }
+    let uri = run.uris[place.file.to_u64()].clone()
+    let index = member_file(mut server, mut search, uri)?
+    let goal: CallGoal = .Member(table, name_id(mut search.files.facts[index], name))
+    let kept = typed_places(mut server, mut search, mut run, uri, .Goal(goal), [], std.BTreeMap.new(), false)?
+    any_reaches(mut server, mut search, mut run, kept, .Any)?
+}
+
+/// Whether a member with the renamed name at `place` hides the renamed one.
+priv fn overrides(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+    holds: bool,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    if holds {
+        let home = home_place(mut server, mut search, mut run)?
+        return home is .Some(table) && table != place && inherits(mut server, mut search, mut run, place, table)?
+    }
+    let parent = parent_place(mut server, mut search, mut run, place)?
+    parent is .Some(table) && holds_member(mut server, mut search, mut run, table)?
+}
+
+/// Fails if a function that Luau itself runs may use the member of an operand, which has no known
+/// value.
+priv fn check_metamethod(
+    document: Document,
+    run: MemberRename,
+    facts: HierarchyFacts,
+    sights: MemberSights,
+    function: u32,
+    uri: str,
+    line: u64,
+) fails { jsonrpc.RpcError } {
+    let file = parsed_file(document)
+    let .Some(id) = run.ids.get_cloned(uri) else { return }
+    let .Some(links) = run.links[id.to_u64()] else { return }
+    let .Some(parameters) = find_child(file.tree, facts.functions[function.to_u64()].body, .Parameters) else { return }
+    for parameter in children_of(file.tree, parameters) {
+        let .Some(binding) = binding_at(document.resolution, file.tree.nodes[parameter.to_u64()].first) else {
+            fail refused_line(uri, line, UNFOLLOWED)
+        }
+        if sights.bindings[binding.raw.to_u64()].holds {
+            continue
+        }
+        let called: Vec<u32> = []
+        let use = variable_use(mut called, document, links, binding, run.origin.name, run.new_name)
+        if use != .Plain || !called.is_empty() {
+            fail refused_line(uri, line, UNFOLLOWED)
+        }
+    }
+}
+
+/// Fails if `value`, which the file puts in a table of another one or where Luau itself looks for a
+/// function, may be one that uses the member of that table. Whoever calls it cannot tell.
+priv fn check_patch(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    value: CallValue,
+    source: CallSource,
+    sight: Sight,
+    line: u64,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let place = place_of(mut run, uri, value)
+    let reason = "a value that is put in the module may be a function that is given the module"
+    if value is .Import(_) && source is .Node(id) {
+        place = settled_place(mut server, mut search, mut run, uri, .Node(id))?
+        reason = "the value may be given the module under a name other than 'self'"
+    }
+    let use: SelfUse = if place is .Some(known) {
+        if known.value is .Function(_) { self_use(mut server, mut search, mut run, known)? } else { .Plain }
+    } else {
+        let index = member_file(mut server, mut search, uri)?
+        let file = parsed_file(hierarchy_source(search.files.closed[index], server.documents, uri))
+        if source is .Node(id) && is_plain_value(file, id) { .Plain } else { .Lost }
+    }
+    if use == .Named && sight.gives {
+        fail refused_line(uri, line, "'self' may or may not be the module that has '${run.origin.name}'")
+    }
+    if sight.gives {
+        fail refused_line(uri, line, UNFOLLOWED)
+    }
+    if use != .Plain {
+        fail refused_line(uri, line, reason)
+    }
+}
+
+/// Whether the file that makes the table at `place` only ever puts plain values there by this name.
+priv fn replaces_data(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+    name: str,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Table(table) = place.value else { return false }
+    let uri = run.uris[place.file.to_u64()].clone()
+    let index = member_file(mut server, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    let id = name_id(mut search.files.facts[index], name).to_u64()
+    let found = false
+    for i in 0..search.files.facts[index].names[id].members.len() {
+        let write = search.files.facts[index].names[id].members[i]
+        if written_table(mut search.files.facts[index], document, write.owner) != .Some(table) {
+            continue
+        }
+        if !(write.source is .Node(value) && is_plain_value(parsed_file(document), value)) {
+            return false
+        }
+        found = true
+    }
+    found
+}
+
+/// Whether the node at `id` can only have a value that is no function.
+priv fn is_plain_value(file: ParsedFile, id: u32) -> bool {
+    let node = bare_value(file.tree, file.tree.nodes[id.to_u64()])
+    match node.kind {
+        .String | .Number | .Boolean | .Nil | .Table | .Interpolation | .Unary => true,
+        .Binary => !(operator_of(file, node) is .ReservedAnd | .ReservedOr),
+        _ => false,
+    }
+}
+
+/// Fails if a type that is written for a value with the member may list its keys.
+priv fn check_types(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    values: MemberValues,
+    sights: MemberSights,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let index = member_file(mut server, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    for (sight, annotation) in written_types(document, search.files.facts[index], sights) {
+        let index = member_file(mut server, mut search, uri)?
+        let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+        let file = parsed_file(document)
+        let node = file.tree.nodes[annotation.to_u64()]
+        let line = line_of(document, node.first)
+        let named = sights.nodes[annotation.to_u64()]
+        if names_no_keys(file, node) || (if sight.holds { named.holds } else { named.gives }) {
+            continue
+        }
+        let place = named.place
+        if place.is_none() {
+            place = settled_place(mut server, mut search, mut run, uri, .Node(annotation))?
+        }
+        let lists = if place is .Some(table) {
+            if !sight.holds {
+                !gives_member(mut server, mut search, mut run, table)?
+            } else {
+                place_origin(mut server, mut search, run, table, run.new_name)?.is_some()
+                    || !holds_member(mut server, mut search, mut run, table)?
+                        && place_origin(mut server, mut search, run, table, run.origin.name)?.is_some()
+            }
+        } else {
+            true
+        }
+        if lists {
+            fail refused_line(uri, line, TYPED)
+        }
+    }
+}
+
+/// Each type that the file writes for a value which gives the member, by its node.
+priv fn written_types(document: Document, facts: HierarchyFacts, sights: MemberSights) -> Vec<(Sight, u32)> {
+    let file = parsed_file(document)
+    let types: Vec<(Sight, u32)> = []
+    for i in 0..document.resolution.bindings.len() {
+        if sights.bindings[i].gives && facts.annotations.get_cloned(document.resolution.bindings[i].token) is .Some(annotation) {
+            types.push((sights.bindings[i], annotation))
+        }
+    }
+    for i in 0..sights.results.len() {
+        if sights.results[i].gives && facts.results.get_cloned(i.to_u32()) is .Some(annotation) {
+            types.push((sights.results[i], annotation))
+        }
+    }
+    for node in file.tree.nodes {
+        if node.kind == .Cast {
+            let sight = sights.nodes[child_id(file, node, 0).to_u64()]
+            if sight.gives {
+                types.push((sight, child_id(file, node, 1)))
+            }
+        }
+    }
+    types
+}
+
+/// Fails if the file does anything with a value that gives the member after which the member could be
+/// used where this does not find it.
+priv fn check_uses(
+    document: Document,
+    uri: str,
+    facts: HierarchyFacts,
+    values: MemberValues,
+    sights: MemberSights,
+    flow: TableFlow,
+) fails { jsonrpc.RpcError } {
+    let file = parsed_file(document)
+    for i in 0..file.tree.nodes.len() {
+        let node = file.tree.nodes[i]
+        match node.kind {
+            .Name | .Group | .Instantiate | .Cast | .FunctionExpr | .Table | .Member | .Index | .Call
+                | .Binary | .IfExpr | .ElseIf | .Else if sights.nodes[i].lists => {
+                if !keeps_list(document, facts, values, sights, flow, i.to_u32()) {
+                    fail refused_use(document, uri, node.first, UNFOLLOWED)
+                }
+            }
+            .Name | .Group | .Instantiate | .Cast | .FunctionExpr | .Table | .Member | .Index | .Call
+                if sights.nodes[i].gives => {
+                if !is_known_use(document, facts, values, sights, flow, i.to_u32()) {
+                    fail refused_use(document, uri, node.first, UNFOLLOWED)
+                }
+            }
+            .LocalFunction => {
+                let name = declared_name(file.tree, node).first
+                if function_of(facts, file, node) is .Some(function)
+                    && (sights.functions[function.to_u64()].gives && !always_holds(values, flow, name, .Function(function))
+                        || sights.functions[function.to_u64()].lists && !keeps_list_as(document, facts, sights, name))
+                {
+                    fail refused_use(document, uri, name, UNFOLLOWED)
+                }
+            }
+            .Function => {
+                let name = declared_name(file.tree, node)
+                if name.kind == .Name
+                    && function_of(facts, file, node) is .Some(function)
+                    && (sights.functions[function.to_u64()].gives
+                        || sights.functions[function.to_u64()].lists && !keeps_list_as(document, facts, sights, name.first))
+                {
+                    fail refused_use(document, uri, name.first, UNFOLLOWED)
+                }
+            }
+            .TypeName | .TypeGroup | .TypeUnion | .TypeIntersection | .TypeFunctionSignature | .TypeTable | .Typeof
+                if carries(sights.nodes[i]) => {
+                if !is_followed_type(file, flow, i.to_u32()) {
+                    fail refused_use(document, uri, node.first, UNFOLLOWED)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Fails if running the code decides which key is looked up in a value that gives the member.
+priv fn check_computed_keys(document: Document, uri: str, sights: MemberSights) fails { jsonrpc.RpcError } {
+    let file = parsed_file(document)
+    for i in 0..file.tree.nodes.len() {
+        let node = file.tree.nodes[i]
+        if node.kind == .Index {
+            if sights.nodes[child_id(file, node, 0).to_u64()].gives && is_computed(file, last_child(file.tree, node)) {
+                fail refused_use(document, uri, node.first, COMPUTED)
+            }
+        } else if node.kind == .Table && sights.nodes[i].gives {
+            check_computed_fields(document, uri, node)?
+        }
+    }
+}
+
+priv fn check_computed_fields(document: Document, uri: str, table: Node) fails { jsonrpc.RpcError } {
+    let file = parsed_file(document)
+    for id in children_of(file.tree, table) {
+        let field = file.tree.nodes[id.to_u64()]
+        if field.child_count == 2 {
+            let key = first_child(file.tree, field)
+            if key.first != field.first && is_computed(file, key) {
+                fail refused_use(document, uri, key.first, COMPUTED)
+            }
+        }
+    }
+}
+
+/// Whether `project` and `push_written` find the type at the node `index` from the value that the
+/// types around it are for. They do not follow what a type makes of its arguments: `index<Class, "go">`
+/// takes keys as strings, and `Box<Class>` has the member wherever the declaration of `Box` says. Nor do
+/// they know more than the first of several results, or what `...` is.
+priv fn is_followed_type(file: ParsedFile, flow: TableFlow, index: u32) -> bool {
+    let at = index
+    loop {
+        let parent = flow.parents[at.to_u64()]
+        let node = file.tree.nodes[parent.to_u64()]
+        let above = file.tree.nodes[flow.parents[parent.to_u64()].to_u64()].kind
+        let is_first = child_id(file, node, 0) == at
+        match node.kind {
+            .Binding | .Cast | .TypeAlias => return true,
+            .TypeGroup | .TypeUnion | .TypeIntersection | .TypeTable | .TypeProperty | .TypeIndexer | .TypeFunctionSignature
+                | .TypeParameterList | .TypeNamedParameter => {}
+            .TypeVariadic if above == .TypeParameterList => {}
+            .TypePack if is_first && above == .TypeReturn => {}
+            .TypeReturn if is_first => {
+                if above == .FunctionBody {
+                    return true
+                }
+            }
+            _ => return false,
+        }
+        at = parent
+    }
+}
+
+/// Whether the local that is declared at `token` always has `value`.
+priv fn always_holds(values: MemberValues, flow: TableFlow, token: u32, value: CallValue) -> bool {
+    let .Some(id) = flow.declared.get_cloned(token) else { return false }
+    !flow.written[id.raw.to_u64()] && values.bindings[id.raw.to_u64()] == value
+}
+
+/// Whether the node around the one at `index` keeps track of its value: it has the same value, or it
+/// does not hand it on. `check_member_calls` and `check_stores` look at calls and at the members of tables.
+priv fn is_known_use(
+    document: Document,
+    facts: HierarchyFacts,
+    values: MemberValues,
+    sights: MemberSights,
+    flow: TableFlow,
+    index: u32,
+) -> bool {
+    let file = parsed_file(document)
+    let parent = flow.parents[index.to_u64()]
+    let node = file.tree.nodes[parent.to_u64()]
+    let above = flow.parents[parent.to_u64()]
+    let around = file.tree.nodes[above.to_u64()]
+    let is_first = node.child_count > 0 && child_id(file, node, 0) == index
+    let value = values.nodes[index.to_u64()]
+    match node.kind {
+        .Group | .Cast | .Instantiate => values.nodes[parent.to_u64()] == value,
+        .Member | .Method | .CallStatement | .If | .While | .Repeat | .TypeName | .Function => true,
+        // A metatable can say what `-` gives.
+        .Unary => file.tokens[node.first.to_u64()].kind != .Minus,
+        .Index | .IfExpr | .ElseIf => is_first,
+        // An assignment lists its targets there. Only a member may be one.
+        .Bindings => file.tree.nodes[index.to_u64()].kind != .Name,
+        .Binary => match operator_of(file, node) {
+            .Equal | .NotEqual => true,
+            .ReservedAnd => is_first,
+            _ => false,
+        },
+        // What a function that only a type tells of returns is known by that type.
+        .Call => is_first
+            && (sights.nodes[index.to_u64()].place is .Some(called) && called.value is .Function(_)
+                || sights.nodes[parent.to_u64()].place.is_some()),
+        .Typeof => around.kind != .TypeArguments,
+        .Arguments => {
+            if !is_global_named(document, first_child(file.tree, around), b"setmetatable") {
+                return true
+            }
+            let made = values.nodes[above.to_u64()] is .Table(_) && keeps_global(facts, "setmetatable")
+            made && (is_first || values.nodes[parent.to_u64()] != .Unknown)
+        }
+        .Field => node.child_count == 2 && !is_first,
+        .Values => match around.kind {
+            .Local => {
+                let .Some(names) = find_child(file.tree, around, .Bindings) else { return false }
+                let at = child_position(file, node, index)
+                at >= names.child_count || always_holds(values, flow, child_at(file, names, at).first, value)
+            }
+            .Assign => {
+                let targets = first_child(file.tree, around)
+                let at = child_position(file, node, index)
+                at >= targets.child_count || child_at(file, targets, at).kind != .Name
+            }
+            .Return => {
+                let .Some(function) = function_around(facts, around.first) else { return facts.returned == .Some(index) }
+                is_first && values.results[function.to_u64()] == value
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `is_known_use` for a value in which only a list, a map or a function leads to the member: whether
+/// what the node around it makes of the value is known to do so too.
+priv fn keeps_list(
+    document: Document,
+    facts: HierarchyFacts,
+    values: MemberValues,
+    sights: MemberSights,
+    flow: TableFlow,
+    index: u32,
+) -> bool {
+    let file = parsed_file(document)
+    let parent = flow.parents[index.to_u64()]
+    let node = file.tree.nodes[parent.to_u64()]
+    let is_first = node.child_count > 0 && child_id(file, node, 0) == index
+    let is_kept = carries(sights.nodes[parent.to_u64()])
+    match node.kind {
+        .Group | .Cast | .Instantiate | .Else => is_kept,
+        .IfExpr | .ElseIf => is_first || is_kept,
+        .Binary => match operator_of(file, node) {
+            .Equal | .NotEqual => true,
+            .ReservedAnd => is_first || is_kept,
+            .ReservedOr => is_kept,
+            _ => false,
+        },
+        // `typed_places` finds what the call gives, or that it cannot.
+        .Call => is_first,
+        // The variable is assigned to, which its other uses count with.
+        .Bindings => true,
+        .Values => {
+            let around = file.tree.nodes[flow.parents[parent.to_u64()].to_u64()]
+            let at = child_position(file, node, index)
+            match around.kind {
+                .Local => {
+                    let .Some(names) = find_child(file.tree, around, .Bindings) else { return false }
+                    at >= names.child_count || keeps_list_as(document, facts, sights, child_at(file, names, at).first)
+                }
+                .Assign => {
+                    let targets = first_child(file.tree, around)
+                    if at >= targets.child_count {
+                        return true
+                    }
+                    let target = child_at(file, targets, at)
+                    target.kind != .Name || keeps_list_as(document, facts, sights, target.first)
+                }
+                .Return => {
+                    let .Some(function) = function_around(facts, around.first) else { return facts.returned == .Some(index) }
+                    is_first && carries(sights.results[function.to_u64()])
+                }
+                .ForIn => node.child_count == 1,
+                _ => false,
+            }
+        }
+        _ => is_known_use(document, facts, values, sights, flow, index),
+    }
+}
+
+/// Whether the variable that the name at `token` declares or stands for is known to lead to the member.
+priv fn keeps_list_as(document: Document, facts: HierarchyFacts, sights: MemberSights, token: u32) -> bool {
+    if binding_at(document.resolution, token) is .Some(id) {
+        return carries(sights.bindings[id.raw.to_u64()])
+    }
+    match target_at(document, token) {
+        .Some(.Bound(id)) => carries(sights.bindings[id.raw.to_u64()]),
+        .Some(.Global) => {
+            let name = token_str(parsed_file(document), document.tokens[token.to_u64()])
+            facts.name_ids.get_cloned(name) is .Some(id) && facts.names[id.to_u64()].global is .One(_)
+        }
+        _ => false,
+    }
+}

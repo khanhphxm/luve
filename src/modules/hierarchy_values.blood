@@ -5,7 +5,8 @@ priv const MAX_GOAL_DEPTH: u64 = 128
 priv const MAX_GOAL_STEPS: u64 = 2_097_152
 
 /// The value of an expression, as far as calls need it. A table is known by the token that creates
-/// it, so every object from one constructor is the same table.
+/// it, so every object from one constructor is the same table. What is only known by its type is a
+/// table too, with a token of that type. `HierarchyFacts.types` tells which it is.
 @derive(Copy, Eq)
 priv enum CallValue {
     Unknown,
@@ -14,6 +15,15 @@ priv enum CallValue {
     Table(u32),
     /// Something from another file, by its index in `HierarchyFacts.paths`.
     Import(u32),
+}
+
+/// `Table` has the `TypeIndexer`, if any, and whether it is all that the type has. `Function` has the
+/// node of the first type it returns, if any, and `Intersection` the node of the type itself.
+@derive(Copy)
+priv enum WrittenType {
+    Table(Option<Node>, bool),
+    Function(Option<u32>),
+    Intersection(Node),
 }
 
 /// Something to find out about a file. The first number is a node, a binding, a name, a function or
@@ -32,11 +42,13 @@ priv enum CallGoal {
 }
 
 /// One step from another path to what it leads to: the id of a member's name, or `CALL_RESULT`. A
-/// path from `IMPORT_ROOT` is the module that the call to `require` at the node `step` loads.
+/// path from `IMPORT_ROOT` is the module that the call to `require` at the node `step` loads. With
+/// `typed`, the name is that of a type which the module exports.
 @derive(Copy, Eq, Ord)
 priv struct ImportPath {
     from: u32,
     step: u32,
+    typed: bool = false,
 }
 
 priv const IMPORT_ROOT: u32 = std.u32.MAX
@@ -45,6 +57,8 @@ priv const CALL_RESULT: u32 = std.u32.MAX
 /// A step of an `ImportPath` that makes sense in another file.
 priv enum ModuleStep {
     Member(str),
+    /// Any value of the type that the module exports by this name.
+    Type(str),
     Result,
 }
 
@@ -133,17 +147,36 @@ priv fn sole_value(mut facts: HierarchyFacts, document: Document, definitions: D
     if definitions is .One(source) { call_value(mut facts, document, source) } else { .Unknown }
 }
 
+/// Falls back on the type that the variable is said to have, or that of what its loop goes through.
 priv fn binding_value(mut facts: HierarchyFacts, document: Document, id: u32) -> CallValue {
     let binding = document.resolution.bindings[id.to_u64()]
     let definitions = facts.bindings[id.to_u64()]
-    if definitions is .One(.Opaque) && facts.receivers.get_cloned(binding.token) is .Some(owner) {
-        return settle_goal(mut facts, document, .Node(owner))
+    let value: CallValue = if definitions is .One(.Opaque) && facts.receivers.get_cloned(binding.token) is .Some(owner) {
+        settle_goal(mut facts, document, .Node(owner))
+    } else {
+        sole_value(mut facts, document, definitions)
     }
-    sole_value(mut facts, document, definitions)
+    if value == .Unknown && facts.annotations.get_cloned(binding.token) is .Some(annotation) {
+        return settle_goal(mut facts, document, .Node(annotation))
+    }
+    if definitions is .One(.Opaque) && facts.loops.get_cloned(binding.token) is .Some(source) {
+        let whole = settle_goal(mut facts, document, .Node(source))
+        return element_value(mut facts, document, whole, false)
+    }
+    value
+}
+
+/// Falls back on the type that the function is said to return.
+priv fn result_value(mut facts: HierarchyFacts, document: Document, function: u32) -> CallValue {
+    let value = returned_result(mut facts, document, function)
+    if value == .Unknown && facts.results.get_cloned(function) is .Some(result) {
+        return settle_goal(mut facts, document, .Node(result))
+    }
+    value
 }
 
 /// The value that every `return` with one gives, if it is the same.
-priv fn result_value(mut facts: HierarchyFacts, document: Document, function: u32) -> CallValue {
+priv fn returned_result(mut facts: HierarchyFacts, document: Document, function: u32) -> CallValue {
     let at = std.slice.partition_point(facts.returns, { entry => entry.0 < function })
     let result: Option<CallValue> = .None
     while at < facts.returns.len() && facts.returns[at].0 == function {
@@ -161,7 +194,11 @@ priv fn node_value(mut facts: HierarchyFacts, document: Document, id: u32) -> Ca
     let file = parsed_file(document)
     let node = file.tree.nodes[id.to_u64()]
     match node.kind {
-        .Group | .Cast | .Instantiate => settle_goal(mut facts, document, .Node(child_id(file, node, 0))),
+        .Group | .Instantiate => settle_goal(mut facts, document, .Node(child_id(file, node, 0))),
+        .Cast => {
+            let value = settle_goal(mut facts, document, .Node(child_id(file, node, 0)))
+            if value == .Unknown { settle_goal(mut facts, document, .Node(child_id(file, node, 1))) } else { value }
+        }
         .Name => match target_at(document, node.first) {
             .Some(.Bound(binding)) => settle_goal(mut facts, document, .Binding(binding.raw)),
             .Some(.Global) => {
@@ -171,15 +208,146 @@ priv fn node_value(mut facts: HierarchyFacts, document: Document, id: u32) -> Ca
             _ => .Unknown,
         },
         .FunctionExpr => if function_of(facts, file, node) is .Some(function) { .Function(function) } else { .Unknown },
-        .Table => .Table(node.first),
+        .Table | .TypeTable => .Table(node.first),
         .Member | .Method | .Index => {
-            let .Some(name) = member_name(file, node) else { return .Unknown }
+            let name = member_name(file, node)
+            if name.is_none() && node.kind != .Index {
+                return .Unknown
+            }
             let owner = settle_goal(mut facts, document, .Node(child_id(file, node, 0)))
-            member_value(mut facts, document, owner, name)
+            if name is .Some(wanted) {
+                return member_value(mut facts, document, owner, wanted)
+            }
+            let key = bare_value(file.tree, last_child(file.tree, node))
+            element_value(mut facts, document, owner, key.kind == .Number)
         }
         .Call => called_value(mut facts, document, id),
+        .Typeof | .TypeGroup if node.child_count > 0 =>
+            settle_goal(mut facts, document, .Node(child_id(file, node, 0))),
+        .TypeFunctionSignature => .Table(node.first),
+        .TypeIntersection if node.child_count > 1 => .Table(intersection_token(file, node)),
+        .TypeUnion => union_value(mut facts, document, node),
+        .TypeName => named_type_value(mut facts, document, node),
         _ => .Unknown,
     }
+}
+
+/// The value of an element of `owner`, by the type that is written for it: the one at a number, if
+/// `numbered`, and otherwise at a key that could be any in the table.
+priv fn element_value(mut facts: HierarchyFacts, document: Document, owner: CallValue, numbered: bool) -> CallValue {
+    let .Table(table) = owner else { return .Unknown }
+    if facts.types.contains(table) {
+        let .Some(element) = element_type(facts, document, table, numbered) else { return .Unknown }
+        return settle_goal(mut facts, document, .Node(element))
+    }
+    for shape in shapes_of(facts, table) {
+        if settle_goal(mut facts, document, .Node(shape)) is .Table(whole)
+            && element_type(facts, document, whole, numbered) is .Some(element)
+        {
+            return settle_goal(mut facts, document, .Node(element))
+        }
+    }
+    .Unknown
+}
+
+/// The type of the elements of the table type `table`, as in `element_value`.
+priv fn element_type(facts: HierarchyFacts, document: Document, table: u32, numbered: bool) -> Option<u32> {
+    let .Some(.Table(.Some(indexer), alone)) = facts.types.get_cloned(table) else { return .None }
+    let file = parsed_file(document)
+    let fits = if numbered { is_indexed_by_number(document, indexer) } else { alone }
+    if fits { .Some(child_id(file, indexer, indexer.child_count - 1)) } else { .None }
+}
+
+priv fn is_indexed_by_number(document: Document, indexer: Node) -> bool {
+    if indexer.child_count == 1 {
+        return true
+    }
+    let key = first_child(document.tree, indexer)
+    key.kind == .TypeName && key.child_count == 1
+        && name_text(parsed_file(document), key.first) == b"number"
+        && !(target_at(document, key.first) is .Some(.Bound(_)))
+}
+
+/// The only part of the intersection `whole` that can have the member with the id `name`, or
+/// `.Unknown` if several can. A part counts unless its type is written out without the member.
+priv fn intersection_owner(mut facts: HierarchyFacts, document: Document, whole: Node, name: u32) -> CallValue {
+    let owner: CallValue = .Unknown
+    let seen: std.BTreeMap<u32, bool> = std.BTreeMap.new()
+    let pending: Vec<Node> = [whole]
+    while pending.try_pop() is .Some(next) {
+        for part in children_of(document.tree, next) {
+            facts.steps += 1
+            let value = settle_goal(mut facts, document, .Node(part))
+            if value is .Table(table) {
+                if seen.contains(table) {
+                    continue
+                }
+                seen.insert(table, true)
+                match facts.types.get_cloned(table) {
+                    .Some(.Intersection(inner)) => {
+                        pending.push(inner)
+                        continue
+                    }
+                    .Some(.Function(_)) => continue,
+                    .Some(.Table(indexer, _)) => {
+                        let named = own_member(mut facts, document, table, name)
+                        let closed = if indexer is .Some(found) { is_indexed_by_number(document, found) } else { true }
+                        if named is .None && closed {
+                            continue
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if value == .Unknown || (owner != .Unknown && owner != value) {
+                return .Unknown
+            }
+            owner = value
+        }
+    }
+    owner
+}
+
+/// The value of a union that has only one member besides `nil`.
+priv fn union_value(mut facts: HierarchyFacts, document: Document, node: Node) -> CallValue {
+    let result: CallValue = .Unknown
+    for id in children_of(document.tree, node) {
+        let member = document.tree.nodes[id.to_u64()]
+        if member.kind == .TypeOptional || document.tokens[member.first.to_u64()].kind == .ReservedNil {
+            continue
+        }
+        if result != .Unknown {
+            return .Unknown
+        }
+        result = settle_goal(mut facts, document, .Node(id))
+        if result == .Unknown {
+            return .Unknown
+        }
+    }
+    result
+}
+
+priv fn named_type_value(mut facts: HierarchyFacts, document: Document, node: Node) -> CallValue {
+    let file = parsed_file(document)
+    let qualified = node.child_count > 1 && child_at(file, node, 1).kind == .Name
+    if !qualified {
+        let .Some(.Bound(binding)) = target_at(document, node.first) else { return .Unknown }
+        return settle_goal(mut facts, document, .Binding(binding.raw))
+    }
+    if facts.type_modules.is_none() {
+        facts.type_modules = .Some(type_imports(document))
+    }
+    let .Some(modules) = facts.type_modules else { return .Unknown }
+    let candidates = type_candidates_in(document, modules, node.first)
+    // Which of several declares the type depends on what they export.
+    if candidates.len() != 1 {
+        return .Unknown
+    }
+    let call = modules.calls[candidates[0].to_u64()].token
+    let .Some(load) = facts.loads.get_cloned(call) else { return .Unknown }
+    let name = name_id(mut facts, token_str(file, file.tokens[child_at(file, node, 1).first.to_u64()]))
+    let .Import(from) = import_path(mut facts, IMPORT_ROOT, load) else { return .Unknown }
+    noted_path(mut facts, ImportPath { from, step: name, typed: true })
 }
 
 priv fn called_value(mut facts: HierarchyFacts, document: Document, id: u32) -> CallValue {
@@ -218,7 +386,11 @@ priv fn value_of_call(mut facts: HierarchyFacts, document: Document, called: Cal
     match called {
         .Function(function) => settle_goal(mut facts, document, .Result(function)),
         .Import(path) => import_path(mut facts, path, CALL_RESULT),
-        .Unknown | .Table(_) => .Unknown,
+        .Table(table) => {
+            let .Some(.Function(.Some(result))) = facts.types.get_cloned(table) else { return .Unknown }
+            settle_goal(mut facts, document, .Node(result))
+        }
+        .Unknown => .Unknown,
     }
 }
 
@@ -237,7 +409,10 @@ priv fn member_value(mut facts: HierarchyFacts, document: Document, owner: CallV
 }
 
 priv fn import_path(mut facts: HierarchyFacts, from: u32, step: u32) -> CallValue {
-    let path = ImportPath { from, step }
+    noted_path(mut facts, ImportPath { from, step })
+}
+
+priv fn noted_path(mut facts: HierarchyFacts, path: ImportPath) -> CallValue {
     if facts.path_ids.get_cloned(path) is .Some(id) {
         return .Import(id)
     }
@@ -251,16 +426,103 @@ priv fn import_path(mut facts: HierarchyFacts, from: u32, step: u32) -> CallValu
 /// their members in `table`: a method sees both through `self`. The tables that `table` itself looks
 /// in come last.
 priv fn linked_member(mut facts: HierarchyFacts, document: Document, table: u32, name: u32) -> CallValue {
+    if facts.types.get_cloned(table) is .Some(.Intersection(whole)) {
+        let owner = intersection_owner(mut facts, document, whole, name)
+        let wanted = facts.names[name.to_u64()].name.clone()
+        return member_value(mut facts, document, owner, wanted)
+    }
     let definitions = own_member(mut facts, document, table, name)
     if definitions is .None {
         definitions = derived_member(mut facts, document, table, name)
     }
-    if !(definitions is .None) {
-        return sole_value(mut facts, document, definitions)
+    let value = sole_value(mut facts, document, definitions)
+    let wanted = facts.names[name.to_u64()].name.clone()
+    if value == .Unknown {
+        value = shaped_member(mut facts, document, table, wanted)
+    }
+    if value != .Unknown || !(definitions is .None) {
+        return value
     }
     let parent = settle_goal(mut facts, document, .Parent(table))
-    let wanted = facts.names[name.to_u64()].name.clone()
     member_value(mut facts, document, parent, wanted)
+}
+
+/// The value of a member by the types that are written for `table` and for its objects.
+priv fn shaped_member(mut facts: HierarchyFacts, document: Document, table: u32, name: str) -> CallValue {
+    if facts.shapes.is_empty() {
+        return .Unknown
+    }
+    let tables = instances_of(mut facts, document, table)
+    tables.push(table)
+    for shaped in tables {
+        for shape in shapes_of(facts, shaped) {
+            let whole = settle_goal(mut facts, document, .Node(shape))
+            if whole is .Table(other) && tables.contains(other) {
+                continue
+            }
+            let value = member_value(mut facts, document, whole, name)
+            if value != .Unknown {
+                return value
+            }
+        }
+    }
+    .Unknown
+}
+
+priv fn shapes_of(facts: HierarchyFacts, table: u32) -> Vec<u32> {
+    let shapes: Vec<u32> = []
+    let at = std.slice.partition_point(facts.shapes, { entry => entry.0 < table })
+    while at < facts.shapes.len() && facts.shapes[at].0 == table {
+        shapes.push(facts.shapes[at].1)
+        at += 1
+    }
+    shapes
+}
+
+/// The objects that look in `class` for the members they lack.
+priv fn instances_of(mut facts: HierarchyFacts, document: Document, class: u32) -> Vec<u32> {
+    if facts.instances is .Some(known) {
+        return class_entries(known, class)
+    }
+    let cuts = facts.cuts
+    let instances: Vec<(u32, u32)> = []
+    for i in 0..facts.links.len() {
+        facts.steps += 1
+        let link = facts.links[i]
+        if settle_goal(mut facts, document, .Node(link)) is .Table(table)
+            && class_of(mut facts, document, table) is .Some(owner)
+        {
+            instances.push((owner, table))
+        }
+    }
+    std.slice.sort_by_key(mut instances, { entry => entry })
+    instances.dedup()
+    let found = class_entries(instances, class)
+    if facts.cuts == cuts {
+        facts.instances = .Some(move instances)
+    }
+    found
+}
+
+priv fn class_entries(instances: [(u32, u32)], class: u32) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let at = std.slice.partition_point(instances, { entry => entry.0 < class })
+    while at < instances.len() && instances[at].0 == class {
+        found.push(instances[at].1)
+        at += 1
+    }
+    found
+}
+
+/// The table that `table` is an object of. One with an `__index` of its own is a class instead, which
+/// inherits from the other.
+priv fn class_of(mut facts: HierarchyFacts, document: Document, table: u32) -> Option<u32> {
+    let .Table(class) = settle_goal(mut facts, document, .Parent(table)) else { return .None }
+    let index = name_id(mut facts, "__index")
+    if class == table || !(own_member(mut facts, document, table, index) is .None) {
+        return .None
+    }
+    .Some(class)
 }
 
 priv fn own_member(mut facts: HierarchyFacts, document: Document, table: u32, name: u32) -> Definitions {
@@ -271,7 +533,7 @@ priv fn own_member(mut facts: HierarchyFacts, document: Document, table: u32, na
     let own: std.BTreeMap<u32, Definitions> = std.BTreeMap.new()
     for i in 0..facts.names[name.to_u64()].members.len() {
         let write = facts.names[name.to_u64()].members[i]
-        if written_table(mut facts, document, write) is .Some(owner) {
+        if written_table(mut facts, document, write.owner) is .Some(owner) {
             define_for(mut own, owner, write.source)
         }
     }
@@ -291,7 +553,7 @@ priv fn derived_member(mut facts: HierarchyFacts, document: Document, table: u32
     let derived: std.BTreeMap<u32, Definitions> = std.BTreeMap.new()
     for i in 0..facts.names[name.to_u64()].members.len() {
         let write = facts.names[name.to_u64()].members[i]
-        if written_table(mut facts, document, write) is .Some(owner)
+        if written_table(mut facts, document, write.owner) is .Some(owner)
             && settle_goal(mut facts, document, .Parent(owner)) is .Table(parent)
             && parent != owner
         {
@@ -305,13 +567,13 @@ priv fn derived_member(mut facts: HierarchyFacts, document: Document, table: u32
     found
 }
 
-/// The table that a member is assigned to.
-priv fn written_table(mut facts: HierarchyFacts, document: Document, write: MemberWrite) -> Option<u32> {
+/// The table that a member is assigned to, where `owner` is that of a `MemberWrite`.
+priv fn written_table(mut facts: HierarchyFacts, document: Document, owner: u32) -> Option<u32> {
     facts.steps += 1
-    if write.owner == MODULE_EXPORTS {
+    if owner == MODULE_EXPORTS {
         return .Some(MODULE_EXPORTS)
     }
-    if settle_goal(mut facts, document, .Node(write.owner)) is .Table(table) { .Some(table) } else { .None }
+    if settle_goal(mut facts, document, .Node(owner)) is .Table(table) { .Some(table) } else { .None }
 }
 
 /// The `__index` of the only metatable that `table` is given. Luau does not look for it any further
@@ -362,10 +624,28 @@ priv fn module_member(mut facts: HierarchyFacts, document: Document, steps: [Mod
     for step in steps {
         value = match step {
             .Member(name) => member_value(mut facts, document, value, name),
+            .Type(name) => match exported_type(document, name) {
+                .Some(binding) => settle_goal(mut facts, document, .Binding(binding)),
+                .None => .Unknown,
+            },
             .Result => value_of_call(mut facts, document, value),
         }
     }
     value
+}
+
+priv fn exported_type(document: Document, name: str) -> Option<u32> {
+    let file = parsed_file(document)
+    let wanted: [u8] = name
+    for i in 0..document.resolution.bindings.len() {
+        let binding = document.resolution.bindings[i]
+        if binding.exported && binding.space == .Type && binding.visible_from != NEVER_VISIBLE
+            && name_text(file, binding.token) == wanted
+        {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
 }
 
 /// The import that `path` starts from and the steps after it. `.None` if only running the code would
@@ -374,7 +654,13 @@ priv fn unwound_path(facts: HierarchyFacts, document: Document, path: u32) -> Op
     let steps: Vec<ModuleStep> = []
     let at = facts.paths[path.to_u64()]
     while at.from != IMPORT_ROOT {
-        steps.push(if at.step == CALL_RESULT { .Result } else { .Member(facts.names[at.step.to_u64()].name.clone()) })
+        steps.push(if at.step == CALL_RESULT {
+            .Result
+        } else if at.typed {
+            .Type(facts.names[at.step.to_u64()].name.clone())
+        } else {
+            .Member(facts.names[at.step.to_u64()].name.clone())
+        })
         at = facts.paths[at.from.to_u64()]
     }
     steps.reverse()

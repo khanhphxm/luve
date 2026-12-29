@@ -1,0 +1,214 @@
+namespace luau_lsp
+
+/// Checks that a rename from every mark in `marked` is one of the member `name` that the first of them
+/// declares, and that `prepareRename` gives the marked name.
+priv fn check_origin(marked: [(str, str)], name: str) needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { std.sys.IoError, std.NotFound, jsonrpc.Error, std.json.Bad }
+{
+    let (files, marks) = marked_files(marked)
+    let open: Vec<str> = []
+    for (path, _) in files {
+        open.push(path.clone())
+    }
+    let server = searched_server(files, open)?
+    server.document_changes = true
+    let home = marks[0].0.clone()
+    let declared = marks[0].1
+    for (path, start) in marks {
+        let end = start.character + name.len().to_u32()
+        assert prepared_at(mut server, path, start)? == "${start.line}:${start.character}-$end"
+        let (search, out) = started_rename(mut server, path, start, "fresh")
+        assert out.is_empty()
+        let .Some(started) = search else { assert false }
+        assert started.target.path == home
+        assert started.target.member == .Some(ExportName { name: name.clone(), space: .Value })
+        let .Some(origin) = started.origin else { assert false }
+        assert origin.uri == "file://$home" && origin.name == name && origin.range.start == declared
+        for (file, _) in files {
+            assert started.uris.contains("file://$file")
+        }
+    }
+}
+
+test "a member is renamed at its declaration, however it is reached" {
+    let class = "local Class = {}\nClass.__index = Class\nexport type Class = typeof(setmetatable({} :: { n: number }, Class))\nfunction Class.new(): Class return setmetatable({ n = 0 }, Class) end\nfunction Class:$0inc() self.n += 1 end\nfunction Class:twice() self:$0inc() end\nreturn Class"
+    let cases: Vec<(Vec<(str, str)>, str)> = [
+        // Fields of tables that stay in their file.
+        ([("/w/Main.luau", "local t = { $0go = 1 }\nlocal other = { go = 2 }\nlocal alias = t\nprint(t.$0go, alias.$0go, other.go)")], "go"),
+        ([("/w/Main.luau", "local C = {}\nC.__index = C\nfunction C.new() return setmetatable({ $0n = 0 }, C) end\nfunction C:add() self.$0n += 1 end\nprint(C.new().$0n)")], "n"),
+        // Methods, with and without a receiver.
+        (
+            [
+                ("/w/Class.luau", class),
+                (
+                    "/w/Use.luau",
+                    "local Class = require('./Class')\nlocal o = Class.new()\no:$0inc()\nClass.$0inc(o)\nlocal p: Class.Class = Class.new()\np:$0inc()",
+                ),
+            ],
+            "inc",
+        ),
+        (
+            [
+                ("/w/Counter.luau", "local C = {}\nC.__index = C\nfunction C.new() return setmetatable({ n = 0 }, C) end\nfunction C.$0Get(self: { n: number }) return self.n end\nreturn C"),
+                ("/w/Use.luau", "local C = require('./Counter')\nlocal c = C.new()\nprint(C.$0Get(c), c:$0Get())"),
+            ],
+            "Get",
+        ),
+        // What a module hands on is still declared where it was.
+        (
+            [
+                ("/w/Api.luau", "local Api = {}\nfunction Api.$0greet() end\nreturn Api"),
+                ("/w/Re.luau", "local Api = require('./Api')\nreturn { hello = Api.$0greet, Api = Api }"),
+                ("/w/Pass.luau", "return require('./Re')"),
+                ("/w/Use.luau", "local Re = require('./Pass')\nlocal h = Re.hello()\nRe.Api.$0greet()\nrequire('./Api').$0greet()"),
+            ],
+            "greet",
+        ),
+        // The key that gives it another name is a member of its own.
+        (
+            [
+                ("/w/Re.luau", "local Api = require('./Api')\nreturn { $0hello = Api.greet }"),
+                ("/w/Api.luau", "return { greet = 1 }"),
+                ("/w/Use.luau", "print(require('./Re').$0hello)"),
+            ],
+            "hello",
+        ),
+        // A module may set an export again in a function.
+        (
+            [
+                ("/w/Api.luau", "local Api = { $0count = 0 }\nfunction Api.add() Api.$0count += 1 end\nreturn Api"),
+                ("/w/Use.luau", "print(require('./Api').$0count)"),
+            ],
+            "count",
+        ),
+    ]
+    for (files, name) in cases {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            check_origin(files, name)?
+        }
+    }
+}
+
+test "a type and a name that is exported itself are not renamed as members" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/Module.luau", "export type go = number\nexport function run() end\nrun()"),
+                ("/w/Use.luau", "local M = require('./Module')\nlocal x: M.go = 1\nM.run()"),
+            ],
+            ["/w/Module.luau", "/w/Use.luau"],
+        )?
+        server.document_changes = true
+        let cases: Vec<(str, Position, str, Space)> = [
+            ("/w/Module.luau", at(0, 12), "go", .Type),
+            ("/w/Use.luau", at(1, 11), "go", .Type),
+            ("/w/Module.luau", at(1, 16), "run", .Value),
+            ("/w/Module.luau", at(2, 0), "run", .Value),
+            ("/w/Use.luau", at(2, 2), "run", .Value),
+        ]
+        for (path, position, name, space) in cases {
+            let (search, _) = started_rename(mut server, path, position, "fresh")
+            let .Some(started) = search else { assert false }
+            assert started.origin.is_none()
+            assert started.target.path == "/w/Module.luau"
+            assert started.target.member == .Some(ExportName { name: name.clone(), space })
+        }
+    }
+}
+
+test "a member that is uncertain, declared elsewhere or known to Luau cannot be renamed" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let main = "local t = { go = 1 }\nlocal either = if x then t else {}\nprint(either.go, x.go)\nlocal C = {}\nC.__index = C\nprint(require('./Types.d').inner.go)\nprint(t['\\103o'])"
+        let server = searched_server(
+            [
+                ("/w/Main.luau", main),
+                ("/w/Types.d.luau", "return { inner = { go = 1 } }"),
+                ("/w/Module.luau", "return { go = 1 }"),
+                ("/x/Outside.luau", "local t = { go = 1 }\nprint(t.go, require('../w/Module').go)"),
+            ],
+            ["/w/Main.luau", "/x/Outside.luau"],
+        )?
+        server.document_changes = true
+        for (path, position) in [
+            ("/w/Main.luau", at(2, 13)),
+            ("/w/Main.luau", at(2, 19)),
+            ("/w/Main.luau", at(4, 3)),
+            ("/w/Main.luau", at(5, 33)),
+            ("/w/Main.luau", at(6, 10)),
+            ("/x/Outside.luau", at(1, 8)),
+            ("/x/Outside.luau", at(1, 35)),
+        ] {
+            assert prepared_at(mut server, path, position)? == "null"
+            assert refused_rename(mut server, path, position, "fresh")? == "nothing at this position can be renamed"
+        }
+        for new_name in ["", "end", "a b", "__index", "__call"] {
+            assert refused_rename(mut server, "/w/Main.luau", at(0, 12), new_name)?
+                .starts_with("Cannot rename across the workspace: ")
+        }
+        let (search, out) = started_rename(mut server, "/w/Main.luau", at(0, 12), "go")
+        assert search.is_none()
+        assert lifecycle_outcome(out)? == .Result { raw: "null" }
+    }
+}
+
+test "a member is refused if a file on the way to its declaration is broken" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/Class.luau", "local C = {}\nC.__index = C\nfunction C.new() return setmetatable({}, C) end\nfunction C:go() end\nreturn C"),
+                ("/w/Relay.luau", "return { Alias = require('./Class') "),
+                ("/w/Use.luau", "local o = require('./Relay').Alias.new()\no:go()"),
+            ],
+            ["/w/Use.luau"],
+        )?
+        server.document_changes = true
+        assert refused_rename(mut server, "/w/Use.luau", at(1, 2), "run")?.contains("/w/Relay.luau has syntax errors")
+    }
+}
+
+test "renaming a member edits the uses of that one in every file" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/Class.luau", "local C = {}\nC.__index = C\nfunction C.new() return setmetatable({}, C) end\nfunction C:go() end\nreturn C"),
+                ("/w/Use.luau", "local C = require('./Class')\nlocal o = C.new()\no:go()\nC.go(o)"),
+                ("/w/Other.luau", "local t = { go = 1 }\nprint(t.go)"),
+            ],
+            ["/w/Class.luau", "/w/Other.luau"],
+        )?
+        server.document_changes = true
+        assert edits_at(mut server, "/w/Class.luau", r#"{"line":3,"character":11}"#, "run")?
+            == ["/w/Class.luau v1 3:11-13", "/w/Use.luau closed 2:2-4", "/w/Use.luau closed 3:2-4"]
+        assert edits_at(mut server, "/w/Other.luau", r#"{"line":1,"character":8}"#, "run")?
+            == ["/w/Other.luau v1 0:12-14", "/w/Other.luau v1 1:8-10"]
+    }
+}
+
+/// Renames `go` in `/w/Use.luau`, which gets it through `/w/Both.luau`, and rewrites that file to
+/// `after` before the rename takes its snapshots.
+priv fn rename_after(after: str) -> jsonrpc.Outcome fails { std.sys.IoError, std.NotFound, jsonrpc.Error } {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [
+                ("/w/Both.luau", "local a = { go = 1 }\nlocal b = { go = 2 }\nreturn { one = a }"),
+                ("/w/Use.luau", "local M = require('./Both')\nprint(M.one.go)"),
+            ],
+            ["/w/Use.luau"],
+        )?
+        server.document_changes = true
+        let written = false
+        rename_reply(mut server, "/w/Use.luau", r#"{"line":1,"character":12}"#, "run", [], { =>
+            if !written {
+                std.sys.write_text("/w/Both.luau", after) catch { _ => assert false }
+                written = true
+            }
+        })?
+    }
+}
+
+test "a rename fails if its member turns into another of the same file and name" {
+    let .Error { error } = rename_after("local a = { go = 1 }\nlocal b = { go = 2 }\nreturn { one = b }")? else { assert false }
+    assert error.code == -32801
+    assert listed_edits(rename_after("\nlocal a = { go = 1 }\nlocal b = { go = 2 }\nreturn { one = a }")?, "run")?
+        == ["/w/Both.luau closed 1:12-14", "/w/Use.luau v1 1:12-14"]
+}

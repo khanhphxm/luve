@@ -1,0 +1,576 @@
+namespace luau_lsp
+
+/// What is known of a value that an expression, a variable or a function has. `place` is where the
+/// value is made, unless that is not known or does not matter.
+@derive(Copy)
+priv struct Sight {
+    place: Option<MemberPlace> = .None,
+    /// Whether it has the renamed member.
+    holds: bool = false,
+    /// Whether it leads to a value that does, as `gives_member` tells.
+    gives: bool = false,
+    /// Whether only a list, a map or a function in it leads to such a value, as `Reach.Any` tells.
+    lists: bool = false,
+    /// Whether it may have the member by what one of several values or a type says, but not for certain.
+    doubt: bool = false,
+}
+
+/// What a rename does with a key that has the old or the new name.
+///
+/// `Separate` rests on every value being accounted for. Whatever gives the member is either made where
+/// that is known or said to be there by a type. `check_uses`, `check_stores` and `check_member_calls`
+/// refuse each use of such a value unless the variable, member, parameter or result that gets it is
+/// known to give the member too, `check_transfers` does so for the functions that types say get it, and
+/// `typed_places` finds all that a value may come from. So one that does not lead back to the member
+/// comes from where the member never goes.
+priv enum Coverage {
+    /// The key is one of the renamed member.
+    Target,
+    /// Nothing that has the member gets to where the key is looked up.
+    Separate,
+    /// The key may be either, or a type would have to change, for this reason.
+    Unresolved(str),
+}
+
+/// The values in one file, by node, binding and function. They stay valid while other files are
+/// read: `leads` says where each `CallValue.Import` in them leads. The node of a field stands for
+/// that member of its table, and the arguments of `setmetatable` for the table that looks after the
+/// missing members of the first.
+priv struct MemberValues {
+    nodes: Vec<CallValue>,
+    bindings: Vec<CallValue>,
+    results: Vec<CallValue>,
+    module: CallValue,
+    leads: Vec<Option<MemberLead>>,
+}
+
+/// What `MemberValues` come to. `paths` goes by the index in `MemberValues.leads`, and `modules` tells
+/// for the token of a `require` whether what it loads gives the member.
+priv struct MemberSights {
+    nodes: Vec<Sight>,
+    bindings: Vec<Sight>,
+    results: Vec<Sight>,
+    functions: Vec<Sight>,
+    paths: Vec<Option<Sight>>,
+    modules: std.BTreeMap<u32, bool> = std.BTreeMap.new(),
+}
+
+priv const UNFOLLOWED: str = "the member is used in a way that cannot be followed"
+priv const OPEN_TYPED: str = "the type of this value may or may not have the member"
+
+/// The places in the file at `uri` to replace with `new_name`, sorted, without any quotes. `owner`
+/// says that this is the file that declares what `search` is for. Fails unless replacing them in every
+/// file keeps what each name means.
+priv fn rename_file(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    uri: str,
+    owner: bool,
+    new_name: str,
+) -> Vec<Range> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Some(origin) = std.mem.take(mut search.origin) else {
+        return scan_rename(mut server, mut search.graph, uri, search.target, owner, new_name, mut search.remaining)?
+    }
+    let run = MemberRename { origin, new_name: new_name.clone() }
+    let ranges = member_ranges(mut server, mut search, mut run, uri, owner) catch {
+        error => fail as_rename_error(error),
+    }
+    let MemberRename { origin, .. } = move run
+    search.origin = .Some(move origin)
+    ranges
+}
+
+/// The search that finds what a member is reports its failures as those of a search for references.
+priv fn as_rename_error(error: jsonrpc.RpcError) -> jsonrpc.RpcError {
+    let searching = "Cannot complete the reference search: "
+    if error.message.starts_with(searching) {
+        return cross_rename_error(error.message[searching.len()..])
+    }
+    jsonrpc.RpcError.new(error.code, error.message.clone())
+}
+
+priv fn member_ranges(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    owner: bool,
+) -> Vec<Range> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let opened = open_source(mut search.files, server, uri, mut search.remaining)?
+    let .Some(at) = opened else { fail cross_rename_error("$uri cannot be read or is out of sync") }
+    if !owner && !has_text(hierarchy_source(search.files.closed[at], server.documents, uri).text, "require") {
+        return []
+    }
+    let index = linked_file(mut server, mut search, mut run, uri)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    if !document.tree.errors.is_empty() {
+        fail cross_rename_error("$uri has syntax errors")
+    }
+    let own = declared_exports(document)
+    let imports = imports_of(document, uri, .Value)?
+    let flow = start_flow(document, own, false)
+    let values = member_values(mut search.files.facts[index], document)
+    check_analyzed(search.files, index)?
+
+    let leads: Vec<NameLeads> = Vec.with_capacity(imports.sites.len())
+    for i in 0..imports.sites.len() {
+        let unknown = if imports.sites[i] is .Some(site) {
+            loads_unknown(mut server, mut search, uri, site)?
+        } else {
+            imports.names.calls[i].argument.kind != .Number
+        }
+        let lead: Lead = if unknown { .Unknown } else { .Nowhere }
+        leads.push(NameLeads { old: lead, new: lead })
+    }
+    let sights = member_sights(mut server, mut search, mut run, uri, values)?
+    let index = member_file(mut server, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    if unresolved_key(document, run, search.files.facts[index], owner, sights) is .Some((token, reason)) {
+        // Where a known value gets lost says more. `start_flow` has all that this needs.
+        check_uses(document, uri, search.files.facts[index], values, sights, flow)?
+        fail refused_use(document, uri, token, reason)
+    }
+    check_computed_keys(document, uri, sights)?
+    check_unknown_modules(mut server, mut search, mut run, uri, own, imports, leads, mut flow)?
+    check_transfers(mut server, mut search, mut run, uri, sights)?
+    check_member_calls(mut server, mut search, mut run, uri, values, sights, flow)?
+    check_stores(mut server, mut search, mut run, uri, values, sights, flow)?
+    check_types(mut server, mut search, mut run, uri, values, sights)?
+    check_new_name(mut server, mut search, mut run, uri, owner, sights)?
+
+    let index = member_file(mut server, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    check_uses(document, uri, search.files.facts[index], values, sights, flow)?
+    let tokens = member_tokens(run, document, uri, search.files.facts[index], owner, sights)?
+    if tokens.is_empty() {
+        return []
+    }
+    let key = ExportName { name: run.origin.name.clone(), space: .Value }
+    let declared: Option<u32> = if owner { declaration_of(own, key) } else { .None }
+    let exports = declared is .Some(token) && tokens.contains(token)
+    let renamed = checked_rename(document, uri, own, tokens, key, run.new_name, exports, mut search.remaining)?
+    check_identities(mut search.files.facts[index], document, renamed, uri, tokens, key.name, run.new_name)?
+    spelled_ranges(document, uri, server.encoding, tokens)?
+}
+
+/// Whether what `site` in the file at `importer` loads may be any module.
+priv fn loads_unknown(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    importer: str,
+    first: ImportSite,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let uri = importer.clone()
+    let site = first.clone()
+    for _ in 0..MAX_MODULE_HOPS {
+        let .Some(next) = imported_file(mut server, uri, site)? else { return !is_relative(site) }
+        uri = next
+        let index = member_file(mut server, mut search, uri)?
+        let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+        let value = module_member(mut search.files.facts[index], document, [])
+        check_analyzed(search.files, index)?
+        let .Import(path) = value else { return false }
+        let .Some((onward, _)) = unwound_path(search.files.facts[index], document, path) else { return true }
+        site = onward
+    }
+    true
+}
+
+priv fn member_values(mut facts: HierarchyFacts, document: Document) -> MemberValues {
+    let file = parsed_file(document)
+    let count = file.tree.nodes.len()
+    let nodes: Vec<CallValue> = Vec.with_capacity(count)
+    for i in 0..count {
+        let value: CallValue = match file.tree.nodes[i].kind {
+            .Name | .Group | .Instantiate | .Cast | .FunctionExpr | .Table | .Member | .Method | .Index | .Call
+                | .Typeof | .TypeGroup | .TypeUnion | .TypeIntersection | .TypeFunctionSignature | .TypeName | .TypeTable =>
+                settle_goal(mut facts, document, .Node(i.to_u32())),
+            _ => .Unknown,
+        }
+        nodes.push(value)
+    }
+    for i in 0..count {
+        let node = file.tree.nodes[i]
+        match node.kind {
+            .Table => {
+                for id in children_of(file.tree, node) {
+                    let field = file.tree.nodes[id.to_u64()]
+                    if field.child_count != 2 {
+                        continue
+                    }
+                    let key = first_child(file.tree, field)
+                    if static_key(file, key, key.first == field.first) is .Some(name) {
+                        nodes[id.to_u64()] = member_value(mut facts, document, .Table(node.first), name)
+                    }
+                }
+            }
+            .Call if is_global_named(document, first_child(file.tree, node), b"setmetatable") => {
+                if nodes[i] is .Table(table) {
+                    let arguments = child_id(file, node, node.child_count - 1)
+                    nodes[arguments.to_u64()] = settle_goal(mut facts, document, .Parent(table))
+                }
+            }
+            _ => {}
+        }
+    }
+    let bindings: Vec<CallValue> = Vec.with_capacity(document.resolution.bindings.len())
+    for i in 0..document.resolution.bindings.len() {
+        bindings.push(settle_goal(mut facts, document, .Binding(i.to_u32())))
+    }
+    let results: Vec<CallValue> = Vec.with_capacity(facts.functions.len())
+    for i in 0..facts.functions.len() {
+        results.push(settle_goal(mut facts, document, .Result(i.to_u32())))
+    }
+    let module = module_member(mut facts, document, [])
+    let leads: Vec<Option<MemberLead>> = Vec.with_capacity(facts.paths.len())
+    for i in 0..facts.paths.len() {
+        leads.push(if unwound_path(facts, document, i.to_u32()) is .Some((site, steps)) {
+            .Some(MemberLead { site, steps })
+        } else {
+            .None
+        })
+    }
+    MemberValues { nodes, bindings, results, module, leads }
+}
+
+priv fn member_sights(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    values: MemberValues,
+) -> MemberSights needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let paths: Vec<Option<Sight>> = Vec.with_capacity(values.leads.len())
+    for _ in 0..values.leads.len() {
+        paths.push(.None)
+    }
+    let sights = MemberSights { nodes: [], bindings: [], results: [], functions: [], paths }
+    for value in values.nodes {
+        let sight = sight_of(mut server, mut search, mut run, uri, value, values.leads, mut sights)?
+        sights.nodes.push(sight)
+    }
+    for value in values.bindings {
+        let sight = sight_of(mut server, mut search, mut run, uri, value, values.leads, mut sights)?
+        sights.bindings.push(sight)
+    }
+    for i in 0..values.results.len() {
+        let sight = sight_of(mut server, mut search, mut run, uri, values.results[i], values.leads, mut sights)?
+        sights.results.push(sight)
+        let function = sight_of(mut server, mut search, mut run, uri, .Function(i.to_u32()), values.leads, mut sights)?
+        sights.functions.push(function)
+    }
+    add_typed_sights(mut server, mut search, mut run, uri, mut sights)?
+    sights
+}
+
+/// Fills in what only types tell of the values without a place. They cannot tell anything in a file
+/// that neither names something with the member nor imports a module that gives it.
+priv fn add_typed_sights(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    mut sights: MemberSights,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let matters = false
+    for sight in sights.nodes {
+        matters = matters || carries(sight)
+    }
+    sights.modules.for_each() { _, gives => matters = matters || gives }
+    for i in 0..sights.nodes.len() {
+        if matters {
+            break
+        }
+        let index = member_file(mut server, mut search, uri)?
+        let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+        if document.tree.nodes[i].kind != .TypeName {
+            continue
+        }
+        // Another module can export a type that several values have, even if it gives none of them.
+        if sights.nodes[i].place is .Some(place) {
+            matters = reaches_member(mut server, mut search, mut run, place, .Related)?
+        } else {
+            let sight = typed_sight(mut server, mut search, mut run, uri, .Node(i.to_u32()), sights.modules)?
+            matters = sight is .Some(found) && carries(found)
+        }
+    }
+    if !matters {
+        return
+    }
+    for i in 0..sights.bindings.len() {
+        if sights.bindings[i].place.is_none() {
+            let sight = typed_sight(mut server, mut search, mut run, uri, .Binding(i.to_u32()), sights.modules)?
+            sights.bindings[i] = sight ?? Sight {}
+        }
+    }
+    for i in 0..sights.results.len() {
+        if sights.results[i].place.is_none() {
+            let sight = typed_sight(mut server, mut search, mut run, uri, .Result(i.to_u32()), sights.modules)?
+            sights.results[i] = sight ?? Sight {}
+        }
+    }
+    // A node comes after its children.
+    for i in 0..sights.nodes.len() {
+        if sights.nodes[i].place.is_some() {
+            continue
+        }
+        let index = member_file(mut server, mut search, uri)?
+        let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+        let file = parsed_file(document)
+        let node = file.tree.nodes[i]
+        let is_typed = match node.kind {
+            .Name => {
+                if target_at(document, node.first) is .Some(.Bound(binding)) {
+                    sights.nodes[i] = sights.bindings[binding.raw.to_u64()]
+                    false
+                } else {
+                    true
+                }
+            }
+            // Nothing comes from a value that does not lead to the member.
+            .Group | .Instantiate | .Member | .Method | .Index | .Call =>
+                carries(sights.nodes[child_id(file, node, 0).to_u64()])
+                    || node.kind == .Call && is_global_named(document, first_child(file.tree, node), b"setmetatable"),
+            .Cast | .Binary | .IfExpr | .ElseIf | .Else | .Typeof | .TypeGroup | .TypeUnion | .TypeName => true,
+            _ => continue,
+        }
+        if is_typed {
+            let sight = typed_sight(mut server, mut search, mut run, uri, .Node(i.to_u32()), sights.modules)?
+            sights.nodes[i] = sight ?? Sight {}
+        }
+    }
+}
+
+priv fn carries(sight: Sight) -> bool {
+    sight.gives || sight.lists
+}
+
+priv fn sight_of(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    value: CallValue,
+    leads: [Option<MemberLead>],
+    mut sights: MemberSights,
+) -> Sight needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Import(path) = value else {
+        let .Some(place) = place_of(mut run, uri, value) else { return Sight {} }
+        return seen_place(mut server, mut search, mut run, place)?
+    }
+    if sights.paths[path.to_u64()] is .Some(known) {
+        return known
+    }
+    let found = Sight {}
+    if leads[path.to_u64()] is .Some(lead)
+        && import_gives(mut server, mut search, mut run, uri, lead, mut sights.modules)?
+        && followed_place(mut server, mut search, mut run, uri, lead)? is .Some(place)
+    {
+        found = seen_place(mut server, mut search, mut run, place)?
+    }
+    sights.paths[path.to_u64()] = .Some(found)
+    found
+}
+
+priv fn seen_place(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+) -> Sight needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let holds = holds_member(mut server, mut search, mut run, place)?
+    let gives = holds || gives_member(mut server, mut search, mut run, place)?
+    let doubt = !holds && is_described(mut server, mut search, mut run, place)?
+    let lists = !gives && !doubt && reaches_member(mut server, mut search, mut run, place, .Any)?
+    Sight { place: .Some(place), holds, gives: gives || doubt, lists, doubt }
+}
+
+/// Whether anything can come of following `lead`. No value of a module that does not lead to the
+/// member does so either, but a type can still describe one.
+priv fn import_gives(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    lead: MemberLead,
+    mut modules: std.BTreeMap<u32, bool>,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    if has_type_step(lead.steps) {
+        return true
+    }
+    if modules.get_cloned(lead.site.token) is .Some(known) {
+        return known
+    }
+    let index = member_file(mut server, mut search, uri)?
+    let gives = false
+    if search.files.facts[index].loads.get_cloned(lead.site.token) is .Some(call) {
+        let loaded = typed_places(mut server, mut search, mut run, uri, .Goal(.Node(call)), [], modules, false)?
+        gives = any_reaches(mut server, mut search, mut run, loaded, .Related)?
+    }
+    modules.insert(lead.site.token, gives)
+    gives
+}
+
+/// The keys to replace, in source order. None may be `.Unresolved`.
+priv fn member_tokens(
+    run: MemberRename,
+    document: Document,
+    uri: str,
+    facts: HierarchyFacts,
+    owner: bool,
+    sights: MemberSights,
+) -> Vec<u32> fails { jsonrpc.RpcError } {
+    let tokens: Vec<u32> = []
+    for key in keys_named(document, run.origin.name) {
+        match key_coverage(document, facts, owner, sights, key, run.origin.name) {
+            .Target => tokens.push(key.token),
+            .Separate => {}
+            .Unresolved(reason) => fail refused_use(document, uri, key.token, reason),
+        }
+    }
+    if owner && !tokens.contains(run.origin.token) {
+        fail cross_rename_error("$uri no longer declares '${run.origin.name}' on a table that it makes")
+    }
+    for key in keys_named(document, run.new_name) {
+        match key_coverage(document, facts, owner, sights, key, run.new_name) {
+            .Target => fail refused_use(document, uri, key.token, "the module already uses the name '${run.new_name}'"),
+            .Separate => {}
+            .Unresolved(reason) => fail refused_use(document, uri, key.token, reason),
+        }
+    }
+    tokens
+}
+
+/// The first key that is `.Unresolved`, and why.
+priv fn unresolved_key(
+    document: Document,
+    run: MemberRename,
+    facts: HierarchyFacts,
+    owner: bool,
+    sights: MemberSights,
+) -> Option<(u32, str)> {
+    for name in [run.origin.name.clone(), run.new_name.clone()] {
+        for key in keys_named(document, name) {
+            if key_coverage(document, facts, owner, sights, key, name) is .Unresolved(reason) {
+                return .Some((key.token, reason))
+            }
+        }
+    }
+    .None
+}
+
+/// `owner` says that this is the file that declares the member.
+priv fn key_coverage(
+    document: Document,
+    facts: HierarchyFacts,
+    owner: bool,
+    sights: MemberSights,
+    key: MemberKey,
+    name: str,
+) -> Coverage {
+    if key.owner == MODULE_EXPORTS {
+        return .Separate
+    }
+    let sight = sights.nodes[key.owner.to_u64()]
+    let node = document.tree.nodes[key.owner.to_u64()]
+    if sight.doubt {
+        return .Unresolved(OPEN_TYPED)
+    }
+    if sight.holds {
+        // Other values can have the same type.
+        return if node.kind == .TypeTable { .Unresolved(TYPED) } else { .Target }
+    }
+    let .Some(id) = named_binding(document, node) else { return .Separate }
+    let binding = document.resolution.bindings[id.raw.to_u64()]
+    let is_doubtful = if facts.receivers.get_cloned(binding.token) is .Some(table) {
+        // The method assigns to its own `self`.
+        sights.nodes[table.to_u64()].holds
+    } else {
+        owner && binding.kind == .Parameter && binding_name(parsed_file(document), binding) == b"self"
+    }
+    if is_doubtful { .Unresolved("'self' may or may not be the module that has '$name'") } else { .Separate }
+}
+
+/// Fails unless each key at `tokens` leads where it did before.
+priv fn check_identities(
+    mut facts: HierarchyFacts,
+    document: Document,
+    renamed: Document,
+    uri: str,
+    tokens: [u32],
+    old_name: str,
+    new_name: str,
+) fails { jsonrpc.RpcError } {
+    let after = hierarchy_facts(renamed)
+    for token in tokens {
+        let was = key_slot_at(mut facts, document, token, old_name)
+        let is = key_slot_at(mut after, renamed, token, new_name)
+        let same = match was {
+            .Key(_) | .Unknown => is == was,
+            .Import(_, local) => is is .Import(_, other) && other == local,
+        }
+        if !same {
+            fail refused_use(document, uri, token, "'$new_name' would not lead to the same member")
+        }
+    }
+    if gave_up(facts) || gave_up(after) {
+        fail cross_rename_error("$uri is too complex")
+    }
+}
+
+/// Fails if a table of the file that has the member has one with the new name, or if one that it
+/// inherits from declares the member again.
+priv fn check_new_name(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    owner: bool,
+    sights: MemberSights,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let checked: std.BTreeMap<MemberPlace, bool> = std.BTreeMap.new()
+    for sight in sights.nodes {
+        let .Some(place) = sight.place else { continue }
+        if !sight.holds || checked.contains(place) {
+            continue
+        }
+        checked.insert(place, true)
+        if place_origin(mut server, mut search, run, place, run.new_name)? is .Some(other) {
+            fail cross_rename_error(
+                "the module already uses the name '${run.new_name}' (${other.uri}, line ${other.range.start.line + 1})",
+            )
+        }
+    }
+    if !owner {
+        return
+    }
+    let .Some(home) = home_place(mut server, mut search, mut run)? else {
+        fail cross_rename_error("the exported table is not made in this file ($uri)")
+    }
+    if parent_place(mut server, mut search, mut run, home)? is .Some(parent)
+        && parent != home
+        && place_origin(mut server, mut search, run, parent, run.origin.name)? is .Some(other)
+        && !same_origin(other, run.origin)?
+    {
+        fail cross_rename_error("${other.uri} declares the member that '${run.origin.name}' takes the place of")
+    }
+}
+
+/// The table that the renamed member is declared on.
+priv fn home_place(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+) -> Option<MemberPlace> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let uri = run.origin.uri.clone()
+    let index = member_file(mut server, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    for key in keys_named(document, run.origin.name) {
+        if key.token == run.origin.token && key.owner != MODULE_EXPORTS {
+            let value = settle_goal(mut search.files.facts[index], document, .Node(key.owner))
+            check_analyzed(search.files, index)?
+            return place_of(mut run, uri, value)
+        }
+    }
+    .None
+}

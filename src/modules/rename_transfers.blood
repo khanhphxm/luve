@@ -1,0 +1,868 @@
+namespace luau_lsp
+
+/// A place that a function or table is given to: where `steps` from `start` lead. `from` is the
+/// value of that, if it has a known one.
+priv struct ValueContext {
+    from: CallValue,
+    start: TypedStart,
+    steps: Vec<TypedStep>,
+}
+
+/// A value that the file puts where a type may say more of it than the value does. The place is that
+/// of a `ValueContext`, and `token` is where to report it.
+priv struct Transfer {
+    token: u32,
+    value: CallSource,
+    start: TypedStart,
+    steps: Vec<TypedStep>,
+}
+
+/// Adds each value that the node `id` puts somewhere, and what it writes to a variable or at a computed
+/// key, which `HierarchyFacts` does not keep.
+priv fn add_transfers(mut links: MemberLinks, mut facts: HierarchyFacts, document: Document, id: u32) {
+    let file = parsed_file(document)
+    let node = file.tree.nodes[id.to_u64()]
+    match node.kind {
+        .Call => {
+            if is_known_call(document, node) {
+                return
+            }
+            let callee = child_id(file, node, 0)
+            let before: u32 = if file.tree.nodes[callee.to_u64()].kind == .Method { 1 } else { 0 }
+            let arguments = last_child(file.tree, node)
+            if is_table_insert(document, node) {
+                let value = child_id(file, arguments, arguments.child_count - 1)
+                add_element(mut links, mut facts, document, child_id(file, arguments, 0), .Node(value))
+                return
+            }
+            for i in 0..arguments.child_count {
+                let value: CallSource = .Node(child_id(file, arguments, i))
+                add_transfer(mut links, mut facts, document, value, .Goal(.Node(callee)), [.Input(before + i)], true)
+            }
+            if arguments.child_count > 0 && last_child(file.tree, arguments).kind is .Call | .Vararg {
+                // The rest of several values.
+                links.transfers.push(Transfer {
+                    token: arguments.first,
+                    value: .Opaque,
+                    start: .Goal(.Node(callee)),
+                    steps: [.Inputs(before + arguments.child_count)],
+                })
+            }
+        }
+        .Local => {
+            let .Some(targets) = find_child(file.tree, node, .Bindings) else { return }
+            let .Some(values) = find_child(file.tree, node, .Values) else { return }
+            for i in 0..targets.child_count {
+                let target = child_at(file, targets, i)
+                add_write(mut links, facts, document, target.first, value_source(file, values, i))
+                if i < values.child_count && target.child_count > 1 {
+                    let value: CallSource = .Node(child_id(file, values, i))
+                    add_transfer(mut links, mut facts, document, value, .Goal(.Node(child_id(file, target, 1))), [], true)
+                }
+            }
+        }
+        .LocalFunction => {
+            if function_of(facts, file, node) is .Some(function) {
+                add_write(mut links, facts, document, declared_name(file.tree, node).first, .Some(.Function(function)))
+            }
+        }
+        .Function => {
+            let at: u32 = if first_child(file.tree, node).kind == .AttributeList { 1 } else { 0 }
+            if function_of(facts, file, node) is .Some(function) {
+                add_target_write(mut links, mut facts, document, child_id(file, node, at), .Some(.Function(function)))
+            }
+        }
+        .Assign => {
+            let targets = first_child(file.tree, node)
+            let values = last_child(file.tree, node)
+            for i in 0..targets.child_count {
+                let target = child_id(file, targets, i)
+                let source = value_source(file, values, i)
+                if source is .None && i < values.child_count {
+                    clear_member(mut links, mut facts, document, target, child_id(file, values, i))
+                }
+                add_target_write(mut links, mut facts, document, target, source)
+            }
+        }
+        .Table => {
+            for child in children_of(file.tree, node) {
+                let field = file.tree.nodes[child.to_u64()]
+                if field.kind != .Field || field.child_count == 0 {
+                    continue
+                }
+                let value: CallSource = .Node(child_id(file, field, field.child_count - 1))
+                let key = first_child(file.tree, field)
+                let step: TypedStep = .Element
+                if field.child_count == 2 && static_key(file, key, key.first == field.first) is .Some(name) {
+                    step = .Member(name)
+                } else {
+                    add_held(mut links, node.first, .Element, value, true)
+                }
+                add_transfer(mut links, mut facts, document, value, .Described(.Table(node.first)), [move step], false)
+            }
+        }
+        .Return if node.child_count > 0 && first_child(file.tree, node).child_count > 0 => {
+            let .Some(function) = function_around(facts, node.first) else { return }
+            let value: CallSource = .Node(child_id(file, first_child(file.tree, node), 0))
+            if facts.results.get_cloned(function) is .Some(result) {
+                add_transfer(mut links, mut facts, document, value, .Goal(.Node(result)), [], true)
+            }
+            add_transfer(mut links, mut facts, document, value, .Described(.Function(function)), [.Result], false)
+        }
+        // Whatever is said of a type counts for its parts, as for those of a table.
+        .TypeTable => {
+            for child in children_of(file.tree, node) {
+                let part = file.tree.nodes[child.to_u64()]
+                if part.child_count == 0 {
+                    continue
+                }
+                let value: CallSource = .Node(child_id(file, part, part.child_count - 1))
+                let around: TypedStart = .Described(.Table(node.first))
+                if part.kind == .TypeIndexer {
+                    add_transfer(mut links, mut facts, document, value, around, [.Index], false)
+                    add_transfer(mut links, mut facts, document, value, around, [.Element], false)
+                    if part.child_count > 1 {
+                        add_transfer(mut links, mut facts, document, .Node(child_id(file, part, 0)), around, [.Key], false)
+                    }
+                } else if part.kind == .TypeProperty && part.child_count == 2 {
+                    let key = first_child(file.tree, part)
+                    if static_key(file, key, key.kind == .Name) is .Some(name) {
+                        add_transfer(mut links, mut facts, document, value, around, [.Member(name)], false)
+                    }
+                }
+            }
+        }
+        .TypeFunctionSignature => {
+            if facts.types.get_cloned(node.first) is .Some(.Function(.Some(result))) {
+                add_transfer(mut links, mut facts, document, .Node(result), .Described(.Table(node.first)), [.Result], false)
+            }
+        }
+        .TypeIntersection if node.child_count > 1 => {
+            for part in children_of(file.tree, node) {
+                add_transfer(mut links, mut facts, document, .Node(part), .Described(.Table(intersection_token(file, node))), [], false)
+            }
+        }
+        .Cast => add_transfer(mut links, mut facts, document, .Node(child_id(file, node, 0)), .Goal(.Node(child_id(file, node, 1))), [], true),
+        _ => {}
+    }
+}
+
+/// Whether the call `node` is to a function of Luau that does not give what it takes to another one, or
+/// to `setmetatable`, which `HeldAs.Metatable` stands for.
+priv fn is_known_call(document: Document, node: Node) -> bool {
+    let callee = first_child(document.tree, node)
+    for name in ["setmetatable", "print", "pairs", "ipairs", "type", "typeof", "tostring"] {
+        if is_global_named(document, callee, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_table_insert(document: Document, node: Node) -> bool {
+    let file = parsed_file(document)
+    let callee = first_child(file.tree, node)
+    callee.kind == .Member
+        && last_child(file.tree, node).child_count > 1
+        && is_global_named(document, first_child(file.tree, callee), b"table")
+        && name_text(file, last_child(file.tree, callee).first) == b"insert"
+}
+
+/// Notes that the file puts `value` at some key of the table that the node `owner` has.
+priv fn add_element(mut links: MemberLinks, mut facts: HierarchyFacts, document: Document, owner: u32, value: CallSource) {
+    let start: TypedStart = .Goal(.Node(owner))
+    if written_table(mut facts, document, owner) is .Some(table) {
+        add_held(mut links, table, .Element, value, false)
+        if !facts.types.contains(table) {
+            start = .Described(.Table(table))
+        }
+    }
+    add_transfer(mut links, mut facts, document, value, start, [.Element], true)
+}
+
+priv fn add_target_write(mut links: MemberLinks, mut facts: HierarchyFacts, document: Document, target: u32, source: Option<CallSource>) {
+    let file = parsed_file(document)
+    let place = file.tree.nodes[target.to_u64()]
+    if place.kind == .Name {
+        add_write(mut links, facts, document, place.first, source)
+        if source is .Some(value)
+            && target_at(document, place.first) is .Some(.Bound(id))
+            && facts.annotations.get_cloned(document.resolution.bindings[id.raw.to_u64()].token) is .Some(annotation)
+        {
+            add_transfer(mut links, mut facts, document, value, .Goal(.Node(annotation)), [], true)
+        }
+        return
+    }
+    let .Some(value) = source else { return }
+    if !(place.kind is .Member | .Method | .Index) {
+        return
+    }
+    let owner = child_id(file, place, 0)
+    let .Some(name) = member_name(file, place) else {
+        add_element(mut links, mut facts, document, owner, value)
+        return
+    }
+    let start: TypedStart = .Goal(.Node(owner))
+    if written_table(mut facts, document, owner) is .Some(table) && !facts.types.contains(table) {
+        start = .Described(.Table(table))
+    }
+    add_transfer(mut links, mut facts, document, value, start, [.Member(name)], true)
+}
+
+/// Notes that the file takes the member `target` out of its table by the `nil` at `value`.
+priv fn clear_member(mut links: MemberLinks, mut facts: HierarchyFacts, document: Document, target: u32, value: u32) {
+    let file = parsed_file(document)
+    let place = file.tree.nodes[target.to_u64()]
+    let .Some(name) = member_name(file, place) else { return }
+    if written_table(mut facts, document, child_id(file, place, 0)) is .Some(table) {
+        let id = name_id(mut facts, name)
+        add_held(mut links, table, .Name(id), .Node(value), false)
+    }
+}
+
+/// Notes one of several values of the variable that the name at `token` stands for.
+priv fn add_write(mut links: MemberLinks, facts: HierarchyFacts, document: Document, token: u32, source: Option<CallSource>) {
+    let .Some(value) = source else { return }
+    let .Some(.Bound(id)) = target_at(document, token) else { return }
+    if facts.bindings[id.raw.to_u64()] is .Several {
+        let sources = links.writes.remove(id.raw) ?? []
+        sources.push(value)
+        links.writes.insert(id.raw, move sources)
+    }
+}
+
+/// Notes that `value` is put where `steps` from `start` lead. Unless that is `checked`, what the file
+/// does with the value around it says all that matters.
+priv fn add_transfer(
+    mut links: MemberLinks,
+    mut facts: HierarchyFacts,
+    document: Document,
+    value: CallSource,
+    start: TypedStart,
+    steps: Vec<TypedStep>,
+    checked: bool,
+) {
+    let file = parsed_file(document)
+    let token: u32 = match value {
+        .Node(id) => file.tree.nodes[id.to_u64()].first,
+        .Function(function) => facts.functions[function.to_u64()].body.first,
+        .Binding(_) | .Opaque => return,
+    }
+    if value is .Node(id) && is_plain_value(file, id) && bare_value(file.tree, file.tree.nodes[id.to_u64()]).kind != .Table {
+        return
+    }
+    if checked {
+        links.transfers.push(Transfer { token, value, start, steps: steps.clone() })
+    }
+    let made: PlaceValue = match call_value(mut facts, document, value) {
+        .Function(function) => .Function(function),
+        .Table(table) => .Table(table),
+        .Unknown | .Import(_) => return,
+    }
+    // Calls of one function say the same, however many there are.
+    let from: CallValue = if start is .Goal(goal) { settle_goal(mut facts, document, goal) } else { .Unknown }
+    let contexts = links.contexts.remove(made) ?? []
+    let is_known = false
+    for other in contexts {
+        is_known = is_known || (other.start == start || from != .Unknown && other.from == from) && other.steps == steps
+    }
+    if !is_known {
+        contexts.push(ValueContext { from, start, steps: steps.clone() })
+    }
+    links.contexts.insert(made, move contexts)
+}
+
+/// Notes that whoever looks something up in a table with a metatable may get what that has instead of a
+/// value or type that the table does not always have there. `settle_goal` only tells of the latter.
+priv fn add_other_answers(mut links: MemberLinks, mut facts: HierarchyFacts, document: Document) {
+    let file = parsed_file(document)
+    let tables: Vec<(u32, CallSource)> = []
+    let answers: Vec<(CallSource, TypedStart, Vec<TypedStep>)> = []
+    links.members.for_each() { table, members =>
+        for member in members {
+            if member.held == .Metatable {
+                tables.push((table, member.source))
+            } else if member.held == .Base {
+                push_base_answers(mut answers, links, mut facts, document, table, started_at(member.source))
+            }
+        }
+    }
+    for (table, metatable) in tables {
+        let token: u32 = if metatable is .Node(id) { file.tree.nodes[id.to_u64()].first } else { table }
+        let forms: Vec<u32> = [table]
+        let next: u64 = 0
+        while next < forms.len() {
+            let form = forms[next]
+            next += 1
+            push_answers(mut answers, links, facts, document, table, form)
+            let types = shapes_of(facts, form)
+            if facts.types.get_cloned(form) is .Some(.Intersection(whole)) {
+                for part in children_of(file.tree, whole) {
+                    types.push(part)
+                }
+            }
+            for id in types {
+                match settle_goal(mut facts, document, .Node(id)) {
+                    .Table(other) => {
+                        if !forms.contains(other) {
+                            forms.push(other)
+                        }
+                    }
+                    .Import(_) => links.foreign.push((token, table, metatable)),
+                    .Function(_) | .Unknown => {}
+                }
+            }
+        }
+    }
+    for (value, start, steps) in answers {
+        let is_foreign = call_value(mut facts, document, value) is .Import(_)
+        add_transfer(mut links, mut facts, document, value, start, steps, is_foreign)
+    }
+}
+
+/// Adds what the metatables of `table` answer for each part of `form`, which is the table or a type of it.
+priv fn push_answers(
+    mut answers: Vec<(CallSource, TypedStart, Vec<TypedStep>)>,
+    links: MemberLinks,
+    facts: HierarchyFacts,
+    document: Document,
+    table: u32,
+    form: u32,
+) {
+    let file = parsed_file(document)
+    let parts: Vec<(CallSource, TypedStep)> = []
+    if links.members.get_view(form) is .Some(members) {
+        for member in members {
+            let .Name(name) = member.held else { continue }
+            let is_always = true
+            for other in members {
+                is_always = is_always && (other.held != member.held || other.is_always)
+            }
+            if !is_always {
+                parts.push((member.source, .Member(facts.names[name.to_u64()].name.clone())))
+            }
+        }
+    }
+    if facts.types.get_cloned(form) is .Some(.Table(.Some(indexer), _)) {
+        let value: CallSource = .Node(child_id(file, indexer, indexer.child_count - 1))
+        parts.push((value, .Index))
+        parts.push((value, .Element))
+        if indexer.child_count > 1 {
+            parts.push((.Node(child_id(file, indexer, 0)), .Key))
+        }
+    }
+    for (value, step) in parts {
+        let others: Vec<(TypedStart, Vec<TypedStep>)> = []
+        push_behind(mut others, links, table, step)
+        for (start, steps) in others {
+            answers.push((value, start, steps.clone()))
+        }
+    }
+}
+
+/// Adds that a member of the class of `table` gives way to that of what the table is made of, at `base`.
+priv fn push_base_answers(
+    mut answers: Vec<(CallSource, TypedStart, Vec<TypedStep>)>,
+    links: MemberLinks,
+    mut facts: HierarchyFacts,
+    document: Document,
+    table: u32,
+    base: TypedStart,
+) {
+    let .Table(class) = settle_goal(mut facts, document, .Parent(table)) else { return }
+    let .Some(members) = links.members.get_view(class) else { return }
+    for member in members {
+        if member.held is .Name(name) && !facts.names[name.to_u64()].name.starts_with("__") {
+            answers.push((member.source, base, [.Member(facts.names[name.to_u64()].name.clone())]))
+        }
+    }
+}
+
+/// Leaves out the places of the file that no type and no call says anything of, which are most.
+priv fn drop_untyped_contexts(mut links: MemberLinks, mut facts: HierarchyFacts, document: Document) {
+    let typed: std.BTreeMap<PlaceValue, bool> = std.BTreeMap.new()
+    let pending: Vec<PlaceValue> = []
+    for (table, _) in facts.shapes {
+        pending.push(.Table(table))
+    }
+    // From each value to those that are put in it, and from an object to its class.
+    let inside: std.BTreeMap<PlaceValue, Vec<PlaceValue>> = std.BTreeMap.new()
+    let whole: Vec<PlaceValue> = []
+    links.contexts.for_each() { value, contexts =>
+        for context in contexts {
+            if context.start is .Described(around) {
+                let values = inside.remove(around) ?? []
+                values.push(value)
+                inside.insert(around, move values)
+                whole.push(around)
+            } else {
+                pending.push(value)
+            }
+        }
+    }
+    for transfer in links.transfers {
+        if transfer.start is .Described(around) {
+            whole.push(around)
+        }
+    }
+    for value in whole {
+        let .Table(table) = value else { continue }
+        for object in instances_of(mut facts, document, table) {
+            let classes = inside.remove(.Table(object)) ?? []
+            if !classes.contains(value) {
+                classes.push(value)
+            }
+            inside.insert(.Table(object), move classes)
+        }
+    }
+    while pending.try_pop() is .Some(value) {
+        if typed.contains(value) {
+            continue
+        }
+        typed.insert(value, true)
+        if inside.get_view(value) is .Some(values) {
+            pending.append_copy(values)
+        }
+    }
+    let kept: std.BTreeMap<PlaceValue, Vec<ValueContext>> = std.BTreeMap.new()
+    links.contexts.for_each() { value, contexts =>
+        let left: Vec<ValueContext> = []
+        for context in contexts {
+            if !(context.start is .Described(around)) || typed.contains(around) {
+                left.push(ValueContext { from: context.from, start: context.start, steps: context.steps.clone() })
+            }
+        }
+        if !left.is_empty() {
+            kept.insert(value, move left)
+        }
+    }
+    links.contexts = move kept
+    let transfers: Vec<Transfer> = []
+    for transfer in std.mem.take(mut links.transfers) {
+        if !(transfer.start is .Described(around)) || typed.contains(around) {
+            transfers.push(transfer.clone())
+        }
+    }
+    links.transfers = move transfers
+}
+
+/// Fails if a type says that a value which the file puts somewhere has the member or gets it, and the
+/// value itself does not say so.
+priv fn check_transfers(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    sights: MemberSights,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let index = linked_file(mut server, mut search, mut run, uri)?
+    let home = uri_id(mut run, uri)
+    let .Some(links) = run.links[home.to_u64()] else { return }
+    let transfers = links.transfers.clone()
+    let foreign = links.foreign.clone()
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    let looked_up = looked_up_bindings(document, run)
+    for transfer in transfers {
+        // Nothing that this is given to has to do with the member.
+        if transfer.start is .Goal(.Node(id))
+            && sights.nodes[id.to_u64()].place is .Some(place)
+            && !transfer.steps.is_empty()
+            && !reaches_member(mut server, mut search, mut run, place, .Related)?
+        {
+            continue
+        }
+        let asked = typed_places(mut server, mut search, mut run, uri, transfer.start, transfer.steps, sights.modules, true)?
+        let holds = false
+        let gives = false
+        let is_told = true
+        let is_open = true
+        for value in asked {
+            let place = match value {
+                .At(known) => known,
+                .Stuck(known) => {
+                    is_open = false
+                    is_told = is_told && !reaches_member(mut server, mut search, mut run, known, .Related)?
+                    continue
+                }
+                .Open => continue,
+            }
+            is_open = false
+            let has = holds_member(mut server, mut search, mut run, place)?
+            holds = holds || has
+            gives = gives
+                || !has
+                    && written_type(search, run, place).is_some()
+                    && reaches_member(mut server, mut search, mut run, place, .Any)?
+        }
+        if is_open {
+            continue
+        }
+        let given = typed_places(mut server, mut search, mut run, uri, started_at(transfer.value), [], std.BTreeMap.new(), false)?
+        let is_safe = is_told && keeps_inputs(mut server, mut search, mut run, uri, given, transfer)?
+        let is_unknown = true
+        for value in given {
+            let place = match value {
+                .At(known) => known,
+                .Stuck(_) => {
+                    is_unknown = false
+                    is_safe = is_safe && !holds && !gives
+                    continue
+                }
+                .Open => continue,
+            }
+            is_unknown = false
+            if is_safe && holds && !holds_member(mut server, mut search, mut run, place)? {
+                is_safe = place_origin(mut server, mut search, run, place, run.origin.name)?.is_none()
+                    && place_origin(mut server, mut search, run, place, run.new_name)?.is_none()
+            }
+            // The file that makes a value cannot see what a type says of it here.
+            if is_safe && gives && place.file != home {
+                is_safe = reaches_member(mut server, mut search, mut run, place, .Any)?
+            }
+        }
+        let index = member_file(mut server, mut search, uri)?
+        let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+        if holds
+            && is_unknown
+            && transfer.value is .Node(id)
+            && named_binding(document, document.tree.nodes[id.to_u64()]) is .Some(binding)
+            && looked_up.contains(binding.raw)
+        {
+            fail refused_use(document, uri, transfer.token, OPEN_TYPED)
+        }
+        if !is_safe {
+            fail refused_use(document, uri, transfer.token, UNFOLLOWED)
+        }
+    }
+    // Nor can the file of a type see that a function here answers for what the table lacks.
+    for (token, table, metatable) in foreign {
+        let steps: Vec<TypedStep> = [.Member("__index"), .Behind(MemberPlace { file: home, value: .Table(table) })]
+        for value in typed_places(mut server, mut search, mut run, uri, started_at(metatable), steps, std.BTreeMap.new(), true)? {
+            if value is .Stuck(place) && reaches_member(mut server, mut search, mut run, place, .Related)? {
+                let index = member_file(mut server, mut search, uri)?
+                fail refused_use(hierarchy_source(search.files.closed[index], server.documents, uri), uri, token, UNFOLLOWED)
+            }
+        }
+    }
+}
+
+/// The variables in which the file looks up the old or the new name.
+priv fn looked_up_bindings(document: Document, run: MemberRename) -> std.BTreeMap<u32, bool> {
+    let found: std.BTreeMap<u32, bool> = std.BTreeMap.new()
+    for name in [run.origin.name.clone(), run.new_name.clone()] {
+        for key in keys_named(document, name) {
+            if key.owner != MODULE_EXPORTS && named_binding(document, document.tree.nodes[key.owner.to_u64()]) is .Some(id) {
+                found.insert(id.raw, true)
+            }
+        }
+    }
+    found
+}
+
+/// A value to compare with what `path` from the place of a `Transfer` says.
+priv struct GivenValue {
+    places: Vec<TypedValue>,
+    path: Vec<TypedStep>,
+}
+
+/// Whether every function in what `given` has, which `transfer` puts somewhere, takes the member where
+/// the types there say that it gets it. One that nothing is known of may use it by any name.
+priv fn keeps_inputs(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    given: Vec<TypedValue>,
+    transfer: Transfer,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let values: Vec<GivenValue> = [GivenValue { places: given.clone(), path: [] }]
+    let compared: std.BTreeMap<(MemberPlace, MemberPlace), bool> = std.BTreeMap.new()
+    let next: u64 = 0
+    while next < values.len() {
+        let places: Vec<MemberPlace> = []
+        let is_open = false
+        for value in values[next].places {
+            match value {
+                .At(place) => places.push(place),
+                .Stuck(_) | .Open => is_open = true,
+            }
+        }
+        let path = values[next].path.clone()
+        next += 1
+        let asked = typed_places(mut server, mut search, mut run, uri, transfer.start, path_from(transfer, path, .None), std.BTreeMap.new(), true)?
+        for value in asked {
+            let ask = match value {
+                .At(known) => known,
+                .Stuck(known) => {
+                    if reaches_member(mut server, mut search, mut run, known, .Related)? {
+                        return false
+                    }
+                    continue
+                }
+                .Open => continue,
+            }
+            let gets = reaches_member(mut server, mut search, mut run, ask, .Given)?
+            if gets && is_open {
+                return false
+            }
+            if !reaches_member(mut server, mut search, mut run, ask, .Related)? {
+                continue
+            }
+            for place in places {
+                if place == ask || compared.contains((place, ask)) {
+                    continue
+                }
+                compared.insert((place, ask), true)
+                if gets && may_be_filled(mut server, mut search, mut run, place)? {
+                    return false
+                }
+                if !takes_inputs(mut server, mut search, mut run, uri, place, transfer, path)? {
+                    return false
+                }
+                push_given_parts(mut values, mut server, mut search, mut run, place, path)?
+            }
+        }
+    }
+    true
+}
+
+/// Whether the table at `place` is also given to a function that nothing is known of, which could put
+/// more in it.
+priv fn may_be_filled(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    if place.value is .Function(_) {
+        return false
+    }
+    let uri = run.uris[place.file.to_u64()].clone()
+    let _ = linked_file(mut server, mut search, mut run, uri)?
+    let .Some(links) = run.links[place.file.to_u64()] else { return false }
+    let .Some(contexts) = links.contexts.get_cloned(place.value) else { return false }
+    for context in contexts {
+        if context.steps.len() != 1 || !(context.steps[0] is .Input(_)) {
+            continue
+        }
+        let is_known = false
+        for value in typed_places(mut server, mut search, mut run, uri, context.start, context.steps, std.BTreeMap.new(), true)? {
+            match value {
+                .At(_) => is_known = true,
+                .Stuck(_) => return true,
+                .Open => {}
+            }
+        }
+        if !is_known {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `table` may look for its missing members in another one. Most have no metatable, and one that
+/// the file makes without an `__index` does not count.
+priv fn may_inherit(mut facts: HierarchyFacts, document: Document, links: MemberLinks, table: u32) -> bool {
+    let .Some(members) = links.members.get_view(table) else { return false }
+    let index = name_id(mut facts, "__index")
+    for member in members {
+        if member.held != .Metatable {
+            continue
+        }
+        let .Table(metatable) = call_value(mut facts, document, member.source) else { return true }
+        let .Some(others) = links.members.get_view(metatable) else { continue }
+        for other in others {
+            if other.held == .Name(index) || other.held == .Element {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether the metatable of the table at `place` may have a function with this `name`.
+priv fn has_metamethod(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+    name: str,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Table(table) = place.value else { return false }
+    let uri = run.uris[place.file.to_u64()].clone()
+    let _ = linked_file(mut server, mut search, mut run, uri)?
+    let .Some(links) = run.links[place.file.to_u64()] else { return false }
+    let .Some(members) = links.members.get_cloned(table) else { return false }
+    for member in members {
+        if member.held != .Metatable {
+            continue
+        }
+        let start = started_at(member.source)
+        for value in typed_places(mut server, mut search, mut run, uri, start, [.Member(name.clone())], std.BTreeMap.new(), true)? {
+            match value {
+                .At(_) | .Stuck(_) => return true,
+                .Open => {}
+            }
+        }
+    }
+    false
+}
+
+priv fn path_from(transfer: Transfer, path: Vec<TypedStep>, last: Option<TypedStep>) -> Vec<TypedStep> {
+    let whole = transfer.steps.clone()
+    whole.append_cloned(path)
+    if last is .Some(step) {
+        whole.push(step.clone())
+    }
+    whole
+}
+
+/// Whether each parameter of the function at `place`, if it is one, is known to be what the place at
+/// `path` from that of `transfer` gives it.
+priv fn takes_inputs(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    place: MemberPlace,
+    transfer: Transfer,
+    path: Vec<TypedStep>,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let here = run.uris[place.file.to_u64()].clone()
+    let index = linked_file(mut server, mut search, mut run, here)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, here)
+    let file = parsed_file(document)
+    let .Some(links) = run.links[place.file.to_u64()] else { return false }
+    let (list, before): (Option<Node>, u32) = match place.value {
+        .Function(function) => {
+            let facts: view HierarchyFacts = search.files.facts[index]
+            (find_child(file.tree, facts.functions[function.to_u64()].body, .Parameters), first_input(facts, function))
+        }
+        .Table(table) => {
+            let .Some(signature) = links.signatures.get_cloned(table) else {
+                // Running this one runs its metatable.
+                let steps = path_from(transfer, path, .Some(.Inputs(0)))
+                let handed = typed_places(mut server, mut search, mut run, uri, transfer.start, steps, std.BTreeMap.new(), true)?
+                return !any_reaches(mut server, mut search, mut run, handed, .Any)?
+                    || !has_metamethod(mut server, mut search, mut run, place, "__call")?
+            }
+            (find_child(file.tree, file.tree.nodes[signature.to_u64()], .TypeParameterList), 0)
+        }
+    }
+    let .Some(parameters) = list else { return true }
+    let inputs: Vec<(TypedStep, Vec<(TypedStart, Vec<TypedStep>)>)> = []
+    for i in 0..parameters.child_count {
+        let step: TypedStep = if child_at(file, parameters, i).kind is .Vararg | .TypeVariadic {
+            .Inputs(before + i)
+        } else {
+            .Input(before + i)
+        }
+        let taken = taken_inputs(search.files.facts[index], document, links, place.value, step)
+        inputs.push((move step, move taken))
+    }
+    for (step, taken) in inputs {
+        let steps = path_from(transfer, path, .Some(step.clone()))
+        let handed = typed_places(mut server, mut search, mut run, uri, transfer.start, steps, std.BTreeMap.new(), true)?
+        if !any_reaches(mut server, mut search, mut run, handed, .Any)? {
+            continue
+        }
+        let holds = any_holds(mut server, mut search, mut run, handed)?
+        let is_known = false
+        for (start, first) in taken {
+            for value in typed_places(mut server, mut search, mut run, here, start, first, std.BTreeMap.new(), false)? {
+                match value {
+                    .At(known) => is_known = is_known
+                        || holds_member(mut server, mut search, mut run, known)?
+                        || !holds && reaches_member(mut server, mut search, mut run, known, .Any)?,
+                    .Stuck(_) => return false,
+                    .Open => {}
+                }
+            }
+        }
+        if !is_known {
+            return false
+        }
+    }
+    true
+}
+
+/// Adds what the value at `place` has in it, each with the `path` that leads there.
+priv fn push_given_parts(
+    mut values: Vec<GivenValue>,
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+    path: Vec<TypedStep>,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let uri = run.uris[place.file.to_u64()].clone()
+    let index = linked_file(mut server, mut search, mut run, uri)?
+    let .Some(links) = run.links[place.file.to_u64()] else { return }
+    let inherits = false
+    if place.value is .Table(table) {
+        let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+        inherits = may_inherit(mut search.files.facts[index], document, links, table)
+        check_analyzed(search.files, index)?
+    }
+    // Each with the steps from there, and the one that leads there from `place`.
+    let parts: Vec<(TypedStart, Vec<TypedStep>, Option<TypedStep>)> = []
+    match place.value {
+        .Function(function) => {
+            let facts: view HierarchyFacts = search.files.facts[index]
+            if facts.results.get_cloned(function) is .Some(result) {
+                parts.push((.Goal(.Node(result)), [], .Some(.Result)))
+            } else {
+                for returned in returned_nodes(facts, function) {
+                    parts.push((.Goal(.Node(returned)), [], .Some(.Result)))
+                }
+            }
+        }
+        .Table(table) => {
+            let facts: view HierarchyFacts = search.files.facts[index]
+            if links.members.get_view(table) is .Some(members) {
+                for member in members {
+                    let step: TypedStep = match member.held {
+                        .Name(name) => .Member(facts.names[name.to_u64()].name.clone()),
+                        .Element => .Element,
+                        .Base => {
+                            parts.push((started_at(member.source), [], .None))
+                            continue
+                        }
+                        .Metatable => continue,
+                    }
+                    parts.push((started_at(member.source), [], .Some(move step)))
+                }
+            }
+            match facts.types.get_cloned(table) {
+                .Some(.Function(.Some(result))) => parts.push((.Goal(.Node(result)), [], .Some(.Result))),
+                .Some(.Table(.Some(indexer), _)) => {
+                    let file = parsed_file(hierarchy_source(search.files.closed[index], server.documents, uri))
+                    parts.push((.Goal(.Node(child_id(file, indexer, indexer.child_count - 1))), [], .Some(.Element)))
+                }
+                .Some(.Intersection(whole)) => {
+                    let file = parsed_file(hierarchy_source(search.files.closed[index], server.documents, uri))
+                    for part in children_of(file.tree, whole) {
+                        parts.push((.Goal(.Node(part)), [], .None))
+                    }
+                }
+                _ => {}
+            }
+            // What it looks after its missing members in counts as its own. Most have no metatable.
+            if inherits {
+                let others: Vec<(TypedStart, Vec<TypedStep>)> = []
+                push_behind(mut others, links, table, .Index)
+                for (start, steps) in others {
+                    parts.push((start, steps.slice(0, steps.len() - 1), .None))
+                }
+            }
+        }
+    }
+    for (start, steps, step) in parts {
+        let places = typed_places(mut server, mut search, mut run, uri, start, steps, std.BTreeMap.new(), false)?
+        let all = path.clone()
+        if step is .Some(last) {
+            all.push(last.clone())
+        }
+        values.push(GivenValue { places, path: move all })
+    }
+}

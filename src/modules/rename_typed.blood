@@ -1,0 +1,834 @@
+namespace luau_lsp
+
+/// The most that is looked at to find where the values of one file may come from.
+priv const MAX_TYPED_WORK: u64 = 1_048_576
+
+/// A step from a value to one that it leads to. `project` says for each what it comes to.
+@derive(Eq, Ord)
+priv enum TypedStep {
+    Member(str),
+    Type(str),
+    Result,
+    /// What a loop gets first from a table, and what it gets with that.
+    Key,
+    Element,
+    /// What a computed key finds in a table.
+    Index,
+    /// What a function takes at a position, where the value before a `:` counts as the first, and what it
+    /// takes from that position on.
+    Input(u32),
+    Inputs(u32),
+    /// From what the metatable of this table has for the next step to the table that answers that. If it
+    /// is a function, running it can give anything around the table.
+    Behind(MemberPlace),
+}
+
+/// Something in a file that has a value.
+@derive(Copy, Eq, Ord)
+priv enum TypedStart {
+    Goal(CallGoal),
+    Function(u32),
+    /// A function or table, but only by the types that say something of it and not by what it is.
+    Described(PlaceValue),
+    /// Not known without running the code. A later one of several results is that too, but never gives the
+    /// member: `is_known_use` and `is_followed_type` see to that.
+    Opaque,
+}
+
+/// What `steps` from the value of `start` in the file with the id `file` lead to. With `beside`, types
+/// count for a known value too, such as an empty table that a type says more of.
+@derive(Eq, Ord)
+priv struct TypedKey {
+    file: u32,
+    start: TypedStart,
+    steps: Vec<TypedStep>,
+    beside: bool,
+}
+
+/// One of the things that something may be. Whoever asks for these has to say what each comes to.
+@derive(Copy, Eq, Ord)
+priv enum TypedValue {
+    At(MemberPlace),
+    /// Whatever the metatable of this value gives, which the source does not tell. It can be the member
+    /// if anything around the value has to do with that, as `Reach.Related` tells.
+    Stuck(MemberPlace),
+    /// Something from where the workspace gives nothing to, so never the member.
+    Open,
+}
+
+/// `copies` are the nodes that have each of `values` too, and `steps` those that have what a step from
+/// each leads to.
+priv struct TypedNode {
+    key: TypedKey,
+    values: Vec<TypedValue> = [],
+    entered: std.BTreeMap<TypedValue, bool> = std.BTreeMap.new(),
+    copies: Vec<u32> = [],
+    steps: Vec<(u32, TypedStep)> = [],
+}
+
+/// Where the values of a file and of those that it imports come from, as far as it has been asked for.
+/// Each value goes through a node once, so what depends on itself takes no longer than anything else.
+/// `fresh` are the nodes that have not been looked at, and `pending` has what the node at an index is
+/// still to get: a value, or what a step from it leads to.
+priv struct TypedGraph {
+    ids: std.BTreeMap<TypedKey, u32> = std.BTreeMap.new(),
+    nodes: Vec<TypedNode> = [],
+    fresh: Vec<u32> = [],
+    pending: Vec<(u32, TypedValue, Option<TypedStep>)> = [],
+    work: u64 = 0,
+}
+
+/// What is known of a value without a place of its own by everything that may give it one, or `.None`
+/// if nothing does. As it can be any of several, it is only in doubt whether it has the member.
+priv fn typed_sight(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    goal: CallGoal,
+    modules: std.BTreeMap<u32, bool>,
+) -> Option<Sight> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let whole: Option<Sight> = .None
+    for value in typed_places(mut server, mut search, mut run, uri, .Goal(goal), [], modules, false)? {
+        let sight = match value {
+            .At(place) => seen_place(mut server, mut search, mut run, place)?,
+            .Stuck(place) => {
+                let gives = reaches_member(mut server, mut search, mut run, place, .Related)?
+                Sight { gives, doubt: gives }
+            }
+            .Open => continue,
+        }
+        let known = whole ?? Sight {}
+        whole = .Some(Sight {
+            gives: known.gives || sight.gives,
+            lists: known.lists || sight.lists,
+            doubt: known.doubt || sight.holds || sight.doubt,
+        })
+    }
+    whole
+}
+
+/// Whether any of `values` includes the member as far as `reach` goes.
+priv fn any_reaches(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    values: [TypedValue],
+    reach: Reach,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    for value in values {
+        let reaches = match value {
+            .At(place) => reaches_member(mut server, mut search, mut run, place, reach)?,
+            .Stuck(place) => reaches_member(mut server, mut search, mut run, place, .Related)?,
+            .Open => false,
+        }
+        if reaches {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether any of `values` has the member itself.
+priv fn any_holds(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    values: [TypedValue],
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    for value in values {
+        let holds = match value {
+            .At(place) => holds_member(mut server, mut search, mut run, place)?,
+            .Stuck(place) => reaches_member(mut server, mut search, mut run, place, .Related)?,
+            .Open => false,
+        }
+        if holds {
+            return true
+        }
+    }
+    false
+}
+
+/// Every value that `path` from `start` in the file at `uri` may lead to: by each value that is
+/// written there, and by the types that are written on the way, in this file and in those that it
+/// imports. `modules` is as in `MemberSights`: what does not give the member is not looked into.
+/// `beside` is as in `TypedKey`.
+priv fn typed_places(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    start: TypedStart,
+    path: Vec<TypedStep>,
+    modules: std.BTreeMap<u32, bool>,
+    beside: bool,
+) -> Vec<TypedValue> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let home = uri_id(mut run, uri)
+    let id = typed_node(mut run.graph, TypedKey { file: home, start, steps: path.clone(), beside })
+    loop {
+        if run.graph.work >= MAX_TYPED_WORK {
+            fail cross_rename_error("the types in $uri cannot be followed")
+        }
+        run.graph.work += 1
+        if run.graph.fresh.try_pop() is .Some(fresh) {
+            expand_node(mut server, mut search, mut run, home, fresh, modules)?
+        } else if run.graph.pending.try_pop() is .Some((node, value, step)) {
+            if step is .Some(next) && value is .At(place) {
+                step_from(mut server, mut search, mut run, node, place, next)?
+            } else {
+                add_value(mut run.graph, node, value)
+            }
+        } else {
+            break
+        }
+    }
+    run.graph.nodes[id.to_u64()].values.clone()
+}
+
+priv fn typed_node(mut graph: TypedGraph, key: TypedKey) -> u32 {
+    if graph.ids.get_cloned(key) is .Some(id) {
+        return id
+    }
+    let id = graph.nodes.len().to_u32()
+    graph.nodes.push(TypedNode { key: key.clone() })
+    graph.ids.insert(key.clone(), id)
+    graph.fresh.push(id)
+    id
+}
+
+priv fn add_value(mut graph: TypedGraph, id: u32, value: TypedValue) {
+    let index = id.to_u64()
+    if graph.nodes[index].entered.contains(value) {
+        return
+    }
+    graph.nodes[index].entered.insert(value, true)
+    graph.nodes[index].values.push(value)
+    for other in graph.nodes[index].copies {
+        graph.pending.push((other, value, .None))
+    }
+    for (other, step) in graph.nodes[index].steps {
+        graph.pending.push((other, value, .Some(step.clone())))
+    }
+}
+
+/// Gives the node `id` every value of the one with `key`, or what `step` from each leads to.
+priv fn take_values(mut graph: TypedGraph, id: u32, key: TypedKey, step: Option<TypedStep>) {
+    let from = typed_node(mut graph, key).to_u64()
+    if step is .Some(next) {
+        graph.nodes[from].steps.push((id, next.clone()))
+    } else if from == id.to_u64() || graph.nodes[from].copies.contains(id) {
+        return
+    } else {
+        graph.nodes[from].copies.push(id)
+    }
+    for value in graph.nodes[from].values {
+        graph.pending.push((id, value, step.clone()))
+    }
+}
+
+/// Finds out where the values of the node `id` come from. `home` is the file that `modules` is for.
+priv fn expand_node(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    home: u32,
+    id: u32,
+    modules: std.BTreeMap<u32, bool>,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let TypedKey { file, start, steps, beside } = run.graph.nodes[id.to_u64()].key.clone()
+    let here = run.uris[file.to_u64()].clone()
+    let index = linked_file(mut server, mut search, mut run, here)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, here)
+    if steps.len() > 0 {
+        let last = steps[steps.len() - 1].clone()
+        take_values(mut run.graph, id, TypedKey { file, start, steps: steps.slice(0, steps.len() - 1), beside: true }, .Some(last.clone()))
+        // What goes over a list, such as `ipairs`, takes that.
+        if steps.len() == 1 && last is .Element | .Key && start is .Goal(.Node(call)) && document.tree.nodes[call.to_u64()].kind == .Call {
+            for argument in children_of(document.tree, last_child(document.tree, document.tree.nodes[call.to_u64()])) {
+                take_values(mut run.graph, id, TypedKey { file, start: .Goal(.Node(argument)), steps: steps.clone(), beside }, .None)
+            }
+        }
+        return
+    }
+    let value: CallValue = match start {
+        .Goal(goal) => settle_goal(mut search.files.facts[index], document, goal),
+        .Function(function) => .Function(function),
+        .Described(_) | .Opaque => .Unknown,
+    }
+    check_analyzed(search.files, index)?
+    let is_dead = !(start is .Goal(.Node(node)) && is_plain_value(parsed_file(document), node))
+    if place_of(mut run, here, value) is .Some(place) {
+        add_value(mut run.graph, id, .At(place))
+        if !beside {
+            return
+        }
+        is_dead = false
+    }
+    if value is .Import(import) && unwound_path(search.files.facts[index], document, import) is .Some((site, onward)) {
+        let lead = MemberLead { site: site.clone(), steps: onward.clone() }
+        if followed_place(mut server, mut search, mut run, here, lead)? is .Some(place) {
+            add_value(mut run.graph, id, .At(place))
+            if !beside {
+                return
+            }
+            is_dead = false
+        }
+        if (has_type_step(onward) || !(file == home && modules.get_cloned(site.token) == .Some(false)))
+            && typed_module_key(mut server, mut search, mut run, here, site, typed_steps(onward), beside)? is .Some(key)
+        {
+            is_dead = false
+            take_values(mut run.graph, id, key, .None)
+        }
+    }
+    let index = linked_file(mut server, mut search, mut run, here)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, here)
+    let .Some(links) = run.links[file.to_u64()] else { return }
+    // A type can say more of what is in a value than the value does, such as of an empty list.
+    let next: Vec<(TypedStart, Vec<TypedStep>)> = []
+    match start {
+        .Goal(goal) => push_written(mut next, mut search.files.facts[index], document, links, goal),
+        .Function(_) | .Opaque => {}
+        .Described(described) => push_described(mut next, mut search.files.facts[index], document, links, described, []),
+    }
+    check_analyzed(search.files, index)?
+    if is_dead && next.is_empty() {
+        add_value(mut run.graph, id, .Open)
+    }
+    for (other, first) in next {
+        take_values(mut run.graph, id, TypedKey { file, start: other, steps: first.clone(), beside }, .None)
+    }
+}
+
+/// Gives the node `id` what `step` from the value at `place` leads to, which is always something.
+priv fn step_from(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    id: u32,
+    place: MemberPlace,
+    step: TypedStep,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let here = run.uris[place.file.to_u64()].clone()
+    let index = linked_file(mut server, mut search, mut run, here)?
+    if step is .Behind(table) {
+        let is_run = place.value is .Function(_) || written_type(search, run, place) is .Some(.Function(_))
+        add_value(mut run.graph, id, if is_run { .Stuck(table) } else { .At(place) })
+        return
+    }
+    let document = hierarchy_source(search.files.closed[index], server.documents, here)
+    let .Some(links) = run.links[place.file.to_u64()] else { return }
+    let Projection { next, is_lost } = project(mut search.files.facts[index], document, links, place.value, step)
+    check_analyzed(search.files, index)?
+    if is_lost {
+        add_value(mut run.graph, id, .Stuck(place))
+    } else if next.is_empty() {
+        add_value(mut run.graph, id, .Open)
+    }
+    let beside = run.graph.nodes[id.to_u64()].key.beside
+    for (start, steps) in next {
+        take_values(mut run.graph, id, TypedKey { file: place.file, start, steps: steps.clone(), beside }, .None)
+    }
+}
+
+priv fn has_type_step(steps: [ModuleStep]) -> bool {
+    for step in steps {
+        if step is .Type(_) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn typed_steps(steps: [ModuleStep]) -> Vec<TypedStep> {
+    let typed: Vec<TypedStep> = Vec.with_capacity(steps.len() + 1)
+    for step in steps {
+        typed.push(match step {
+            .Member(name) => .Member(name.clone()),
+            .Type(name) => .Type(name.clone()),
+            .Result => .Result,
+        })
+    }
+    typed
+}
+
+/// Where `steps` from the module that `site` names in the file at `importer` start, if that is known.
+priv fn typed_module_key(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    importer: str,
+    site: ImportSite,
+    steps: Vec<TypedStep>,
+    beside: bool,
+) -> Option<TypedKey> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Some(uri) = imported_file(mut server, importer, site)? else { return .None }
+    let file = uri_id(mut run, uri)
+    let index = member_file(mut server, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    let goal: CallGoal = .Node(0)
+    let used: u64 = 0
+    if steps.len() > 0 && steps[0] is .Type(name) {
+        goal = .Binding(exported_type(document, name)?)
+        used = 1
+    } else if search.files.facts[index].returned is .Some(node) {
+        goal = .Node(node)
+    } else if steps.len() > 0 && steps[0] is .Member(name) {
+        goal = .Member(MODULE_EXPORTS, name_id(mut search.files.facts[index], name))
+        used = 1
+    } else {
+        return .None
+    }
+    .Some(TypedKey { file, start: .Goal(goal), steps: steps.slice(used, steps.len()), beside })
+}
+
+/// Everything that a step from a value may lead to, each with the steps that are left. Nothing at all is
+/// what a table or function without such a part gives. `is_lost` says that there may be more, which the
+/// source does not tell.
+priv struct Projection {
+    next: Vec<(TypedStart, Vec<TypedStep>)> = [],
+    is_lost: bool = false,
+}
+
+/// What `step` from the function or table `value` of the file comes to. Every step has to be told or
+/// lost for every kind of value. What the program does with the value counts whatever type it has.
+priv fn project(
+    mut facts: HierarchyFacts,
+    document: Document,
+    links: MemberLinks,
+    value: PlaceValue,
+    step: TypedStep,
+) -> Projection {
+    let found = Projection {}
+    match step {
+        .Member(name) => {
+            // `push_written_member` tells all of this.
+            if value is .Table(table) {
+                found.next.push((.Goal(.Member(table, name_id(mut facts, name))), []))
+            }
+        }
+        .Key | .Element | .Index | .Result | .Input(_) | .Inputs(_) => {
+            if value is .Table(table) {
+                push_all_held(mut found.next, mut facts, document, links, table, step)
+                push_behind(mut found.next, links, table, step)
+                push_described(mut found.next, mut facts, document, links, value, [step.clone()])
+            }
+        }
+        .Type(_) | .Behind(_) => {}
+    }
+    found.is_lost = !push_typed(mut found.next, facts, document, links, value, step)
+    found
+}
+
+/// Adds what the type or the declaration of `value` says of `step`. Whether that is all it can say.
+priv fn push_typed(
+    mut next: Vec<(TypedStart, Vec<TypedStep>)>,
+    facts: HierarchyFacts,
+    document: Document,
+    links: MemberLinks,
+    value: PlaceValue,
+    step: TypedStep,
+) -> bool {
+    let file = parsed_file(document)
+    let table: u32 = match value {
+        .Function(function) => {
+            match step {
+                .Result => next.push((.Goal(.Result(function)), [])),
+                .Input(_) | .Inputs(_) => next.append_cloned(taken_inputs(facts, document, links, value, step)),
+                .Member(_) | .Type(_) | .Key | .Element | .Index | .Behind(_) => return false,
+            }
+            return true
+        }
+        .Table(token) => token,
+    }
+    match facts.types.get_cloned(table) {
+        .Some(.Intersection(whole)) => {
+            if !(step is .Member(_)) {
+                for part in children_of(file.tree, whole) {
+                    next.push((.Goal(.Node(part)), [step.clone()]))
+                }
+            }
+        }
+        .Some(.Function(result)) => match step {
+            .Result => {
+                if result is .Some(node) {
+                    next.push((.Goal(.Node(node)), []))
+                }
+            }
+            .Input(_) | .Inputs(_) => next.append_cloned(taken_inputs(facts, document, links, value, step)),
+            .Member(_) | .Type(_) | .Key | .Element | .Index | .Behind(_) => return false,
+        },
+        .Some(.Table(indexer, _)) => match step {
+            .Member(_) => {}
+            .Element | .Index => {
+                if indexer is .Some(node) {
+                    next.push((.Goal(.Node(child_id(file, node, node.child_count - 1))), []))
+                }
+            }
+            .Key => {
+                if indexer is .Some(node) && node.child_count > 1 {
+                    next.push((.Goal(.Node(child_id(file, node, 0))), []))
+                }
+            }
+            .Result | .Input(_) | .Inputs(_) | .Type(_) | .Behind(_) => return false,
+        },
+        .None => return !(step is .Type(_) | .Behind(_)),
+    }
+    true
+}
+
+/// `push_held` for `table` and its objects, which its methods see.
+priv fn push_all_held(
+    mut next: Vec<(TypedStart, Vec<TypedStep>)>,
+    mut facts: HierarchyFacts,
+    document: Document,
+    links: MemberLinks,
+    table: u32,
+    step: TypedStep,
+) {
+    push_held(mut next, links, table, step)
+    for object in instances_of(mut facts, document, table) {
+        if object != table {
+            push_held(mut next, links, object, step)
+        }
+    }
+}
+
+/// Adds what `step` finds of what the file puts in `table`, or in the table that this one is made of. For
+/// a fixed name, `push_written_member` knows what is put there by that.
+priv fn push_held(mut next: Vec<(TypedStart, Vec<TypedStep>)>, links: MemberLinks, table: u32, step: TypedStep) {
+    let .Some(members) = links.members.get_view(table) else { return }
+    let by_key = step is .Element | .Index
+    for member in members {
+        match member.held {
+            .Name(name) => {
+                if by_key {
+                    next.push((.Goal(.Member(table, name)), []))
+                }
+            }
+            .Element => {
+                if by_key || step is .Member(_) {
+                    next.push((started_at(member.source), []))
+                }
+            }
+            .Base => next.push((started_at(member.source), [step.clone()])),
+            .Metatable => {}
+        }
+    }
+}
+
+/// Adds what the metatables that the file gives to `table` answer to `step`, which the table may not have
+/// itself.
+priv fn push_behind(mut next: Vec<(TypedStart, Vec<TypedStep>)>, links: MemberLinks, table: u32, step: TypedStep) {
+    let name = match step {
+        .Member(_) | .Index => "__index",
+        .Key | .Element => "__iter",
+        .Result | .Input(_) | .Inputs(_) => "__call",
+        .Type(_) | .Behind(_) => return,
+    }
+    let .Some(members) = links.members.get_view(table) else { return }
+    for member in members {
+        if member.held == .Metatable {
+            let place = MemberPlace { file: links.file, value: .Table(table) }
+            next.push((started_at(member.source), [.Member(name.clone()), .Behind(place), step.clone()]))
+        }
+    }
+}
+
+/// Adds `steps` from the types that are written for `value`, which this file makes, and from the places
+/// that it is given to.
+priv fn push_described(
+    mut next: Vec<(TypedStart, Vec<TypedStep>)>,
+    mut facts: HierarchyFacts,
+    document: Document,
+    links: MemberLinks,
+    value: PlaceValue,
+    steps: Vec<TypedStep>,
+) {
+    let same: Vec<PlaceValue> = [value]
+    if value is .Table(table) {
+        // The methods of a class see what is said of its objects.
+        for object in instances_of(mut facts, document, table) {
+            same.push(.Table(object))
+        }
+    }
+    for either in same {
+        if either is .Table(table) {
+            for shape in shapes_of(facts, table) {
+                next.push((.Goal(.Node(shape)), steps.clone()))
+            }
+        }
+        if links.contexts.get_view(either) is .Some(contexts) {
+            for context in contexts {
+                let all = context.steps.clone()
+                all.append_cloned(steps)
+                next.push((context.start, move all))
+            }
+        }
+    }
+}
+
+priv fn started_at(source: CallSource) -> TypedStart {
+    match source {
+        .Node(id) => .Goal(.Node(id)),
+        .Binding(id) => .Goal(.Binding(id)),
+        .Function(function) => .Function(function),
+        .Opaque => .Opaque,
+    }
+}
+
+/// The nodes in the parameters `list`, the first of which is at the position `before`, that take what
+/// `step` stands for. Only an `Input` or `Inputs` stands for any.
+priv fn inputs_at(file: ParsedFile, list: Node, step: TypedStep, before: u32) -> Vec<u32> {
+    let inputs: Vec<u32> = []
+    let (from, is_open): (u32, bool) = match step {
+        .Input(position) => (position, false),
+        .Inputs(position) => (position, true),
+        _ => return inputs,
+    }
+    for i in 0..list.child_count {
+        let at = before + i
+        let is_rest = i + 1 == list.child_count && child_at(file, list, i).kind is .Vararg | .TypeVariadic
+        if at == from || is_open && at > from || is_rest && at < from {
+            inputs.push(child_id(file, list, i))
+        }
+    }
+    inputs
+}
+
+/// The parameters of `value`, a function or the type of one, that take what `step` stands for.
+priv fn taken_inputs(
+    facts: HierarchyFacts,
+    document: Document,
+    links: MemberLinks,
+    value: PlaceValue,
+    step: TypedStep,
+) -> Vec<(TypedStart, Vec<TypedStep>)> {
+    let file = parsed_file(document)
+    let taken: Vec<(TypedStart, Vec<TypedStep>)> = []
+    match value {
+        .Function(function) => {
+            let .Some(list) = find_child(file.tree, facts.functions[function.to_u64()].body, .Parameters) else { return taken }
+            for id in inputs_at(file, list, step, first_input(facts, function)) {
+                let input = file.tree.nodes[id.to_u64()]
+                if input.kind == .Vararg && input.child_count > 0 {
+                    taken.push((.Goal(.Node(child_id(file, input, input.child_count - 1))), []))
+                } else if input.kind != .Vararg && binding_at(document.resolution, input.first) is .Some(binding) {
+                    taken.push((.Goal(.Binding(binding.raw)), []))
+                } else {
+                    taken.push((.Opaque, []))
+                }
+            }
+        }
+        .Table(table) => {
+            let .Some(signature) = links.signatures.get_cloned(table) else { return taken }
+            let .Some(list) = find_child(file.tree, file.tree.nodes[signature.to_u64()], .TypeParameterList) else { return taken }
+            for id in inputs_at(file, list, step, 0) {
+                let input = file.tree.nodes[id.to_u64()]
+                let is_inside = input.kind is .TypeNamedParameter | .TypeVariadic && input.child_count > 0
+                taken.push((.Goal(.Node(if is_inside { child_id(file, input, input.child_count - 1) } else { id })), []))
+            }
+        }
+    }
+    taken
+}
+
+/// The position of the first parameter that `function` lists. A method that is declared with a `:`
+/// takes its `self` before that.
+priv fn first_input(facts: HierarchyFacts, function: u32) -> u32 {
+    if facts.functions[function.to_u64()].label is .Path(name) && name.kind == .Method { 1 } else { 0 }
+}
+
+/// Adds everything in the file that says what `goal` may be: each value that is written there, the
+/// types that are written for it, and what those that get its function or table say.
+priv fn push_written(
+    mut next: Vec<(TypedStart, Vec<TypedStep>)>,
+    mut facts: HierarchyFacts,
+    document: Document,
+    links: MemberLinks,
+    goal: CallGoal,
+) {
+    match goal {
+        .Node(id) => push_written_node(mut next, mut facts, document, id),
+        .Binding(id) => {
+            let token = document.resolution.bindings[id.to_u64()].token
+            if facts.annotations.get_cloned(token) is .Some(annotation) {
+                next.push((.Goal(.Node(annotation)), []))
+            }
+            if facts.bindings[id.to_u64()] is .One(source) {
+                // What a type, a loop or a caller says of it comes below.
+                if !(source is .Opaque) {
+                    next.push((started_at(source), []))
+                }
+            } else if links.writes.get_view(id) is .Some(sources) {
+                for source in sources {
+                    next.push((started_at(source), []))
+                }
+                let is_given = !(document.resolution.bindings[id.to_u64()].kind is .Local | .Function | .Alias | .TypeFunction)
+                if is_given && !facts.annotations.contains(token) {
+                    next.push((.Opaque, []))
+                }
+            }
+            if links.inputs.get_cloned(id) is .Some((function, position)) {
+                push_described(mut next, mut facts, document, links, .Function(function), [.Input(position)])
+            }
+            if facts.receivers.get_cloned(token) is .Some(owner) {
+                next.push((.Goal(.Node(owner)), []))
+            }
+            if facts.loops.get_cloned(token) is .Some(source) {
+                next.push((.Goal(.Node(source)), [.Element]))
+            }
+            if links.loops.get_cloned(token) is .Some(source) {
+                next.push((.Goal(.Node(source)), [.Key]))
+            }
+        }
+        .Global(name) => {
+            if facts.names[name.to_u64()].global is .One(source) {
+                next.push((started_at(source), []))
+            }
+        }
+        .Result(function) => {
+            if facts.results.get_cloned(function) is .Some(result) {
+                next.push((.Goal(.Node(result)), []))
+            }
+            for returned in returned_nodes(facts, function) {
+                next.push((.Goal(.Node(returned)), []))
+            }
+            push_described(mut next, mut facts, document, links, .Function(function), [.Result])
+        }
+        .Member(table, name) => push_written_member(mut next, mut facts, document, links, table, name),
+        .Parent(table) => {
+            let .Some(members) = links.members.get_view(table) else { return }
+            for member in members {
+                if member.held == .Metatable {
+                    next.push((started_at(member.source), [.Member("__index")]))
+                }
+            }
+        }
+    }
+}
+
+/// The first value of each `return` in `function` that has one.
+priv fn returned_nodes(facts: HierarchyFacts, function: u32) -> Vec<u32> {
+    let nodes: Vec<u32> = []
+    let at = std.slice.partition_point(facts.returns, { entry => entry.0 < function })
+    while at < facts.returns.len() && facts.returns[at].0 == function {
+        nodes.push(facts.returns[at].1)
+        at += 1
+    }
+    nodes
+}
+
+priv fn push_written_node(
+    mut next: Vec<(TypedStart, Vec<TypedStep>)>,
+    mut facts: HierarchyFacts,
+    document: Document,
+    id: u32,
+) {
+    let file = parsed_file(document)
+    let node = file.tree.nodes[id.to_u64()]
+    match node.kind {
+        .Group | .Instantiate | .Typeof | .TypeGroup if node.child_count > 0 => next.push((.Goal(.Node(child_id(file, node, 0))), [])),
+        .Cast | .TypeUnion | .TypeIntersection => {
+            for part in children_of(file.tree, node) {
+                next.push((.Goal(.Node(part)), []))
+            }
+        }
+        // What is before `and` is only the value if it is `nil` or `false`.
+        .Binary => match operator_of(file, node) {
+            .ReservedAnd => next.push((.Goal(.Node(child_id(file, node, 1))), [])),
+            .ReservedOr => {
+                for either in children_of(file.tree, node) {
+                    next.push((.Goal(.Node(either)), []))
+                }
+            }
+            _ => {}
+        },
+        .IfExpr | .ElseIf | .Else => {
+            let skipped: u32 = if node.kind == .Else { 0 } else { 1 }
+            for i in skipped..node.child_count {
+                next.push((.Goal(.Node(child_id(file, node, i))), []))
+            }
+        }
+        // A type of another module is an import, and `expand_node` follows those.
+        .Name | .TypeName => match target_at(document, node.first) {
+            .Some(.Bound(binding)) if node.kind == .Name || node.child_count < 2 || child_at(file, node, 1).kind != .Name =>
+                next.push((.Goal(.Binding(binding.raw)), [])),
+            .Some(.Global) if node.kind == .Name => {
+                let name = name_id(mut facts, token_str(file, file.tokens[node.first.to_u64()]))
+                next.push((.Goal(.Global(name)), []))
+            }
+            _ => {}
+        },
+        .Member | .Method | .Index => {
+            let owner: CallGoal = .Node(child_id(file, node, 0))
+            if member_name(file, node) is .Some(name) {
+                next.push((.Goal(owner), [.Member(name)]))
+            } else if node.kind == .Index {
+                next.push((.Goal(owner), [.Index]))
+            }
+        }
+        .Call => {
+            let arguments = last_child(file.tree, node)
+            if is_global_named(document, first_child(file.tree, node), b"setmetatable") {
+                if arguments.child_count > 0 {
+                    next.push((.Goal(.Node(child_id(file, arguments, 0))), []))
+                }
+                return
+            }
+            next.push((.Goal(.Node(child_id(file, node, 0))), [.Result]))
+        }
+        _ => {}
+    }
+}
+
+priv fn push_written_member(
+    mut next: Vec<(TypedStart, Vec<TypedStep>)>,
+    mut facts: HierarchyFacts,
+    document: Document,
+    links: MemberLinks,
+    table: u32,
+    name: u32,
+) {
+    let file = parsed_file(document)
+    let wanted: TypedStep = .Member(facts.names[name.to_u64()].name.clone())
+    let is_own = false
+    let is_always_own = true
+    if links.members.get_view(table) is .Some(members) {
+        for member in members {
+            if member.held == .Name(name) {
+                is_own = true
+                is_always_own = is_always_own && member.is_always
+                next.push((started_at(member.source), []))
+            }
+        }
+    }
+    match facts.types.get_cloned(table) {
+        .Some(.Intersection(whole)) => {
+            for part in children_of(file.tree, whole) {
+                next.push((.Goal(.Node(part)), [wanted.clone()]))
+            }
+        }
+        .Some(.Table(.Some(indexer), _)) if !is_own =>
+            next.push((.Goal(.Node(child_id(file, indexer, indexer.child_count - 1))), [])),
+        _ => {}
+    }
+    // Luau only looks for a metamethod in the metatable itself.
+    if facts.names[name.to_u64()].name.starts_with("__") {
+        return
+    }
+    // The methods of a class see what is given to its objects.
+    for i in 0..facts.names[name.to_u64()].members.len() {
+        let write = facts.names[name.to_u64()].members[i]
+        if written_table(mut facts, document, write.owner) is .Some(owner)
+            && owner != table
+            && settle_goal(mut facts, document, .Parent(owner)) == .Table(table)
+        {
+            next.push((started_at(write.source), []))
+        }
+    }
+    push_all_held(mut next, mut facts, document, links, table, wanted)
+    if !is_own || !is_always_own {
+        push_behind(mut next, links, table, wanted)
+    }
+    push_described(mut next, mut facts, document, links, .Table(table), [move wanted])
+}

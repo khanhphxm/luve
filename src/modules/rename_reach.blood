@@ -1,0 +1,801 @@
+namespace luau_lsp
+
+/// The most steps from a table to the one that looks after its missing members.
+priv const MAX_PARENTS: u64 = 64
+
+/// A function, by its index in `HierarchyFacts.functions`, or a table, by the token that creates it.
+@derive(Copy, Eq, Ord)
+priv enum PlaceValue {
+    Function(u32),
+    Table(u32),
+}
+
+/// A value in the file at the index `file` of `MemberRename.uris`. Unlike an index in
+/// `HierarchyFiles`, it holds while other files are read.
+@derive(Copy, Eq, Ord)
+priv struct MemberPlace {
+    file: u32,
+    value: PlaceValue,
+}
+
+/// What a method does with a `self` that lacks the member.
+@derive(Copy, Eq)
+priv enum SelfUse {
+    /// It only looks up other names in it.
+    Plain,
+    /// It looks up the old or the new name.
+    Named,
+    /// It does something that cannot be followed.
+    Lost,
+}
+
+/// What `reaches_member` looks for in a value.
+@derive(Copy, Eq, Ord)
+priv enum Reach {
+    /// What code that gets the value finds there by a fixed name or as a result.
+    Named,
+    /// Also what a loop or a computed key finds, what another type says of the same table, and what the
+    /// value hands to a function that it takes.
+    Any,
+    /// What a function in the value is given by whoever takes the value, as far as types that are written
+    /// out tell. A type that is that of a certain table vouches for the functions in that.
+    Given,
+    /// Anything around the value by any way in or out, with the functions that a type vouches for and
+    /// what a metatable has.
+    Related,
+}
+
+/// How a table has a value: by the name with this id, at a number or a computed key, as what
+/// `setmetatable` gives it, or as all that it is, if that comes from another constructor.
+@derive(Copy, Eq)
+priv enum HeldAs {
+    Name(u32),
+    Element,
+    Metatable,
+    Base,
+}
+
+/// `is_always` says that the table has the member from when it is made or the file has run.
+@derive(Copy)
+priv struct HeldMember {
+    held: HeldAs,
+    source: CallSource,
+    is_always: bool,
+}
+
+/// `file` is the index in `MemberRename.uris`. `parents` goes by node index, and `names` by token, with
+/// the node of each `Name`. `members` has
+/// what a file puts in each table, and `receivers` leads from a function to the binding of its `self`.
+/// `loops` leads from the first variable of a loop to the node of the only value that it goes through,
+/// and `signatures` from the token of a function type to its node. `writes` has the values of each
+/// variable that gets several, `inputs` leads from a parameter to its function and position there, and
+/// `contexts` from a function or table, or the type that is all that is known of one, to the places that it
+/// is given to. `foreign` are the tables with a type of another file that get a metatable, each with where
+/// that is and what it is.
+priv struct MemberLinks {
+    file: u32,
+    parents: Vec<u32>,
+    names: Vec<u32>,
+    members: std.BTreeMap<u32, Vec<HeldMember>> = std.BTreeMap.new(),
+    receivers: std.BTreeMap<u32, BindingId> = std.BTreeMap.new(),
+    loops: std.BTreeMap<u32, u32> = std.BTreeMap.new(),
+    signatures: std.BTreeMap<u32, u32> = std.BTreeMap.new(),
+    writes: std.BTreeMap<u32, Vec<CallSource>> = std.BTreeMap.new(),
+    inputs: std.BTreeMap<u32, (u32, u32)> = std.BTreeMap.new(),
+    contexts: std.BTreeMap<PlaceValue, Vec<ValueContext>> = std.BTreeMap.new(),
+    transfers: Vec<Transfer> = [],
+    foreign: Vec<(u32, u32, CallSource)> = [],
+}
+
+/// The renaming of the member `origin` to `new_name`, for the check of one file. The rest is what is
+/// known so far: `links` goes by the index in `uris`, `holds` tells which tables have the member,
+/// `gives` which values `reaches_member` finds it in, and `described` is for `is_described`. `graph`
+/// has what `typed_places` found.
+priv struct MemberRename {
+    origin: MemberOrigin,
+    new_name: str,
+    uris: Vec<str> = [],
+    ids: std.BTreeMap<str, u32> = std.BTreeMap.new(),
+    links: Vec<Option<MemberLinks>> = [],
+    holds: std.BTreeMap<MemberPlace, bool> = std.BTreeMap.new(),
+    gives: std.BTreeMap<(MemberPlace, Reach), bool> = std.BTreeMap.new(),
+    described: std.BTreeMap<MemberPlace, bool> = std.BTreeMap.new(),
+    graph: TypedGraph = TypedGraph {},
+    selves: std.BTreeMap<MemberPlace, SelfUse> = std.BTreeMap.new(),
+}
+
+/// The index in `search.files` of the file at `uri`, analyzed. It holds until the next file is read.
+priv fn member_file(mut server: Server, mut search: WorkspaceSearch, uri: str) -> u64
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let found = analyzed_source(mut search.files, mut server, uri, mut search.remaining)?
+    let .Some(index) = found else { fail cross_rename_error("$uri cannot be read or is out of sync") }
+    index
+}
+
+priv fn uri_id(mut run: MemberRename, uri: str) -> u32 {
+    if run.ids.get_cloned(uri) is .Some(id) {
+        return id
+    }
+    let id = run.uris.len().to_u32()
+    run.uris.push(uri.clone())
+    run.ids.insert(uri.clone(), id)
+    run.links.push(.None)
+    id
+}
+
+priv fn place_of(mut run: MemberRename, uri: str, value: CallValue) -> Option<MemberPlace> {
+    let known: PlaceValue = match value {
+        .Function(function) => .Function(function),
+        .Table(table) => .Table(table),
+        .Unknown | .Import(_) => return .None,
+    }
+    .Some(MemberPlace { file: uri_id(mut run, uri), value: known })
+}
+
+priv fn value_at(place: MemberPlace) -> CallValue {
+    match place.value {
+        .Function(function) => .Function(function),
+        .Table(table) => .Table(table),
+    }
+}
+
+/// What `lead` comes to from the file at `importer`.
+priv fn followed_place(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    importer: str,
+    lead: MemberLead,
+) -> Option<MemberPlace> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let site = lead.site.clone()
+    let steps = lead.steps.clone()
+    let followed = follow_value(mut search.files, mut server, importer, move site, move steps, mut search.remaining)?
+    let (index, value) = followed?
+    let uri = search.files.uris[index].clone()
+    place_of(mut run, uri, value)
+}
+
+/// The declaration of the member `name` of the value at `place`.
+priv fn place_origin(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    run: MemberRename,
+    place: MemberPlace,
+    name: str,
+) -> Option<MemberOrigin> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let uri = run.uris[place.file.to_u64()]
+    let index = member_file(mut server, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    let slot = member_slot(mut search.files.facts[index], document, value_at(place), name)
+    check_analyzed(search.files, index)?
+    let (key, lead) = split_slot(search.files.facts[index], document, slot)
+    let here: Option<MemberOrigin> = if key is .Some(token) {
+        .Some(origin_here(document, uri, token, name, server.encoding)?)
+    } else {
+        .None
+    }
+    let .Some(next) = move lead else { return here }
+    let MemberLead { site, steps } = move next
+    let found = followed_origin(mut search.files, mut server, uri, move site, move steps, name, mut search.remaining)?
+    if found.is_some() { found } else { here }
+}
+
+/// Whether the value at `place` has the renamed member.
+priv fn holds_member(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    if place.value is .Function(_) {
+        return false
+    }
+    if run.holds.get_cloned(place) is .Some(known) {
+        return known
+    }
+    let found = place_origin(mut server, mut search, run, place, run.origin.name)?
+    let same = if found is .Some(origin) { same_origin(origin, run.origin)? } else { false }
+    run.holds.insert(place, same)
+    same
+}
+
+/// Whether code that is handed the value at `place` could get at the renamed member: the value has
+/// it, leads to one that does, or is a method that counts on its `self` to have it.
+priv fn gives_member(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    start: MemberPlace,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    reaches_member(mut server, mut search, mut run, start, .Named)?
+}
+
+/// Whether what `reach` stands for in the value at `start` includes the renamed member.
+priv fn reaches_member(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    start: MemberPlace,
+    reach: Reach,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    if run.gives.get_cloned((start, reach)) is .Some(known) {
+        return known
+    }
+    let entered: std.BTreeMap<(MemberPlace, Reach), bool> = std.BTreeMap.new()
+    entered.insert((start, reach), true)
+    let places: Vec<(MemberPlace, Reach)> = [(start, reach)]
+    let next: u64 = 0
+    while next < places.len() {
+        let (place, by) = places[next]
+        next += 1
+        let known = run.gives.get_cloned((place, by))
+        if known == .Some(false) {
+            continue
+        }
+        let holds = holds_member(mut server, mut search, mut run, place)?
+        if known.is_some() || by != .Given && (holds || counts_on_self(mut server, mut search, mut run, place)?) {
+            run.gives.insert((start, reach), true)
+            return true
+        }
+        // Its own methods are only given what has the member already.
+        if holds {
+            continue
+        }
+        for held in held_places(mut server, mut search, mut run, place, by)? {
+            if !entered.contains(held) {
+                entered.insert(held, true)
+                places.push(held)
+            }
+        }
+    }
+    // Everything on the way was looked through too.
+    for place in places {
+        run.gives.insert(place, false)
+    }
+    false
+}
+
+/// What the table at `place` holds, along with its metatable, or what the function there returns, and
+/// what either gives to a function, as far as `reach` goes. Each comes with what to look for there.
+priv fn held_places(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+    reach: Reach,
+) -> Vec<(MemberPlace, Reach)> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let uri = run.uris[place.file.to_u64()].clone()
+    let index = linked_file(mut server, mut search, mut run, uri)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    let .Some(links) = run.links[place.file.to_u64()] else { return [] }
+    let taken: Reach = match reach {
+        .Named | .Any => .Given,
+        .Given => .Any,
+        .Related => .Related,
+    }
+    let starts: Vec<(TypedStart, Vec<TypedStep>, Reach)> = []
+    match place.value {
+        .Table(table) => {
+            let facts: view HierarchyFacts = search.files.facts[index]
+            let written = facts.types.get_cloned(table)
+            if links.members.get_view(table) is .Some(members) {
+                for member in members {
+                    if member.held == .Element && reach == .Named || member.held == .Metatable && reach == .Given {
+                        continue
+                    }
+                    let start = started_at(member.source)
+                    starts.push((start, [], reach))
+                    // Whoever has a table with a typed member can also give it another value.
+                    if reach == .Any && written is .Some(_) {
+                        starts.push((start, [], .Given))
+                    }
+                }
+            }
+            for shape in shapes_of(facts, table) {
+                starts.push((.Goal(.Node(shape)), [], reach))
+            }
+            match written {
+                .Some(.Function(.Some(result))) => starts.push((.Goal(.Node(result)), [], reach)),
+                .Some(.Intersection(whole)) => {
+                    for part in children_of(document.tree, whole) {
+                        starts.push((.Goal(.Node(part)), [], reach))
+                    }
+                }
+                .Some(.Table(.Some(indexer), _)) if reach != .Named => {
+                    for part in children_of(document.tree, indexer) {
+                        starts.push((.Goal(.Node(part)), [], reach))
+                        if reach == .Any {
+                            starts.push((.Goal(.Node(part)), [], .Given))
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Function(function) => {
+            for returned in returned_nodes(search.files.facts[index], function) {
+                starts.push((.Goal(.Node(returned)), [], reach))
+            }
+            if search.files.facts[index].results.get_cloned(function) is .Some(result) {
+                starts.push((.Goal(.Node(result)), [], reach))
+            }
+        }
+    }
+    let is_type_function = place.value is .Table(table) && search.files.facts[index].types.get_cloned(table) is .Some(.Function(_))
+    let is_function = is_type_function || place.value is .Function(_)
+    if reach != .Named && is_function {
+        for (start, steps) in taken_inputs(search.files.facts[index], document, links, place.value, .Inputs(0)) {
+            starts.push((start, steps.clone(), taken))
+        }
+    }
+    check_analyzed(search.files, index)?
+    let found: Vec<(MemberPlace, Reach)> = []
+    for (start, steps, by) in starts {
+        for value in typed_places(mut server, mut search, mut run, uri, start, steps, std.BTreeMap.new(), false)? {
+            let held = match value {
+                .At(known) => known,
+                .Stuck(known) => {
+                    found.push((known, .Related))
+                    continue
+                }
+                .Open => continue,
+            }
+            if by != .Given {
+                found.push((held, by))
+            } else if written_type(search, run, held) is .Some(written) {
+                found.push((held, .Given))
+                // A function can put what the type says in a table that it takes.
+                if is_function && !(written is .Function(_)) && !holds_member(mut server, mut search, mut run, held)? {
+                    found.push((held, .Any))
+                }
+            }
+        }
+    }
+    // A type that is written elsewhere can say more of the value than the value does.
+    if reach is .Any | .Related {
+        let steps: Vec<TypedStep> = if is_function { [.Result] } else { [] }
+        for value in typed_places(mut server, mut search, mut run, uri, .Described(place.value), steps, std.BTreeMap.new(), true)? {
+            match value {
+                .At(other) => found.push((other, reach)),
+                .Stuck(other) => found.push((other, .Related)),
+                .Open => {}
+            }
+        }
+    }
+    found
+}
+
+/// The type that is all that is known of the value at `place`, unless it is known where that is made.
+/// The file must have been analyzed.
+priv fn written_type(search: WorkspaceSearch, run: MemberRename, place: MemberPlace) -> Option<WrittenType> {
+    let .Table(table) = place.value else { return .None }
+    let index = search.files.indices.get_cloned(run.uris[place.file.to_u64()])?
+    search.files.facts[index].types.get_cloned(table)
+}
+
+/// Whether a type that is written for the table at `place`, or what gets it, says that it has the
+/// member, which it does not have itself.
+priv fn is_described(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    if place.value is .Function(_) {
+        return false
+    }
+    if run.described.get_cloned(place) is .Some(known) {
+        return known
+    }
+    let uri = run.uris[place.file.to_u64()].clone()
+    let said = typed_places(mut server, mut search, mut run, uri, .Described(place.value), [], std.BTreeMap.new(), true)?
+    let found = any_holds(mut server, mut search, mut run, said)?
+    run.described.insert(place, found)
+    found
+}
+
+/// `member_file`, once `run.links` has those of the file.
+priv fn linked_file(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+) -> u64 needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let id = uri_id(mut run, uri).to_u64()
+    let index = member_file(mut server, mut search, uri)?
+    if run.links[id].is_none() {
+        let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+        run.links[id] = .Some(member_links(mut search.files.facts[index], document, id.to_u32()))
+        check_analyzed(search.files, index)?
+    }
+    index
+}
+
+priv fn member_links(mut facts: HierarchyFacts, document: Document, home: u32) -> MemberLinks {
+    let file = parsed_file(document)
+    let links = MemberLinks {
+        file: home,
+        parents: Vec.filled<u32>(file.tree.nodes.len(), file.tree.root),
+        names: Vec.filled<u32>(file.tokens.len(), file.tree.root),
+    }
+    for i in 0..file.tree.nodes.len() {
+        let node = file.tree.nodes[i]
+        if node.kind == .Name {
+            links.names[node.first.to_u64()] = i.to_u32()
+        }
+        if node.kind == .ForIn && find_child(file.tree, node, .Values) is .Some(over) && over.child_count == 1 {
+            let variables = first_child(file.tree, node)
+            links.loops.insert(child_at(file, variables, 0).first, child_id(file, over, 0))
+        }
+        if node.kind == .TypeFunctionSignature {
+            links.signatures.insert(node.first, i.to_u32())
+        }
+        for id in children_of(file.tree, node) {
+            links.parents[id.to_u64()] = i.to_u32()
+        }
+    }
+    for i in 0..facts.functions.len() {
+        let .Some(list) = find_child(file.tree, facts.functions[i].body, .Parameters) else { continue }
+        for j in 0..list.child_count {
+            let parameter = child_at(file, list, j)
+            if parameter.kind == .Binding && binding_at(document.resolution, parameter.first) is .Some(binding) {
+                links.inputs.insert(binding.raw, (i.to_u32(), first_input(facts, i.to_u32()) + j))
+            }
+        }
+    }
+    for i in 0..facts.names.len() {
+        for j in 0..facts.names[i].members.len() {
+            let write = facts.names[i].members[j]
+            if written_table(mut facts, document, write.owner) is .Some(table) {
+                add_held(mut links, table, .Name(i.to_u32()), write.source, is_always_written(document, links, write))
+            }
+        }
+    }
+    for i in 0..facts.links.len() {
+        let link = facts.links[i]
+        let arguments = last_child(file.tree, file.tree.nodes[link.to_u64()])
+        if arguments.child_count > 1 && settle_goal(mut facts, document, .Node(link)) is .Table(table) {
+            add_held(mut links, table, .Metatable, .Node(child_id(file, arguments, 1)), false)
+            let base = child_id(file, arguments, 0)
+            if bare_value(file.tree, file.tree.nodes[base.to_u64()]).kind == .Call {
+                add_held(mut links, table, .Base, .Node(base), true)
+            }
+        }
+    }
+    for i in 0..file.tree.nodes.len() {
+        add_transfers(mut links, mut facts, document, i.to_u32())
+    }
+    add_other_answers(mut links, mut facts, document)
+    drop_untyped_contexts(mut links, mut facts, document)
+    for i in 0..document.resolution.bindings.len() {
+        let token = document.resolution.bindings[i].token
+        if facts.receivers.contains(token) && receiving_function(facts, file, token) is .Some(function) {
+            links.receivers.insert(function, BindingId { raw: i.to_u32() })
+        }
+    }
+    links
+}
+
+/// Whether `write` is part of making a table or runs whenever the file does, or is a type for a member
+/// that cannot be `nil`.
+priv fn is_always_written(document: Document, links: MemberLinks, write: MemberWrite) -> bool {
+    let file = parsed_file(document)
+    let owner = write.owner
+    if owner == MODULE_EXPORTS || file.tree.nodes[owner.to_u64()].kind == .Table {
+        return true
+    }
+    if file.tree.nodes[owner.to_u64()].kind == .TypeTable {
+        let .Node(id) = write.source else { return false }
+        let written = file.tree.nodes[id.to_u64()]
+        return match written.kind {
+            .TypeTable | .TypeFunctionSignature => true,
+            .TypeName => {
+                let name = name_text(file, written.first)
+                written.child_count == 1
+                    && (name == b"string" || name == b"number" || name == b"boolean")
+                    && !(target_at(document, written.first) is .Some(.Bound(_)))
+            }
+            _ => false,
+        }
+    }
+    let at = owner
+    while !(file.tree.nodes[at.to_u64()].kind is .Function | .Assign | .CompoundAssign) && at != file.tree.root {
+        at = links.parents[at.to_u64()]
+    }
+    let block = links.parents[at.to_u64()]
+    block == file.tree.root || links.parents[block.to_u64()] == file.tree.root && file.tree.nodes[block.to_u64()].kind == .Block
+}
+
+priv fn add_held(mut links: MemberLinks, table: u32, held: HeldAs, source: CallSource, is_always: bool) {
+    let members = links.members.remove(table) ?? []
+    members.push(HeldMember { held, source, is_always })
+    links.members.insert(table, members)
+}
+
+/// The function whose `self` is declared at `token`: among its parameters, or before its body by a `:`.
+priv fn receiving_function(facts: HierarchyFacts, file: ParsedFile, token: u32) -> Option<u32> {
+    if file.tokens[token.to_u64()].kind == .Name {
+        return function_around(facts, token)
+    }
+    let next = std.slice.partition_point(facts.functions, { function => function.body.first <= token })
+    if next < facts.functions.len() { .Some(next.to_u32()) } else { .None }
+}
+
+/// Whether the function at `place` is a method that is only right for a `self` with the member.
+priv fn counts_on_self(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Function(function) = place.value else { return false }
+    let uri = run.uris[place.file.to_u64()].clone()
+    let _ = linked_file(mut server, mut search, mut run, uri)?
+    let receiver = receiver_of(run, place.file, function)
+    let .Some(binding) = receiver else { return false }
+    let own = settled_place(mut server, mut search, mut run, uri, .Binding(binding.raw))?
+    let .Some(table) = own else { return false }
+    holds_member(mut server, mut search, mut run, table)? && self_use(mut server, mut search, mut run, place)? != .Plain
+}
+
+priv fn receiver_of(run: MemberRename, file: u32, function: u32) -> Option<BindingId> {
+    let .Some(links) = run.links[file.to_u64()] else { return .None }
+    links.receivers.get_cloned(function)
+}
+
+/// What `goal` comes to in the file at `uri`.
+priv fn settled_place(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    goal: CallGoal,
+) -> Option<MemberPlace> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let index = member_file(mut server, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    let value = settle_goal(mut search.files.facts[index], document, goal)
+    valued_place(mut server, mut search, mut run, uri, value)?
+}
+
+/// What `value`, which has just been found in the file at `uri`, comes to.
+priv fn valued_place(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    value: CallValue,
+) -> Option<MemberPlace> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let index = member_file(mut server, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    check_analyzed(search.files, index)?
+    let .Import(path) = value else { return place_of(mut run, uri, value) }
+    let .Some((site, steps)) = unwound_path(search.files.facts[index], document, path) else { return .None }
+    followed_place(mut server, mut search, mut run, uri, MemberLead { site, steps })?
+}
+
+/// What the method at `place`, and those that it calls on its `self`, do with that.
+priv fn self_use(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    start: MemberPlace,
+) -> SelfUse needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    if run.selves.get_cloned(start) is .Some(known) {
+        return known
+    }
+    let methods: Vec<MemberPlace> = [start]
+    let next: u64 = 0
+    let found: SelfUse = .Plain
+    while next < methods.len() && found == .Plain {
+        let place = methods[next]
+        next += 1
+        let .Function(function) = place.value else {
+            found = .Lost
+            break
+        }
+        let uri = run.uris[place.file.to_u64()].clone()
+        let index = linked_file(mut server, mut search, mut run, uri)?
+        let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+        let .Some(binding) = receiver_of(run, place.file, function) else {
+            if takes_nothing(document, search.files.facts[index], function) {
+                continue
+            }
+            found = .Lost
+            break
+        }
+        let .Some(links) = run.links[place.file.to_u64()] else { continue }
+        let called: Vec<u32> = []
+        found = variable_use(mut called, document, links, binding, run.origin.name, run.new_name)
+        let leads: Vec<MemberLead> = []
+        for callee in called {
+            let value = settle_goal(mut search.files.facts[index], document, .Node(callee))
+            if value is .Import(path) && unwound_path(search.files.facts[index], document, path) is .Some((site, steps)) {
+                leads.push(MemberLead { site, steps })
+            } else if place_of(mut run, uri, value) is .Some(method) {
+                if !methods.contains(method) {
+                    methods.push(method)
+                }
+            } else {
+                found = less_plain(found, .Lost)
+            }
+        }
+        check_analyzed(search.files, index)?
+        for lead in leads {
+            if followed_place(mut server, mut search, mut run, uri, lead)? is .Some(method) {
+                if !methods.contains(method) {
+                    methods.push(method)
+                }
+            } else {
+                found = less_plain(found, .Lost)
+            }
+        }
+    }
+    run.selves.insert(start, found)
+    found
+}
+
+priv fn less_plain(known: SelfUse, found: SelfUse) -> SelfUse {
+    if known == .Plain { found } else { known }
+}
+
+priv fn takes_nothing(document: Document, facts: HierarchyFacts, function: u32) -> bool {
+    let body = facts.functions[function.to_u64()].body
+    let .Some(parameters) = find_child(document.tree, body, .Parameters) else { return true }
+    parameters.child_count == 0
+}
+
+/// What the file does with the variable `binding`. Adds to `called` the callees that get it by `:`.
+priv fn variable_use(
+    mut called: Vec<u32>,
+    document: Document,
+    links: MemberLinks,
+    binding: BindingId,
+    old_name: str,
+    new_name: str,
+) -> SelfUse {
+    let file = parsed_file(document)
+    let found: SelfUse = .Plain
+    for reference in document.resolution.references {
+        if reference.target != .Bound(binding) {
+            continue
+        }
+        let id = links.names[reference.token.to_u64()]
+        let parent = links.parents[id.to_u64()]
+        let around = file.tree.nodes[parent.to_u64()]
+        let is_first = around.child_count > 0 && child_id(file, around, 0) == id
+        let use: SelfUse = match around.kind {
+            .Member | .Method | .Index if is_first => {
+                let key = last_child(file.tree, around)
+                let name = static_key(file, key, around.kind != .Index)
+                if name == .Some(old_name.clone()) || name == .Some(new_name.clone()) {
+                    .Named
+                } else if around.kind == .Index && is_computed(file, key) {
+                    .Lost
+                } else if around.kind != .Method {
+                    .Plain
+                } else if file.tree.nodes[links.parents[parent.to_u64()].to_u64()].kind == .Call {
+                    called.push(parent)
+                    .Plain
+                } else {
+                    .Lost
+                }
+            }
+            .Binary => match operator_of(file, around) {
+                .Equal | .NotEqual => .Plain,
+                .ReservedAnd if is_first => .Plain,
+                _ => .Lost,
+            },
+            .If | .While | .Repeat => .Plain,
+            .Unary => if file.tokens[around.first.to_u64()].kind == .ReservedNot { .Plain } else { .Lost },
+            .IfExpr | .ElseIf if is_first => .Plain,
+            _ => .Lost,
+        }
+        if use == .Named {
+            return .Named
+        }
+        found = less_plain(found, use)
+    }
+    found
+}
+
+/// Whether the table at `place` looks for its missing members in the one at `other`, at once or
+/// through more tables.
+priv fn inherits(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+    other: MemberPlace,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let at = place
+    for _ in 0..MAX_PARENTS {
+        let parent = parent_place(mut server, mut search, mut run, at)?
+        let .Some(next) = parent else { return false }
+        if next == other {
+            return true
+        }
+        if next == at {
+            return false
+        }
+        at = next
+    }
+    false
+}
+
+/// The table that the one at `place` looks in for the members it lacks.
+priv fn parent_place(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+) -> Option<MemberPlace> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Table(table) = place.value else { return .None }
+    let uri = run.uris[place.file.to_u64()].clone()
+    settled_place(mut server, mut search, mut run, uri, .Parent(table))?
+}
+
+/// Whether the function at `place` keeps to what is known of `given`, which it gets as the argument
+/// at `position`, where the value before a `:` counts as the first.
+priv fn accepts(
+    mut server: Server,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+    position: u32,
+    given: MemberPlace,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let uri = run.uris[place.file.to_u64()].clone()
+    let index = linked_file(mut server, mut search, mut run, uri)?
+    let .Function(function) = place.value else {
+        // What is only known by its type does with a list what that says.
+        if holds_member(mut server, mut search, mut run, given)? || gives_member(mut server, mut search, mut run, given)? {
+            return false
+        }
+        let .Some(links) = run.links[place.file.to_u64()] else { return false }
+        let .Table(token) = place.value else { return false }
+        let .Some(signature) = links.signatures.get_cloned(token) else { return false }
+        let steps: Vec<TypedStep> = [.Input(position)]
+        let start: TypedStart = .Goal(.Node(signature))
+        let is_known = false
+        for value in typed_places(mut server, mut search, mut run, uri, start, steps, std.BTreeMap.new(), false)? {
+            match value {
+                .At(known) => is_known = is_known || reaches_member(mut server, mut search, mut run, known, .Any)?,
+                .Stuck(_) | .Open => return false,
+            }
+        }
+        return is_known
+    }
+    let receiver = receiver_of(run, place.file, function)
+    let document = hierarchy_source(search.files.closed[index], server.documents, uri)
+    let file = parsed_file(document)
+    let facts: view HierarchyFacts = search.files.facts[index]
+    let is_method = facts.functions[function.to_u64()].label is .Path(name) && name.kind == .Method
+    let is_self = position == 0 && receiver.is_some()
+    let taking = receiver
+    if !is_self {
+        let parameters = find_child(file.tree, facts.functions[function.to_u64()].body, .Parameters)
+        let .Some(list) = parameters else { return true }
+        let at = if is_method { position - 1 } else { position }
+        let is_open = list.child_count > 0 && last_child(file.tree, list).kind == .Vararg
+        if at >= list.child_count {
+            return !is_open
+        }
+        taking = binding_at(document.resolution, child_at(file, list, at).first)
+    }
+    let .Some(binding) = taking else { return false }
+    let taken = settled_place(mut server, mut search, mut run, uri, .Binding(binding.raw))?
+    let .Some(known) = taken else { return false }
+    if known == given {
+        return true
+    }
+    if !holds_member(mut server, mut search, mut run, given)? {
+        // The type of a parameter for a list tells what comes out of that.
+        return inherits(mut server, mut search, mut run, given, known)?
+            || !gives_member(mut server, mut search, mut run, given)?
+                && reaches_member(mut server, mut search, mut run, known, .Any)?
+    }
+    holds_member(mut server, mut search, mut run, known)?
+        || is_self && self_use(mut server, mut search, mut run, place)? == .Plain
+}

@@ -1,0 +1,276 @@
+namespace luau_lsp
+
+/// What `$0` marks in the file at `path`, in UTF-16 units, and the files without the marks.
+priv fn marked_files(marked: [(str, str)]) -> (Vec<(str, str)>, Vec<(str, Position)>) {
+    let files: Vec<(str, str)> = []
+    let marks: Vec<(str, Position)> = []
+    for (path, text) in marked {
+        let parts = text.split("$0")
+        let plain = ""
+        for i in 0..parts.len() {
+            if i > 0 {
+                let lines = plain.split("\n")
+                let last = lines[lines.len() - 1]
+                marks.push((path.clone(), at(lines.len().to_u32() - 1, last.len().to_u32())))
+            }
+            plain.push(parts[i])
+        }
+        files.push((path.clone(), plain))
+    }
+    (files, marks)
+}
+
+/// Checks that every mark in `marked` is one more key of the member that the first of them declares,
+/// from each of them, and that nothing else is. The marked keys are `width` long.
+priv fn check_member(marked: [(str, str)], width: u32) needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { std.sys.IoError, std.NotFound, jsonrpc.Error, std.json.Bad }
+{
+    let (files, marks) = marked_files(marked)
+    let open: Vec<str> = []
+    for (path, _) in files {
+        open.push(path.clone())
+    }
+    let server = searched_server(files, open)?
+    let home = "file://${marks[0].0}"
+    let declared = marks[0].1
+    let all: Vec<str> = []
+    let uses: Vec<str> = []
+    for i in 0..marks.len() {
+        let (path, start) = marks[i]
+        let line = "$path ${start.line}:${start.character}-${start.character + width}"
+        if i > 0 {
+            uses.push(line.clone())
+        }
+        all.push(line)
+    }
+    all.sort()
+    uses.sort()
+    for (path, position) in marks {
+        assert definition_start(mut server, "file://$path", position)? == .Some((home.clone(), declared))
+        let found = references_at(mut server, path, position, WITH_DECLARATION)?
+        found.sort()
+        assert found == all
+        found = references_at(mut server, path, position, WITHOUT_DECLARATION)?
+        found.sort()
+        assert found == uses
+    }
+}
+
+test "a field of a local table is known by its table, not by its name" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        check_member([("/w/Main.luau", "local t = { $0go = 1 }\nlocal u = { go = 2 }\nlocal alias = t\nt.$0go = u.go\nprint(unknown.go)\nprint(alias.$0go)")], 2)?
+        check_member([("/w/Main.luau", "local t = {}\nt.$0go = 1\nlocal function f(go) t.$0go = nil return go end\ndo local t = { go = 1 } print(t.go) end\nprint(t.$0go)")], 2)?
+    }
+}
+
+test "a key that is a string is declared and used with its quotes" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server([("/w/Main.luau", "local t = { ['go'] = 1 }\nprint(t.go, t[\"go\"])")], ["/w/Main.luau"])?
+        for position in [at(0, 14), at(1, 9), at(1, 16)] {
+            assert definition_start(mut server, "file:///w/Main.luau", position)? == .Some(("file:///w/Main.luau", at(0, 13)))
+            assert references_at(mut server, "/w/Main.luau", position, WITHOUT_DECLARATION)?
+                == ["/w/Main.luau 1:8-10", "/w/Main.luau 1:14-18"]
+        }
+    }
+}
+
+test "the methods and fields of a class are found through self, objects and what inherits them" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let class = "local C = {}\nC.__index = C\nfunction C.new() return setmetatable({ n = 0 }, C) end\nfunction C:$0go() self:$0go() self.n += 1 end\nfunction C.typed(self: any) self.$0go(self) end\nlocal o = C.new()\no:$0go()\nlocal D = setmetatable({}, C)\nD.__index = D\nfunction D.new() return setmetatable(C.new(), D) end\nfunction D:other() self:$0go() end\nD.new():$0go()\nlocal E = setmetatable({}, C)\nE.__index = E\nfunction E:go() self.go() end"
+        check_member([("/w/Main.luau", class)], 2)?
+        check_member([("/w/Main.luau", "local C = {}\nC.__index = C\nfunction C.new() return setmetatable({ $0count = 0 }, C) end\nfunction C.from(count) local self = setmetatable({}, C) self.$0count = count return self end\nfunction C:add() self.$0count += 1 end\nlocal a, b = C.new(), C.from(1)\nprint(a.$0count, b.$0count)\nlocal other = { count = 1 }\nprint(other.count)")], 5)?
+        check_member([("/w/Main.luau", "local C = {}\nC.__index = C\nfunction C:start() self.$0count = 1 end\nfunction C:add() self.$0count += 1 end")], 5)?
+    }
+}
+
+test "two tables that extend the same one keep their own members" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        check_member([("/w/Main.luau", "local Base = {}\nfunction Base.go() end\nlocal A = setmetatable({}, { __index = Base })\nfunction A.go() end\nlocal B = setmetatable({}, { __index = Base })\nfunction B.$0go() end\nB.$0go()\nA.go()\nBase.go()")], 2)?
+        check_member([("/w/Main.luau", "local Base = {}\nlocal A = setmetatable({}, { __index = Base })\nfunction A.go() end\nlocal B = setmetatable({}, { __index = Base })\nfunction B.$0go() end\nB.$0go()\nA.go()")], 2)?
+    }
+}
+
+test "a written type declares the members of what it is given to" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        check_member([("/w/Main.luau", "type P = { $0go: number, inner: { go: number }? }\ntype Q = { go: number }\nlocal p: P = { $0go = 1 }\nlocal function f(a: P, b: P?, q: Q): P print(a.$0go, b.$0go, q.go, a.inner.go) return { $0go = 2 } end\nprint(f().$0go, (nil :: any).go)")], 2)?
+        check_member([("/w/Main.luau", "local C = {}\nC.__index = C\ntype C = typeof(setmetatable({} :: { $0count: number }, C))\nfunction C.new(): C return setmetatable({ $0count = 0 }, C) end\nfunction C.add(self: C) self.$0count += 1 end\nlocal function f(c: C) return c.$0count end")], 5)?
+    }
+}
+
+test "a written function type declares the members of what a call gives" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        check_member([("/w/Main.luau", "type Row = { $0id: number }\nlocal function f(make: () -> Row, some: (() -> (Row?, number))?) return make().$0id, some().$0id end\ntype Api = { get: (number) -> Row }\nlocal function g(api: Api) return api.get(1).$0id end\nlocal function h(none: () -> (), other: () -> { id: number }) return none().id, other().id end")], 2)?
+        check_member([("/w/Main.luau", "type Row<T> = { $0id: T }\nlocal function f(make: () -> Row<string>) return make().$0id end")], 2)?
+        check_member(
+            [
+                ("/w/Types.luau", "export type Row = { $0id: number }\nexport type Make = () -> Row\nreturn nil"),
+                ("/w/Use.luau", "local T = require('./Types')\nlocal function f(make: T.Make, own: () -> T.Row) return make().$0id, own().$0id end"),
+            ],
+            2,
+        )?
+    }
+}
+
+test "a written array type declares the members of its elements" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        check_member([("/w/Main.luau", "type Row = { $0id: number }\nlocal function f(rows: { Row }, i: number) return rows[1].$0id, rows[i].$0id end\nlocal list: { [number]: Row, n: { id: number } } = {}\nprint(list[1].$0id, list.n.id)")], 2)?
+        check_member([("/w/Main.luau", "type Row = { $0id: number }\nlocal function f(rows: { Row }) for i, t in rows do print(t.$0id, i.id) end end\nlocal list: { Row } = {}\nfor _, t in list do t.$0id = 1 end")], 2)?
+    }
+}
+
+test "only one part of an intersection can declare a member" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        check_member([("/w/Main.luau", "type Named = { name: { id: number } }\ntype Row = { $0id: number } & Named & (() -> ())\nlocal function f(t: Row, u: Row & Named) return t.$0id, u.$0id, t.name.id end\nlocal r: Row = { $0id = 1 }")], 2)?
+        check_member([("/w/Main.luau", "type Row = { id: number } & { name: { $0id: number } }\nlocal function f(t: Row) return t.id, t.name.$0id end")], 2)?
+        check_member(
+            [
+                ("/w/Types.luau", "export type Row = { $0id: number }\nreturn nil"),
+                ("/w/Use.luau", "local T = require('./Types')\nlocal function f(t: T.Row & { name: string }) return t.$0id end"),
+            ],
+            2,
+        )?
+    }
+}
+
+test "a type that leaves the owner of a member open gives no answer" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let types = "local T = require('./Types')\ntype Row = { id: number }\ntype Loop = Loop & Loop\n"
+        let cases = [
+            "type P = Row & { id: string }\nlocal function f(t: P) return t.$0id end",
+            "local function f<X>(t: Row & X) return t.$0id end",
+            "local function f(t: Row & { [string]: any }) return t.$0id end",
+            "local function f(t: Row & T.Other) return t.$0id end",
+            "local function f(t: Loop) return t.$0id end",
+            "local function f(t: { a: { id: string }, [number]: Row }, k: any) return t[k].$0id end",
+            "local function f(t: { a: { id: string }, [number]: Row }) for _, r in t do print(r.$0id) end end",
+            "local function f(t: { [string]: Row }) return t[1].$0id end",
+            "local function f(t: { Row }) for r in t do print(r.$0id) end end",
+            "local function f(t: { Row }) for _, r in t do r = other() print(r.$0id) end end",
+            "local function f<X>(make: () -> X) return make().$0id end",
+            "local function f(make: (() -> Row) & (() -> { id: string })) return make().$0id end",
+        ]
+        for text in cases {
+            let (files, marks) = marked_files([("/w/Main.luau", "$types$text"), ("/w/Types.luau", "export type Other = { id: string }\nreturn nil")])
+            let server = searched_server(files, ["/w/Main.luau"])?
+            let position = marks[0].1
+            assert definition_start(mut server, "file:///w/Main.luau", position)?.is_none()
+            let place = "{\"line\":${position.line},\"character\":${position.character}}"
+            assert ask_here(mut server, "references", "file:///w/Main.luau", place, WITH_DECLARATION)? == .Result { raw: "null" }
+        }
+    }
+}
+
+test "a member is followed through imports, re-exports, objects and types" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let files = [
+            ("/w/Class.luau", "local C = {}\nC.__index = C\nexport type C = typeof(setmetatable({} :: { n: number }, C))\nfunction C.new(): C return setmetatable({ n = 0 }, C) end\nfunction C:$0go() end\nreturn C"),
+            ("/w/Relay.luau", "local C = require('./Class')\nreturn { Alias = C, deep = { again = C }, go = C.$0go }"),
+            ("/w/Sub.luau", "local C = require('./Class')\nlocal S = setmetatable({}, C)\nS.__index = S\nfunction S.new() return setmetatable({}, S) end\nfunction S:own() self:$0go() end\nreturn S"),
+            ("/w/Use.luau", "local C = require('./Class')\nlocal R = require('./Relay')\nlocal o = C.new()\no:$0go()\nC.$0go(o)\nR.Alias.$0go(o)\nR.deep.again.new():$0go()\nrequire('./Sub').new():$0go()\nlocal function f(c: C.C) c:$0go() end\nlocal go = R.go\nlocal other = { go = 1 }\nprint(other.go)"),
+            ("/w/Decoy.luau", "local Other = require('./Other')\nOther.new():go()\nOther.go()"),
+            ("/w/Other.luau", "local O = {}\nO.__index = O\nfunction O.new() return setmetatable({}, O) end\nfunction O:go() end\nreturn O"),
+        ]
+        check_member(files, 2)?
+    }
+}
+
+test "a member of an object is followed into the file that creates it" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        check_member(
+            [
+                ("/w/Class.luau", "local C = {}\nC.__index = C\nfunction C.new() return setmetatable({ $0n = 0 }, C) end\nfunction C:add() self.$0n += 1 end\nreturn C"),
+                ("/w/Use.luau", "local o = require('./Class').new()\nprint(o.$0n, o.m)"),
+                ("/w/Types.luau", "export type P = { n: number }\nreturn nil"),
+                ("/w/Typed.luau", "local T = require('./Types')\nlocal p: T.P = { n = 1 }\nprint(p.n)"),
+            ],
+            1,
+        )?
+        check_member(
+            [
+                ("/w/Types.luau", "export type P = { $0n: number }\nreturn nil"),
+                ("/w/Typed.luau", "local T = require('./Types')\nlocal p: T.P = { $0n = 1 }\nlocal function f(q: T.P) return q.$0n, p.$0n end"),
+            ],
+            1,
+        )?
+    }
+}
+
+test "a member that nothing certain declares has no answer" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let text = "local t = { go = 1 }\nlocal either = if x then t else {}\nprint(either.go, t.missing, x.go)\nlocal function f(a) return a.go end\nlocal A = setmetatable({}, A)\nA.__index = A\nprint(A.go)"
+        let server = searched_server([("/w/Main.luau", text)], ["/w/Main.luau"])?
+        for position in [at(2, 13), at(2, 19), at(2, 30), at(3, 29), at(6, 8)] {
+            assert definition_start(mut server, "file:///w/Main.luau", position)?.is_none()
+            let place = "{\"line\":${position.line},\"character\":${position.character}}"
+            assert ask_here(mut server, "references", "file:///w/Main.luau", place, WITH_DECLARATION)? == .Result { raw: "null" }
+        }
+        assert server.warning.is_empty()
+    }
+}
+
+test "a member follows edits to the file that declares it, in the session's encoding" {
+    let out = std.bytes.Bytes.new()
+    for encoding in [Encoding.Utf16, Encoding.Utf8] {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let server = searched_server(
+                [
+                    ("/w/Class.luau", "local C = {}\nC.__index = C\nfunction C.new() return setmetatable({}, C) end\nfunction C:go() end\nreturn C"),
+                    ("/w/Relay.luau", "return { Alias = require('./Class') }"),
+                    ("/w/Use.luau", "local o = require('./Relay').Alias.new()\nlocal s = '𝜋' o:go()"),
+                ],
+                ["/w/Use.luau"],
+            )?
+            server.encoding = encoding
+            let shift: u32 = if encoding == .Utf16 { 0 } else { 2 }
+            let class = "file:///w/Class.luau"
+            let used = at(1, 17 + shift)
+            let use = "/w/Use.luau 1:${17 + shift}-${19 + shift}"
+            assert definition_start(mut server, "file:///w/Use.luau", used)? == .Some((class.clone(), at(3, 11)))
+            assert references_at(mut server, "/w/Use.luau", used, WITH_DECLARATION)? == ["/w/Class.luau 3:11-13", use.clone()]
+
+            let moved = "local C = {}\\nC.__index = C\\nfunction C.new() return setmetatable({}, C) end\\n\\nfunction C:go() end\\nreturn C"
+            assert lifecycle_send(did_open(class, 1, moved), mut server, mut out).is_none()
+            assert definition_start(mut server, "file:///w/Use.luau", used)? == .Some((class.clone(), at(4, 11)))
+            assert references_at(mut server, "/w/Use.luau", used, WITH_DECLARATION)? == ["/w/Class.luau 4:11-13", use.clone()]
+            assert lifecycle_send(did_change(class, 2, "return {}"), mut server, mut out).is_none()
+            assert definition_start(mut server, "file:///w/Use.luau", used)?.is_none()
+            assert lifecycle_send(did_close(class), mut server, mut out).is_none()
+            assert definition_start(mut server, "file:///w/Use.luau", used)? == .Some((class.clone(), at(3, 11)))
+        }
+    }
+}
+
+test "a search for a member is refused when a file that may use it cannot be followed" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let class = "local C = {}\nC.__index = C\nfunction C.new() return setmetatable({ n = 0 }, C) end\nfunction C:add() self.n += 1 end\nreturn C"
+        let server = searched_server(
+            [
+                ("/w/Class.luau", class),
+                ("/w/Use.luau", "local o = require('./Class').new()\nprint(o.n)"),
+                ("/w/Bad.luau", "local o = require('./Class').new()\nprint(o.n"),
+            ],
+            ["/w/Class.luau", "/w/Use.luau"],
+        )?
+        assert refused_search(mut server, "/w/Use.luau", r#"{"line":1,"character":8}"#)?.contains("Bad.luau")
+        std.sys.write_text("/w/Bad.luau", "local o = require('./Gone').new()\nprint(o.n)")?
+        assert references_at(mut server, "/w/Use.luau", at(1, 8), WITH_DECLARATION)?
+            == ["/w/Class.luau 2:39-40", "/w/Class.luau 3:22-23", "/w/Use.luau 1:8-9"]
+    }
+}
+
+test "a table that stays in its file needs no workspace, and one that leaves it does" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        insert_document(mut server.documents, "untitled:Kept", 1, "local t = { go = 1 }\nprint(t.go)")
+        insert_document(mut server.documents, "untitled:Given", 1, "local t = { go = { x = 1 } }\nprint(t.go.x)\nreturn t")
+        let place = r#"{"line":0,"character":12}"#
+        let .Result { raw } = ask_here(mut server, "references", "untitled:Kept", place, WITH_DECLARATION)? else { assert false }
+        let starts: Vec<Position> = []
+        for location in std.json.decode<Vec<ListLocation>>(raw)? {
+            starts.push(location.range.start)
+        }
+        assert starts == [at(0, 12), at(1, 8)]
+        assert ask_here(mut server, "references", "untitled:Given", place, WITH_DECLARATION)? == .Result { raw: "null" }
+        assert definition_start(mut server, "untitled:Given", at(1, 8))? == .Some(("untitled:Given", at(0, 12)))
+    }
+}

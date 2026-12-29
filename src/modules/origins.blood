@@ -1,0 +1,438 @@
+namespace luau_lsp
+
+/// A name or string at `token` that looks up or declares a member of `owner`, which is a node or
+/// `MODULE_EXPORTS`.
+@derive(Copy)
+priv struct MemberKey {
+    token: u32,
+    owner: u32,
+    declares: bool,
+}
+
+/// The keys in a file that have one name, in source order. `direct` leads from a table to the first
+/// one that declares its member, and `received` to the first that does so through `self`, which can
+/// also stand for an object of the table.
+priv struct MemberKeys {
+    keys: Vec<MemberKey>,
+    direct: std.BTreeMap<u32, u32> = std.BTreeMap.new(),
+    received: std.BTreeMap<u32, u32> = std.BTreeMap.new(),
+}
+
+/// The member of a table with the name that has the id `name`.
+@derive(Copy, Eq, Ord)
+priv struct TableMember {
+    table: u32,
+    name: u32,
+}
+
+/// The declaration that a key leads to, as far as its own file tells. All keys of one member of one
+/// table have the same.
+@derive(Copy, Eq)
+priv enum OriginSlot {
+    Unknown,
+    /// The key at this token.
+    Key(u32),
+    /// The member of what the path at this index of `HierarchyFacts.paths` leads to. If that has none,
+    /// it is the key at the token here, if any.
+    Import(u32, Option<u32>),
+}
+
+@derive(Copy)
+priv struct MemberUse {
+    token: u32,
+    slot: OriginSlot,
+}
+
+/// What to look for in another file: `steps` from the module that `site` names.
+priv struct MemberLead {
+    site: ImportSite,
+    steps: Vec<ModuleStep>,
+}
+
+/// Every key in the file with this name, in source order. A slot that is `.Unknown` may still turn out
+/// to be any member with the name. `document` must be the one that `facts` are of, here and below.
+priv fn member_uses(mut facts: HierarchyFacts, document: Document, name: str) -> Vec<MemberUse> {
+    let at = member_keys(mut facts, document, name)
+    let uses: Vec<MemberUse> = Vec.with_capacity(facts.keys[at].keys.len())
+    for i in 0..facts.keys[at].keys.len() {
+        let key = facts.keys[at].keys[i]
+        uses.push(MemberUse { token: key.token, slot: key_slot(mut facts, document, key, name) })
+    }
+    uses
+}
+
+/// The slot of the key `name` at `token`.
+priv fn key_slot_at(mut facts: HierarchyFacts, document: Document, token: u32, name: str) -> OriginSlot {
+    let at = member_keys(mut facts, document, name)
+    let i = std.slice.partition_point(facts.keys[at].keys, { key => key.token < token })
+    if i == facts.keys[at].keys.len() || facts.keys[at].keys[i].token != token {
+        return .Unknown
+    }
+    let key = facts.keys[at].keys[i]
+    key_slot(mut facts, document, key, name)
+}
+
+priv fn key_slot(mut facts: HierarchyFacts, document: Document, key: MemberKey, name: str) -> OriginSlot {
+    if key.owner == MODULE_EXPORTS {
+        return table_slot(mut facts, document, MODULE_EXPORTS, name, 0)
+    }
+    let owner = settle_goal(mut facts, document, .Node(key.owner))
+    member_slot(mut facts, document, owner, name)
+}
+
+/// The slot of the member `name` of `owner`.
+priv fn member_slot(mut facts: HierarchyFacts, document: Document, owner: CallValue, name: str) -> OriginSlot {
+    owner_slot(mut facts, document, owner, name, 0)
+}
+
+/// The key of this file that `slot` leads to, and where else to look first.
+priv fn split_slot(facts: HierarchyFacts, document: Document, slot: OriginSlot) -> (Option<u32>, Option<MemberLead>) {
+    match slot {
+        .Unknown => (.None, .None),
+        .Key(token) => (.Some(token), .None),
+        .Import(path, local) => {
+            let lead: Option<MemberLead> = if unwound_path(facts, document, path) is .Some((site, steps)) {
+                .Some(MemberLead { site, steps })
+            } else {
+                .None
+            }
+            (local, lead)
+        }
+    }
+}
+
+/// The key that holds `offset` or ends there, and its name.
+priv fn member_key_at(document: Document, offset: u64) -> Option<(u32, str)> {
+    find_key(document.tokens, offset) { token =>
+        let file = parsed_file(document)
+        let at = file.tokens[token.to_u64()]
+        let name = if at.kind == .Name { token_str(file, at) } else { string_value(file.source, at)? }
+        let keys = keys_named(document, name)
+        let i = std.slice.partition_point(keys, { key => key.token < token })
+        if i < keys.len() && keys[i].token == token { .Some((token, name)) } else { .None }
+    }
+}
+
+/// Whether another file can get at a table of this one.
+priv fn gives_tables(mut facts: HierarchyFacts, document: Document) -> bool {
+    if module_member(mut facts, document, []) != .Unknown {
+        return true
+    }
+    for binding in document.resolution.bindings {
+        if binding.exported && binding.space == .Type {
+            return true
+        }
+    }
+    false
+}
+
+priv fn owner_slot(
+    mut facts: HierarchyFacts,
+    document: Document,
+    owner: CallValue,
+    name: str,
+    depth: u64,
+) -> OriginSlot {
+    match owner {
+        .Table(table) => table_slot(mut facts, document, table, name, depth),
+        .Import(path) => .Import(path, .None),
+        .Unknown | .Function(_) => .Unknown,
+    }
+}
+
+priv fn table_slot(
+    mut facts: HierarchyFacts,
+    document: Document,
+    table: u32,
+    name: str,
+    depth: u64,
+) -> OriginSlot {
+    let keys = member_keys(mut facts, document, name)
+    let member = TableMember { table, name: name_id(mut facts, name) }
+    let known = facts.slots.get_cloned(member)
+    if known is .Some(.Some(slot)) {
+        return slot
+    }
+    facts.steps += 1
+    if known.is_some() {
+        facts.cuts += 1
+        return .Unknown
+    }
+    if depth == MAX_GOAL_DEPTH {
+        facts.steps = MAX_GOAL_STEPS
+        return .Unknown
+    }
+    facts.slots.insert(member, .None)
+    let cuts = facts.cuts
+    let slot = declared_slot(mut facts, document, table, name, keys, depth + 1)
+    if facts.cuts == cuts || depth == 0 {
+        facts.slots.insert(member, .Some(slot))
+    } else {
+        let _ = facts.slots.remove(member)
+    }
+    slot
+}
+
+/// A member that the file adds to a class or to its own module is declared there. The objects of a
+/// class share the members that its constructors and methods give them, and what a type says of a
+/// table comes before what it is created with.
+priv fn declared_slot(
+    mut facts: HierarchyFacts,
+    document: Document,
+    table: u32,
+    name: str,
+    keys: u64,
+    depth: u64,
+) -> OriginSlot {
+    if facts.types.get_cloned(table) is .Some(.Intersection(whole)) {
+        let id = name_id(mut facts, name)
+        let owner = intersection_owner(mut facts, document, whole, id)
+        return owner_slot(mut facts, document, owner, name, depth)
+    }
+    let direct = facts.keys[keys].direct.get_cloned(table)
+    let own: OriginSlot = if direct is .Some(token) { .Key(token) } else { .Unknown }
+    if own != .Unknown && module_member(mut facts, document, []) == .Table(table) {
+        return own
+    }
+    if class_of(mut facts, document, table) is .Some(class) {
+        let shared = table_slot(mut facts, document, class, name, depth)
+        let hides = own != .Unknown
+            && (!is_object(facts, table) || declared_by_class(mut facts, document, class, keys, shared))
+        if shared != .Unknown && !hides {
+            return if shared is .Import(path, .None) { .Import(path, direct) } else { shared }
+        }
+    }
+    let shaped = shape_slot(mut facts, document, table, .None, name, depth)
+    if shaped is .Import(path, .None) {
+        return .Import(path, direct)
+    }
+    if shaped != .Unknown {
+        return shaped
+    }
+    if own != .Unknown {
+        return own
+    }
+    let object = object_slot(mut facts, document, table, name, keys, depth)
+    if object == .Unknown && facts.keys[keys].received.get_cloned(table) is .Some(token) {
+        object = .Key(token)
+    }
+    let parent = settle_goal(mut facts, document, .Parent(table))
+    let inherited: OriginSlot = if parent == .Table(table) {
+        .Unknown
+    } else {
+        owner_slot(mut facts, document, parent, name, depth)
+    }
+    if inherited is .Import(path, .None) && object is .Key(token) {
+        return .Import(path, .Some(token))
+    }
+    if inherited == .Unknown { object } else { inherited }
+}
+
+/// Whether `slot` is a member of `class` itself, or of a table that it inherits from, rather than of
+/// their objects.
+priv fn declared_by_class(
+    mut facts: HierarchyFacts,
+    document: Document,
+    class: u32,
+    keys: u64,
+    slot: OriginSlot,
+) -> bool {
+    let .Key(token) = slot else { return false }
+    let table = class
+    for _ in 0..MAX_GOAL_DEPTH {
+        if facts.keys[keys].direct.get_cloned(table) == .Some(token) {
+            return true
+        }
+        let .Table(parent) = settle_goal(mut facts, document, .Parent(table)) else { return false }
+        table = parent
+    }
+    false
+}
+
+/// What the types that are written for `table` say of the member. Those that only name an object of
+/// `class` again are left to `object_slot`.
+priv fn shape_slot(
+    mut facts: HierarchyFacts,
+    document: Document,
+    table: u32,
+    class: Option<u32>,
+    name: str,
+    depth: u64,
+) -> OriginSlot {
+    for shape in shapes_of(facts, table) {
+        let whole = settle_goal(mut facts, document, .Node(shape))
+        if whole is .Table(other) && class.is_some() && class_of(mut facts, document, other) == class {
+            continue
+        }
+        let slot = owner_slot(mut facts, document, whole, name, depth)
+        if slot != .Unknown {
+            return slot
+        }
+    }
+    .Unknown
+}
+
+/// Where the objects of `class` get a member that the class itself lacks. Two objects that are made
+/// outside any function need have nothing in common, so then neither counts.
+priv fn object_slot(
+    mut facts: HierarchyFacts,
+    document: Document,
+    class: u32,
+    name: str,
+    keys: u64,
+    depth: u64,
+) -> OriginSlot {
+    let best: Option<(bool, u32)> = .None
+    let imported: OriginSlot = .Unknown
+    let alone: Option<u32> = .None
+    let several = false
+    for table in instances_of(mut facts, document, class) {
+        facts.steps += 1
+        let direct = facts.keys[keys].direct.get_cloned(table)
+        let slot = shape_slot(mut facts, document, table, .Some(class), name, depth)
+        if slot == .Unknown && direct is .Some(token) {
+            slot = .Key(token)
+        }
+        match slot {
+            .Key(token) => {
+                if is_object(facts, table) {
+                    let rank = (function_around(facts, token).is_some(), token)
+                    best = if best is .Some(other) && other < rank { .Some(other) } else { .Some(rank) }
+                } else {
+                    several = several || alone.is_some()
+                    alone = .Some(token)
+                }
+            }
+            .Import(path, local) => {
+                if imported == .Unknown {
+                    imported = .Import(path, if local.is_some() { local } else { direct })
+                }
+            }
+            .Unknown => {}
+        }
+    }
+    if best is .Some((_, token)) {
+        return .Key(token)
+    }
+    if imported != .Unknown {
+        return imported
+    }
+    if alone is .Some(token) && !several { .Key(token) } else { .Unknown }
+}
+
+/// Whether `table` is created over and over by a function, or only described by a `typeof`.
+priv fn is_object(facts: HierarchyFacts, table: u32) -> bool {
+    if function_around(facts, table).is_some() {
+        return true
+    }
+    let after = std.slice.partition_point(facts.queries, { entry => entry.0 <= table })
+    after > 0 && table < facts.queries[after - 1].1
+}
+
+/// The index in `HierarchyFacts.keys` of those with this name. What runs with the file comes before
+/// what only a call to a function does.
+priv fn member_keys(mut facts: HierarchyFacts, document: Document, name: str) -> u64 {
+    let id = name_id(mut facts, name)
+    if facts.key_ids.get_cloned(id) is .Some(at) {
+        return at
+    }
+    let found = MemberKeys { keys: keys_named(document, name) }
+    for nested in [false, true] {
+        for key in found.keys {
+            if !key.declares || function_around(facts, key.token).is_some() != nested {
+                continue
+            }
+            let .Some(table) = written_table(mut facts, document, key.owner) else { continue }
+            if is_receiver(facts, document, key.owner) {
+                if !found.received.contains(table) {
+                    found.received.insert(table, key.token)
+                }
+            } else if !found.direct.contains(table) {
+                found.direct.insert(table, key.token)
+            }
+        }
+    }
+    let at = facts.keys.len()
+    facts.keys.push(move found)
+    facts.key_ids.insert(id, at)
+    at
+}
+
+/// Whether `owner` is the `self` of a method.
+priv fn is_receiver(facts: HierarchyFacts, document: Document, owner: u32) -> bool {
+    if owner == MODULE_EXPORTS {
+        return false
+    }
+    let .Some(binding) = named_binding(document, document.tree.nodes[owner.to_u64()]) else { return false }
+    facts.receivers.contains(document.resolution.bindings[binding.raw.to_u64()].token)
+}
+
+/// Every key in the file with this name, in source order.
+priv fn keys_named(document: Document, name: str) -> Vec<MemberKey> {
+    let file = parsed_file(document)
+    let wanted = ExportName { name: name.clone(), space: .Value }
+    let keys: Vec<MemberKey> = []
+    // By node. The parser adds a statement after what it assigns to.
+    let lookups: std.BTreeMap<u32, u64> = std.BTreeMap.new()
+    for i in 0..file.tree.nodes.len() {
+        let id = i.to_u32()
+        let node = file.tree.nodes[i]
+        match node.kind {
+            .Member | .Method | .Index => {
+                if key_of(file, node, wanted) is .Some(token) {
+                    lookups.insert(id, keys.len())
+                    keys.push(MemberKey { token, owner: child_id(file, node, 0), declares: false })
+                }
+            }
+            .Table | .TypeTable => {
+                for child in children_of(file.tree, node) {
+                    let field = file.tree.nodes[child.to_u64()]
+                    if field.child_count != 2 || !(field.kind is .Field | .TypeProperty) {
+                        continue
+                    }
+                    let key = first_child(file.tree, field)
+                    let label = key.kind == .Name && (field.kind == .TypeProperty || key.first == field.first)
+                    if is_named(file, key, label, name) {
+                        keys.push(MemberKey { token: bare_value(file.tree, key).first, owner: id, declares: true })
+                    }
+                }
+            }
+            .Function => {
+                let at: u32 = if first_child(file.tree, node).kind == .AttributeList { 1 } else { 0 }
+                if lookups.get_cloned(child_id(file, node, at)) is .Some(key) {
+                    keys[key].declares = true
+                }
+            }
+            .Assign => {
+                let targets = first_child(file.tree, node)
+                let .Some(values) = find_child(file.tree, node, .Values) else { continue }
+                for target in 0..targets.child_count {
+                    if lookups.get_cloned(child_id(file, targets, target)) is .Some(key)
+                        && value_source(file, values, target).is_some()
+                    {
+                        keys[key].declares = true
+                    }
+                }
+            }
+            .Export => {
+                for exported in exported_names(file, last_child(file.tree, node)) {
+                    if is_named(file, exported, true, name) {
+                        keys.push(MemberKey { token: exported.first, owner: MODULE_EXPORTS, declares: true })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    std.slice.sort_by_key(mut keys, { key => key.token })
+    keys
+}
+
+/// Whether `key` spells `name`: as a name if it is a `label`, and otherwise as a string.
+priv fn is_named(file: ParsedFile, key: Node, label: bool, name: str) -> bool {
+    if label {
+        let wanted: [u8] = name
+        return is_name(file, key.first) && name_text(file, key.first) == wanted
+    }
+    if static_string(file, key) is .Some(found) { found == name } else { false }
+}

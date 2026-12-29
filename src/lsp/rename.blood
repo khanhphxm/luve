@@ -2,8 +2,8 @@ namespace luau_lsp
 
 /// Answers `textDocument/prepareRename` with the range of the name at the position, or `null` if it
 /// cannot be renamed, and `textDocument/rename` with a `WorkspaceEdit`, or `null` if the name would
-/// not change. Other files may use an export, so its edits are left to the search it returns, with
-/// nothing in `out`.
+/// not change. Other files may use an export or a member of a table, so its edits are left to the
+/// search it returns, with nothing in `out`.
 priv fn respond_rename(
     id: jsonrpc.Id,
     mut server: Server,
@@ -48,8 +48,10 @@ priv fn prepare_rename(
         }
     } else if server.document_changes {
         let graph = empty_graph()
-        let found = export_to_rename(mut server, mut graph, request.uri, offset)?
-        if found is .Some((_, range)) { .Some(range) } else { .None }
+        let files = HierarchyFiles { purpose: .References }
+        let remaining = MAX_SEARCH_BYTES
+        let found = shared_name_at(mut server, mut graph, mut files, mut remaining, request.uri, offset)?
+        if found is .Some(shared) { .Some(shared.range) } else { .None }
     } else {
         .None
     }
@@ -66,18 +68,25 @@ priv fn unexported_name(document: Document, offset: u64) -> Option<(u32, Binding
     if document.resolution.bindings[binding.raw.to_u64()].exported { .None } else { .Some((name, binding)) }
 }
 
-/// The export that the name or string at `offset` declares or uses, and the range of its name,
-/// without quotes. `.None` if the workspace has no certain source declaration of it, or if the
-/// string spells the name with escapes or as a long string.
-priv fn export_to_rename(
+/// An export or a member of a table. `origin` is where the member is declared, and then `target` has
+/// the file and the name of that. Without an `origin`, `target` is an export that only its name and
+/// its module tell apart. `range` is that of the name that was asked for, without quotes.
+priv struct SharedName {
+    target: ReferenceTarget,
+    origin: Option<MemberOrigin>,
+    range: Range,
+}
+
+/// What the name or string at `offset` declares or uses. `.None` if the workspace has no certain
+/// source declaration of it, or if the string spells the name with escapes or as a long string.
+priv fn shared_name_at(
     mut server: Server,
     mut graph: ModuleGraph,
+    mut files: HierarchyFiles,
+    mut remaining: u64,
     uri: str,
     offset: u64,
-) -> Option<(ReferenceTarget, Range)>
-    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
-    fails { jsonrpc.RpcError }
-{
+) -> Option<SharedName> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
     let document = requested_document(mut server.documents, uri)?
     // Modules are not renamed, so whether an import path resolves must not matter.
     if !document.tree.errors.is_empty()
@@ -86,7 +95,28 @@ priv fn export_to_rename(
     {
         return .None
     }
-    let .Some(target) = reference_target(mut server, mut graph, uri, offset)? else { return .None }
+    let .Some(path) = file_path(uri) else { return .None }
+    if workspace_path(server.roots, path).is_none() {
+        return .None
+    }
+    let origin: Option<MemberOrigin> = .None
+    let target: Option<ReferenceTarget> = .None
+    match move member_to_rename(mut files, mut server, uri, offset, mut remaining)? {
+        .Refused => return .None,
+        .Export => target = reference_target(mut server, mut graph, uri, offset)?,
+        .Member(member) => {
+            let .Some(path) = file_path(member.uri) else { return .None }
+            if workspace_path(server.roots, path).is_none() {
+                return .None
+            }
+            target = .Some(ReferenceTarget {
+                path,
+                member: .Some(ExportName { name: member.name.clone(), space: .Value }),
+            })
+            origin = .Some(move member)
+        },
+    }
+    let .Some(target) = move target else { return .None }
     let .Some(key) = target.member else { return .None }
     if parse_mode(file_uri(target.path)) == .Definition {
         return .None
@@ -104,7 +134,63 @@ priv fn export_to_rename(
     let range = name_range(document, encoding, token, mut cursor)?
     range.start.character += quote
     range.end.character -= quote
-    .Some((target, range))
+    .Some(SharedName { target, origin, range })
+}
+
+priv enum RenameMember {
+    Member(MemberOrigin),
+    /// If anything, it is a type or an export that no key declares.
+    Export,
+    Refused,
+}
+
+/// The member whose key in the file `uri` holds `offset`.
+priv fn member_to_rename(
+    mut files: HierarchyFiles,
+    mut server: Server,
+    uri: str,
+    offset: u64,
+    mut remaining: u64,
+) -> RenameMember needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let found = member_origin_at(mut files, mut server, uri, offset, mut remaining)?
+    let .Some(origin) = move found else { return .Export }
+    let opened = analyzed_source(mut files, mut server, origin.uri, mut remaining)?
+    let .Some(index) = opened else { return .Refused }
+    let document = hierarchy_source(files.closed[index], server.documents, origin.uri)
+    // `export` also binds the name in its file, where the uses of that are no keys.
+    if binding_at(document.resolution, origin.token).is_some() {
+        return .Export
+    }
+    // Luau itself looks these up.
+    if is_class_hook(origin.name) {
+        return .Refused
+    }
+    let repeated = declared_again(mut files.facts[index], document, origin)
+    check_analyzed(files, index)?
+    if repeated { .Refused } else { .Member(move origin) }
+}
+
+/// Whether `origin` is a member of the module itself that `declared_exports` leaves out because the
+/// file sets it more than once.
+priv fn declared_again(mut facts: HierarchyFacts, document: Document, origin: MemberOrigin) -> bool {
+    let .Table(module) = module_member(mut facts, document, []) else { return false }
+    let at = member_keys(mut facts, document, origin.name)
+    if facts.keys[at].direct.get_cloned(module) != .Some(origin.token)
+        || own_export_named(document, declared_exports(document), origin.token).is_some()
+    {
+        return false
+    }
+    let count: u64 = 0
+    for i in 0..facts.keys[at].keys.len() {
+        let key = facts.keys[at].keys[i]
+        if key.declares
+            && function_around(facts, key.token).is_none()
+            && written_table(mut facts, document, key.owner) == .Some(module)
+        {
+            count += 1
+        }
+    }
+    count > 1
 }
 
 /// Leaves `out` empty when it fails or returns a search.
@@ -149,7 +235,7 @@ priv fn rename(
     .None
 }
 
-/// The search that renames the export at `offset`, or `.None` if that is its name already.
+/// The search that renames the export or member at `offset`, or `.None` if that is its name already.
 priv fn start_workspace_rename(
     mut server: Server,
     request: RenameParams,
@@ -157,9 +243,13 @@ priv fn start_workspace_rename(
 ) -> Option<WorkspaceSearch> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
     let inputs = rename_inputs(server.roots, server.documents)?
     let graph = empty_graph()
-    let .Some((target, _)) = export_to_rename(mut server, mut graph, request.uri, offset)? else {
+    let files = HierarchyFiles { purpose: .References }
+    let remaining = MAX_SEARCH_BYTES
+    let found = shared_name_at(mut server, mut graph, mut files, mut remaining, request.uri, offset)?
+    let .Some(shared) = move found else {
         fail jsonrpc.RpcError.new(REQUEST_FAILED, "nothing at this position can be renamed")
     }
+    let SharedName { target, origin, .. } = move shared
     if target.member is .Some(key) {
         check_export_name(request.new_name, key.space)?
         if key.name == request.new_name {
@@ -171,7 +261,7 @@ priv fn start_workspace_rename(
     }
     let uris = rename_uris(server.roots, server.documents, target)?
     let run = RenameRun { new_name: request.new_name.clone(), origin: request.uri.clone(), offset, inputs }
-    .Some(WorkspaceSearch { target, include_declaration: true, rename: .Some(run), uris, graph })
+    .Some(WorkspaceSearch { target, origin, include_declaration: true, rename: .Some(run), uris, graph })
 }
 
 priv fn check_export_name(name: str, space: Space) fails { jsonrpc.RpcError } {
@@ -180,6 +270,9 @@ priv fn check_export_name(name: str, space: Space) fails { jsonrpc.RpcError } {
     }
     if space == .Type && (name == "typeof" || is_builtin_type(name)) {
         fail cross_rename_error("a type cannot have the name of a built-in type")
+    }
+    if space == .Value && is_class_hook(name) {
+        fail cross_rename_error("Luau gives a member with the new name a meaning of its own")
     }
 }
 
