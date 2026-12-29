@@ -1,0 +1,111 @@
+namespace luau_lsp
+
+/// Function signatures are available immediately. Bodies run once their parent's writes are known.
+/// Only the inputs read across a function boundary need a snapshot, never the entire environment.
+priv struct DeferredBodies {
+    pending: Vec<PendingBody> = [],
+    inputs: Vec<FlowChange> = [],
+    uses: Vec<CaptureSite> = [],
+    /// By binding, an index in `inputs` for the function currently running.
+    active: Vec<u32> = [],
+    seen: Vec<u32> = [],
+    serial: u32 = 0,
+    remaining: u64 = 262_144,
+}
+
+@derive(Copy)
+priv struct CaptureSite {
+    token: u32,
+    id: BindingId,
+}
+
+@derive(Copy)
+priv struct PendingBody {
+    block: Node,
+    start: u64,
+    end: u64,
+}
+
+priv fn deferred_bodies(document: Document) -> DeferredBodies {
+    let bodies = DeferredBodies {}
+    let scopes = document.resolution.scopes.view_of()
+    let scope: u64 = 0
+    for reference in document.resolution.references {
+        if !reference.captured { continue }
+        let .Bound(id) = reference.target else { continue }
+        if bodies.active.is_empty() {
+            let count = document.resolution.bindings.len()
+            bodies.active = Vec.filled(count, std.u32.MAX)
+            bodies.seen = Vec.filled<u32>(count, 0)
+        }
+        // A closure needs one input per name, not one per read. Start a fresh group whenever
+        // another scope opens so that sibling closures still get their own inputs.
+        let offset = document.tokens[reference.token.to_u64()].start
+        while scope < scopes.len() && scopes[scope].start <= offset { scope += 1 }
+        let at = id.raw.to_u64()
+        if bodies.seen[at] != scope {
+            bodies.seen[at] = scope.to_u32()
+            bodies.uses.push(CaptureSite { token: reference.token, id })
+        }
+    }
+    bodies.serial = scope.to_u32()
+    bodies
+}
+
+priv fn flow_function(mut facts: Inference, document: Document, body: Node) {
+    let .Some(block) = find_child(document.tree, body, .Block) else { return }
+    let start = facts.deferred.inputs.len()
+    let uses = facts.deferred.uses.view_of()
+    let first = std.slice.partition_point(uses, { site => site.token < block.first })
+    facts.deferred.serial += 1
+    // Also pass through a name used only by a deeper closure. A guard in an intermediate
+    // function does not change the owner's definition at which the value was captured.
+    for i in first..uses.len() {
+        let site = uses[i]
+        if site.token >= block.end || facts.deferred.remaining == 0 { break }
+        facts.deferred.remaining -= 1
+        let at = site.id.raw.to_u64()
+        if document.resolution.bindings[at].token >= body.first || facts.deferred.seen[at] == facts.deferred.serial { continue }
+        facts.deferred.seen[at] = facts.deferred.serial
+        let outer = facts.deferred.active[at]
+        let slot = if outer == std.u32.MAX {
+            facts.flow.slots[at]
+        } else {
+            facts.deferred.inputs[outer.to_u64()].slot
+        }
+        facts.deferred.inputs.push(FlowChange { id: site.id, slot })
+    }
+    facts.deferred.pending.push(PendingBody { block, start, end: facts.deferred.inputs.len() })
+}
+
+priv fn resolve_bodies(mut facts: Inference, document: Document) {
+    let i: u64 = 0
+    while i < facts.deferred.pending.len() {
+        let body = facts.deferred.pending[i]
+        i += 1
+        let mark = flow_mark(mut facts.flow)
+        for j in body.start..body.end {
+            let input = facts.deferred.inputs[j]
+            let ty = capture_value(mut facts, document, input.id, input.slot)
+            facts.deferred.active[input.id.raw.to_u64()] = j.to_u32()
+            flow_narrow(mut facts.flow, input.id, ty)
+        }
+        let _ = flow_block(mut facts, document, body.block)
+        flow_restore(mut facts.flow, mark)
+        for j in body.start..body.end {
+            facts.deferred.active[facts.deferred.inputs[j].id.raw.to_u64()] = std.u32.MAX
+        }
+    }
+}
+
+priv fn captured_read(mut facts: Inference, id: BindingId) -> Option<TypeId> {
+    let at = id.raw.to_u64()
+    // A deep capture chain can exhaust the snapshot budget. Never substitute an unrelated
+    // version left in the slot by an ancestor, or drop the other reads in this body.
+    if facts.deferred.active[at] == std.u32.MAX { return .None }
+    if !facts.flow.slots[at].accessed && !facts.flow.in_loop {
+        log_slot(mut facts.flow, id)
+        facts.flow.slots[at].accessed = true
+    }
+    flow_value(facts.flow, id)
+}

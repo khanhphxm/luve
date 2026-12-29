@@ -1,0 +1,189 @@
+namespace luau_lsp
+
+/// Evaluates the header of a `For` or a `ForIn` once, then starts its variables. The caller walks
+/// the body.
+priv fn flow_iterators(mut facts: Inference, document: Document, node: Node) {
+    let file = parsed_file(document)
+    let names = first_child(file.tree, node)
+    if node.kind == .For {
+        if find_child(file.tree, node, .Values) is .Some(range) {
+            visit_values(mut facts, document, range)
+        }
+        let index = first_child(file.tree, names)
+        start_variable(mut facts, index, declared_value(facts, index))
+        return
+    }
+    let values = iterated_values(mut facts, document, node, names.child_count)
+    for i in 0..names.child_count {
+        let name = first_child(file.tree, child_at(file, names, i))
+        let .Some(id) = name_binding(facts, name) else { continue }
+        let annotated = facts.annotated[id.raw.to_u64()]
+        let ty = if annotated { declared_value(facts, name) } else { values[i.to_u64()] }
+        // A nil in the first variable ends the loop, whatever its annotation allows.
+        if i == 0 && ty is .Some(key) {
+            let present = without_nil(mut facts, document, key, 0)
+            if present.is_some() || !annotated { ty = present }
+        }
+        start_variable(mut facts, name, ty)
+    }
+}
+
+priv fn start_variable(mut facts: Inference, name: Node, ty: Option<TypeId>) {
+    let .Some(id) = name_binding(facts, name) else { return }
+    facts.types.bindings[id.raw.to_u64()] = if ty is .Some(known) { .Value(known) } else { .Unavailable }
+    flow_declare(mut facts.flow, id, ty)
+    capture_start(mut facts.captures, id, ty)
+}
+
+/// Evaluates every value in the header of a `ForIn` in order, and returns what the first of them
+/// gives each of `count` variables. The others matter only as the table after the global `next`.
+priv fn iterated_values(mut facts: Inference, document: Document, node: Node, count: u32) -> Vec<Option<TypeId>> {
+    let file = parsed_file(document)
+    let types: Vec<Option<TypeId>> = Vec.filled(count.to_u64(), .None)
+    let .Some(list) = find_child(file.tree, node, .Values) else { return types }
+    let first = first_child(file.tree, list)
+    let builtin = builtin_iterator(document, first)
+    let next = list.child_count > 1 && names_global(document, ungrouped(file.tree, first), b"next")
+    let source: Option<TypeId> = .None
+    if builtin is .Some(call) {
+        source = listed_type(mut facts, document, last_child(file.tree, call), 0)
+        for i in 1..list.child_count {
+            let _ = flow_expression(mut facts, document, child_at(file, list, i))
+        }
+    } else {
+        source = listed_type(mut facts, document, list, if next { 1 } else { 0 })
+    }
+    let origin = if next { child_at(file, list, 1) } else { first }
+    if origin.kind != .FunctionExpr && has_syntax_error(file, origin.first, origin.end) {
+        return types
+    }
+    let .Some(known) = source else { return types }
+    let ty = unaliased(facts.types, known)
+    if next || builtin.is_some() {
+        let found = table_item(mut facts, ty)
+        // Luau reports an optional table here, but still finds its indexer.
+        if found.is_none() && without_nil(mut facts, document, ty, 0) is .Some(table) {
+            found = table_item(mut facts, unaliased(facts.types, table))
+        }
+        let .Some(item) = found else { return types }
+        let array = builtin is .Some(call)
+            && names_global(document, ungrouped(file.tree, first_child(file.tree, call)), b"ipairs")
+        // Unlike a loop over the table itself, these leave a nil in the type of the value.
+        for i in 0..types.len() {
+            types[i] = .Some(match i {
+                0 if array => primitive_type(mut facts.types.store, .Number),
+                0 => item.key,
+                1 => item.value,
+                _ => primitive_type(mut facts.types.store, .Nil),
+            })
+        }
+        return types
+    }
+    if plain_signature(facts.types.store, ty) is .Some(index) {
+        let returns = facts.types.store.functions[index].returns
+        for i in 0..types.len() {
+            types[i] = returned_type(mut facts.types.store, returns, i)
+        }
+        return types
+    }
+    if facts.types.store.nodes[ty.raw.to_u64()] == TypeNode.Primitive(.Any) {
+        return Vec.filled(count.to_u64(), .Some(ty))
+    }
+    // A table has nothing for a third variable.
+    if table_item(mut facts, ty) is .Some(item) {
+        for i in 0..std.num.min(types.len(), 2) {
+            types[i] = if i == 0 { .Some(item.key) } else { without_nil(mut facts, document, item.value, 0) }
+        }
+    }
+    types
+}
+
+/// Evaluates every child of `list` in order, and returns the type of the one at `index`.
+priv fn listed_type(mut facts: Inference, document: Document, list: Node, index: u32) -> Option<TypeId> {
+    let listed: Option<TypeId> = .None
+    for i in 0..list.child_count {
+        let ty = flow_expression(mut facts, document, child_at(parsed_file(document), list, i))
+        if i == index { listed = ty }
+    }
+    listed
+}
+
+/// The call in `value` if it is to the global `pairs` or `ipairs`.
+priv fn builtin_iterator(document: Document, value: Node) -> Option<Node> {
+    let call = ungrouped(document.tree, value)
+    if call.kind != .Call { return .None }
+    let callee = ungrouped(document.tree, first_child(document.tree, call))
+    if names_global(document, callee, b"pairs") || names_global(document, callee, b"ipairs") { .Some(call) } else { .None }
+}
+
+@derive(Copy)
+priv struct TableItem {
+    key: TypeId,
+    value: TypeId,
+}
+
+/// What the first indexer of a table type holds, or `any` for both parts of an `any`.
+priv fn table_item(mut facts: Inference, ty: TypeId) -> Option<TableItem> {
+    let node = facts.types.store.nodes[ty.raw.to_u64()]
+    if node == TypeNode.Primitive(.Any) { return .Some(TableItem { key: ty, value: ty }) }
+    let .Table(index) = node else { return .None }
+    for at in 0..facts.types.store.tables[index.to_u64()].len() {
+        let field = facts.types.store.tables[index.to_u64()][at]
+        let key = match field.key {
+            .Name(_) => continue,
+            .Index(known) => known,
+            .Array => primitive_type(mut facts.types.store, .Number),
+        }
+        return if field.access == .Write { .None } else { .Some(TableItem { key, value: field.value }) }
+    }
+    .None
+}
+
+/// The type behind any names of aliases without parameters.
+priv fn unaliased(types: LocalTypes, ty: TypeId) -> TypeId {
+    let at = ty
+    // An alias can lead back to itself.
+    for _ in 0..MAX_TYPE_DEPTH {
+        let .Named(binding) = types.store.nodes[at.raw.to_u64()] else { return at }
+        let .Alias(index) = types.bindings[binding.raw.to_u64()] else { return at }
+        let alias: view AliasType = types.store.aliases[index.to_u64()]
+        if !alias.generics.is_empty() { return at }
+        at = alias.body
+    }
+    at
+}
+
+/// The values of `ty` other than nil. Keeps `ty` itself, and with it the name of an alias, if it
+/// has no nil. Unlike `narrowed_type`, this also looks for tables and functions in a union.
+priv fn without_nil(mut facts: Inference, document: Document, ty: TypeId, depth: u64) -> Option<TypeId> {
+    // Aliases can double a union at each level.
+    if depth == MAX_TYPE_DEPTH || facts.budget.nodes == 0 { return .None }
+    facts.budget.nodes -= 1
+    let present = matching(Scalar { mask: SCALAR_NIL }, false)
+    if narrowed_type(mut facts, document, ty, move present) is .Some(known) { return .Some(known) }
+    let inner = unaliased(facts.types, ty)
+    match facts.types.store.nodes[inner.raw.to_u64()] {
+        .Optional(some) => without_nil(mut facts, document, some, depth + 1),
+        .Union(index) => {
+            let never = primitive_type(mut facts.types.store, .Never)
+            let count = facts.types.store.joins[index.to_u64()].len()
+            let members: Vec<TypeId> = Vec.with_capacity(count)
+            let changed = false
+            for i in 0..count {
+                let member = facts.types.store.joins[index.to_u64()][i]
+                let rest = without_nil(mut facts, document, member, depth + 1)?
+                if rest != member { changed = true }
+                if rest != never { members.push(rest) }
+            }
+            if members.is_empty() { return .Some(never) }
+            .Some(if changed { union_of(mut facts.types.store, move members) } else { ty })
+        }
+        .Named(binding) if document.resolution.bindings[binding.raw.to_u64()].kind == .Generic => {
+            let absent = primitive_type(mut facts.types.store, .Nil)
+            let exclude = add_type(mut facts.types.store, .Negation(absent))
+            let index = add_join(mut facts.types.store, [inner, exclude])
+            .Some(add_type(mut facts.types.store, .Intersection(index)))
+        }
+        _ => .None,
+    }
+}

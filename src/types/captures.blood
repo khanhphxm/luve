@@ -1,0 +1,131 @@
+namespace luau_lsp
+
+/// What inner functions can see in the variables they capture. An inner function can run after any
+/// later write in the function that owns the variable, so it sees every value written there.
+priv struct Captures {
+    /// By binding: its entry in `histories`, or `std.u32.MAX` if no inner function uses it.
+    indexes: Vec<u32>,
+    histories: Vec<CaptureHistory> = [],
+}
+
+priv struct CaptureHistory {
+    /// Luau starts captures at the last owner write at or before a named function assignment.
+    /// Index this by token because the assignment itself can be in a deferred body.
+    last_function: u32 = 0,
+    /// In increasing order of `def`, and never empty.
+    versions: Vec<CaptureVersion>,
+    /// The union of the versions up to and including each one. Empty until a function needs it.
+    before: Vec<Option<TypeId>> = [],
+    /// The union of the versions from each one on. Empty until a function needs it.
+    after: Vec<Option<TypeId>> = [],
+}
+
+@derive(Copy)
+priv struct CaptureVersion {
+    /// The definition in the flow that wrote this value, or 0 for the initial value.
+    def: u32 = 0,
+    ty: Option<TypeId> = .None,
+}
+
+priv fn new_captures(document: Document) -> Captures {
+    let captures = Captures { indexes: Vec.filled(document.resolution.bindings.len(), std.u32.MAX) }
+    for reference in document.resolution.references {
+        if reference.captured && reference.target is .Bound(id) && capture_index(captures, id).is_none() {
+            captures.indexes[id.raw.to_u64()] = captures.histories.len().to_u32()
+            captures.histories.push(CaptureHistory { versions: [CaptureVersion {}] })
+        }
+    }
+    captures
+}
+
+priv fn capture_index(captures: Captures, id: BindingId) -> Option<u64> {
+    let i = captures.indexes[id.raw.to_u64()]
+    if i == std.u32.MAX { .None } else { .Some(i.to_u64()) }
+}
+
+/// Sets the initial type of a binding, before any `capture_write` to it. Without this call the
+/// initial type is unknown.
+priv fn capture_start(mut captures: Captures, id: BindingId, initial: Option<TypeId>) {
+    let .Some(i) = capture_index(captures, id) else { return }
+    captures.histories[i].versions[0].ty = initial
+}
+
+priv fn capture_function(mut captures: Captures, id: BindingId, token: u32) {
+    let .Some(i) = capture_index(captures, id) else { return }
+    captures.histories[i].last_function = std.num.max(captures.histories[i].last_function, token)
+}
+
+/// Records the write that `flow_assign` just made in the function that owns the binding.
+priv fn capture_write(mut facts: Inference, id: BindingId, token: u32, value: Option<TypeId>) {
+    let .Some(i) = capture_index(facts.captures, id) else { return }
+    let def = facts.flow.slots[id.raw.to_u64()].def
+    if token <= facts.captures.histories[i].last_function {
+        facts.captures.histories[i].versions.clear()
+    }
+    facts.captures.histories[i].versions.push(CaptureVersion { def, ty: value })
+}
+
+/// The type of a captured variable at the start of an inner function. Call this only once the walk
+/// of the owning function is complete. `at` is the variable's slot in that function where the inner
+/// function was created. A function nested deeper passes on the same slot, because Luau ignores what
+/// the functions in between have checked.
+priv fn capture_value(mut facts: Inference, document: Document, id: BindingId, at: FlowSlot) -> Option<TypeId> {
+    let i = capture_index(facts.captures, id)?
+    let last = facts.captures.histories[i].versions.len() - 1
+    if version_of(facts.captures.histories[i].versions, at.def) is .Some(own)
+        && facts.captures.histories[i].versions[own].ty != at.current {
+        // A check around the inner function narrowed this one version, and none of the others.
+        let ty = at.current
+        if own > 0 {
+            join_before(mut facts, document, i)
+            let older = facts.captures.histories[i].before[own - 1]
+            ty = flow_union(mut facts, document, older, ty)
+        }
+        if own < last {
+            join_after(mut facts, document, i)
+            let newer = facts.captures.histories[i].after[own + 1]
+            ty = flow_union(mut facts, document, ty, newer)
+        }
+        return ty
+    }
+    if last == 0 { return facts.captures.histories[i].versions[0].ty }
+    join_before(mut facts, document, i)
+    facts.captures.histories[i].before[last]
+}
+
+/// The version that `def` stands for. A join of several versions is none of them.
+priv fn version_of(versions: [CaptureVersion], def: u32) -> Option<u64> {
+    let end = std.slice.partition_point(versions, { version => version.def <= def })
+    if end == 0 { return .None }
+    // Joins come only after a write, so an older definition can only be the initial value.
+    let found = versions[end - 1].def
+    if found == def || found == 0 { .Some(end - 1) } else { .None }
+}
+
+priv fn join_before(mut facts: Inference, document: Document, i: u64) {
+    if !facts.captures.histories[i].before.is_empty() { return }
+    let count = facts.captures.histories[i].versions.len()
+    let joined = facts.captures.histories[i].versions[0].ty
+    let types: Vec<Option<TypeId>> = Vec.with_capacity(count)
+    types.push(joined)
+    for at in 1..count {
+        let next = facts.captures.histories[i].versions[at].ty
+        joined = flow_union(mut facts, document, joined, next)
+        types.push(joined)
+    }
+    facts.captures.histories[i].before = types
+}
+
+priv fn join_after(mut facts: Inference, document: Document, i: u64) {
+    if !facts.captures.histories[i].after.is_empty() { return }
+    let at = facts.captures.histories[i].versions.len() - 1
+    let joined = facts.captures.histories[i].versions[at].ty
+    let types = Vec.filled(at + 1, joined)
+    while at > 0 {
+        at -= 1
+        let next = facts.captures.histories[i].versions[at].ty
+        joined = flow_union(mut facts, document, joined, next)
+        types[at] = joined
+    }
+    facts.captures.histories[i].after = types
+}
