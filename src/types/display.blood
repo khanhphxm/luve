@@ -17,6 +17,23 @@ priv struct TypeText {
     declared: Set<str> = Set.new(),
     /// How many of `declared` are generics.
     generics: u64 = 0,
+    /// The tables around the type being written.
+    open: Vec<u32> = [],
+    /// The tables that a table inside them refers back to. Every cycle has one of them.
+    cyclic: Set<u32> = Set.new(),
+    /// The type names that `labels` must not repeat. None while `cyclic` is still being found.
+    taken: Option<Set<str>> = .None,
+    /// The `1` in `t1` for each cyclic table, in the order of the text.
+    labels: Map<u32, u64> = Map.new(),
+    last_label: u64 = 0,
+}
+
+/// What a description is about.
+@derive(Copy)
+priv enum Described {
+    Binding(BindingId, BindingType),
+    /// A field or a callee named by the token.
+    Site(u32, TypedSite),
 }
 
 @derive(Copy)
@@ -38,41 +55,58 @@ priv struct TypeNames {
 /// Luau text for what is known about a binding, such as `name: string` or `type Id = number`. It
 /// is plain text that can hold any character of a string literal, so Markdown has to escape it.
 priv fn describe_type(document: Document, types: LocalTypes, id: BindingId, fact: BindingType) -> Option<str> {
-    let names = TypeNames {
-        file: parsed_file(document),
-        bindings: document.resolution.bindings,
-        store: types.store,
-    }
-    let out = TypeText {}
-    let known = write_binding(mut out, names, id, fact) catch {
-        DisplayLimit { .. } => false,
-    }
-    if !known { return .None }
-    finish_text(move out)
+    describe(document, types, .Binding(id, fact))
 }
 
 /// Luau text for a field or a callee named by `token`, with a comment if its call does not select
 /// one overload.
 priv fn describe_site(document: Document, types: LocalTypes, token: u32, site: TypedSite) -> Option<str> {
+    describe(document, types, .Site(token, site))
+}
+
+/// Writes the text once, or twice if a table holds itself: which tables need a name, and which
+/// names are free, is known only at the end of the text.
+priv fn describe(document: Document, types: LocalTypes, subject: Described) -> Option<str> {
     let names = TypeNames {
         file: parsed_file(document),
         bindings: document.resolution.bindings,
         store: types.store,
     }
     let out = TypeText {}
-    try {
-        write_text(mut out, name_text(names.file, token))?
-        write_text(mut out, ": ")?
-        write_type(mut out, names, site.ty, 0)?
-        match site.choice {
-            .Ambiguous => write_text(mut out, "\n-- Ambiguous call")?,
-            .NoMatch => write_text(mut out, "\n-- No matching overload")?,
-            .Unique(_) | .Unknown => {}
-        }
-    } catch {
-        DisplayLimit { .. } => return .None,
+    if !write_described(mut out, names, subject) { return .None }
+    if !out.cyclic.is_empty() {
+        let cyclic = std.mem.take(mut out.cyclic)
+        let taken = std.mem.take(mut out.declared)
+        out = TypeText { cyclic: move cyclic, taken: .Some(move taken) }
+        if !write_described(mut out, names, subject) { return .None }
     }
     finish_text(move out)
+}
+
+/// Returns false if nothing is known or the text passes a limit.
+priv fn write_described(mut out: TypeText, names: TypeNames, subject: Described) -> bool {
+    try {
+        match subject {
+            .Binding(id, fact) => write_binding(mut out, names, id, fact)?,
+            .Site(token, site) => {
+                write_site(mut out, names, token, site)?
+                true
+            }
+        }
+    } catch {
+        DisplayLimit { .. } => false,
+    }
+}
+
+priv fn write_site(mut out: TypeText, names: TypeNames, token: u32, site: TypedSite) fails { DisplayLimit } {
+    write_text(mut out, name_text(names.file, token))?
+    write_text(mut out, ": ")?
+    write_whole(mut out, names, site.ty)?
+    match site.choice {
+        .Ambiguous => write_text(mut out, "\n-- Ambiguous call")?,
+        .NoMatch => write_text(mut out, "\n-- No matching overload")?,
+        .Unique(_) | .Unknown => {}
+    }
 }
 
 priv fn finish_text(move out: TypeText) -> Option<str> {
@@ -130,7 +164,7 @@ priv fn write_binding(
         .Value(ty) => {
             write_binding_name(mut out, names, id)?
             write_text(mut out, ": ")?
-            write_type(mut out, names, ty, 0)?
+            write_whole(mut out, names, ty)?
         }
         .Alias(index) => {
             let alias: view AliasType = names.store.aliases[index.to_u64()]
@@ -138,13 +172,30 @@ priv fn write_binding(
             write_binding_name(mut out, names, id)?
             write_generics(mut out, names, alias.generics, [], 0)?
             write_text(mut out, " = ")?
-            write_type(mut out, names, alias.body, 0)?
+            write_whole(mut out, names, alias.body)?
         }
     }
     true
 }
 
-/// `depth` counts the types around this one. Its limit also stops a type that holds itself.
+/// Writes a type and then the tables that it only names, as in `{t1} where t1 = { next: t1 }`.
+/// Luau separates them with ` ; `.
+priv fn write_whole(mut out: TypeText, names: TypeNames, id: TypeId) fails { DisplayLimit } {
+    write_type(mut out, names, id, 0)?
+    let i: u64 = 0
+    // A table can name more tables, which go after it.
+    while i < out.labels.len() {
+        let table = out.labels.keys_view()[i]
+        write_text(mut out, if i == 0 { " where " } else { " ; " })?
+        write_label(mut out, table)?
+        write_text(mut out, " = ")?
+        write_table(mut out, names, names.store.tables[table.to_u64()], 1)?
+        i += 1
+    }
+}
+
+/// `depth` counts the types around this one. Its limit also stops a type that holds itself without
+/// a table in between.
 priv fn write_type(mut out: TypeText, names: TypeNames, id: TypeId, depth: u64) fails { DisplayLimit } {
     if depth == MAX_TYPE_DEPTH {
         fail DisplayLimit {}
@@ -196,7 +247,15 @@ priv fn write_type(mut out: TypeText, names: TypeNames, id: TypeId, depth: u64) 
                 write_operand(mut out, names, members[i], true, inner)?
             }
         }
-        .Table(index) => write_table(mut out, names, names.store.tables[index.to_u64()], inner)?,
+        .Table(index) => if out.cyclic.contains(index) {
+            write_label(mut out, index)?
+        } else if out.open.contains(index) {
+            let _ = out.cyclic.insert(index)
+        } else {
+            out.open.push(index)
+            write_table(mut out, names, names.store.tables[index.to_u64()], inner)?
+            out.open.truncate(out.open.len() - 1)
+        },
         .Function(index) => {
             let signature: view Signature = names.store.functions[index.to_u64()]
             write_generics(mut out, names, signature.generics, signature.inferred, inner)?
@@ -253,6 +312,21 @@ priv fn write_operand(
     if grouped {
         write_text(mut out, ")")?
     }
+}
+
+/// Writes the name of a cyclic table. The first pass writes nothing, so its text is never longer
+/// than the second one.
+priv fn write_label(mut out: TypeText, table: u32) fails { DisplayLimit } {
+    if out.taken.is_none() { return }
+    if !out.labels.contains(table) {
+        let next = out.last_label + 1
+        if out.taken is .Some(taken) {
+            while taken.contains("t$next") { next += 1 }
+        }
+        out.last_label = next
+        out.labels.insert(table, next)
+    }
+    if out.labels.lookup(table) is .Some(label) { write_text(mut out, "t$label")? }
 }
 
 priv fn write_table(

@@ -1,0 +1,685 @@
+namespace luau_lsp
+
+/// The most steps that one search for the table behind a pending type takes.
+priv const MAX_TARGET_STEPS: u64 = 256
+priv const MAX_TARGET_DEPTH: u64 = 48
+priv const NO_FRAME: u32 = std.u32.MAX
+
+/// What the search for tables needs from the walk of all bodies. Built once, at the first search.
+priv struct ShapeTargets {
+    ready: bool = false,
+    /// By pending type. A table that was found stays the one, since no write replaces a field.
+    found: Map<u32, u32> = [],
+    /// Inferred parameters that some use limits. A call gives such a limit, not its argument.
+    limited: Set<u32> = [],
+    /// By return pack, the first of its entries in `solver.alternatives`.
+    later: Map<u32, u64> = [],
+}
+
+/// The uses of parameters while `ShapeTargets.limited` is built.
+priv struct LimitSearch {
+    limited: Set<u32> = [],
+    /// By parameter, the values that calls pass to it. They are limited only if it is.
+    passed: Map<u32, Vec<TypeId>> = [],
+    rest: Vec<TypeId> = [],
+    seen: Set<u32> = [],
+}
+
+/// A type together with the call or alias that gives its parameters a value.
+@derive(Copy)
+priv struct ShapePlace {
+    ty: TypeId,
+    frame: u32,
+}
+
+@derive(Copy)
+priv struct ShapeFrame {
+    source: FrameSource,
+    /// Where the arguments are from.
+    caller: u32,
+    /// Where the function is from, which can use the parameters of those around it.
+    outer: u32,
+}
+
+@derive(Copy)
+priv enum FrameSource {
+    /// Without `arguments` for a function that is itself an argument. `explicit` if the source
+    /// spells the type arguments.
+    Call { function: u32, arguments: Option<u32>, explicit: bool },
+    /// By index in `store.applications`.
+    Alias(u32),
+}
+
+@derive(Copy, Eq)
+priv enum TraceKey {
+    Value(u32),
+    Slot(PackId, u64),
+}
+
+@derive(Copy)
+priv struct TraceStep {
+    key: TraceKey,
+    frame: u32,
+    /// How many of the later returns of this pack were tried.
+    tried: u64 = 0,
+}
+
+priv struct ShapeTrace {
+    frames: Vec<ShapeFrame> = [],
+    /// What is still being looked up. Reaching one of these again is a cycle.
+    path: Vec<TraceStep> = [],
+    left: u64 = MAX_TARGET_STEPS,
+}
+
+/// The open table that every value of type `owner` is, by index in `store.tables`. `.None` if it is
+/// not known, if there could be several, or if an annotation closes it.
+///
+/// Follows calls without solving them, so it leaves no trace in the solver. Call it for a pending
+/// type only once every body has been walked.
+priv fn shape_target(mut facts: Inference, document: Document, owner: TypeId) -> Option<u32> {
+    let node = facts.types.store.nodes[owner.raw.to_u64()]
+    if node is .Table(index) { return if facts.shapes.contains(index) { .Some(index) } else { .None } }
+    if facts.growing || !(node is .Pending(_) | .Applied(_)) { return .None }
+    if facts.shape_targets.found.lookup(owner.raw) is .Some(index) { return .Some(index) }
+    if !facts.shape_targets.ready { find_limits(mut facts, document) }
+    let trace = ShapeTrace {}
+    let place = known_place(mut facts, document, mut trace, ShapePlace { ty: owner, frame: NO_FRAME }, 0)?
+    let .Table(index) = facts.types.store.nodes[place.ty.raw.to_u64()] else { return .None }
+    if !facts.shapes.contains(index) { return .None }
+    facts.shape_targets.found.insert(owner.raw, index)
+    .Some(index)
+}
+
+/// Reads the demands on parameters before they are settled. Each demand and each type inside one
+/// counts once, however many calls pass it on.
+priv fn find_limits(mut facts: Inference, document: Document) {
+    let targets = ShapeTargets { ready: true }
+    for i in 0..facts.solver.alternatives.len() {
+        let target = facts.solver.alternatives[i].target.raw
+        if !targets.later.contains(target) { targets.later.insert(target, i) }
+    }
+    if !facts.parameters.variables.is_empty() {
+        let search = LimitSearch {}
+        for i in 0..facts.parameters.demands.len() {
+            let demand = facts.parameters.demands[i]
+            if !demand.partial && first_evidence(facts, targets, demand) { continue }
+            add_limit(facts, document, mut search, demand)
+        }
+        add_call_limits(facts, document, mut search)
+        spread_limits(facts, mut search)
+        targets.limited = std.mem.take(mut search.limited)
+    }
+    facts.shape_targets = move targets
+}
+
+/// Whether a later return only repeats what will take the place of a recursive first one.
+priv fn first_evidence(facts: Inference, targets: ShapeTargets, demand: ParameterDemand) -> bool {
+    let .Some((pack, slot)) = item_source(facts, demand.expected) else { return false }
+    let .Some(at) = targets.later.lookup(pack.raw) else { return false }
+    let head: view Vec<PackItem> = facts.solver.alternatives[at].pack.head
+    slot < head.len() && head[slot].ty == demand.actual
+}
+
+priv fn add_limit(facts: Inference, document: Document, mut search: LimitSearch, demand: ParameterDemand) {
+    let actual = traced_type(facts, demand.actual)
+    let expected = traced_type(facts, demand.expected)
+    if actual.ty == expected.ty && !demand.partial { return }
+    if facts.types.store.nodes[expected.ty.raw.to_u64()] is .Inferred(id) {
+        let owner = facts.parameters.variables[id.raw.to_u64()].body
+        if expected.formal || !inside(document, owner, demand.body) {
+            if !actual.formal { search.passed.push_entry(id.raw, actual.ty) }
+            return
+        }
+    }
+    if !actual.formal { search.rest.push(actual.ty) }
+    if !expected.formal { search.rest.push(expected.ty) }
+}
+
+/// A call through a value that was still pending left no demands.
+priv fn add_call_limits(facts: Inference, document: Document, mut search: LimitSearch) {
+    for task in facts.solver.tasks {
+        let .Invoke { callee, arguments, delayed: true, .. } = task.work else { continue }
+        let function = signature_of(facts.types.store, unaliased(facts.types, traced_type(facts, callee).ty))
+        let given: view Vec<PackItem> = facts.solver.arguments[arguments.to_u64()].head
+        for i in 0..given.len() {
+            let actual = given[i].ty
+            if !can_hold_parameter(facts.types.store, actual) { continue }
+            let .Some(known) = function else {
+                search.rest.push(actual)
+                continue
+            }
+            let signature: view Signature = facts.types.store.functions[known]
+            let .Some(expected) = expected_item(facts.types.store, signature.parameters, i) else { break }
+            match facts.types.store.nodes[expected.raw.to_u64()] {
+                .Inferred(id) => search.passed.push_entry(id.raw, actual),
+                .Named(id) => {
+                    if !signature.generics.any({ parameter => parameter.binding == id }) { search.rest.push(actual) }
+                }
+                .Primitive(.Unknown) => {}
+                _ => search.rest.push(actual),
+            }
+        }
+    }
+}
+
+/// Limits every parameter that is a part of a limited value.
+priv fn spread_limits(facts: Inference, mut search: LimitSearch) {
+    while search.rest.try_pop() is .Some(ty) {
+        if !search.seen.insert(ty.raw) { continue }
+        match facts.types.store.nodes[ty.raw.to_u64()] {
+            .Inferred(id) => {
+                let _ = search.limited.insert(id.raw)
+                if search.passed.remove(id.raw) is .Some(values) {
+                    for value in values { search.rest.push(value) }
+                }
+            }
+            .Optional(inner) => search.rest.push(inner),
+            .Union(i) | .Intersection(i) => {
+                for member in facts.types.store.joins[i.to_u64()] { search.rest.push(member) }
+            }
+            .Table(i) => {
+                for field in facts.types.store.tables[i.to_u64()] { search.rest.push(field.value) }
+            }
+            .Pending(task) => {
+                let source = traced_type(facts, ty)
+                if source.formal { continue }
+                if source.ty != ty {
+                    search.rest.push(source.ty)
+                    continue
+                }
+                let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { continue }
+                match operation {
+                    .Narrow(input, _) => search.rest.push(input),
+                    .Join(a, b) | .Binary(.ReservedOr | .ReservedAnd, a, b) => {
+                        search.rest.push(a)
+                        search.rest.push(b)
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn spend_step(mut facts: Inference, mut trace: ShapeTrace) -> bool {
+    if trace.left == 0 || !spend_shape(mut facts, 1) { return false }
+    trace.left -= 1
+    true
+}
+
+/// Where the value at `start` comes from, once that is neither pending nor a parameter.
+priv fn known_place(mut facts: Inference, document: Document, mut trace: ShapeTrace, start: ShapePlace, depth: u64) -> Option<ShapePlace> {
+    if depth == MAX_TARGET_DEPTH { return .None }
+    let base = trace.path.len()
+    let place = follow_place(mut facts, document, mut trace, start, base, depth)
+    trace.path.truncate(base)
+    place
+}
+
+/// `base` is where the path of this value begins. What is before it needs the value.
+priv fn follow_place(
+    mut facts: Inference,
+    document: Document,
+    mut trace: ShapeTrace,
+    start: ShapePlace,
+    base: u64,
+    depth: u64,
+) -> Option<ShapePlace> {
+    let at = start
+    while spend_step(mut facts, mut trace) {
+        match facts.types.store.nodes[at.ty.raw.to_u64()] {
+            .Pending(task) => {
+                let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { return .None }
+                if operation is .Item(pack, slot) {
+                    at = slot_place(mut facts, document, mut trace, pack, slot, at.frame, base, depth)?
+                    continue
+                }
+                if repeated_step(trace, .Value(task), at.frame).is_some() { return .None }
+                trace.path.push(TraceStep { key: .Value(task), frame: at.frame })
+                at = match operation {
+                    .Member(owner, token) => {
+                        let table = container_place(mut facts, document, mut trace, ShapePlace { ty: owner, frame: at.frame }, depth)?
+                        named_place(mut facts, document, table, token)?
+                    }
+                    .Index(owner, _) | .Iterator(owner, .Value | .Table | .Array, 1) => {
+                        let table = container_place(mut facts, document, mut trace, ShapePlace { ty: owner, frame: at.frame }, depth)?
+                        element_place(mut facts, document, table)?
+                    }
+                    // Like Luau, a join or a check gives a new type, even if it holds just one table.
+                    _ => return .None,
+                }
+            }
+            .Inferred(_) => at = parameter_place(mut facts, document, mut trace, at, base, depth)?,
+            .Named(id) => at = generic_place(mut facts, document, mut trace, id, at.frame, base, depth)?,
+            .Applied(i) => {
+                let alias = facts.types.store.applications[i.to_u64()].alias
+                let .Alias(index) = facts.types.bindings[alias.raw.to_u64()] else { return .None }
+                let frame = add_frame(mut trace, .Alias(i), at.frame, NO_FRAME)
+                at = ShapePlace { ty: facts.types.store.aliases[index.to_u64()].body, frame }
+            }
+            _ => return .Some(at),
+        }
+    }
+    .None
+}
+
+/// Like a read, looks through an optional.
+priv fn container_place(mut facts: Inference, document: Document, mut trace: ShapeTrace, start: ShapePlace, depth: u64) -> Option<ShapePlace> {
+    let place = known_place(mut facts, document, mut trace, start, depth + 1)?
+    let .Optional(inner) = facts.types.store.nodes[place.ty.raw.to_u64()] else { return .Some(place) }
+    known_place(mut facts, document, mut trace, ShapePlace { ty: inner, frame: place.frame }, depth + 1)
+}
+
+priv fn named_place(mut facts: Inference, document: Document, table: ShapePlace, token: u32) -> Option<ShapePlace> {
+    let .Table(index) = facts.types.store.nodes[table.ty.raw.to_u64()] else { return .None }
+    let name = field_name(document, token)?
+    if !index_shape(mut facts, document, index) { return .None }
+    let .Found(ty) = table_member(mut facts, document, index, name) else { return .None }
+    .Some(ShapePlace { ty, frame: table.frame })
+}
+
+/// As for any read of a single table, the indexer decides whatever the key is.
+priv fn element_place(mut facts: Inference, document: Document, table: ShapePlace) -> Option<ShapePlace> {
+    let .Table(index) = facts.types.store.nodes[table.ty.raw.to_u64()] else { return .None }
+    if !index_shape(mut facts, document, index) { return .None }
+    let .Found(ty) = table_index(mut facts, document, index, IndexRead {}) else { return .None }
+    .Some(ShapePlace { ty, frame: table.frame })
+}
+
+/// Follows the slot at `index` of `pack` through the calls that produce it.
+priv fn slot_place(
+    mut facts: Inference,
+    document: Document,
+    mut trace: ShapeTrace,
+    pack: PackId,
+    index: u64,
+    frame: u32,
+    base: u64,
+    depth: u64,
+) -> Option<ShapePlace> {
+    let source = pack
+    let slot = index
+    let at = frame
+    while spend_step(mut facts, mut trace) {
+        if repeated_step(trace, .Slot(source, slot), at) is .Some(first) {
+            // The value only needs itself. As in `ground_returns`, a later return then decides.
+            if first < base { return .None }
+            let step = later_return(facts, trace, first)?
+            trace.path.truncate(step + 1)
+            let .Slot(target, own) = trace.path[step].key else { return .None }
+            let evidence = facts.shape_targets.later.lookup(target.raw)? + trace.path[step].tried
+            if evidence >= facts.solver.alternatives.len() || facts.solver.alternatives[evidence].target != target { return .None }
+            trace.path[step].tried += 1
+            at = trace.path[step].frame
+            let known: view TypePack = facts.solver.alternatives[evidence].pack
+            if own < known.head.len() { return .Some(ShapePlace { ty: known.head[own].ty, frame: at }) }
+            let .Pending(task) = known.tail else { return .None }
+            slot = own - known.head.len()
+            source = produced_pack(facts.solver, task)
+            continue
+        }
+        trace.path.push(TraceStep { key: .Slot(source, slot), frame: at })
+        let .Pending(task) = facts.types.store.packs[source.raw.to_u64()].tail else {
+            if expected_item(facts.types.store, source, slot) is .Some(ty) { return .Some(ShapePlace { ty, frame: at }) }
+            let known: view TypePack = facts.types.store.packs[source.raw.to_u64()]
+            let .Generic(id) = known.tail else { return .None }
+            let offset = slot - known.head.len()
+            return rest_place(mut facts, document, mut trace, id, offset, at, base, depth)
+        }
+        match facts.solver.tasks[task.to_u64()].work {
+            .Forward { source: next, prefix, .. } => {
+                let head: view Vec<PackItem> = facts.solver.prefixes[prefix.to_u64()]
+                if slot < head.len() { return .Some(ShapePlace { ty: head[slot].ty, frame: at }) }
+                slot -= head.len()
+                source = next
+            }
+            .Invoke { callee, arguments, .. } => {
+                at = enter_call(mut facts, document, mut trace, ShapePlace { ty: callee, frame: at }, .Some(arguments), depth)?
+                source = frame_returns(facts, trace, at)?
+            }
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// The step of the one function in the cycle from the step `first` on, if it has later returns. Like
+/// Luau, functions that call each other give no table that a write could extend.
+priv fn later_return(facts: Inference, trace: ShapeTrace, first: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in first..trace.path.len() {
+        let .Slot(pack, _) = trace.path[i].key else { continue }
+        let later = facts.shape_targets.later.contains(pack.raw)
+        if !later && !facts.parameters.local_results.contains(pack.raw) { continue }
+        if !later || found.is_some() { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+/// The step on the path that looks up `key` for `frame` or for a call around it. A function that
+/// calls itself gets a new frame each time, but would never end.
+priv fn repeated_step(trace: ShapeTrace, key: TraceKey, frame: u32) -> Option<u64> {
+    for i in 0..trace.path.len() {
+        let step = trace.path[i]
+        if step.key == key && called_from(trace, step.frame, frame) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn called_from(trace: ShapeTrace, outer: u32, frame: u32) -> bool {
+    let at = frame
+    while at != outer {
+        if at == NO_FRAME { return false }
+        at = trace.frames[at.to_u64()].caller
+    }
+    true
+}
+
+priv fn add_frame(mut trace: ShapeTrace, source: FrameSource, caller: u32, outer: u32) -> u32 {
+    trace.frames.push(ShapeFrame { source, caller, outer })
+    trace.frames.len().to_u32() - 1
+}
+
+/// Starts a call of the function at `callee`. Like Luau, a call of a parameter says nothing about
+/// its argument.
+priv fn enter_call(
+    mut facts: Inference,
+    document: Document,
+    mut trace: ShapeTrace,
+    callee: ShapePlace,
+    arguments: Option<u32>,
+    depth: u64,
+) -> Option<u32> {
+    let source = callee.ty
+    let explicit = false
+    while blocked(facts.types.store, source) is .Some(task) {
+        let .Value { operation: .Apply(inner, _), .. } = facts.solver.tasks[task.to_u64()].work else { break }
+        if !spend_step(mut facts, mut trace) { return .None }
+        source = inner
+        explicit = true
+    }
+    if arguments.is_some() && facts.types.store.nodes[source.raw.to_u64()] is .Inferred(_) { return .None }
+    let place = container_place(mut facts, document, mut trace, ShapePlace { ty: source, frame: callee.frame }, depth)?
+    let .Function(function) = facts.types.store.nodes[place.ty.raw.to_u64()] else { return .None }
+    .Some(add_frame(mut trace, .Call { function, arguments, explicit }, callee.frame, place.frame))
+}
+
+priv fn frame_returns(facts: Inference, trace: ShapeTrace, frame: u32) -> Option<PackId> {
+    let .Call { function, .. } = trace.frames[frame.to_u64()].source else { return .None }
+    .Some(facts.types.store.functions[function.to_u64()].returns)
+}
+
+priv fn argument_place(
+    mut facts: Inference,
+    document: Document,
+    mut trace: ShapeTrace,
+    arguments: Option<u32>,
+    index: u64,
+    caller: u32,
+    base: u64,
+    depth: u64,
+) -> Option<ShapePlace> {
+    let given: view TypePack = facts.solver.arguments[(arguments?).to_u64()]
+    if index < given.head.len() { return .Some(ShapePlace { ty: given.head[index].ty, frame: caller }) }
+    match given.tail {
+        .Pending(task) => {
+            if depth == MAX_TARGET_DEPTH { return .None }
+            let slot = index - given.head.len()
+            let source = produced_pack(facts.solver, task)
+            slot_place(mut facts, document, mut trace, source, slot, caller, base, depth + 1)
+        }
+        .Variadic(ty) => .Some(ShapePlace { ty, frame: caller }),
+        _ => .None,
+    }
+}
+
+/// The argument for a parameter without an annotation.
+priv fn parameter_place(
+    mut facts: Inference,
+    document: Document,
+    mut trace: ShapeTrace,
+    place: ShapePlace,
+    base: u64,
+    depth: u64,
+) -> Option<ShapePlace> {
+    let node = facts.types.store.nodes[place.ty.raw.to_u64()]
+    let .Inferred(id) = node else { return .None }
+    let variable = facts.parameters.variables[id.raw.to_u64()]
+    if variable.bounded || variable.rejected || facts.shape_targets.limited.contains(id.raw) { return .None }
+    let at = place.frame
+    while at != NO_FRAME {
+        let frame = trace.frames[at.to_u64()]
+        at = frame.outer
+        let .Call { function, arguments, .. } = frame.source else { continue }
+        let count = facts.types.store.packs[facts.types.store.functions[function.to_u64()].parameters.raw.to_u64()].head.len()
+        if !spend_shape(mut facts, count) { return .None }
+        for i in 0..count {
+            let formal = pack_type(facts.types.store, facts.types.store.functions[function.to_u64()].parameters, i)?
+            if facts.types.store.nodes[formal.raw.to_u64()] == node {
+                return argument_place(mut facts, document, mut trace, arguments, i, frame.caller, base, depth)
+            }
+        }
+    }
+    .None
+}
+
+/// What the declared type parameter `id` stands for in `start`.
+priv fn generic_place(
+    mut facts: Inference,
+    document: Document,
+    mut trace: ShapeTrace,
+    id: BindingId,
+    start: u32,
+    base: u64,
+    depth: u64,
+) -> Option<ShapePlace> {
+    let at = start
+    while at != NO_FRAME {
+        let frame = trace.frames[at.to_u64()]
+        at = frame.outer
+        match frame.source {
+            .Alias(i) => {
+                let applied: view AppliedType = facts.types.store.applications[i.to_u64()]
+                let .Alias(index) = facts.types.bindings[applied.alias.raw.to_u64()] else { return .None }
+                let generics: view Vec<TypeParameter> = facts.types.store.aliases[index.to_u64()].generics
+                for k in 0..generics.len() {
+                    if generics[k].binding != id { continue }
+                    if k >= applied.arguments.len() { return .None }
+                    let .Type(ty) = applied.arguments[k] else { return .None }
+                    return .Some(ShapePlace { ty, frame: frame.caller })
+                }
+            }
+            .Call { function, arguments, explicit } => {
+                let signature = function.to_u64()
+                if !facts.types.store.functions[signature].generics.any({ parameter => parameter.binding == id }) { continue }
+                // The source spells the type itself, and with it closes the table.
+                if explicit { return .None }
+                let i = only_holder(mut facts, mut trace, signature, id)?
+                let given = argument_place(mut facts, document, mut trace, arguments, i, frame.caller, base, depth)?
+                let formal = pack_type(facts.types.store, facts.types.store.functions[signature].parameters, i)?
+                return matched_place(mut facts, document, mut trace, formal, given, id, depth)
+            }
+        }
+    }
+    .None
+}
+
+/// The one parameter that mentions `id`. With several, the type is the join of their arguments.
+priv fn only_holder(mut facts: Inference, mut trace: ShapeTrace, function: u64, id: BindingId) -> Option<u64> {
+    let pack = facts.types.store.functions[function].parameters
+    let found: Option<u64> = .None
+    for i in 0..facts.types.store.packs[pack.raw.to_u64()].head.len() {
+        let ty = facts.types.store.packs[pack.raw.to_u64()].head[i].ty
+        if !mentions_generic(mut facts, mut trace, ty, id, 0) { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    if facts.types.store.packs[pack.raw.to_u64()].tail is .Variadic(ty) && mentions_generic(mut facts, mut trace, ty, id, 0) {
+        return .None
+    }
+    found
+}
+
+/// Finds in `given` the part at which `formal` has `id`, such as the element for `{T}`.
+priv fn matched_place(
+    mut facts: Inference,
+    document: Document,
+    mut trace: ShapeTrace,
+    formal: TypeId,
+    given: ShapePlace,
+    id: BindingId,
+    depth: u64,
+) -> Option<ShapePlace> {
+    let expected = formal
+    let place = given
+    while spend_step(mut facts, mut trace) {
+        match facts.types.store.nodes[expected.raw.to_u64()] {
+            .Named(other) => return if other == id { .Some(place) } else { .None },
+            .Optional(inner) => expected = inner,
+            .Applied(i) => {
+                if depth == MAX_TARGET_DEPTH { return .None }
+                let part: Option<(u64, TypeId)> = .None
+                for k in 0..facts.types.store.applications[i.to_u64()].arguments.len() {
+                    match facts.types.store.applications[i.to_u64()].arguments[k] {
+                        .Type(ty) => {
+                            if !mentions_generic(mut facts, mut trace, ty, id, 0) { continue }
+                            if part.is_some() { return .None }
+                            part = .Some((k, ty))
+                        }
+                        .Pack(pack) => if pack_mentions(mut facts, mut trace, pack, id, 0) { return .None },
+                    }
+                }
+                let (k, ty) = part?
+                let alias = facts.types.store.applications[i.to_u64()].alias
+                let .Alias(index) = facts.types.bindings[alias.raw.to_u64()] else { return .None }
+                let body = facts.types.store.aliases[index.to_u64()].body
+                if k >= facts.types.store.aliases[index.to_u64()].generics.len() { return .None }
+                let parameter = facts.types.store.aliases[index.to_u64()].generics[k].binding
+                place = matched_place(mut facts, document, mut trace, body, place, parameter, depth + 1)?
+                expected = ty
+            }
+            .Table(i) => {
+                let part: Option<TypeField> = .None
+                for k in 0..facts.types.store.tables[i.to_u64()].len() {
+                    let field = facts.types.store.tables[i.to_u64()][k]
+                    if field.key is .Index(key) && mentions_generic(mut facts, mut trace, key, id, 0) { return .None }
+                    if !mentions_generic(mut facts, mut trace, field.value, id, 0) { continue }
+                    if part.is_some() || field.access == .Write { return .None }
+                    part = .Some(field)
+                }
+                let field = part?
+                let table = container_place(mut facts, document, mut trace, place, depth)?
+                place = if field.key is .Name(token) {
+                    named_place(mut facts, document, table, token)?
+                } else {
+                    element_place(mut facts, document, table)?
+                }
+                expected = field.value
+            }
+            .Function(i) => {
+                if only_holder(mut facts, mut trace, i.to_u64(), id).is_some() { return .None }
+                let returns = facts.types.store.functions[i.to_u64()].returns
+                if !(facts.types.store.packs[returns.raw.to_u64()].tail is .Closed) { return .None }
+                let slot: Option<u64> = .None
+                for k in 0..facts.types.store.packs[returns.raw.to_u64()].head.len() {
+                    let ty = facts.types.store.packs[returns.raw.to_u64()].head[k].ty
+                    if !mentions_generic(mut facts, mut trace, ty, id, 0) { continue }
+                    if slot.is_some() { return .None }
+                    slot = .Some(k)
+                }
+                let k = slot?
+                expected = pack_type(facts.types.store, returns, k)?
+                if depth == MAX_TARGET_DEPTH { return .None }
+                let frame = enter_call(mut facts, document, mut trace, place, .None, depth)?
+                let source = frame_returns(facts, trace, frame)?
+                let base = trace.path.len()
+                place = slot_place(mut facts, document, mut trace, source, k, frame, base, depth + 1)?
+                trace.path.truncate(base)
+            }
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// Also true if `ty` is too large to tell.
+priv fn mentions_generic(mut facts: Inference, mut trace: ShapeTrace, ty: TypeId, id: BindingId, depth: u64) -> bool {
+    let node = facts.types.store.nodes[ty.raw.to_u64()]
+    if node is .Named(other) { return other == id }
+    if node is .Primitive(_) | .StringLiteral(_) | .BooleanLiteral(_) | .Inferred(_) | .Unavailable { return false }
+    if depth == MAX_TARGET_DEPTH || !spend_step(mut facts, mut trace) { return true }
+    match node {
+        .Optional(inner) | .Negation(inner) | .Suppressed(inner) => mentions_generic(mut facts, mut trace, inner, id, depth + 1),
+        .Union(i) | .Intersection(i) => {
+            for k in 0..facts.types.store.joins[i.to_u64()].len() {
+                let member = facts.types.store.joins[i.to_u64()][k]
+                if mentions_generic(mut facts, mut trace, member, id, depth + 1) { return true }
+            }
+            false
+        }
+        .Table(i) => {
+            for k in 0..facts.types.store.tables[i.to_u64()].len() {
+                let field = facts.types.store.tables[i.to_u64()][k]
+                if field.key is .Index(key) && mentions_generic(mut facts, mut trace, key, id, depth + 1) { return true }
+                if mentions_generic(mut facts, mut trace, field.value, id, depth + 1) { return true }
+            }
+            false
+        }
+        .Function(i) => {
+            let parameters = facts.types.store.functions[i.to_u64()].parameters
+            let returns = facts.types.store.functions[i.to_u64()].returns
+            pack_mentions(mut facts, mut trace, parameters, id, depth + 1) || pack_mentions(mut facts, mut trace, returns, id, depth + 1)
+        }
+        .Applied(i) => {
+            for k in 0..facts.types.store.applications[i.to_u64()].arguments.len() {
+                let found = match facts.types.store.applications[i.to_u64()].arguments[k] {
+                    .Type(inner) => mentions_generic(mut facts, mut trace, inner, id, depth + 1),
+                    .Pack(pack) => pack_mentions(mut facts, mut trace, pack, id, depth + 1),
+                }
+                if found { return true }
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+priv fn pack_mentions(mut facts: Inference, mut trace: ShapeTrace, pack: PackId, id: BindingId, depth: u64) -> bool {
+    for i in 0..facts.types.store.packs[pack.raw.to_u64()].head.len() {
+        let ty = facts.types.store.packs[pack.raw.to_u64()].head[i].ty
+        if mentions_generic(mut facts, mut trace, ty, id, depth) { return true }
+    }
+    match facts.types.store.packs[pack.raw.to_u64()].tail {
+        .Variadic(ty) => mentions_generic(mut facts, mut trace, ty, id, depth),
+        .Generic(other) => other == id,
+        .Pending(_) => true,
+        _ => false,
+    }
+}
+
+/// The argument at `offset` of those that the type pack `id` takes.
+priv fn rest_place(
+    mut facts: Inference,
+    document: Document,
+    mut trace: ShapeTrace,
+    id: BindingId,
+    offset: u64,
+    start: u32,
+    base: u64,
+    depth: u64,
+) -> Option<ShapePlace> {
+    let at = start
+    while at != NO_FRAME {
+        let frame = trace.frames[at.to_u64()]
+        at = frame.outer
+        let .Call { function, arguments, explicit } = frame.source else { continue }
+        let pack = facts.types.store.functions[function.to_u64()].parameters
+        if facts.types.store.packs[pack.raw.to_u64()].tail != .Generic(id) { continue }
+        if explicit || only_holder(mut facts, mut trace, function.to_u64(), id).is_some() { return .None }
+        let count = facts.types.store.packs[pack.raw.to_u64()].head.len()
+        return argument_place(mut facts, document, mut trace, arguments, count + offset, frame.caller, base, depth)
+    }
+    .None
+}

@@ -1,0 +1,302 @@
+namespace luau_lsp
+
+/// The most pending types that one search for a missing field follows.
+priv const MAX_AWAITED_SOURCES: u64 = 64
+
+/// The state of one pass over all writes. Writes are known by their index in `facts.writes`.
+priv struct ShapeGrowth {
+    /// Writes whose owner is read from a field that its table does not have yet.
+    named: Map<(u32, Vec<u8>), Vec<u32>> = [],
+    /// The same by table alone, and those that need its indexer. An indexer can supply every name.
+    indexed: Map<u32, Vec<u32>> = [],
+    /// Earlier writes that the last one may have given an owner.
+    ready: std.BinaryHeap<std.Reverse<u32>> = std.BinaryHeap.new(),
+    /// Owners that no write can make known.
+    settled: Set<u32> = [],
+    grown: Set<u32> = [],
+    /// Tables with writes that the limits left out.
+    partial: Set<u32> = [],
+}
+
+/// Gives open tables the fields that assignments create. The first write in source order sets the
+/// type of a field, even from a function that runs later. An earlier write to a table that only a
+/// later one supplies follows directly after it.
+priv fn finish_writes(mut facts: Inference, document: Document) {
+    std.slice.sort_by_key(mut facts.writes, { write => write.token })
+    let work = ShapeGrowth {}
+    for i in 0..facts.writes.len() {
+        apply_write(mut facts, document, mut work, i.to_u32())
+        while work.ready.pop() is .Some(earlier) {
+            apply_write(mut facts, document, mut work, earlier.value)
+        }
+    }
+    // A computed read constrains the key even if no write constrains the value. An actual
+    // indexed write supplies both, regardless of whether it preceded or followed that read.
+    let reads = std.mem.take(mut facts.index_reads)
+    for table in reads.keys_view() {
+        if !index_shape(mut facts, document, table) { continue }
+        let .Some(demand) = reads.lookup(table) else { continue }
+        let unknown = primitive_type(mut facts.types.store, .Unknown)
+        add_indexer(mut facts, document, mut work, table, demand.key, unknown)
+    }
+    for table in work.grown.items_view() {
+        arrange_fields(mut facts, document, table)
+    }
+}
+
+priv fn apply_write(mut facts: Inference, document: Document, mut work: ShapeGrowth, at: u32) {
+    let write = facts.writes[at.to_u64()]
+    if work.settled.contains(write.owner.raw) { return }
+    let .Some(table) = open_table(mut facts, document, write.owner) else {
+        await_owner(mut facts, document, mut work, at, write.owner)
+        return
+    }
+    if !can_extend(facts, document, table, write.body) || work.partial.contains(table) { return }
+    if !index_shape(mut facts, document, table) {
+        let _ = work.partial.insert(table)
+        let unknown = unavailable_type(mut facts.types.store)
+        facts.types.store.tables[table.to_u64()].push(TypeField { key: .Index(unknown), access: .Both, value: unknown })
+        return
+    }
+    match write.key {
+        .Name(token) => {
+            if field_name(document, token) is .Some(name) {
+                add_name(mut facts, document, mut work, table, move name, write)
+            } else {
+                // A malformed string could name any field.
+                let unknown = unavailable_type(mut facts.types.store)
+                add_indexer(mut facts, document, mut work, table, unknown, write.value)
+            }
+        }
+        .Index(key) => add_indexer(mut facts, document, mut work, table, key, write.value),
+        .Array => {}
+    }
+}
+
+priv fn open_table(mut facts: Inference, document: Document, owner: TypeId) -> Option<u32> {
+    if facts.types.store.nodes[owner.raw.to_u64()] is .Table(table) { return .Some(table) }
+    shape_target(mut facts, document, owner)
+}
+
+/// `index_members`, but a large table that grows leaves the limit for all other reads alone.
+priv fn index_shape(mut facts: Inference, document: Document, table: u32) -> bool {
+    if !facts.members.tables.contains(table) {
+        let count = facts.types.store.tables[table.to_u64()].len() + 1
+        if !spend_shape(mut facts, count) { return false }
+        facts.member_left += count
+    }
+    index_members(mut facts, document, table)
+}
+
+priv fn add_name(mut facts: Inference, document: Document, mut work: ShapeGrowth, table: u32, move name: Vec<u8>, write: ShapeWrite) {
+    let value = write.value
+    if facts.index_reads.lookup(table) is .Some(demand) && demand.token < write.token
+        && takes_name(mut facts, document, demand.key, name) == .Some(true)
+        && index_shape(mut facts, document, table)
+        && facts.members.tables.get_view(table) is .Some(known) && known.indexer.is_none() && !known.names.contains(name)
+    {
+        add_indexer(mut facts, document, mut work, table, demand.key, value)
+        return
+    }
+    match table_member(mut facts, document, table, name) {
+        .Found(_) => return,
+        .Waiting(key) => {
+            let taken = takes_name(mut facts, document, key, name)
+            if taken is .Some(true) { return }
+            // The indexer may turn out to take the name, so that there is no such field.
+            if taken.is_none() { value = unavailable_type(mut facts.types.store) }
+        }
+        _ => {}
+    }
+    facts.types.store.tables[table.to_u64()].push(TypeField { key: .Name(write.token), access: .Both, value })
+    let _ = facts.members.tables.modify(table, { known => known.names.insert(name.clone(), value) })
+    note_growth(mut facts, mut work, table)
+    if work.named.len() > 0 && work.named.remove((table, move name)) is .Some(waiting) {
+        for at in waiting { work.ready.push(std.Reverse { value: at }) }
+    }
+}
+
+/// Like Luau, only the first key creates an indexer.
+priv fn add_indexer(mut facts: Inference, document: Document, mut work: ShapeGrowth, table: u32, key: TypeId, value: TypeId) {
+    if facts.members.tables.get_view(table) is .Some(known) && known.indexer.is_some() { return }
+    let source = known_source(mut facts, document, key)
+    let number = facts.types.store.nodes[source.raw.to_u64()] == TypeNode.Primitive(.Number)
+    let taken = if number { source } else { key }
+    facts.types.store.tables[table.to_u64()].push(TypeField { key: .Index(taken), access: .Both, value })
+    // The next read finds which names the key takes.
+    let _ = facts.members.tables.remove(table)
+    note_growth(mut facts, mut work, table)
+    if work.indexed.remove(table) is .Some(waiting) {
+        for at in waiting { work.ready.push(std.Reverse { value: at }) }
+    }
+}
+
+priv fn note_growth(mut facts: Inference, mut work: ShapeGrowth, table: u32) {
+    let _ = work.grown.insert(table)
+    if facts.members.joined.len() > 0 { facts.members.joined = [] }
+}
+
+/// Whether an indexer whose key is still pending takes `name`, or `.None` if that is not known yet.
+priv fn takes_name(mut facts: Inference, document: Document, key: TypeId, name: [u8]) -> Option<bool> {
+    let source = known_source(mut facts, document, key)
+    if blocked(facts.types.store, source) is .Some(task) {
+        let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { return .None }
+        return match operation {
+            .Unary(_, _) => .Some(false),
+            .Binary(.Dot2, _, _) => .Some(true),
+            .Binary(op, _, _) if !(op is .ReservedAnd | .ReservedOr) => .Some(false),
+            _ => .None,
+        }
+    }
+    let work = ScalarWork {}
+    let .Some(keys) = bounded_scalar(facts.types, document, source, mut facts.budget, mut work) else { return .Some(false) }
+    .Some(keys.strings.any({ item => item.value.view_of() == name }) != keys.excluded)
+}
+
+/// `traced_type`, but also through the fields of open tables. Returns the last type that is known.
+priv fn known_source(mut facts: Inference, document: Document, ty: TypeId) -> TypeId {
+    let at = ty
+    let seen: Vec<TypeId> = []
+    for _ in 0..MAX_AWAITED_SOURCES {
+        let source = traced_type(facts, at)
+        if source.formal { return at }
+        at = source.ty
+        let .Some(task) = blocked(facts.types.store, at) else { return at }
+        let .Value { operation: .Member(owner, token), .. } = facts.solver.tasks[task.to_u64()].work else { return at }
+        if !spend_shape(mut facts, 1) { return at }
+        let .Some(table) = open_table(mut facts, document, owner) else { return at }
+        let .Some(name) = field_name(document, token) else { return at }
+        if !index_shape(mut facts, document, table) { return at }
+        let .Found(value) = table_member(mut facts, document, table, name) else { return at }
+        if value == at || seen.contains(value) { return at }
+        seen.push(at)
+        at = value
+    }
+    at
+}
+
+/// Finds the fields that the write at index `at` waits for. Each is missing from a known table, so
+/// that only a write to that very field tries this one again.
+priv fn await_owner(mut facts: Inference, document: Document, mut work: ShapeGrowth, at: u32, owner: TypeId) {
+    let sources: Vec<TypeId> = [owner]
+    let packs: Vec<PackId> = []
+    let waits = false
+    let next: u64 = 0
+    while next < sources.len() && next < MAX_AWAITED_SOURCES && spend_shape(mut facts, 1) {
+        let source = sources[next]
+        next += 1
+        let .Some(task) = blocked(facts.types.store, source) else { continue }
+        let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { continue }
+        match operation {
+            .Member(from, token) => {
+                let .Some(table) = open_table(mut facts, document, from) else {
+                    sources.push(from)
+                    continue
+                }
+                let .Some(name) = field_name(document, token) else { continue }
+                if !index_shape(mut facts, document, table) { continue }
+                match table_member(mut facts, document, table, name) {
+                    .Found(value) => sources.push(value),
+                    .Absent => {
+                        waits = true
+                        work.named.push_entry((table, move name), at)
+                        work.indexed.push_entry(table, at)
+                    }
+                    _ => {}
+                }
+            }
+            .Index(from, _) => {
+                let .Some(table) = open_table(mut facts, document, from) else {
+                    sources.push(from)
+                    continue
+                }
+                if !index_shape(mut facts, document, table) { continue }
+                match table_index(mut facts, document, table, IndexRead {}) {
+                    .Found(value) => sources.push(value),
+                    .Absent => {
+                        waits = true
+                        work.indexed.push_entry(table, at)
+                    }
+                    _ => {}
+                }
+            }
+            .Item(pack, _) => add_pack_sources(mut facts, document, mut sources, mut packs, pack),
+            .Join(a, b) => {
+                sources.push(a)
+                sources.push(b)
+            }
+            .Narrow(from, _) | .Apply(from, _) => sources.push(from),
+            _ => {}
+        }
+    }
+    if !waits { let _ = work.settled.insert(owner.raw) }
+}
+
+/// Everything pending that a result of a call can come from. `packs` holds those already followed,
+/// since a function that returns its own call leads back to the same one.
+priv fn add_pack_sources(
+    mut facts: Inference,
+    document: Document,
+    mut sources: Vec<TypeId>,
+    mut packs: Vec<PackId>,
+    pack: PackId,
+) {
+    let at = pack
+    while sources.len() < MAX_AWAITED_SOURCES && packs.len() < MAX_AWAITED_SOURCES && !packs.contains(at)
+        && spend_shape(mut facts, 1)
+    {
+        packs.push(at)
+        add_pending_items(facts.types.store, mut sources, facts.types.store.packs[at.raw.to_u64()].head)
+        let .Some(task) = pending_pack(facts.types.store, at) else { return }
+        match facts.solver.tasks[task.to_u64()].work {
+            .Forward { source, prefix, .. } => {
+                add_pending_items(facts.types.store, mut sources, facts.solver.prefixes[prefix.to_u64()])
+                at = source
+            }
+            .Invoke { callee, arguments, .. } => {
+                sources.push(callee)
+                add_pending_items(facts.types.store, mut sources, facts.solver.arguments[arguments.to_u64()].head)
+                let function = known_source(mut facts, document, callee)
+                let .Some(i) = signature_of(facts.types.store, unaliased(facts.types, function)) else { return }
+                at = facts.types.store.functions[i].returns
+            }
+            _ => return,
+        }
+    }
+}
+
+priv fn add_pending_items(store: TypeStore, mut sources: Vec<TypeId>, items: [PackItem]) {
+    for item in items {
+        if sources.len() >= MAX_AWAITED_SOURCES { return }
+        if blocked(store, item.ty).is_some() { sources.push(item.ty) }
+    }
+}
+
+/// Restores the order that a table constructor gives its fields.
+priv fn arrange_fields(mut facts: Inference, document: Document, table: u32) {
+    let fields = std.mem.replace(mut facts.types.store.tables[table.to_u64()], [])
+    let named: Vec<NamedField> = Vec.with_capacity(fields.len())
+    let arranged: Vec<TypeField> = Vec.with_capacity(fields.len())
+    for field in fields {
+        if field.key is .Name(token) && field_name(document, token) is .Some(name) {
+            named.push(NamedField { name, token, value: field.value })
+        } else {
+            arranged.push(field)
+        }
+    }
+    named.sort_by({ a, b => std.bytes.cmp(a.name, b.name) })
+    if !arranged.is_empty() {
+        // The short form of an array cannot stand next to names.
+        if arranged[0].key == .Array && !named.is_empty() {
+            arranged[0].key = .Index(primitive_type(mut facts.types.store, .Number))
+        } else if arranged[0].key is .Index(key) && named.is_empty()
+            && facts.types.store.nodes[unaliased(facts.types, key).raw.to_u64()] == TypeNode.Primitive(.Number)
+        {
+            arranged[0].key = .Array
+        }
+    }
+    for field in named {
+        arranged.push(TypeField { key: .Name(field.token), access: .Both, value: field.value })
+    }
+    facts.types.store.tables[table.to_u64()] = move arranged
+}

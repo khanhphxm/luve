@@ -1,0 +1,123 @@
+namespace luau_lsp
+
+/// Only constructors can grow. Copies of a type node still share its table index.
+@derive(Copy)
+priv struct OpenShape {
+    body: u32,
+    indexed: bool = false,
+}
+
+@derive(Copy)
+priv struct IndexDemand {
+    key: TypeId,
+    token: u32,
+}
+
+@derive(Copy)
+priv struct ShapeWrite {
+    owner: TypeId,
+    key: FieldKey,
+    token: u32,
+    value: TypeId,
+    body: u32,
+}
+
+priv fn new_shape(mut facts: Inference, move fields: Vec<TypeField>) -> TypeId {
+    let index = facts.types.store.tables.len().to_u32()
+    facts.types.store.tables.push(move fields)
+    if facts.growing { facts.shapes.insert(index, OpenShape { body: facts.returns.body }) }
+    add_type(mut facts.types.store, .Table(index))
+}
+
+priv fn can_extend(facts: Inference, document: Document, table: u32, body: u32) -> bool {
+    let .Some(shape) = facts.shapes.lookup(table) else { return false }
+    shape.body == std.u32.MAX || inside(document, shape.body, body)
+}
+
+priv fn spend_shape(mut facts: Inference, count: u64) -> bool {
+    if count > facts.shape_left { return false }
+    facts.shape_left -= count
+    true
+}
+
+/// A missing name on an open table can be supplied later, even by a deferred closure.
+priv fn awaiting_write(facts: Inference, owner: TypeId) -> bool {
+    if !facts.growing { return false }
+    match facts.types.store.nodes[owner.raw.to_u64()] {
+        .Table(index) => facts.shapes.contains(index),
+        .Union(_) | .Optional(_) => true,
+        _ => false,
+    }
+}
+
+priv fn flow_field_write(mut facts: Inference, document: Document, target: Node, value: Option<TypeId>) {
+    let owner = flow_expression(mut facts, document, first_child(document.tree, target))
+    let name = last_child(document.tree, target)
+    let key = if target.kind != .Index {
+        if name.kind != .Name { return }
+        FieldKey.Name(name.first)
+    } else if name.kind == .String {
+        FieldKey.Name(name.first)
+    } else {
+        let input = listed_value(mut facts, document, name) ?? unavailable_type(mut facts.types.store)
+        FieldKey.Index(input)
+    }
+    let .Some(ty) = owner else {
+        if value is .Some(rhs) { unsupported_parameter(mut facts, rhs) }
+        return
+    }
+    record_write(mut facts, document, ty, key, name.first, value)
+}
+
+priv fn record_write(mut facts: Inference, document: Document, owner: TypeId, key: FieldKey, token: u32, value: Option<TypeId>) {
+    let actual = value ?? unavailable_type(mut facts.types.store)
+    if awaiting_write(facts, owner) || blocked(facts.types.store, owner).is_some() {
+        if key is .Index(_) && facts.types.store.nodes[owner.raw.to_u64()] is .Table(index) {
+            let _ = facts.shapes.modify(index, { shape => shape.indexed = true })
+        }
+        facts.writes.push(ShapeWrite { owner, key, token, value: actual, body: facts.returns.body })
+        return
+    }
+    let .Some(contract) = field_contract(mut facts, document, owner, key) else {
+        unsupported_parameter(mut facts, owner)
+        unsupported_parameter(mut facts, actual)
+        return
+    }
+    expect_parameter(mut facts, document, actual, contract)
+    if key is .Name(_) && document.tokens[token.to_u64()].kind == .Name {
+        record_member(mut facts.types, token, contract)
+    }
+}
+
+/// A refinement can give a property a narrower read type without restricting its writes.
+priv fn field_contract(mut facts: Inference, document: Document, owner: TypeId, key: FieldKey) -> Option<TypeId> {
+    let open = opened_context(mut facts, document, owner)
+    let .Table(index) = facts.types.store.nodes[open.raw.to_u64()] else { return .None }
+    let fields = facts.types.store.tables[index.to_u64()].view_of()
+    let indexer: Option<TypeId> = .None
+    for field in fields {
+        if !spend_shape(mut facts, 1) { return .None }
+        if field.access == .Read { continue }
+        if field.key is .Name(name) {
+            if key is .Name(token) && same_field_name(document, name, token) { return .Some(field.value) }
+        } else { indexer = .Some(field.value) }
+    }
+    indexer
+}
+
+priv fn close_shapes(mut facts: Inference, document: Document) {
+    facts.growing = false
+    if facts.writes.is_empty() && facts.index_reads.is_empty() { return }
+    finish_writes(mut facts, document)
+    facts.members.joined = []
+    let writes = std.mem.take(mut facts.writes)
+    for write in writes {
+        if !(write.key is .Name(_)) || document.tokens[write.token.to_u64()].kind != .Name { continue }
+        let target = if blocked(facts.types.store, write.owner).is_some() {
+            pending_value(mut facts, .Member(write.owner, write.token))
+        } else {
+            annotated_member(mut facts, document, write.owner, write.token) ?? continue
+        }
+        record_member(mut facts.types, write.token, target)
+    }
+}
