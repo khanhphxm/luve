@@ -9,6 +9,14 @@ priv enum Overlay {
     Unavailable,
 }
 
+/// The directory a path lies in, however it is spelled.
+priv struct ParentDirectory {
+    /// The deepest directory on the way that is on disk.
+    nearest: std.sys.FileId,
+    /// What follows it, such as `/new/nested`. Empty if the whole directory is on disk.
+    missing: str,
+}
+
 priv fn file_path(uri: str) -> Option<str> {
     let bytes: [u8] = uri
     if bytes.len() < 5 || !std.bytes.eq_ignore_ascii_case(bytes, 0, 5, "file:") {
@@ -46,26 +54,153 @@ priv fn file_uri(path: str) -> str {
     uri.replace("+", "%2B")
 }
 
-priv fn overlay_for(documents: std.SecureMap<str, Document>, path: str) -> Overlay {
+/// What the open documents say about the file at `path`, whichever way their clients spelled it.
+priv fn file_overlay(documents: std.SecureMap<str, Document>, path: str) -> Overlay needs { std.sys.Fs } {
     let open = documents.values_view()
+    let name = std.path.file_name_view(path) ?? ""
+    let ascii = std.bytes.is_ascii(name)
+    let parent: Option<ParentDirectory> = .None
     let found: Option<u64> = .None
+    let is_exact = false
+    let in_doubt = false
     for i in 0..open.len() {
-        if open[i].path is .Some(open_path) && open_path == path {
-            if !open[i].synced || found.is_some() {
-                return .Unavailable
+        let .Some(open_path) = open[i].path else { continue }
+        if open_path == path {
+            is_exact = true
+        } else {
+            // Few documents get past this, so few lookups touch the disk.
+            let plausible = if ascii {
+                ends_with_name(open_path, name)
+            } else {
+                std.text.eq_fold(std.path.file_name_view(open_path) ?? "", name)
             }
-            found = .Some(i)
+            if !plausible {
+                continue
+            }
+            let .Ok(same_parent) = try shares_parent(mut parent, path, open_path) else {
+                in_doubt = true
+                continue
+            }
+            if !same_parent {
+                continue
+            }
+            let .Ok(same) = try same_entry(path, open_path) else { return .Unavailable }
+            if !same {
+                continue
+            }
         }
+        if !open[i].synced || found.is_some() {
+            return .Unavailable
+        }
+        found = .Some(i)
+    }
+    // A directory that cannot be checked is no reason to turn down the very path that was asked for.
+    if in_doubt && !is_exact {
+        return .Unavailable
     }
     let .Some(index) = found else { return .Absent }
     .Open(documents.keys_view()[index].clone())
 }
 
-/// Whether an open document lies below `path`, which makes it a directory even if it is not on disk.
-priv fn overlay_directory(documents: std.SecureMap<str, Document>, path: str) -> bool {
+/// Whether the last name in `path` is `name`, ignoring ASCII case.
+priv fn ends_with_name(path: str, name: str) -> bool {
+    if path.len() <= name.len() {
+        return false
+    }
+    let start = path.len() - name.len()
+    path.byte(start - 1) == '/' && std.bytes.eq_ignore_ascii_case(path, start, path.len(), name)
+}
+
+/// Whether two paths in one directory, whose last names differ in case at most, name one entry, on
+/// disk or yet to be saved. Hard links share a file but not an entry. Fails if the disk cannot settle
+/// it, or if the entry is a link.
+priv fn same_entry(left: str, right: str) -> bool needs { std.sys.Fs } fails { ConfigError } {
+    let left_stat = if_present(try std.sys.Fs.stat(left))?
+    if std.path.file_name_view(left) == std.path.file_name_view(right) {
+        if left_stat is .Some(stat) && stat.kind == .Symlink {
+            fail .Unavailable
+        }
+        return true
+    }
+    let .Some(left_stat) = left_stat else { return false }
+    let .Some(right_stat) = if_present(try std.sys.Fs.stat(right))? else { return false }
+    if left_stat.file_id() != right_stat.file_id() {
+        return false
+    }
+    // Only a file with a single link shows that both spellings reach the same one.
+    if left_stat.file_id().is_none() || left_stat.kind != .File || left_stat.nlink != 1 {
+        fail .Unavailable
+    }
+    true
+}
+
+priv fn parent_directory(path: str) -> ParentDirectory needs { std.sys.Fs } fails { ConfigError } {
+    let .Some(parent_end) = std.bytes.rfind_byte(path, '/') else { fail .Unavailable }
+    let end = parent_end
+    loop {
+        if directory_stat(path[..end])? is .Some(stat) && stat.kind == .Dir {
+            let .Some(nearest) = stat.file_id() else { fail .Unavailable }
+            return ParentDirectory { nearest, missing: path[end..parent_end].clone() }
+        }
+        let .Some(slash) = std.bytes.rfind_byte(path[..end], '/') else { fail .Unavailable }
+        end = slash
+    }
+}
+
+/// Whether `path` and `other` lie in one directory, on disk or yet to be made. `parent` keeps the
+/// directory of `path` for the next comparison.
+priv fn shares_parent(mut parent: Option<ParentDirectory>, path: str, other: str) -> bool
+    needs { std.sys.Fs }
+    fails { ConfigError }
+{
+    if parent.is_none() {
+        parent = .Some(parent_directory(path)?)
+    }
+    let .Some(end) = std.bytes.rfind_byte(other, '/') else { return false }
+    if parent is .Some(directory) && other[..end].ends_with(directory.missing) {
+        let nearest = directory_stat(other[..end - directory.missing.len()])?
+        return nearest is .Some(stat) && stat.file_id() == .Some(directory.nearest)
+    }
+    false
+}
+
+/// Follows links. An empty `path` is what precedes the first slash, and so stands for `/`.
+priv fn directory_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ConfigError } {
+    let directory = std.path.OsPath.from_str(if path == "" { "/" } else { path })
+    if_present(try std.sys.Fs.stat_follow_os(directory))?
+}
+
+priv fn if_present(stat: Result<std.sys.Stat, std.sys.IoError>) -> Option<std.sys.Stat> fails { ConfigError } {
+    match stat {
+        .Ok(found) => .Some(found),
+        .Err(error) => if error.kind == .NotFound || error.kind == .NotDir { .None } else { fail .Unavailable },
+    }
+}
+
+/// Whether an open document lies below `path`, which is not on disk but will be a directory once the
+/// document is saved. Doubt counts as yes, so that nothing else is taken for the module at `path`.
+priv fn overlay_directory(documents: std.SecureMap<str, Document>, path: str) -> bool needs { std.sys.Fs } {
+    let name = std.path.file_name_view(path) ?? ""
+    let step = "/$name/"
+    let parent: Option<ParentDirectory> = .None
+    let checked: Vec<str> = []
     for document in documents.values_view() {
-        if document.path is .Some(open_path) && is_below(open_path, path) {
+        let .Some(open_path) = document.path else { continue }
+        if is_below(open_path, path) {
             return true
+        }
+        let from: u64 = 0
+        while (try std.text.find_from(open_path, step, from)) is .Ok(at) {
+            from = at + step.len() - 1
+            let directory = open_path[..from]
+            if checked.contains(directory) {
+                continue
+            }
+            // As `path` is not on disk, sharing its name and parent is enough.
+            if shares_parent(mut parent, path, directory) ?? true {
+                return true
+            }
+            checked.push(directory.clone())
         }
     }
     false
