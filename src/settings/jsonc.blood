@@ -1,0 +1,158 @@
+namespace luau_lsp
+
+/// `text` as one complete strict JSON value with no `null` and no repeated keys. Comments and
+/// trailing commas become spaces, so offsets into the result are offsets into `text`.
+priv fn settings_json(text: [u8], jsonc: bool) -> std.bytes.Bytes fails { SettingsError } {
+    if text.len() > MAX_CONFIG_BYTES {
+        fail .Limit
+    }
+    // The JSON reader sees strings but not comments.
+    std.bytes.validate_utf8(text) catch {
+        std.Malformed { at } => fail invalid_at(text, at, "invalid UTF-8"),
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    out.push_bytes(text)
+    if jsonc {
+        blank_jsonc(text, mut out)?
+    }
+    let p = std.json.Pull.with_surrogates(out, .Reject)
+    let items: u64 = 0
+    check_settings_value(text, mut p, mut items, 0)?
+    if !p.at_end() {
+        fail invalid_at(text, p.offset(), "unexpected text after the settings")
+    }
+    out
+}
+
+/// Leaves anything else that is not JSON in place for the JSON reader to reject.
+priv fn blank_jsonc(text: [u8], mut out: std.bytes.Bytes) fails { SettingsError } {
+    let at: u64 = 0
+    if text.starts_with(b"\xEF\xBB\xBF") {
+        at = 3
+        blank_bytes(mut out, 0, at)
+    }
+    let previous: u8 = 0
+    // The last token, when it is a comma that a closing bracket would make trailing.
+    let comma: Option<u64> = .None
+    while at < text.len() {
+        let start = at
+        let byte = text[at]
+        at += 1
+        if std.json.is_ws(byte) {
+            continue
+        }
+        if byte == '/' && at < text.len() && (text[at] == '/' || text[at] == '*') {
+            at = comment_end(text, start)?
+            blank_bytes(mut out, start, at)
+            continue
+        }
+        if byte == '"' {
+            at = quoted_end(text, at)
+        }
+        if (byte == ']' || byte == '}') && comma is .Some(trailing) {
+            out.set(trailing, ' ')
+        }
+        let follows_value = previous != '[' && previous != '{' && previous != ',' && previous != ':'
+        comma = if byte == ',' && follows_value { .Some(start) } else { .None }
+        previous = byte
+    }
+}
+
+/// Newlines stay so that lines keep their numbers.
+priv fn blank_bytes(mut out: std.bytes.Bytes, from: u64, to: u64) {
+    for i in from..to {
+        let byte = out.byte(i)
+        if byte != '\n' && byte != '\r' {
+            out.set(i, ' ')
+        }
+    }
+}
+
+priv fn comment_end(text: [u8], start: u64) -> u64 fails { SettingsError } {
+    let body = start + 2
+    if text[start + 1] == '/' {
+        return std.bytes.find_byte3(text, body, text.len(), '\r', '\n', '\n')
+    }
+    let close = std.bytes.find(text, body, text.len(), b"*/")
+    if close == text.len() {
+        fail invalid_at(text, start, "unterminated comment")
+    }
+    close + 2
+}
+
+/// Stops at a newline, which no JSON string may contain.
+priv fn quoted_end(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len() && text[at] != '\n' {
+        let byte = text[at]
+        at += if byte == '\\' { 2 } else { 1 }
+        if byte == '"' {
+            break
+        }
+    }
+    std.num.min(at, text.len())
+}
+
+priv fn check_settings_value(
+    text: [u8],
+    mut p: std.json.Pull,
+    mut items: u64,
+    depth: u64,
+) fails { SettingsError } {
+    let kind = p.peek_kind() catch { bad => fail invalid_json(text, bad) }
+    match kind {
+        .Null => {
+            // The kind comes from the first letter alone.
+            let at = p.offset()
+            p.read_null() catch { _ => fail invalid_at(text, at, "expected a JSON value") }
+            fail invalid_at(text, at, "null is not a setting; omit the key to inherit its value")
+        },
+        .Array => {
+            enter_settings_level(depth)?
+            p.enter_array() catch { bad => fail invalid_json(text, bad) }
+            while (p.next_elem_kind() catch { bad => fail invalid_json(text, bad) }) is .Some(_) {
+                count_settings_item(mut items)?
+                check_settings_value(text, mut p, mut items, depth + 1)?
+            }
+        },
+        .Object => {
+            enter_settings_level(depth)?
+            p.enter_object() catch { bad => fail invalid_json(text, bad) }
+            // Ordered rather than hashed: the keys are untrusted and there is no random seed here.
+            let keys = std.BTreeSet.new<str>()
+            loop {
+                let .Some(raw) = p.next_field_key() catch { bad => fail invalid_json(text, bad) } else { break }
+                count_settings_item(mut items)?
+                let key = std.json.key_str(raw) catch { bad => fail invalid_json(text, bad) }
+                if keys.contains(key) {
+                    fail invalid_at(text, p.offset(), "duplicate key `${key}`")
+                }
+                keys.insert(move key)
+                check_settings_value(text, mut p, mut items, depth + 1)?
+            }
+        },
+        _ => p.skip_value() catch { bad => fail invalid_json(text, bad) },
+    }
+}
+
+priv fn enter_settings_level(depth: u64) fails { SettingsError } {
+    if depth >= MAX_SETTINGS_DEPTH {
+        fail .Limit
+    }
+}
+
+priv fn count_settings_item(mut items: u64) fails { SettingsError } {
+    if items >= MAX_SETTINGS_ITEMS {
+        fail .Limit
+    }
+    items += 1
+}
+
+priv fn invalid_json(text: [u8], bad: std.json.Bad) -> SettingsError {
+    invalid_at(text, bad.at, "expected ${bad.expected}")
+}
+
+priv fn invalid_at(text: [u8], at: u64, problem: str) -> SettingsError {
+    let place = std.json.Bad { at, expected: "", found: .Other }.location(text)
+    .Invalid { message: "$problem at ${place.line}:${place.column}" }
+}

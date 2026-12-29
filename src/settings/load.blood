@@ -1,0 +1,171 @@
+namespace luau_lsp
+
+/// The settings for the file at `path`, from the nearest project configuration at or above its
+/// directory, up to `root`. Without one there are no layers. Both paths are normalized, and `path` is
+/// spelled below `root`.
+priv fn load_settings(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+) -> ProjectSettings needs { std.sys.Fs, ConfigFiles } fails { SettingsError } {
+    let .Some(config) = nearest_project(documents, root, path)? else { return ProjectSettings {} }
+    load_project(documents, root, config)?
+}
+
+/// The settings that the configuration at `path` and those it extends define, outermost base first.
+/// Looks at no other name in the directory, so it cannot tell whether `path` is ambiguous.
+priv fn load_project(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+) -> ProjectSettings needs { std.sys.Fs, ConfigFiles } fails { SettingsError } {
+    if !is_below(path, root) {
+        fail .Outside
+    }
+    let layers: Vec<ProjectLayer> = []
+    let next = path.clone()
+    loop {
+        if layers.any({ layer => layer.path == next }) {
+            fail .Cycle
+        }
+        if layers.len() == MAX_SETTINGS_DEPTH {
+            fail .Limit
+        }
+        let directory = std.path.parent(next) ?? "/"
+        let file = read_project(documents, root, directory, next)?
+        let base = inherited_path(root, directory, next, file)?
+        layers.push(ProjectLayer { path: next, directory, file })
+        let .Some(inherited) = base else { break }
+        next = inherited
+    }
+    layers.reverse()
+    ProjectSettings { layers }
+}
+
+/// The path of the configuration that applies to the file at `path`, on disk or open. A directory
+/// with two of them has none that applies, and hides those above it.
+priv fn nearest_project(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { SettingsError } {
+    if path != root && !is_below(path, root) {
+        fail .Outside
+    }
+    let directory = if path == root { path.clone() } else { std.path.parent(path) ?? "/" }
+    loop {
+        let found = try { project_in(documents, root, directory)? } catch {
+            e => fail settings_error(e),
+        }
+        if found.is_some() || directory == root {
+            return found
+        }
+        directory = std.path.parent(directory) ?? "/"
+    }
+}
+
+/// The configuration that `directory` itself holds.
+priv fn project_in(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    directory: str,
+) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let on_disk = open_directory(root, directory)?
+    defer close_opened(move on_disk)
+    let prefix = if directory == "/" { "" } else { directory }
+    let jsonc = "$prefix/${PROJECT_JSONC}"
+    let json = "$prefix/${PROJECT_JSON}"
+    let has_jsonc = has_config(documents, on_disk, jsonc)?
+    let has_json = has_config(documents, on_disk, json)?
+    if has_jsonc && has_json {
+        fail .Ambiguous
+    }
+    if has_jsonc {
+        return .Some(jsonc)
+    }
+    if has_json { .Some(json) } else { .None }
+}
+
+priv fn has_config(
+    documents: std.SecureMap<str, Document>,
+    on_disk: Option<std.os.Fd>,
+    path: str,
+) -> bool needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let source = find_config(documents, on_disk, path)?
+    let found = !(source is .Missing)
+    close_source(move source)
+    found
+}
+
+priv fn read_project(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    directory: str,
+    path: str,
+) -> ProjectFile needs { std.sys.Fs, ConfigFiles } fails { SettingsError } {
+    let on_disk = try { open_directory(root, directory)? } catch { e => fail settings_error(e) }
+    defer close_opened(move on_disk)
+    let source = try { find_config(documents, on_disk, path)? } catch { e => fail settings_error(e) }
+    defer close_source(move source)
+    try {
+        let file = parse_project(documents, source, path.ends_with(".jsonc"))?
+        validate_project(file, root, directory)?
+        file
+    } catch {
+        e => fail in_project(e, root, path),
+    }
+}
+
+priv fn parse_project(
+    documents: std.SecureMap<str, Document>,
+    source: ConfigSource,
+    jsonc: bool,
+) -> ProjectFile needs { std.sys.Fs } fails { SettingsError } {
+    match source {
+        .Missing => fail .Missing,
+        .Document(uri) => {
+            let .Some(text) = document_text(documents, uri) else { fail .Unavailable }
+            parse_settings(text, jsonc)?
+        },
+        .File(fd) => {
+            let text = try { read_config(fd)? } catch { e => fail settings_error(e) }
+            parse_settings(text, jsonc)?
+        },
+    }
+}
+
+/// The path that `file`, the configuration at `path`, extends. Never a link target or a URL: it is
+/// only ever opened as a file below `root`.
+priv fn inherited_path(root: str, directory: str, path: str, file: ProjectFile) -> Option<str>
+    fails { SettingsError }
+{
+    let .Some(target) = file.inherits else { return .None }
+    if !target.ends_with(".json") && !target.ends_with(".jsonc") {
+        let error: SettingsError = .Invalid {
+            message: "\"extends\" must be a relative path to a .json or .jsonc file",
+        }
+        fail in_project(error, root, path)
+    }
+    .Some(settings_path(root, directory, target)?)
+}
+
+/// Says which file is at fault, as it may be one that the nearest configuration only inherits.
+priv fn in_project(error: SettingsError, root: str, path: str) -> SettingsError {
+    match error {
+        .Invalid { message } => {
+            let start = if root == "/" { 1 } else { root.len() + 1 }
+            .Invalid { message: "${path[start..]}: $message" }
+        },
+        _ => error,
+    }
+}
+
+priv fn settings_error(error: ConfigError) -> SettingsError {
+    match error {
+        .Ambiguous => .Invalid {
+            message: "both ${PROJECT_JSONC} and ${PROJECT_JSON} exist in one directory",
+        },
+        .Limit => .Limit,
+        _ => .Unavailable,
+    }
+}

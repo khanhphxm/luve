@@ -1,0 +1,179 @@
+namespace luau_lsp
+
+/// Bounds the work of one match, which is at most proportional to pattern length times path length.
+priv const MAX_GLOB_BYTES: u64 = 4096
+
+/// A glob is a `/`-separated path relative to the directory of the file that declares it:
+/// - `*` matches any run of characters inside one segment, and `?` matches one character.
+/// - `**` is a whole segment that matches any number of segments, including none.
+/// - A trailing `/` means the same as a trailing `/**`: the directory and everything in it.
+/// - A leading `./` is optional.
+///
+/// Everything else is literal and case-sensitive. A leading dot needs no special pattern.
+priv fn validate_glob(pattern: str) fails { SettingsError } {
+    if pattern.len() > MAX_GLOB_BYTES {
+        fail .Limit
+    }
+    for c in pattern.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) {
+            fail .Invalid { message: "a glob cannot contain control characters" }
+        }
+    }
+    let from: u64 = glob_start(pattern)
+    if from == pattern.len() {
+        fail .Invalid { message: "a glob cannot be empty" }
+    }
+    if pattern.byte(0) == '/' || has_drive_prefix(pattern) {
+        fail invalid_glob(pattern, "must be relative to its configuration file")
+    }
+    if pattern.byte(0) == '!' {
+        fail invalid_glob(pattern, "cannot be negated with a leading '!'")
+    }
+    for at in from..pattern.len() {
+        match pattern.byte(at) {
+            '\\' => fail invalid_glob(pattern, "must separate directories with '/', not '\\'"),
+            '[' | ']' | '{' | '}' => fail invalid_glob(pattern, "cannot use brackets or braces"),
+            _ => {}
+        }
+    }
+    // A trailing slash leaves `from` at the end, so it adds no empty segment.
+    while from < pattern.len() {
+        let end = glob_segment_end(pattern, from)
+        let segment: view str = pattern[from..end]
+        if segment.is_empty() {
+            fail invalid_glob(pattern, "cannot contain an empty path segment")
+        }
+        if segment == "." || segment == ".." {
+            fail invalid_glob(pattern, "cannot contain '.' or '..' segments after a leading './'")
+        }
+        if segment != "**" && segment.contains("**") {
+            fail invalid_glob(pattern, "can use '**' only as a whole path segment")
+        }
+        from = end + 1
+    }
+}
+
+/// `pattern` has passed `validate_glob`. `relative` is normalized, uses `/`, and starts at the
+/// directory of the declaring file. An empty path or `.` is that directory itself. No glob matches
+/// a path outside it.
+priv fn glob_matches(pattern: str, relative: str) -> bool {
+    if relative == ".." || relative.starts_with("../") {
+        return false
+    }
+    // A position past the end means that no segments are left. A position at the end of `pattern`
+    // is the empty segment after a trailing slash.
+    let p = glob_start(pattern)
+    let s: u64 = if relative.is_empty() || relative == "." { relative.len() + 1 } else { 0 }
+    // Only the latest `**` needs a retry: a later one can absorb whatever an earlier one could.
+    let starred = false
+    let retry_p: u64 = 0
+    let retry_s: u64 = 0
+    while s <= relative.len() {
+        if p <= pattern.len() {
+            let p_end = glob_segment_end(pattern, p)
+            if is_globstar(pattern, p, p_end) {
+                starred = true
+                retry_p = p_end + 1
+                retry_s = s
+                p = retry_p
+                continue
+            }
+            let s_end = glob_segment_end(relative, s)
+            if glob_segment_matches(pattern, p, p_end, relative, s, s_end) {
+                p = p_end + 1
+                s = s_end + 1
+                continue
+            }
+        }
+        if !starred {
+            return false
+        }
+        retry_s = glob_segment_end(relative, retry_s) + 1
+        s = retry_s
+        p = retry_p
+    }
+    while p <= pattern.len() {
+        let p_end = glob_segment_end(pattern, p)
+        if !is_globstar(pattern, p, p_end) {
+            return false
+        }
+        p = p_end + 1
+    }
+    true
+}
+
+priv fn invalid_glob(pattern: str, reason: str) -> SettingsError {
+    .Invalid { message: "glob '$pattern' $reason" }
+}
+
+priv fn glob_start(pattern: str) -> u64 {
+    if pattern.starts_with("./") { 2 } else { 0 }
+}
+
+priv fn has_drive_prefix(pattern: str) -> bool {
+    if pattern.len() < 2 || pattern.byte(1) != ':' {
+        return false
+    }
+    let letter = pattern.byte(0)
+    (letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z')
+}
+
+priv fn glob_segment_end(path: str, from: u64) -> u64 {
+    let at = from
+    while at < path.len() && path.byte(at) != '/' {
+        at += 1
+    }
+    at
+}
+
+priv fn is_globstar(pattern: str, from: u64, end: u64) -> bool {
+    from == end || (end - from == 2 && pattern.byte(from) == '*' && pattern.byte(from + 1) == '*')
+}
+
+priv fn glob_segment_matches(
+    pattern: str,
+    p_from: u64,
+    p_end: u64,
+    path: str,
+    s_from: u64,
+    s_end: u64,
+) -> bool {
+    let p = p_from
+    let s = s_from
+    let starred = false
+    let retry_p: u64 = 0
+    let retry_s: u64 = 0
+    while s < s_end {
+        if p < p_end {
+            let c = pattern.byte(p)
+            if c == '*' {
+                p += 1
+                starred = true
+                retry_p = p
+                retry_s = s
+                continue
+            }
+            if c == '?' {
+                p += 1
+                s += std.text.decode_char(path, s).len
+                continue
+            }
+            if c == path.byte(s) {
+                p += 1
+                s += 1
+                continue
+            }
+        }
+        if !starred {
+            return false
+        }
+        // A whole character at a time, so that `?` never starts inside one.
+        retry_s += std.text.decode_char(path, retry_s).len
+        s = retry_s
+        p = retry_p
+    }
+    while p < p_end && pattern.byte(p) == '*' {
+        p += 1
+    }
+    p == p_end
+}

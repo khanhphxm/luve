@@ -1,0 +1,138 @@
+namespace luau_lsp
+
+/// A setting belongs to its declaring file even when another file inherits it. Patch zero
+/// is the file itself; later numbers are overrides in declaration order.
+@derive(Copy, Eq)
+priv struct SettingSource {
+    layer: u32,
+    patch: u32,
+}
+
+priv fn source_patch(project: ProjectSettings, at: SettingSource) -> view SettingsPatch from { project } {
+    let layer: view ProjectLayer = project.layers[at.layer.to_u64()]
+    if at.patch == 0 { return layer.file.settings }
+    let rule: view ProjectOverride = layer.file.overrides[at.patch.to_u64() - 1]
+    rule.settings
+}
+
+priv struct FileSettings {
+    environment: Environment = .Auto,
+    included: bool = true,
+    excluded: bool = false,
+    ignored: bool = false,
+    definitions: Option<SettingSource> = .None,
+    documentation: Option<SettingSource> = .None,
+    disabled_globals: Option<SettingSource> = .None,
+    api_version: Option<SettingSource> = .None,
+    security_level: SecurityLevel = .None,
+    strict_data_model_types: bool = false,
+    project: Option<SettingSource> = .None,
+    output: Option<SettingSource> = .None,
+    auto_generate: bool = false,
+    include_non_scripts: bool = true,
+    scope: IndexScope = .Auto,
+    rules: Vec<SettingSource> = [],
+}
+
+priv fn file_settings(project: ProjectSettings, path: str) -> FileSettings {
+    let result = FileSettings {}
+    for i in 0..project.layers.len() {
+        let layer: view ProjectLayer = project.layers[i]
+        let directory: view str = layer.directory
+        let relative: Option<view str> = if is_below(path, directory) {
+            .Some(path[if directory == "/" { 1 } else { directory.len() + 1 }..])
+        } else { .None }
+        for j in 0..=layer.file.overrides.len() {
+            let patch: view SettingsPatch = if j == 0 {
+                layer.file.settings
+            } else {
+                let .Some(name) = relative else { break }
+                let rule: view ProjectOverride = layer.file.overrides[j - 1]
+                if !matches_path(rule.files, name) { continue }
+                rule.settings
+            }
+            let source = SettingSource { layer: i.to_u32(), patch: j.to_u32() }
+            if patch.environment is .Some(value) { result.environment = value }
+            if patch.scope is .Some(value) { result.scope = value }
+            if patch.include is .Some(list) { result.included = relative is .Some(name) && matches_path(list, name) }
+            if patch.exclude is .Some(list) { result.excluded = relative is .Some(name) && matches_path(list, name) }
+            if patch.ignore is .Some(list) { result.ignored = relative is .Some(name) && matches_path(list, name) }
+            if patch.definitions.is_some() { result.definitions = .Some(source) }
+            if patch.documentation.is_some() { result.documentation = .Some(source) }
+            if patch.disabled_globals.is_some() { result.disabled_globals = .Some(source) }
+            if patch.api_version.is_some() { result.api_version = .Some(source) }
+            if patch.security_level is .Some(value) { result.security_level = value }
+            if patch.strict_data_model_types is .Some(value) { result.strict_data_model_types = value }
+            if patch.project.is_some() { result.project = .Some(source) }
+            if patch.output.is_some() { result.output = .Some(source) }
+            if patch.auto_generate is .Some(value) { result.auto_generate = value }
+            if patch.include_non_scripts is .Some(value) { result.include_non_scripts = value }
+            if !patch.severity.is_empty() { result.rules.push(source) }
+        }
+    }
+    result
+}
+
+priv fn matches_path(patterns: [str], path: str) -> bool {
+    for pattern in patterns {
+        if glob_matches(pattern, path) { return true }
+    }
+    false
+}
+
+priv fn severity_for(project: ProjectSettings, settings: FileSettings, code: str, fallback: Severity) -> Severity {
+    let left = settings.rules.len()
+    while left > 0 {
+        left -= 1
+        if source_patch(project, settings.rules[left]).severity.lookup(code) is .Some(level) { return level }
+    }
+    fallback
+}
+
+priv fn validate_project(file: ProjectFile, root: str, directory: str) fails { SettingsError } {
+    validate_patch(file.settings, root, directory)?
+    for rule in file.overrides {
+        for pattern in rule.files { validate_glob(pattern)? }
+        validate_patch(rule.settings, root, directory)?
+    }
+}
+
+priv fn validate_patch(patch: SettingsPatch, root: str, directory: str) fails { SettingsError } {
+    if patch.include is .Some(list) { for item in list { validate_glob(item)? } }
+    if patch.exclude is .Some(list) { for item in list { validate_glob(item)? } }
+    if patch.ignore is .Some(list) { for item in list { validate_glob(item)? } }
+    if patch.definitions is .Some(list) { for item in list { validate_input(root, directory, item, true)? } }
+    if patch.documentation is .Some(list) { for item in list { validate_input(root, directory, item, false)? } }
+    if patch.project is .Some(item) { let _ = settings_path(root, directory, item)? }
+    if patch.output is .Some(item) { let _ = settings_path(root, directory, item)? }
+}
+
+priv fn validate_input(root: str, directory: str, item: str, globs: bool) fails { SettingsError } {
+    if item.starts_with("https://") {
+        let host = item[8..]
+        if host.is_empty() || host.starts_with("/") || host.starts_with("?") || host.starts_with("#") || item.contains("\\") {
+            fail .Invalid { message: "expected an HTTPS URL with a host" }
+        }
+        for i in 0..item.len() {
+            if item.byte(i) <= 32 || item.byte(i) == 127 { fail .Invalid { message: "invalid character in HTTPS URL" } }
+        }
+        return
+    }
+    let full = settings_path(root, directory, item)?
+    if globs && (item.contains("*") || item.contains("?")) {
+        let start = if root == "/" { 1 } else { root.len() + 1 }
+        if full.len() <= start { fail .Outside }
+        validate_glob(full[start..])?
+    }
+}
+
+/// Resolving a setting never grants access. A consumer must still open its target through
+/// the workspace root, with no descendant links.
+priv fn settings_path(root: str, directory: str, item: str) -> str fails { SettingsError } {
+    if item.is_empty() || item.starts_with("/") || item.contains("\\") || item.contains(":") || item.contains("\0") {
+        fail .Outside
+    }
+    let full = std.path.normalize(std.path.join(directory, item))
+    if full != root && !is_below(full, root) { fail .Outside }
+    full
+}
