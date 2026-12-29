@@ -1,0 +1,193 @@
+namespace luau_lsp
+
+/// Opens files relative to a real directory descriptor, which `std.sys.Fs` cannot do.
+priv service ConfigFiles {
+    /// Opens `name`, a single component, in `parent`, or gives `.None` if nothing is there. Must
+    /// refuse a link, and must not wait for the other end of a FIFO.
+    fn open_in(parent: std.os.Fd, name: str, directory: bool) -> Option<std.os.Fd> from {} fails { ConfigError };
+}
+
+// `pub` because a `priv` layer can only be provided in the file that declares it.
+pub layer ConfigFiles.Host: ConfigFiles needs { std.os.Libc } {
+    fn open_in(parent: std.os.Fd, name: str, directory: bool) -> Option<std.os.Fd> fails { ConfigError } {
+        let flags = std.os.o_nofollow() | std.os.O_NONBLOCK
+        if directory {
+            flags |= std.os.o_directory()
+        }
+        try { .Some(std.os.openat(parent, name, flags, 0)?) } catch {
+            std.os.Errno { code } => if code == std.os.ENOENT { .None } else { fail .Unavailable },
+        }
+    }
+}
+
+priv linear enum ConfigSource {
+    Missing,
+    /// The URI of an open document, which takes the place of the file on disk.
+    Document(str),
+    File(std.os.Fd),
+}
+
+/// The aliases that `directory` itself defines, in `.luaurc` or `.config.luau`. `directory` is
+/// normalized, and is `root` or below it. `root` may be a symbolic link, but a link below it is
+/// refused.
+priv fn directory_aliases(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    directory: str,
+) -> Vec<Alias> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let on_disk = open_directory(root, directory)?
+    defer close_opened(move on_disk)
+    let prefix = if directory == "/" { "" } else { directory }
+    let luaurc = find_config(documents, on_disk, "$prefix/.luaurc")?
+    defer close_source(move luaurc)
+    let luau = find_config(documents, on_disk, "$prefix/.config.luau")?
+    defer close_source(move luau)
+    if luaurc is .Missing {
+        return parse_config(documents, luau, true)?
+    }
+    if !(luau is .Missing) {
+        fail .Ambiguous
+    }
+    parse_config(documents, luaurc, false)?
+}
+
+priv fn parse_config(
+    documents: std.SecureMap<str, Document>,
+    source: ConfigSource,
+    is_luau: bool,
+) -> Vec<Alias> needs { std.sys.Fs } fails { ConfigError } {
+    match source {
+        .Missing => [],
+        .Document(uri) => {
+            let .Some(text) = document_text(documents, uri) else { fail .Unavailable }
+            if is_luau { parse_luau_config(text)? } else { parse_luaurc(text)? }
+        },
+        .File(fd) => {
+            let text = read_config(fd)?
+            if is_luau { parse_luau_config(text)? } else { parse_luaurc(text)? }
+        },
+    }
+}
+
+priv fn find_config(
+    documents: std.SecureMap<str, Document>,
+    on_disk: Option<std.os.Fd>,
+    path: str,
+) -> ConfigSource needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    match overlay_for(documents, path) {
+        .Open(uri) => return .Document(uri),
+        .Unavailable => fail .Unavailable,
+        .Absent => {},
+    }
+    let .Some(parent) = on_disk else { return .Missing }
+    let fd = match move open_below(parent, path, false)? {
+        .Some(opened) => move opened,
+        .None => return .Missing,
+    }
+    match fd_kind(fd) {
+        .Some(.File) => .File(move fd),
+        // As in Luau, a directory with the name of a configuration file is not one.
+        .Some(.Dir) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Missing
+        },
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Unavailable
+        },
+    }
+}
+
+priv fn read_config(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { ConfigError } {
+    try {
+        if std.sys.Fs.stat_fd(fd)?.len <= MAX_CONFIG_BYTES {
+            return std.sys.Fs.read_regular_bounded_fd(fd, MAX_CONFIG_BYTES)?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    fail .Limit
+}
+
+/// `.None` if `directory` is not on disk, as when only open documents lie in it. Each component is
+/// opened from the one before, so replacing one with a link meanwhile cannot lead out of `root`.
+priv fn open_directory(root: str, directory: str) -> Option<std.os.Fd>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    if directory != root && !is_below(directory, root) {
+        fail .Unavailable
+    }
+    let fd = match move open_path(root, .ReadNonBlock)? {
+        .Some(opened) => require_directory(move opened)?,
+        .None => return .None,
+    }
+    for end in root.len() + 1..=directory.len() {
+        if end < directory.len() && directory.byte(end) != '/' {
+            continue
+        }
+        let next = try open_below(fd, directory[0..end], true)
+        std.sys.Fs.close_quiet(move fd)
+        fd = match move next? {
+            .Some(child) => require_directory(move child)?,
+            .None => return .None,
+        }
+    }
+    .Some(move fd)
+}
+
+priv fn require_directory(move fd: std.os.Fd) -> std.os.Fd needs { std.sys.Fs } fails { ConfigError } {
+    if fd_kind(fd) == .Some(.Dir) {
+        return move fd
+    }
+    std.sys.Fs.close_quiet(move fd)
+    fail .Unavailable
+}
+
+/// Opens the last component of `path` in `parent`, the directory that holds it.
+priv fn open_below(parent: std.os.Fd, path: str, directory: bool) -> Option<std.os.Fd>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let .Some(slash) = std.bytes.rfind_byte(path, '/') else { fail .Unavailable }
+    let name = path[slash + 1..]
+    if name == ".." {
+        fail .Unavailable
+    }
+    // Only an in-memory file system may look up the whole path again. On a real one, a directory
+    // can be replaced with a link after it was opened.
+    if std.sys.Fs.native_fd(parent).is_some() {
+        ConfigFiles.open_in(parent, name, directory)?
+    } else {
+        open_path(path, .ReadNonBlockNoFollow)?
+    }
+}
+
+priv fn open_path(path: str, how: std.sys.OpenHow) -> Option<std.os.Fd>
+    needs { std.sys.Fs }
+    fails { ConfigError }
+{
+    try { .Some(std.sys.Fs.open(path, how)?) } catch {
+        std.sys.IoError { kind, .. } => if kind == .NotFound { .None } else { fail .Unavailable },
+    }
+}
+
+priv fn fd_kind(fd: std.os.Fd) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_fd(fd)?.kind) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn close_source(move source: ConfigSource) needs { std.sys.Fs } {
+    match move source {
+        .File(fd) => std.sys.Fs.close_quiet(move fd),
+        .Missing | .Document(_) => {},
+    }
+}
+
+priv fn close_opened(move opened: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move opened {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {},
+    }
+}
