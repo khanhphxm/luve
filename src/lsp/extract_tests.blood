@@ -1,0 +1,472 @@
+namespace luau_lsp
+
+priv fn global_names(document: Document) -> Vec<str> {
+    let names: Vec<str> = []
+    for reference in document.resolution.references {
+        if reference.target != .Global { continue }
+        let name = std.text.from_utf8_lossy(name_text(parsed_file(document), reference.token))
+        if !names.contains(name) { names.push(name) }
+    }
+    names
+}
+
+/// What extracting the text between the two `^` of `marked` to a variable and to a function gives,
+/// each `-` if it is not offered.
+priv fn extracted(marked: str) -> (str, str)
+    fails { NotFound, std.sys.IoError, jsonrpc.RpcError }
+{
+    let first = marked.find("^")?
+    let second = marked.find_from("^", first + 1)?
+    let source = "${marked[..first]}${marked[first + 1..second]}${marked[second + 1..]}"
+    let document = resolved_text(source)?
+    assert document.tree.errors.is_empty()
+    let globals = global_names(document)
+    let range = ByteSpan { start: first.to_u32(), end: second.to_u32() - 1 }
+    let actions = provide { std.sys.Random.Fixed } { extract_actions(document, range)? }
+    let results = ("-", "-")
+    for action in actions {
+        assert action.kind == "refactor.extract"
+        let text = ""
+        let at: u64 = 0
+        for i in 0..action.changes.len() {
+            let span = action.changes[i].span
+            // Changes at one place have no certain order.
+            assert i == 0 || span.start.to_u64() > at
+            text.push(source[at..span.start.to_u64()])
+            text.push(action.changes[i].text)
+            at = span.end.to_u64()
+        }
+        text.push(source[at..])
+        let after = resolved_text(text)?
+        assert after.tree.errors.is_empty() && after.resolution.errors.is_empty()
+        // A variable that is no longer visible would become a global.
+        for name in global_names(after) { assert globals.contains(name) }
+        match action.title {
+            "Extract to local variable" => results.0 = text
+            "Extract to function" => results.1 = text
+            _ => assert false
+        }
+    }
+    results
+}
+
+priv fn expect_local(marked: str, expected: str) fails { NotFound, std.sys.IoError, jsonrpc.RpcError } {
+    let (local, _) = extracted(marked)?
+    assert local == expected
+}
+
+priv fn expect_function(marked: str, expected: str) fails { NotFound, std.sys.IoError, jsonrpc.RpcError } {
+    let (_, function) = extracted(marked)?
+    assert function == expected
+}
+
+test "a selected expression becomes a variable or a function" {
+    let (local, function) = extracted("--!strict\nlocal n = 2\nprint(^n + 1^)\n")?
+    assert local == "--!strict\nlocal n = 2\nlocal extracted = n + 1\nprint(extracted)\n"
+    assert function
+        == "--!strict\nlocal n = 2\nlocal function extracted(n)\n\treturn n + 1\nend\nprint(extracted(n))\n"
+}
+
+test "neither result adds a problem in strict mode" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for marked in [
+            "--!strict\nlocal n = 2\nprint(^n + 1^)\n",
+            "--!strict\nlocal t = { x = 1 }\nprint(^t.x^ * 2)\n",
+            "--!strict\nlocal function f(s: string?)\n\tif s then print(^s:upper()^, 1) end\nend\nf()\n",
+            "--!strict\nlocal n = 2\n^local a = n * 2\nprint(a)\nlocal b = a + 1^\nprint(b + 1)\n",
+            "--!strict\nlocal t: { string } = {}\n^for i, s in t do\n\tprint(i + 1, s:upper())\nend^\n",
+        ] {
+            assert offered_in_strict(marked)?.1
+        }
+    }
+}
+
+/// Whether a variable and a function are offered for `marked`, which has no problem in strict mode.
+/// What they give must not have one either.
+priv fn offered_in_strict(marked: str) -> (bool, bool)
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { NotFound, std.sys.IoError, jsonrpc.Error, jsonrpc.RpcError, std.json.Bad }
+{
+    let (local, function) = extracted(marked)?
+    for source in [marked.replace("^", ""), local.clone(), function.clone()] {
+        if source == "-" { continue }
+        let documents = no_documents()?
+        insert_document(mut documents, IMPORTER.clone(), 1, source.clone())
+        assert reported(mut documents, IMPORTER)?.is_empty()
+    }
+    (local != "-", function != "-")
+}
+
+test "a check stays in the condition when later code depends on it" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for marked in [
+            "--!strict\nlocal function f(x: number?)\n if ^x ~= nil^ then return x + 1 end\n return 0\nend\nreturn f",
+            "--!strict\nlocal function f(x: string | number)\n if ^type(x) == \"string\"^ then return #x end\n return x + 1\nend\nreturn f",
+            "--!strict\nlocal function f(x: string | number)\n if ^type(x)^ == \"string\" then return #x end\n return x + 1\nend\nreturn f",
+            "--!strict\nlocal function f(x: string | number)\n if type(x) == ^\"string\"^ then return #x end\n return x + 1\nend\nreturn f",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tif ^not x^ then return end\n\tprint(x.y)\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tif ^x == nil^ then error(\"no\") end\n\tprint(x.y)\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T)\n\tif ^x.n^ then print(x.n:upper()) end\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tif ^x and x.n^ then print(x.n:upper()) end\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tif x and ^x.n^ and x.n:upper() then print(1) end\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tprint(^x ~= nil^ and x.y)\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tprint(^x == nil^ or x.y > 1)\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tprint(if ^x ~= nil^ then x.y else 0)\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tif print then print(1) elseif ^x ~= nil^ then print(x.y) end\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\twhile ^x ~= nil^ do\n\t\tprint(x.y)\n\tend\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tassert(^x ~= nil^, \"no\")\n\tprint(x.y)\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\t^assert(x, \"no\")^\n\tprint(x.y)\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\t^if not x then error(\"no\") end^\n\tprint(x.y)\nend\nprint(f)",
+            "--!strict\ntype A = { kind: \"a\", a: number }\ntype B = { kind: \"b\", b: string }\nlocal function f(x: A | B)\n\tif ^x.kind == \"a\"^ then print(x.a + 1) end\nend\nprint(f)",
+            "--!strict\ntype A = { kind: \"a\", a: number }\ntype B = { kind: \"b\", b: string }\nlocal function f(x: A | B)\n\tif ^x.kind^ == \"a\" then print(x.a + 1) end\nend\nprint(f)",
+        ] {
+            assert offered_in_strict(marked)? == (false, false)
+        }
+        for marked in [
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tif ^x ~= nil^ then print(1) end\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tif ^x == nil^ then print(1) end\n\tprint(x)\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(n: number)\n\tif ^n > 3^ then print(n + 1) end\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(n: number, m: number)\n\tif ^n == m^ then print(n + 1) end\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\trepeat print(1) until ^x ~= nil^\n\tprint(x)\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tlocal ok = ^x ~= nil^\n\tprint(ok, x)\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\twhile ^x == nil^ do print(1) end\n\tprint(x)\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tlocal v = if ^x ~= nil^ then 1 else 2\n\tprint(v, x)\nend\nprint(f)",
+        ] {
+            assert offered_in_strict(marked)?.1
+        }
+    }
+}
+
+test "statements stay when the code after them would lose a type" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for marked in [
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tif not x then\n\t\t^error(\"no\")^\n\tend\n\tprint(x.y)\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tif not x then\n\t\t^print(1)\n\t\tassert(false, \"no\")^\n\tend\n\tprint(x.y)\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tif not x then\n\t\t^if print then error(\"a\") else error(\"b\") end^\n\tend\n\tprint(x.y)\nend\nprint(f)",
+            "--!strict\nlocal function f(a: number): number\n\tif a > 1 then return 1 end\n\t^print(a)\n\terror(\"no\")^\nend\nprint(f)",
+            "--!strict\nlocal n\n^n = 1^\nprint(n + 1)",
+            "--!strict\nlocal n: number? = nil\n^n = 1^\nprint(n + 1)",
+            "--!strict\nlocal n: number? = nil\nn = 1\n^n += 1^\nprint(n + 1)",
+            "--!strict\nlocal n: number? = nil\nlocal function g()\n\tn = 5\n\t^print(n + 1)^\nend\ng()",
+            "--!strict\nlocal n: number? = nil\nlocal function g()\n\tif n then\n\t\t^n += 1^\n\tend\nend\ng()",
+            "--!strict\n^local t = {}^\nt.x = 1\nprint(t.x + 1)",
+            "--!strict\n^local t = {}^\ntable.insert(t, 1)\nprint(t[1] + 1)",
+        ] {
+            assert !offered_in_strict(marked)?.1
+        }
+    }
+}
+
+test "a function keeps the types that its variables have where it is called" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for marked in [
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(x: T?)\n\tprint(x and ^x.y + 1^)\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function g(x: T?)\n\treturn function()\n\t\tprint(x and ^x.y + 1^)\n\tend\nend\nprint(g)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function g(x: T?)\n\treturn function()\n\t\tif not x then return end\n\t\t^print(1)\n\t\tprint(x.y + 1)^\n\tend\nend\nprint(g)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal M = {}\nfunction M.f(self: T)\n\tprint(self.n and ^self.n .. \"a\"^)\nend\nreturn M",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function take(_: T) end\nlocal function g(x: T?)\n\t^if x then take(x) end^\n\tprint(x)\nend\nprint(g)",
+            "--!strict\nlocal t = {}\nfor i = 1, 3 do\n\t^t[i] = i^\nend\nprint(t[1] + 1)",
+            "--!strict\nlocal t = {}\n^t.x = 1^\nprint(t.x + 1)",
+            "--!strict\nlocal t = { a = {} }\n^function t.a.go(n: number) return n end^\nprint(t.a.go(1))",
+            "--!strict\nlocal n = 1\n^n = 2^\nprint(n + 1)",
+            "--!strict\nlocal function f(v: number) return v end\nlocal n = 1\n^n = n + f(2)^\nprint(n + 1)",
+            "--!strict\nlocal done: boolean = false\n^done = print ~= nil^\nprint(not done)",
+            "--!strict\nlocal sum = 0\nfor i = 1, 3 do\n\t^sum += i^\nend\nprint(sum + 1)",
+            "--!strict\nlocal function g(x: number?)\n\t^local y = x\n\tif not y then error(\"no\") end^\n\tprint(y + 1)\nend\ng()",
+            "--!strict\nlocal n: number? = 1\nif n then\n\t^n += 1^\n\tprint(n + 1)\nend",
+        ] {
+            assert offered_in_strict(marked)?.1
+        }
+    }
+}
+
+test "a table or function stays where its type is expected" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for marked in [
+            "--!strict\ntype T = { y: number, n: string? }\nlocal t: T = ^{ y = 1 }^\nprint(t)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal t: { p: T } = { p = ^{ y = 1 }^ }\nprint(t)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal t: T\nt = ^{ y = 1 }^\nprint(t)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal t: { p: T? } = {}\nt.p = ^{ y = 1 }^\nprint(t)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(): T\n\treturn ^{ y = 1 }^\nend\nprint(f)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function f(_: T) end\nf(^{ y = 1 }^)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal list: { T } = {}\ntable.insert(list, ^{ y = 1 }^)\nprint(list)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal t: T = ^if print then { y = 1 } else { y = 2 }^\nprint(t)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function each(_: (T) -> ()) end\neach(^function(t) t.n = \"x\" end^)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function each(_: () -> T) end\neach(^function() return { y = 1 } end^)",
+            "--!strict\ntype T = { y: number, n: string? }\nlocal function each(_: (T) -> T) end\neach(function(t) return ^{ y = t.y }^ end)",
+        ] {
+            assert offered_in_strict(marked)? == (false, false)
+        }
+        for marked in [
+            "--!strict\nlocal t = ^{ y = 1 }^\nprint(t)",
+            "--!strict\nprint(^{ y = 1 }^)",
+            "--!strict\nlocal function f(v) print(v) end\nf(^{ y = 1 }^)",
+            "--!strict\nlocal M = {}\nM.defaults = ^{ y = 1 }^\nprint(M.defaults.y)",
+            "--!strict\nreturn ^{ y = 1 }^",
+            "--!strict\nprint(pcall(^function() return 1 end^))",
+            "--!strict\nlocal function each(_: (number) -> ()) end\neach(^function(n: number) print(n) end^)",
+        ] {
+            assert offered_in_strict(marked)? == (true, true)
+        }
+    }
+}
+
+test "a literal stays where a variable would mean less" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for marked in [
+            "--!strict\nlocal t = { a = 1 }\nprint(t[^\"a\"^] + 1)",
+            "--!strict\nlocal function f(s: string)\n\tlocal at = s:match(^\"()\"^)\n\tif at then print(at + 1) end\nend\nprint(f)",
+            "--!strict\nlocal function f(x: number?): number\n\tif x then return 1 end\n\tassert(^false^, \"no\")\nend\nprint(f)",
+        ] {
+            assert offered_in_strict(marked)? == (false, false)
+        }
+        for marked in [
+            "--!strict\nprint(^\"a\"^)",
+            "--!strict\nprint((\"a\"):match(^\"%a+\"^))",
+            "--!strict\nprint(string.format(^\"%d\"^, 1))",
+        ] {
+            assert offered_in_strict(marked)?.0
+        }
+        for marked in [
+            "print(Instance.new(^\"Part\"^).Anchored)",
+            "print(game:GetService(^\"Players\"^).LocalPlayer)",
+            "local function f(x: Instance) if ^x:IsA(\"Part\")^ then print(x.Anchored) end end\nprint(f)",
+        ] {
+            assert roblox_issues(marked.replace("^", ""))?.is_empty() && extracted(marked)? == ("-", "-")
+        }
+    }
+}
+
+test "a new table that later code adds to only becomes a variable" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for marked in [
+            "--!strict\nlocal t = ^{}^\nt.x = 1\nprint(t.x + 1)",
+            "--!strict\nlocal M = {}\nM.d = ^{ a = 1 }^\nM.d.b = 2\nprint(M.d.b + 1)",
+            "--!strict\nlocal M = {}\nfunction M.new()\n\tlocal o = ^setmetatable({}, M)^\n\to.x = 1\n\treturn o\nend\nreturn M",
+        ] {
+            assert offered_in_strict(marked)? == (true, false)
+        }
+    }
+}
+
+test "a variable takes the layout, comments and tokens around it" {
+    expect_local("f()\r\n  -- why\r\n  g(^1  +\r\n 2^) -- after\r\n", "f()\r\n  local extracted = 1  +\r\n 2\r\n  -- why\r\n  g(extracted) -- after\r\n")?
+    expect_local("local s = \"𝄞\"; print(^s .. \"é\"^) -- after", "local s = \"𝄞\"; local extracted = s .. \"é\"; print(extracted) -- after")?
+    expect_local("--!strict\nprint(^1 + 2^)", "--!strict\nlocal extracted = 1 + 2\nprint(extracted)")?
+    expect_local("local function f(a)\n\treturn(^(a.b)^)\nend", "local function f(a)\n\tlocal extracted = (a.b)\n\treturn(extracted)\nend")?
+    expect_local("local function f(a)\n\treturn^(a.b)^\nend", "local function f(a)\n\tlocal extracted = (a.b)\n\treturn extracted\nend")?
+    expect_local("local a = ...\n;(^a.b^ or f)()", "local a = ...\n;local extracted = a.b; (extracted or f)()")?
+    expect_local("local a = ...\nf();\n(^a.b^ or f)()", "local a = ...\nf();\nlocal extracted = a.b;\n(extracted or f)()")?
+    expect_local("f^\"text\"^", "local extracted = \"text\"\nf(extracted)")?
+    expect_local("f ^{ 1 }^", "local extracted = { 1 }\nf (extracted)")?
+}
+
+/// What extracting to a function, or else to a variable, gives for those of `sources` that offer
+/// it.
+priv fn offered_among(sources: [str], function: bool) -> Vec<str>
+    fails { NotFound, std.sys.IoError, jsonrpc.RpcError }
+{
+    let offered: Vec<str> = []
+    for marked in sources {
+        let results = extracted(marked)?
+        let text = if function { results.1 } else { results.0 }
+        if text != "-" { offered.push(text) }
+    }
+    offered
+}
+
+test "the next statement does not call a new variable" {
+    let offered = offered_among([
+        "x = ^1 + 2^ (f)()",
+        "x = 1 + ^2^ (f)()",
+        "x = ^\"a\"^ (f)()",
+        "x = ^{ 1 }^(f)()",
+        "local x = ^1 + 2^ --[[why]] (f)()",
+        "do x = ^1 + 2^ (f)() end",
+    ], false)?
+    assert offered.is_empty()
+}
+
+test "the next statement does not call the result of a new function" {
+    let offered = offered_among([
+        "x = ^1 + 2^ (f)()",
+        "x = ^{ 1 }^(f)()",
+        "local x = ^1 + 2^ --[[why]] (f)()",
+        "repeat until ^1 + 2^ (f)()",
+        "local x = ^function() end^ (f)()",
+    ], true)?
+    assert offered.is_empty()
+}
+
+test "the next statement does not call what new statements give" {
+    let offered = offered_among([
+        "^x = 1^ (f)()",
+        "^x = 1^ --[[why]] (f)()",
+        "^y = 2 x = 1^ (f)()",
+        "^do g() end^(f)()",
+    ], true)?
+    assert offered.is_empty()
+}
+
+test "the next statement does not call the value of a variable that it uses" {
+    expect_function("^local x = 1^ (f)(x)", "-")?
+}
+
+test "a parenthesis that cannot call what is new does not matter" {
+    let sum = "local function extracted()\n\treturn 1 + 2\nend\n"
+    let cases: Vec<(str, str, str)> = [
+        ("x = ^1 + 2^; (f)()", "local extracted = 1 + 2\nx = extracted; (f)()", "${sum}x = extracted(); (f)()"),
+        (
+            "x = ^1 + 2^ --[[why]]; (f)()",
+            "local extracted = 1 + 2\nx = extracted --[[why]]; (f)()",
+            "${sum}x = extracted() --[[why]]; (f)()",
+        ),
+        ("x = ^1 + 2^ f()", "local extracted = 1 + 2\nx = extracted f()", "${sum}x = extracted() f()"),
+        ("^x = 1^; (f)()", "-", "local function extracted()\n\tx = 1\nend\nextracted(); (f)()"),
+        ("^x = 1;^ (f)()", "-", "local function extracted()\n\tx = 1\nend\nextracted(); (f)()"),
+        // These are calls already.
+        ("x = f^\"a\"^ (g)", "local extracted = \"a\"\nx = f(extracted) (g)", "-"),
+        (
+            "local a = ...\nx = ^(a.b)^ (f)",
+            "local a = ...\nlocal extracted = (a.b)\nx = extracted (f)",
+            "local a = ...\nlocal function extracted(a)\n\treturn (a.b)\nend\nx = extracted(a) (f)",
+        ),
+    ]
+    for (marked, local, function) in cases {
+        assert extracted(marked)? == (local.clone(), function.clone())
+    }
+}
+
+test "a new name is not one that the file uses" {
+    expect_local("local extracted = 3\nprint(^1 + 2^, extracted2)", "local extracted = 3\nlocal extracted3 = 1 + 2\nprint(extracted3, extracted2)")?
+    expect_function("print(^1 + 2^)\nlocal extracted = 3", "local function extracted2()\n\treturn 1 + 2\nend\nprint(extracted2())\nlocal extracted = 3")?
+}
+
+test "a variable is offered where its value is needed once and nothing before it matters" {
+    for (marked, expected) in [
+        ("local a = ...\nprint(^a.b.c^)", "local a = ...\nlocal extracted = a.b.c\nprint(extracted)"),
+        ("local a = ...\na:go(1, ^a.b^)", "local a = ...\nlocal extracted = a.b\na:go(1, extracted)"),
+        ("print(math.max(^f()^, 2))", "local extracted = f()\nprint(math.max(extracted, 2))"),
+        ("local a, i = ...\na[i] = ^f(i)^", "local a, i = ...\nlocal extracted = f(i)\na[i] = extracted"),
+        ("local a = ...\na[^f()^] = 1", "local a = ...\nlocal extracted = f()\na[extracted] = 1"),
+        ("local a, b = ...\nif ^a.b^ then f() elseif b.c then g() end", "local a, b = ...\nlocal extracted = a.b\nif extracted then f() elseif b.c then g() end"),
+        ("local a = ...\nif local x = ^a.b^ then x() end", "local a = ...\nlocal extracted = a.b\nif local x = extracted then x() end"),
+        ("for i = 1, ^f()^ do print(i) end", "local extracted = f()\nfor i = 1, extracted do print(i) end"),
+        ("local a = ^f()^", "local extracted = f()\nlocal a = extracted"),
+        ("local a = ...\nreturn (^a.b^ + a.c) * 2", "local a = ...\nlocal extracted = a.b\nreturn (extracted + a.c) * 2"),
+        ("local x = 1\nx += ^f()^\nprint(x)", "local x = 1\nlocal extracted = f()\nx += extracted\nprint(x)"),
+        ("print(f(), ^2 * 3^)", "local extracted = 2 * 3\nprint(f(), extracted)"),
+    ] {
+        expect_local(marked, expected)?
+    }
+}
+
+test "a variable is not offered when the value would come earlier, more or less often" {
+    for marked in [
+        // Something before it may do things or change with it.
+        "print(f(), ^g()^)", "local a = ...\nprint(a.b, ^a.c^)", "f()(^g()^)", "local a = ...\nlocal t = { a.b, ^f()^ }",
+        "local a = ...\na.b[^f()^] = 1", "local a = ...\na.b += ^f()^", "local a = ...\na.b.c, a.d = 1, ^f()^",
+        "local a = ...\nprint(`{a.b} {^f()^}`)", "print(1 + f() + ^g()^)",
+        "local x = 1\nlocal function f() x = 2 return 1 end\nprint(x + ^f()^)",
+        "function print() end\nprint(^f()^, 1)", "setfenv(1, {})\nprint(^f()^, 1)",
+        // Only some of the time.
+        "local a = ...\nreturn a and ^a.b^", "local a = ...\nreturn a or ^1 + 2^", "local a = ...\nreturn if a then ^a.b^ else 1",
+        "local a = ...\nif a then f() elseif ^a.b^ then g() end",
+        // Again and again.
+        "while ^f()^ do g() end", "repeat local x = f() until ^x.y^",
+        // All of its values.
+        "print(^f()^)", "return ^f()^", "local a, b = ^f()^", "local t = { ^f()^ }", "for k in ^f()^ do print(k) end",
+        "local function f(...) print(1, ^...^) end",
+    ] {
+        expect_local(marked, "-")?
+    }
+}
+
+test "a selection that is not one whole value offers nothing" {
+    for marked in [
+        "local n = 2\nprint(n^ + 1^)", "local a, b = ...\nprint(a + ^b + 1^)", "local name = 1\nprint(na^me + 1^)",
+        "local n = 2\nprint(^^n + 1)", "print(1)^\n\n^", "local n = 2\nprint(^n^)", "local n = 2\nprint(^(n :: any)^)",
+        "print(^1 + --[[why]] 2^)", "^print(1) -- why^\nprint(2)", "^print(1)\nprint(^2)", "print(^1 + 2)\nprint(3)^",
+        "local a = ...\n^a.b^ = 1", "local a = ...\n^a.b^ += 1", "local t: typeof(^f()^) = nil",
+        "local M = require(^script.Parent.M^)", "local M = ^require(\"./M\")^", "^local M = require(\"./M\")^\nprint(M)",
+        "local a = ...\n^a:go^()", "type function f(t)\n\treturn ^types.unionof(t, t)^\nend",
+    ] {
+        let source = marked
+        // A selection of nothing has its two marks side by side.
+        assert extracted(source)? == ("-", "-")
+    }
+}
+
+test "a function is called where the expression was" {
+    for (marked, expected) in [
+        ("while ^f(1)^ do g() end", "local function extracted()\n\treturn f(1)\nend\nwhile extracted() do g() end"),
+        ("local a = ...\nreturn a and ^a.b^", "local a = ...\nlocal function extracted(a)\n\treturn a.b\nend\nreturn a and extracted(a)"),
+        ("print(f(), ^g()^)", "local function extracted()\n\treturn g()\nend\nprint(f(), extracted())"),
+        ("repeat local x = f() until ^x.y^", "local function extracted(x)\n\treturn x.y\nend\nrepeat local x = f() until extracted(x)"),
+        ("local function f(a, ...)\n    return ^g(a, ...)^\nend", "local function f(a, ...)\n    local function extracted(a, ...)\n        return g(a, ...)\n    end\n    return extracted(a, ...)\nend"),
+        ("local M = {}\nfunction M:f(n)\n\treturn ^self.x + n^\nend", "local M = {}\nfunction M:f(n)\n\tlocal function extracted(n)\n\t\treturn self.x + n\n\tend\n\treturn extracted(n)\nend"),
+        ("local up = ...\nlocal function f()\n\treturn ^up.x^\nend", "local up = ...\nlocal function f()\n\tlocal function extracted()\n\t\treturn up.x\n\tend\n\treturn extracted()\nend"),
+        ("f ^{ 1 }^", "local function extracted()\n\treturn { 1 }\nend\nf (extracted())"),
+    ] {
+        expect_function(marked, expected)?
+    }
+}
+
+test "whole statements move with what they use and give" {
+    for (marked, expected) in [
+        ("local n = 2\n^print(n)\nprint(n + 1)^\nprint(3)", "local n = 2\nlocal function extracted(n)\n\tprint(n)\n\tprint(n + 1)\nend\nextracted(n)\nprint(3)"),
+        ("local n = 2\n^local a = n * 2\nlocal b: number, c = a, 1^\nprint(b, a)", "local n = 2\nlocal function extracted(n)\n\tlocal a = n * 2\n\tlocal b: number, c = a, 1\n\treturn a, b\nend\nlocal a, b: number = extracted(n)\nprint(b, a)"),
+        ("repeat ^local x = f()^ until x", "repeat local function extracted() local x = f(); return x end; local x = extracted() until x"),
+        // An assigned variable stays the same one.
+        ("local n, sum = ...\n^sum += n^\nprint(sum)", "local n, sum = ...\nlocal function extracted(n)\n\tsum += n\nend\nextracted(n)\nprint(sum)"),
+        ("for i = 1, 3 do\n\t^for j = 1, i do\n\t\tif j == 2 then break end\n\tend^;\n\tprint(i)\nend", "for i = 1, 3 do\n\tlocal function extracted(i)\n\t\tfor j = 1, i do\n\t\t\tif j == 2 then break end\n\t\tend\n\tend\n\textracted(i);\n\tprint(i)\nend"),
+        ("local a = ...\n^local s = [[\nx]]\na(s)^", "local a = ...\nlocal function extracted(a)\n\tlocal s = [[\nx]]\n\ta(s)\nend\nextracted(a)"),
+        ("local a = ...\r\n-- why\r\n^a()^ -- after\r\n", "local a = ...\r\nlocal function extracted(a)\r\n\ta()\r\nend\r\n-- why\r\nextracted(a) -- after\r\n"),
+        ("if f() then ^g() h()^ end", "if f() then local function extracted() g() h() end; extracted() end"),
+        ("^local function f() return f end^\nf()", "local function extracted()\n\tlocal function f() return f end\n\treturn f\nend\nlocal f = extracted()\nf()"),
+        ("local x = 1\nlocal get = function() return x end\n^x = 2^\nprint(get())", "local x = 1\nlocal get = function() return x end\nlocal function extracted()\n\tx = 2\nend\nextracted()\nprint(get())"),
+        ("local M = ...\nlocal v = nil\n^print(v :: M.T)^", "local M = ...\nlocal v = nil\nlocal function extracted(v)\n\tprint(v :: M.T)\nend\nextracted(v)"),
+    ] {
+        expect_function(marked, expected)?
+    }
+}
+
+test "statements stay when moving them would change what they do" {
+    for marked in [
+        "local a = ...\n^if a then return 1 end^\nprint(a)", "local function f()\n\t^return 1^\nend",
+        "while true do\n\t^if f() then break end^\nend", "while true do\n\t^f()\n\tcontinue^\nend",
+        // The closure and the code after it share the variable.
+        "^local x = 1\nlocal function f() return x end^\nx = 2\nprint(f())",
+        "local x = 1\nlocal function f() x = 2 return 1 end\n^print(x + f())^",
+        "^type T = number^\nlocal x: T = 1", "^const x = 1^\nprint(x)", "^export type T = number^",
+        "^type T = number\nlocal x: T = 1^\nprint(x)",
+        // The function would be declared where the variable is not visible yet.
+        "repeat\n\tlocal x = f()\n\tx = x + 1\n\tg(function() return x end)\nuntil ^x.y^",
+        // These look at who called.
+        "local function f()\n\t^error(\"no\", 2)^\nend", "local function f()\n\t^print(debug.traceback())^\nend",
+        "local function f()\n\t^setfenv(2, {})^\nend",
+    ] {
+        assert extracted(marked)?.1 == "-"
+    }
+}
+
+test "a function that is nearly out of locals gets no more" {
+    let source = ""
+    for i in 0..180 { source.push("local v$i = $i\n") }
+    assert extracted("${source}print(^1 + 2^)")? == ("-", "-")
+    assert extracted("${source}local function f()\n\tprint(^1 + 2^)\nend")?.0 != "-"
+}
+
+test "code at the nesting limit is not made deeper" {
+    // The limit is on what the parser accepts, so find it from what it does.
+    let depth: u64 = 1
+    loop {
+        let nested = "${"do ".repeat(depth)}print(1 + 2)${" end".repeat(depth)}"
+        if !resolved_text(nested)?.tree.errors.is_empty() { break }
+        depth += 1
+    }
+    let deepest = depth - 1
+    let marked = "${"do ".repeat(deepest)}print(^1 + 2^)${" end".repeat(deepest)}"
+    let (local, function) = extracted(marked)?
+    assert local != "-" && function == "-"
+}

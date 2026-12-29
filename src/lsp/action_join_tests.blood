@@ -1,0 +1,232 @@
+namespace luau_lsp
+
+@derive(std.Json)
+priv struct JoinedAction {
+    title: str,
+    kind: str,
+    data: Option<OfferTicket> = .None,
+    edit: Option<ActionEdit> = .None,
+}
+
+priv const EVERY_KIND: str = "\"quickfix\",\"refactor\",\"source\""
+
+/// A server for a client that takes versioned edits, with a module `Helper` beside `IMPORTER`.
+priv fn joined_server(lazy: bool) -> Server needs { std.sys.Fs } fails { std.sys.IoError } {
+    let server = files_server([("/w/Helper.luau", "return { x = 1 }")])?
+    server.code_actions = true
+    server.resolve_actions = lazy
+    server.document_changes = true
+    server
+}
+
+/// Opens `source` as version 3 of `uri`.
+priv fn open_joined(mut server: Server, uri: str, source: str) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let escaped = source.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+    notify(mut server, did_open(uri, 3, escaped))
+}
+
+priv fn joined_actions(mut server: Server, uri: str, range: str, only: str) -> Vec<JoinedAction>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error, std.json.Bad }
+{
+    let context = "{\"diagnostics\":[],\"only\":[$only]}"
+    let .Result { raw } = action_outcome(mut server, uri, range, context)? else { assert false }
+    std.json.decode<Vec<JoinedAction>>(raw)?
+}
+
+/// The text of `marked` without its two `^`, and the range between them.
+priv fn between_carets(marked: str) -> (str, str) fails { NotFound, std.json.Bad } {
+    let (rest, first) = at_caret(marked)?
+    let (source, second) = at_caret(rest)?
+    let start = std.json.decode<Range>(first)?.start
+    let end = std.json.decode<Range>(second)?.end
+    (source, std.json.encode(Range { start, end }))
+}
+
+/// What `edit`, which has to be for version 3 of `IMPORTER` alone, turns `source` into.
+priv fn versioned_text(source: str, edit: Option<ActionEdit>) -> str fails { std.Malformed } {
+    let .Some(found) = edit else { assert false }
+    assert found.changes.is_none()
+    let .Some(files) = found.documentChanges else { assert false }
+    assert files.len() == 1 && files[0].textDocument.uri == IMPORTER && files[0].textDocument.version == 3
+    let changes: Map<str, Vec<OfferedEdit>> = []
+    changes.insert(IMPORTER.clone(), files[0].edits.clone())
+    applied(source, OfferedAction { title: "", kind: "", edit: ActionEdit { changes: .Some(changes) } })?
+}
+
+/// Marked sources, each with the kind to ask for and the title and result of one action.
+priv const JOINED: [(str, str, str, str); 5] = [
+    (
+        "local n = 2\nprint(^n + 1^)\n", REFACTOR_EXTRACT, "Extract to local variable",
+        "local n = 2\nlocal extracted = n + 1\nprint(extracted)\n",
+    ),
+    (
+        "local n = 2\nprint(^n + 1^)\n", REFACTOR_EXTRACT, "Extract to function",
+        "local n = 2\nlocal function extracted(n)\n\treturn n + 1\nend\nprint(extracted(n))\n",
+    ),
+    ("local count = 10\nprint(^count^)\n", INLINE, "Inline variable 'count'", "print(10)\n"),
+    (
+        "--!strict\n^^print(Helper.x)\n", ADD_MISSING_REQUIRES, "Add all missing requires",
+        "--!strict\nlocal Helper = require(\"./Helper\")\nprint(Helper.x)\n",
+    ),
+    ("^^local unused = 1\nprint(2)\n", REMOVE_UNUSED, "Remove all unused code", "print(2)\n"),
+]
+
+test "each refactoring and bulk action resolves to the edit that other clients get at once" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for (marked, kind, title, expected) in JOINED {
+            let (source, range) = between_carets(marked)?
+            for lazy in [false, true] {
+                let server = joined_server(lazy)?
+                open_joined(mut server, IMPORTER, source)
+                let listed = joined_actions(mut server, IMPORTER, range, "\"$kind\"")?
+                assert listed.all({ action => action.kind == kind })
+                let .Some(at) = listed.find_index({ action => action.title == title }) else { assert false }
+                assert listed[at].data.is_some() == lazy && listed[at].edit.is_none() == lazy
+                if !lazy {
+                    assert versioned_text(source, listed[at].edit)? == expected
+                    continue
+                }
+                let sent = std.json.encode(listed[at])
+                for _ in 0..2 {
+                    let .Result { raw } = resolve_outcome(mut server, sent)? else { assert false }
+                    assert versioned_text(source, std.json.decode<JoinedAction>(raw)?.edit)? == expected
+                }
+            }
+        }
+    }
+}
+
+test "a refactoring or bulk action is refused if it is forged or its document has changed" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for (marked, kind, title, _) in JOINED {
+            let (source, range) = between_carets(marked)?
+            let server = joined_server(true)?
+            open_joined(mut server, IMPORTER, source)
+            let listed = joined_actions(mut server, IMPORTER, range, "\"$kind\"")?
+            let .Some(at) = listed.find_index({ action => action.title == title }) else { assert false }
+            let sent = std.json.encode(listed[at])
+            assert resolve_code(mut server, sent.replace(title, "Sort service imports"))? == -32602
+            assert resolve_code(mut server, sent.replace(kind, ORGANIZE_IMPORTS))? == -32602
+            assert resolve_code(mut server, sent)? == 0
+            // The same text again is still another version.
+            notify(mut server, did_change(IMPORTER, 4, source.replace("\"", "\\\"").replace("\n", "\\n")))
+            assert resolve_code(mut server, sent)? == CONTENT_MODIFIED
+        }
+    }
+}
+
+test "imports are refused once a module that they need is gone" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = joined_server(true)?
+        open_joined(mut server, IMPORTER, "--!strict\nprint(Helper.x)\n")
+        let listed = joined_actions(mut server, IMPORTER, TOP, "\"$ADD_MISSING_REQUIRES\"")?
+        assert listed.len() == 1
+        std.sys.Fs.remove("/w/Helper.luau")?
+        notify(mut server, r#"{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"type":3,"uri":"file:///w/Helper.luau"}]}}"#)
+        assert resolve_code(mut server, std.json.encode(listed[0]))? == CONTENT_MODIFIED
+    }
+}
+
+test "clients whose edits have no version only get the actions that they had" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for (marked, _, _, _) in JOINED {
+            let (source, range) = between_carets(marked)?
+            for lazy in [false, true] {
+                let server = joined_server(lazy)?
+                server.document_changes = false
+                open_joined(mut server, IMPORTER, source)
+                let listed = joined_actions(mut server, IMPORTER, range, EVERY_KIND)?
+                assert listed.all({ action => action.kind == QUICK_FIX })
+            }
+        }
+    }
+}
+
+test "the kinds asked for decide between fixes, refactorings and bulk actions" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = joined_server(false)?
+        // Has an unused variable, an unknown global, and at the caret a variable that can be inlined.
+        let (source, range) = at_caret("--!strict\nlocal unused = 1\nlocal count = 2\nprint(Helper.x, count^)\n")?
+        open_joined(mut server, IMPORTER, source)
+        for (only, expected) in [
+            ("", INLINE),
+            ("\"refactor\"", INLINE),
+            ("\"refactor.extract\"", ""),
+            ("\"source.fixAll\"", "$ADD_MISSING_REQUIRES $REMOVE_UNUSED"),
+            ("\"source\"", "$ADD_MISSING_REQUIRES $REMOVE_UNUSED"),
+            ("\"$REMOVE_UNUSED\"", REMOVE_UNUSED),
+            ("\"$ADD_MISSING_REQUIRES\"", ADD_MISSING_REQUIRES),
+            ("\"source.organizeImports\"", ""),
+            ("\"quickfix\"", ""),
+        ] {
+            let kinds = [action.kind.clone() for action in joined_actions(mut server, IMPORTER, range, only)?]
+            assert std.text.join(kinds, " ") == expected
+        }
+    }
+}
+
+/// `count` unused variables before a statement that stays.
+priv fn unused_source(count: u64) -> str {
+    let source = ""
+    for i in 0..count { source.push("local unused$i = $i\n") }
+    source.push("print(2)\n")
+    source
+}
+
+test "a bulk action covers every problem, and is not offered if the report leaves some out" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for settings in ["{}", "{\"diagnostics\":{\"severity\":{\"too-many-errors\":\"off\"}}}"] {
+            for (count, offered) in [(MAX_FIXED_PROBLEMS + 4, true), (MAX_DIAGNOSTICS + 20, false)] {
+                let server = joined_server(false)?
+                std.sys.write_text("/w/luau-lsp.json", settings)?
+                let source = unused_source(count)
+                open_joined(mut server, IMPORTER, source)
+                let listed = joined_actions(mut server, IMPORTER, TOP, "\"$REMOVE_UNUSED\"")?
+                assert listed.len() == (if offered { 1 } else { 0 })
+                if offered { assert versioned_text(source, listed[0].edit)? == "print(2)\n" }
+            }
+        }
+    }
+}
+
+test "there are no actions for a file that holds data, even if it is valid Luau" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let (source, range) = between_carets("local unused = 1\nlocal n = 2\nprint(^n^ + 1)\n")?
+        for (uri, holds_data) in [
+            ("file:///w/Data.luau", false),
+            ("untitled:Untitled-1", false),
+            ("file:///w/Data.toml", true),
+            ("file:///w/Data.yaml", true),
+            ("file:///w/Data.yml", true),
+            ("file:///w/Data.json", true),
+            ("file:///w/Data.jsonc", true),
+            ("file:///w/default.project.json", true),
+            ("file:///w/init.meta.json", true),
+            ("file:///w/.luaurc", true),
+            ("untitled:Data.toml", true),
+            ("untitled:Data.toml?draft", true),
+        ] {
+            let server = joined_server(false)?
+            open_joined(mut server, uri, source)
+            assert joined_actions(mut server, uri, range, EVERY_KIND)?.is_empty() == holds_data
+        }
+    }
+}
+
+test "comments, exports and calls stay as they are" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for source in [
+            "local kept = 1 -- why it is here\nprint(2)\n",
+            "-- why it is here\nlocal kept = 1\nprint(2)\n",
+            "local kept = print(1)\n",
+            "local kept = require(\"./Helper\")\nprint(2)\n",
+            "export type Kept = number\nreturn {}\n",
+            "function Kept() end\n",
+        ] {
+            let server = joined_server(false)?
+            open_joined(mut server, IMPORTER, source)
+            assert joined_actions(mut server, IMPORTER, TOP, "\"refactor\",\"source\"")?.is_empty()
+        }
+    }
+}

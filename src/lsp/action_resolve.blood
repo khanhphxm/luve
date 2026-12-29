@@ -1,0 +1,154 @@
+namespace luau_lsp
+
+/// The most offers that are remembered. The client resolves actions of the last few lists.
+priv const MAX_OFFERS: u64 = 64
+
+/// An action that the client was sent without its edit.
+priv struct ActionOffer {
+    serial: u64,
+    uri: str,
+    range: ByteSpan,
+    kind: str,
+    title: str,
+    /// See `action_digest`.
+    digest: [u8; 32],
+}
+
+priv struct ActionOffers {
+    /// Tells the offers of this server from those of another one.
+    session: str,
+    issued: u64 = 0,
+    /// Oldest first. An offer goes when its document changes or closes, because a document that is
+    /// opened again can have the same version with another text.
+    kept: Vec<ActionOffer> = [],
+}
+
+/// The `data` of an action without an edit.
+@derive(std.Json)
+priv struct OfferTicket {
+    session: str,
+    offer: u64,
+}
+
+/// What a client sends back of an action. None of it is to be trusted, and an edit in it is ignored.
+@derive(std.Json)
+priv struct AskedAction {
+    title: str,
+    kind: str,
+    data: OfferTicket,
+}
+
+priv fn new_offers() -> ActionOffers needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(16) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "system random source"),
+    }
+    ActionOffers { session: std.enc.hex_str(bytes) }
+}
+
+/// Whether the client can ask for the edit of an action later, and keeps the `data` to do so.
+priv fn offers_action_resolve(capabilities: std.json.Cursor) -> bool {
+    try {
+        let .Some(support) = text_document_support(capabilities, "codeAction")? else { return false }
+        if !support.bool_or("dataSupport", false)? { return false }
+        let .Some(properties) = section(support.opt_field("resolveSupport")?, "properties")? else { return false }
+        while properties.next_elem()? is .Some(property) {
+            if std.json.key_eq(property.as_str_raw()?, "edit") { return true }
+        }
+        false
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Remembers `action` and returns the serial of its offer.
+priv fn remember_offer(
+    mut offers: ActionOffers,
+    uri: str,
+    range: ByteSpan,
+    action: CodeAction,
+    digest: [u8; 32],
+) -> u64 {
+    if offers.kept.len() == MAX_OFFERS { let _ = offers.kept.try_remove(0) }
+    offers.issued += 1
+    offers.kept.push(ActionOffer {
+        serial: offers.issued,
+        uri: uri.clone(),
+        range,
+        kind: action.kind.clone(),
+        title: action.title.clone(),
+        digest,
+    })
+    offers.issued
+}
+
+priv fn forget_offers(mut offers: ActionOffers, uri: str) {
+    offers.kept.retain() { offer => offer.uri != uri }
+}
+
+/// Stands for all that the client is told of `action`, with its edits and their version.
+priv fn action_digest(
+    server: Server,
+    document: Document,
+    uri: str,
+    action: CodeAction,
+) -> [u8; 32] fails { jsonrpc.RpcError } {
+    let w = std.json.Writer.from_bytes(std.bytes.Bytes.new())
+    write_action(mut w, server, document, uri, action, true, .None)?
+    std.hash.blake3(std.json.Writer.finish_bytes(move w))
+}
+
+/// Answers `codeAction/resolve` with the edit of an action that was offered without one. It is
+/// found again, as files and settings may have changed unseen, and has to be the same as before.
+priv fn respond_resolve(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    try {
+        answer_resolve(id, mut server, params, mut out)?
+    } catch {
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+priv fn answer_resolve(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let offer = asked_offer(server.offers, params)?
+    let actions = find_actions(mut server, offer.uri, .Some([offer.kind.clone()]), offer.range)?
+    let document = requested_document(mut server.documents, offer.uri)?
+    for action in actions {
+        if action.title != offer.title || action.kind != offer.kind { continue }
+        if action_digest(server, document, offer.uri, action)? != offer.digest { continue }
+        let w = begin_result(id, std.mem.take(mut out))
+        write_action(mut w, server, document, offer.uri, action, true, .Some(offer.serial))?
+        w.end_object()
+        out = std.json.Writer.finish_bytes(move w)
+        return
+    }
+    fail outdated_action()
+}
+
+priv fn asked_offer(offers: ActionOffers, params: [u8]) -> ActionOffer fails { jsonrpc.RpcError } {
+    let asked = std.json.decode_bytes<AskedAction>(params) catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("the action has nothing to resolve"),
+    }
+    let serial = asked.data.offer
+    if asked.data.session != offers.session || serial == 0 || serial > offers.issued {
+        fail jsonrpc.RpcError.invalid_params("the action is not from this server")
+    }
+    let .Some(at) = offers.kept.find_index({ offer => offer.serial == serial }) else { fail outdated_action() }
+    let offer: view ActionOffer = offers.kept[at]
+    if asked.title != offer.title || asked.kind != offer.kind {
+        fail jsonrpc.RpcError.invalid_params("the action is not the one that was offered")
+    }
+    offer.to_owned()
+}
+
+priv fn outdated_action() -> jsonrpc.RpcError {
+    jsonrpc.RpcError.new(CONTENT_MODIFIED, "The action is out of date. Ask for the actions again.")
+}

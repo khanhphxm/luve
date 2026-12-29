@@ -1,0 +1,189 @@
+namespace luau_lsp
+
+/// Escaped as in JSON.
+priv const UNSORTED: str = r"local RunService = game:GetService('RunService')\nlocal Players = game:GetService('Players')"
+priv const ALSO_UNSORTED: str = r"local Teams = game:GetService('Teams')\nlocal Players = game:GetService('Players')"
+
+@derive(std.Json)
+priv struct LazyAction {
+    title: str,
+    kind: str,
+    data: OfferTicket,
+    edit: Option<ActionEdit> = .None,
+}
+
+/// A server with `UNSORTED` open, for a client that resolves actions.
+priv fn resolving_server() -> Server
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { std.sys.IoError }
+{
+    let server = roblox_server()?
+    server.code_actions = true
+    server.resolve_actions = true
+    server.document_changes = true
+    notify(mut server, did_open(IMPORTER, 1, UNSORTED))
+    server
+}
+
+priv fn notify(mut server: Server, body: str) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let out = std.bytes.Bytes.new()
+    assert handle_message(std.bytes.of_str(body), mut server, mut out).is_none()
+    assert out.is_empty()
+}
+
+/// The JSON of the only action of `kind` that is offered.
+priv fn listed_action(mut server: Server, kind: str) -> str
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error }
+{
+    let context = "{\"diagnostics\":[],\"only\":[\"$kind\"]}"
+    let .Result { raw } = action_outcome(mut server, IMPORTER, TOP, context)? else { assert false }
+    raw[1..raw.len() - 1].clone()
+}
+
+priv fn resolve_outcome(mut server: Server, action: str) -> jsonrpc.Outcome
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error }
+{
+    let out = std.bytes.Bytes.new()
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"codeAction/resolve\",\"params\":$action}"
+    assert handle_message(std.bytes.of_str(body), mut server, mut out).is_none()
+    lifecycle_outcome(out)?
+}
+
+/// The error code, or 0 if the action was resolved.
+priv fn resolve_code(mut server: Server, action: str) -> i32
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error }
+{
+    let .Error { error } = resolve_outcome(mut server, action)? else { return 0 }
+    error.code
+}
+
+test "a source action comes without its edit, which resolving adds to it" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = resolving_server()?
+        let listed = listed_action(mut server, "source")?
+        let offered = std.json.decode<LazyAction>(listed)?
+        assert offered.kind == ORGANIZE_IMPORTS && offered.edit.is_none()
+        // An edit that the client sends is not what it gets back.
+        let tampered = "${listed[..listed.len() - 1]},\"edit\":{\"changes\":{\"file:///w/Other.luau\":[]}}}"
+        for sent in [listed.clone(), tampered, listed] {
+            let .Result { raw } = resolve_outcome(mut server, sent)? else { assert false }
+            let resolved = std.json.decode<LazyAction>(raw)?
+            assert resolved.title == offered.title && resolved.kind == offered.kind
+            assert resolved.data.session == offered.data.session && resolved.data.offer == offered.data.offer
+            let .Some(edit) = resolved.edit else { assert false }
+            assert edit.changes.is_none()
+            let .Some(files) = edit.documentChanges else { assert false }
+            assert files.len() == 1 && files[0].textDocument.uri == IMPORTER && files[0].textDocument.version == 1
+            assert files[0].edits.len() == 2 && files[0].edits[0].newText == "local Players = game:GetService('Players')"
+        }
+    }
+}
+
+test "an action is out of date once its document or the workspace has changed" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let folders = r#"{"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders","params":{"event":{"added":[{"uri":"file:///v","name":"v"}],"removed":[]}}}"#
+        let cases: Vec<Vec<str>> = [
+            [did_change(IMPORTER, 2, ALSO_UNSORTED)],
+            [did_change(IMPORTER, 2, UNSORTED)],
+            [did_change(IMPORTER, 2, "print(1)"), did_change(IMPORTER, 3, UNSORTED)],
+            [did_close(IMPORTER)],
+            // The version is the same as before, whatever the text is.
+            [did_close(IMPORTER), did_open(IMPORTER, 1, ALSO_UNSORTED)],
+            [did_close(IMPORTER), did_open(IMPORTER, 1, UNSORTED)],
+            [folders],
+        ]
+        for messages in cases {
+            let server = resolving_server()?
+            let listed = listed_action(mut server, "source")?
+            for message in messages { notify(mut server, message) }
+            assert resolve_code(mut server, listed)? == CONTENT_MODIFIED
+        }
+    }
+}
+
+test "an action outlives changes that do not reach its document" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = resolving_server()?
+        let listed = listed_action(mut server, "source")?
+        notify(mut server, did_open("file:///w/Other.luau", 1, UNSORTED))
+        notify(mut server, did_change("file:///w/Other.luau", 2, ALSO_UNSORTED))
+        // Older than what is open, so it is ignored.
+        notify(mut server, did_change(IMPORTER, 1, "print(1)"))
+        assert resolve_code(mut server, listed)? == 0
+    }
+}
+
+test "an action is out of date if settings that changed unseen take it away" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = resolving_server()?
+        let listed = listed_action(mut server, "source")?
+        std.sys.write_text("/w/luau-lsp.json", "{\"environment\":\"standard\"}")?
+        assert resolve_code(mut server, listed)? == CONTENT_MODIFIED
+    }
+}
+
+test "an action is out of date if finding it again gives another edit" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = resolving_server()?
+        let listed = listed_action(mut server, "source")?
+        // Without a notification, only the edit itself can tell.
+        let _ = server.documents.remove(IMPORTER)
+        server.hover_cache = .None
+        insert_document(mut server.documents, IMPORTER.clone(), 1, ALSO_UNSORTED.replace(r"\n", "\n"))
+        assert resolve_code(mut server, listed)? == CONTENT_MODIFIED
+    }
+}
+
+test "only what this server offered can be resolved, as it was offered" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = resolving_server()?
+        let listed = listed_action(mut server, "source")?
+        let offered = std.json.decode<LazyAction>(listed)?
+        let session = offered.data.session.clone()
+        let title = offered.title.clone()
+        let first = "\"offer\":${offered.data.offer}"
+        for forged in [
+            "{}",
+            "[]",
+            "{\"title\":\"$title\",\"kind\":\"$ORGANIZE_IMPORTS\"}",
+            "{\"title\":\"$title\",\"kind\":\"$ORGANIZE_IMPORTS\",\"data\":null}",
+            "{\"title\":\"$title\",\"kind\":\"$ORGANIZE_IMPORTS\",\"data\":{\"uri\":\"$IMPORTER\"}}",
+            listed.replace(session, "0123456789abcdef0123456789abcdef"),
+            listed.replace(first, "\"offer\":0"),
+            listed.replace(first, "\"offer\":-1"),
+            listed.replace(first, "\"offer\":${offered.data.offer + 1}"),
+            listed.replace(title, "Inline variable"),
+            listed.replace(ORGANIZE_IMPORTS, QUICK_FIX),
+        ] {
+            assert forged != listed
+            assert resolve_code(mut server, forged)? == -32602
+        }
+        assert resolve_code(mut server, listed)? == 0
+    }
+}
+
+test "only the latest offers are remembered" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = resolving_server()?
+        let first = listed_action(mut server, "source")?
+        let second = listed_action(mut server, "source")?
+        for _ in 1..MAX_OFFERS { let _ = listed_action(mut server, "source")? }
+        assert server.offers.kept.len() == MAX_OFFERS
+        assert resolve_code(mut server, first)? == CONTENT_MODIFIED
+        assert resolve_code(mut server, second)? == 0
+    }
+}
+
+test "quick fixes come with their edit even if the client resolves actions" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = resolving_server()?
+        server.document_changes = false
+        assert fixed(mut server, "--!strict\nprint(Players^)", "Add")?
+            == ["--!strict\nlocal Players = game:GetService(\"Players\")\nprint(Players)"]
+        assert fixed(mut server, "local count^ = 1", "Allow")? == ["--!nolint LocalUnused\nlocal count = 1"]
+        assert server.offers.issued == 0
+    }
+}

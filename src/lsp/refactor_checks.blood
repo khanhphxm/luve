@@ -1,0 +1,517 @@
+namespace luau_lsp
+
+/// A `part` of a condition that tells later code more about the type of a variable or its
+/// properties, such as `x ~= nil`. `owner` is what the condition decides: a statement, an `if`
+/// expression, a call to `assert`, or an `and` or `or` for its right side.
+@derive(Copy)
+priv struct ConditionCheck {
+    id: BindingId,
+    part: Node,
+    owner: Node,
+}
+
+/// An assignment to a variable, or to something `depth` steps inside the table that it has.
+/// `value` is what a variable gets, if that is written out.
+@derive(Copy)
+priv struct TypeWrite {
+    id: BindingId,
+    token: u32,
+    depth: u32,
+    value: Option<Node> = .None,
+}
+
+/// The code of a file that decides which type a variable has at some place, without the types.
+priv struct TypeFlow {
+    checks: Vec<ConditionCheck> = [],
+    writes: Vec<TypeWrite> = [],
+}
+
+/// The calls whose result has another type for a string written in place than for any other string.
+priv const LITERAL_CALLS: [str; 14] = [
+    "GetService", "getService", "service", "FindService", "IsA", "isA", "FindFirstChildOfClass",
+    "FindFirstAncestorOfClass", "FindFirstChildWhichIsA", "FindFirstAncestorWhichIsA", "WaitForChild",
+    "FindFirstChild", "FindFirstAncestor", "GetPropertyChangedSignal",
+]
+
+priv fn type_flow(document: Document) -> TypeFlow {
+    let tree: view Tree = document.tree
+    let flow = TypeFlow {}
+    let seen = Vec.filled(tree.nodes.len(), false)
+    // A node comes after its children, and the outermost `and` or `or` has to come first.
+    for i in 0..tree.nodes.len() {
+        let at = tree.nodes.len() - 1 - i
+        let node = tree.nodes[at]
+        let children = children_of(tree, node)
+        match node.kind {
+            .If | .IfExpr => {
+                add_checks(mut flow, mut seen, document, children[0], node, true)
+                for id in children {
+                    let branch = tree.nodes[id.to_u64()]
+                    if branch.kind == .ElseIf {
+                        add_checks(mut flow, mut seen, document, children_of(tree, branch)[0], node, true)
+                    }
+                }
+            }
+            .While => add_checks(mut flow, mut seen, document, children[0], node, true),
+            .Binary => if !seen[at] { add_checks(mut flow, mut seen, document, at.to_u32(), node, false) }
+            .Call => {
+                let arguments = last_child(tree, node)
+                let callee = ungrouped(tree, first_child(tree, node))
+                if arguments.child_count > 0 && names_global(document, callee, b"assert") {
+                    add_checks(mut flow, mut seen, document, children_of(tree, arguments)[0], node, true)
+                }
+                if arguments.child_count > 0 && callee.kind == .Member
+                    && name_text(parsed_file(document), last_child(tree, callee).first) == b"insert"
+                    && names_global(document, first_child(tree, callee), b"table")
+                {
+                    add_type_write(mut flow, document, first_child(tree, arguments), 1, .None)
+                }
+            }
+            .Assign => {
+                let targets = first_child(tree, node)
+                let values = last_child(tree, node)
+                for place in 0..targets.child_count {
+                    let value: Option<Node> = if place < values.child_count {
+                        .Some(child_at(parsed_file(document), values, place))
+                    } else {
+                        .None
+                    }
+                    add_type_write(mut flow, document, child_at(parsed_file(document), targets, place), 0, value)
+                }
+            }
+            .Function => add_type_write(mut flow, document, declared_name(tree, node), 0, .None),
+            _ => {}
+        }
+    }
+    flow
+}
+
+/// Adds what the condition at the index `at` checks. Without `decides`, only what is on the left
+/// of an `and` or `or` in there decides anything.
+priv fn add_checks(
+    mut flow: TypeFlow,
+    mut seen: Vec<bool>,
+    document: Document,
+    at: u32,
+    owner: Node,
+    decides: bool,
+) {
+    let tree: view Tree = document.tree
+    let node = tree.nodes[at.to_u64()]
+    let children = children_of(tree, node)
+    match node.kind {
+        .Group | .Cast | .Unary => add_checks(mut flow, mut seen, document, children[0], owner, decides),
+        .Name | .Member | .Index => if decides { add_check(mut flow, document, node, node, owner) }
+        .Binary => {
+            let operator = operator_kind(document, node)
+            if operator is .ReservedAnd | .ReservedOr {
+                seen[at.to_u64()] = true
+                add_checks(mut flow, mut seen, document, children[0], owner, true)
+                add_checks(mut flow, mut seen, document, children[1], owner, decides)
+            } else if decides && operator is .Equal | .NotEqual {
+                let left = first_child(tree, node)
+                let right = last_child(tree, node)
+                add_comparison(mut flow, document, left, right, node, owner)
+                add_comparison(mut flow, document, right, left, node, owner)
+            }
+        }
+        .Call => if decides {
+            let callee = first_child(tree, node)
+            if callee.kind != .Method { return }
+            let name = name_text(parsed_file(document), last_child(tree, callee).first)
+            if name == b"IsA" || name == b"isA" {
+                add_check(mut flow, document, first_child(tree, callee), node, owner)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Adds what `part` says about `target` by comparing it with `other`.
+priv fn add_comparison(mut flow: TypeFlow, document: Document, target: Node, other: Node, part: Node, owner: Node) {
+    if !is_single_value(document, other) { return }
+    let checked = ungrouped(document.tree, target)
+    if checked.kind == .Call {
+        let callee = first_child(document.tree, checked)
+        let arguments = last_child(document.tree, checked)
+        if arguments.child_count == 0
+            || !names_global(document, callee, b"type") && !names_global(document, callee, b"typeof")
+        {
+            return
+        }
+        checked = first_child(document.tree, arguments)
+    }
+    add_check(mut flow, document, checked, part, owner)
+}
+
+/// Whether the type of `node` can have no other value than the one that it has.
+priv fn is_single_value(document: Document, node: Node) -> bool {
+    let value = ungrouped(document.tree, node)
+    match value.kind {
+        .Nil | .Boolean | .String | .Cast => true,
+        .Name => {
+            let .Some(id) = binding_at(document.resolution, value.first) else { return false }
+            if annotation_on(document, id) is .Some(written) { return written.kind == .TypeSingleton }
+            let .Some(first) = initializer(document, id) else { return false }
+            ungrouped(document.tree, first).kind is .Nil | .Boolean | .String
+        }
+        _ => false,
+    }
+}
+
+priv fn add_check(mut flow: TypeFlow, document: Document, target: Node, part: Node, owner: Node) {
+    let value = bare_value(document.tree, target)
+    while value.kind is .Member | .Index {
+        // Only a constant name stands for the same property later.
+        if value.kind == .Index && last_child(document.tree, value).kind != .String { return }
+        value = bare_value(document.tree, first_child(document.tree, value))
+    }
+    if value.kind == .Name && binding_at(document.resolution, value.first) is .Some(id) {
+        flow.checks.push(ConditionCheck { id, part, owner })
+    }
+}
+
+priv fn add_type_write(mut flow: TypeFlow, document: Document, target: Node, depth: u32, value: Option<Node>) {
+    if table_place(document, target) is .Some((id, steps)) {
+        flow.writes.push(TypeWrite { id, token: target.first, depth: depth + steps, value })
+    }
+}
+
+/// The variable that `target` starts from, and how many steps inside its table `target` is.
+priv fn table_place(document: Document, target: Node) -> Option<(BindingId, u32)> {
+    let value = bare_value(document.tree, target)
+    let steps: u32 = 0
+    while value.kind is .Member | .Index | .Method {
+        steps += 1
+        value = bare_value(document.tree, first_child(document.tree, value))
+    }
+    if value.kind != .Name { return .None }
+    .Some((binding_at(document.resolution, value.first)?, steps))
+}
+
+/// Where `check` stops telling anything, as an offset. What follows an `if` statement only depends
+/// on the condition if a branch leaves or assigns to the variable.
+priv fn check_end(document: Document, check: ConditionCheck) -> u32 {
+    let tokens = document.tokens.view_of()
+    let owner = check.owner
+    let first = owner.first.to_u64()
+    let end = owner.end.to_u64()
+    let stays = match owner.kind {
+        .Binary | .IfExpr | .While => true,
+        .If => !tokens[first..end].any({ token => leaves_block(document, token) })
+            && !references_between(document.resolution, owner.first, owner.end).any({ reference =>
+                reference.access != .Read && reference.target == .Bound(check.id)
+            }),
+        _ => false,
+    }
+    if stays { return tokens[end - 1].end }
+    let around = function_scope_at(document.resolution, tokens[first].start)
+    document.resolution.scopes[around.to_u64()].end
+}
+
+priv fn leaves_block(document: Document, token: Token) -> bool {
+    if token.kind is .ReservedReturn | .ReservedBreak { return true }
+    if token.kind != .Name { return false }
+    let text = document.text.view_of()[token.start.to_u64()..token.end.to_u64()]
+    text == b"continue" || text == b"error" || text == b"assert"
+}
+
+/// The references at the tokens `first..end`.
+priv fn references_between(resolution: Resolution, first: u32, end: u32) -> [Reference] from { resolution } {
+    let references = resolution.references.view_of()
+    let from = std.slice.partition_point(references, { reference => reference.token < first })
+    let to = std.slice.partition_point(references, { reference => reference.token < end })
+    references[from..to]
+}
+
+/// Whether a name of `id` is at the token `from` or later, before the offset `end`.
+priv fn is_used_between(document: Document, id: BindingId, from: u32, end: u32) -> bool {
+    for reference in references_between(document.resolution, from, std.u32.MAX) {
+        if document.tokens[reference.token.to_u64()].start >= end { return false }
+        if reference.target == .Bound(id) { return true }
+    }
+    false
+}
+
+/// The innermost function scope around `offset`, or the whole file.
+priv fn function_scope_at(resolution: Resolution, offset: u32) -> u32 {
+    let found: u32 = 0
+    for i in 0..resolution.scopes.len() {
+        let scope = resolution.scopes[i]
+        if scope.kind == .Function && holds_offset(scope, offset) { found = i.to_u32() }
+    }
+    found
+}
+
+/// Whether a check of `id` before the token `at` still matters there, but not in a function that
+/// is declared at the offset `declared`. A function does not see the checks that come after it, nor
+/// what the function around it has checked of a variable from further out.
+priv fn is_check_lost(document: Document, flow: TypeFlow, id: BindingId, at: u32, declared: u32) -> bool {
+    let resolution: view Resolution = document.resolution
+    let tokens = document.tokens.view_of()
+    let around = resolution.scopes[function_scope_at(resolution, declared).to_u64()]
+    let outer = resolution.scopes[resolution.bindings[id.raw.to_u64()].scope.raw.to_u64()].start < around.start
+    let from = if outer { around.start } else { declared }
+    flow.checks.any({ check =>
+        check.id == id && check.part.end <= at && tokens[check.part.first.to_u64()].start >= from
+            && check_end(document, check) > tokens[at.to_u64()].start
+    })
+}
+
+/// The annotation of the variable `id`.
+priv fn annotation_on(document: Document, id: BindingId) -> Option<Node> {
+    let tree: view Tree = document.tree
+    let token = document.resolution.bindings[id.raw.to_u64()].token
+    let node = tree.nodes[tree.root.to_u64()]
+    while node.kind != .Binding || node.first != token { node = child_over(tree, node, token)? }
+    if node.child_count > 1 { .Some(last_child(tree, node)) } else { .None }
+}
+
+/// Whether the type that `annotation` names is the built-in one called `name`.
+priv fn names_builtin_type(document: Document, annotation: Node, name: [u8]) -> bool {
+    annotation.end - annotation.first == 1
+        && name_text(parsed_file(document), annotation.first) == name
+        && binding_at(document.resolution, annotation.first).is_none()
+}
+
+/// Whether no assignment can change what type `id` has.
+priv fn has_steady_type(document: Document, uses: NameUses, flow: TypeFlow, id: BindingId) -> bool {
+    if annotation_on(document, id) is .Some(annotation) {
+        for name in ["number", "string", "boolean"] {
+            if names_builtin_type(document, annotation, name) { return true }
+        }
+        return !flow.writes.any({ write => write.id == id && write.depth == 0 })
+    }
+    let first: Option<str> = if initializer(document, id) is .Some(value) {
+        constant_type(document, uses, value)
+    } else {
+        .None
+    }
+    for write in flow.writes {
+        if write.id != id || write.depth != 0 { continue }
+        let .Some(value) = write.value else { return false }
+        if is_update(document, id, value) { continue }
+        if first.is_none() || constant_type(document, uses, value) != first { return false }
+    }
+    true
+}
+
+/// Whether giving `value` to `id` is the same as an assignment like `+=`, which keeps the type.
+priv fn is_update(document: Document, id: BindingId, value: Node) -> bool {
+    let update = ungrouped(document.tree, value)
+    if update.kind != .Binary { return false }
+    let first = ungrouped(document.tree, first_child(document.tree, update))
+    first.kind == .Name && binding_at(document.resolution, first.first) == .Some(id)
+        && operator_kind(document, update) is .Plus | .Minus | .Star | .Slash | .FloorDiv | .Percent | .Caret | .Dot2
+}
+
+/// The type of `value`, if that is certain without the types of anything else.
+priv fn constant_type(document: Document, uses: NameUses, value: Node) -> Option<str> {
+    match expression_effect(parsed_file(document), document.resolution, uses, value).value {
+        .Number => .Some("number"),
+        .String => .Some("string"),
+        .Primitive if bare_value(document.tree, value).kind != .Nil => .Some("boolean"),
+        _ => .None,
+    }
+}
+
+/// Whether `value` is a new table, which gets more properties from the code after it.
+priv fn is_new_table(document: Document, value: Node) -> bool {
+    let table = ungrouped(document.tree, value)
+    table.kind == .Table
+        || table.kind == .Call && names_global(document, first_child(document.tree, table), b"setmetatable")
+}
+
+/// Whether `id` is a local without an annotation that starts as a new table.
+priv fn holds_new_table(document: Document, id: BindingId) -> bool {
+    initializer(document, id) is .Some(value) && is_new_table(document, value)
+        && annotation_on(document, id).is_none()
+}
+
+/// Whether a statement is certain to throw, in a way that Luau can tell.
+priv fn always_throws(document: Document, node: Node) -> bool {
+    let tree: view Tree = document.tree
+    match node.kind {
+        .CallStatement => {
+            let call = ungrouped(tree, first_child(tree, node))
+            if call.kind != .Call { return false }
+            let callee = ungrouped(tree, first_child(tree, call))
+            if names_global(document, callee, b"error") { return true }
+            let arguments = last_child(tree, call)
+            names_global(document, callee, b"assert")
+                && (arguments.child_count == 0 || is_false(document, first_child(tree, arguments)))
+        }
+        .Do | .Block => {
+            for id in children_of(tree, node) {
+                if always_throws(document, tree.nodes[id.to_u64()]) { return true }
+            }
+            false
+        }
+        .If => {
+            let complete = false
+            for id in children_of(tree, node) {
+                let child = tree.nodes[id.to_u64()]
+                if child.kind is .ElseIf | .Else {
+                    let .Some(block) = find_child(tree, child, .Block) else { return false }
+                    if !always_throws(document, block) { return false }
+                    complete = child.kind == .Else
+                } else if child.kind == .Block && !always_throws(document, child) {
+                    return false
+                }
+            }
+            complete
+        }
+        _ => false,
+    }
+}
+
+priv fn is_false(document: Document, node: Node) -> bool {
+    node.kind == .Boolean && document.tokens[node.first.to_u64()].kind == .ReservedFalse
+}
+
+/// What the place of an expression says about its type.
+@derive(Copy)
+priv enum ValuePlace {
+    /// Nothing.
+    Free,
+    /// Perhaps what the type has to be. Luau then reads a table or function written there as that
+    /// type, but not one that comes from a variable or a call.
+    Typed,
+    /// It goes `depth` steps inside the table of a variable without an annotation.
+    Stored(BindingId, u32),
+}
+
+/// `path` leads from the root of the tree to the expression.
+priv fn expression_place(document: Document, path: [Node]) -> ValuePlace {
+    let file = parsed_file(document)
+    let tree: view Tree = document.tree
+    let depth: u32 = 0
+    let at = path.len() - 1
+    while at > 1 {
+        let child = path[at]
+        let parent = path[at - 1]
+        let place = place_in(file, parent, child)
+        match parent.kind {
+            .Group | .Else | .Table => {}
+            .IfExpr | .ElseIf => if place == 0 { return .Free }
+            .Binary => if !(operator_kind(document, parent) is .ReservedAnd | .ReservedOr) { return .Free }
+            .Field => {
+                if child != last_child(tree, parent) { return .Free }
+                depth += 1
+            }
+            .Arguments => {
+                return if takes_any_type(document, first_child(tree, path[at - 2]), place) { .Free } else { .Typed }
+            }
+            .Values => {
+                let owner = path[at - 2]
+                if owner.kind == .Return {
+                    // The place of a function says what it returns.
+                    at -= 2
+                    while at > 0 && path[at].kind != .FunctionBody { at -= 1 }
+                    if at == 0 { return .Free }
+                    if find_child(tree, path[at], .TypeReturn).is_some() { return .Typed }
+                    if path[at - 1].kind != .FunctionExpr { return .Free }
+                    return if expression_place(document, path[..at]) is .Typed { .Typed } else { .Free }
+                }
+                if !(owner.kind is .Local | .Assign) { return .Free }
+                let .Some(targets) = find_child(tree, owner, .Bindings) else { return .Free }
+                if place >= targets.child_count { return .Free }
+                return stored_place(document, child_at(file, targets, place), depth)
+            }
+            _ => return .Free,
+        }
+        at -= 1
+    }
+    .Free
+}
+
+priv fn stored_place(document: Document, target: Node, depth: u32) -> ValuePlace {
+    if target.kind == .Binding {
+        if target.child_count > 1 { return .Typed }
+        let .Some(id) = binding_at(document.resolution, target.first) else { return .Free }
+        return .Stored(id, depth)
+    }
+    let .Some((id, steps)) = table_place(document, target) else {
+        return if target.kind == .Name { .Free } else { .Typed }
+    }
+    if annotation_on(document, id).is_some() || steps > 0 && !holds_new_table(document, id) { return .Typed }
+    .Stored(id, depth + steps)
+}
+
+/// Whether `callee` is known to say nothing about the type of its argument at `place`.
+priv fn takes_any_type(document: Document, callee: Node, place: u32) -> bool {
+    let tree: view Tree = document.tree
+    let function = ungrouped(tree, callee)
+    if function.kind != .Name { return false }
+    let .Some(id) = binding_at(document.resolution, function.first) else { return true }
+    let binding = document.resolution.bindings[id.raw.to_u64()]
+    let declaration: Option<Node> = if binding.kind == .Function {
+        if declaration_at(document, binding.token) is .Some(found) { .Some(found.node) } else { .None }
+    } else {
+        initializer(document, id)
+    }
+    let .Some(declared) = declaration else { return false }
+    let .Some(body) = find_child(tree, declared, .FunctionBody) else { return false }
+    let .Some(parameters) = find_child(tree, body, .Parameters) else { return false }
+    if place >= parameters.child_count { return false }
+    let parameter = child_at(parsed_file(document), parameters, place)
+    parameter.kind == .Binding
+        && (parameter.child_count == 1 || names_builtin_type(document, last_child(tree, parameter), b"any"))
+}
+
+/// Whether the type of `node` depends on what is expected where it is written.
+priv fn takes_expected_type(document: Document, node: Node) -> bool {
+    let tree: view Tree = document.tree
+    match node.kind {
+        .Table => true,
+        .Group | .Else | .ElseIf | .IfExpr | .Binary => {
+            if node.kind == .Binary && !(operator_kind(document, node) is .ReservedAnd | .ReservedOr) { return false }
+            for id in children_of(tree, node) {
+                if takes_expected_type(document, tree.nodes[id.to_u64()]) { return true }
+            }
+            false
+        }
+        .FunctionExpr => {
+            let .Some(body) = find_child(tree, node, .FunctionBody) else { return true }
+            if find_child(tree, body, .Parameters) is .Some(parameters) {
+                for id in children_of(tree, parameters) {
+                    let parameter = tree.nodes[id.to_u64()]
+                    if parameter.kind == .Binding && parameter.child_count == 1 { return true }
+                }
+            }
+            tree.nodes.any({ inner =>
+                inner.kind == .Return && inner.first >= node.first && inner.end <= node.end
+                    && find_child(tree, inner, .Values) is .Some(values)
+                    && children_of(tree, values).any({ id =>
+                        ungrouped(tree, tree.nodes[id.to_u64()]).kind is .Table | .FunctionExpr
+                    })
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether the string or `false` that `path` leads to means more to Luau than a variable with the
+/// same value: as the name of a property, in a call from `LITERAL_CALLS`, or in an `assert`.
+priv fn is_literal_needed(document: Document, path: [Node]) -> bool {
+    let tree: view Tree = document.tree
+    let node = path[path.len() - 1]
+    let parent = path[path.len() - 2]
+    if node.kind == .String && parent.kind == .Index { return true }
+    if parent.kind != .Arguments || !(node.kind is .String | .Boolean) { return false }
+    let callee = ungrouped(tree, first_child(tree, path[path.len() - 3]))
+    if is_false(document, node) { return names_global(document, callee, b"assert") }
+    if node.kind != .String || !(callee.kind is .Member | .Method) { return false }
+    let name = name_text(parsed_file(document), last_child(tree, callee).first)
+    let owner = first_child(tree, callee)
+    if name == b"new" { return names_global(document, owner, b"Instance") }
+    // Only `()` captures a number instead of a string.
+    if name == b"match" || name == b"gmatch" || name == b"find" {
+        return tokens_text(parsed_file(document), node.first, node.end).contains("()")
+    }
+    for known in LITERAL_CALLS {
+        let text: [u8] = known
+        if text == name { return true }
+    }
+    false
+}

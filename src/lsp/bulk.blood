@@ -1,0 +1,129 @@
+namespace luau_lsp
+
+priv const ADD_MISSING_REQUIRES: str = "source.fixAll.luau.addMissingRequires"
+priv const REMOVE_UNUSED: str = "source.fixAll.luau.removeUnused"
+
+/// How many modules one action may read to check that they can be imported.
+priv const MAX_BULK_READS: u64 = 256
+
+/// New imports that go in one place.
+priv struct ImportGroup {
+    line: ImportLine,
+    services: Vec<str> = [],
+    modules: Vec<str> = [],
+}
+
+/// The actions that fix every problem of one sort in the file, without those that would change
+/// nothing. `problems` are all that the file has. Those that do not fit its text are left out.
+priv fn bulk_actions(
+    server: Server,
+    document: Document,
+    types: LocalTypes,
+    uri: str,
+    problems: [Diagnostic],
+) -> Vec<CodeAction> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let actions: Vec<CodeAction> = []
+    if !document.tree.errors.is_empty() { return actions }
+    if add_missing_imports(server, document, types, uri, problems) is .Some(action) { actions.push(action) }
+    if remove_unused_code(document, types, problems) is .Some(action) { actions.push(action) }
+    actions
+}
+
+/// Imports each unknown name that only one service or module has. The new imports follow those that
+/// come before the first use of the name, which stay as they are.
+priv fn add_missing_imports(
+    server: Server,
+    document: Document,
+    types: LocalTypes,
+    uri: str,
+    problems: [Diagnostic],
+) -> Option<CodeAction> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let uses = missing_names(document, problems)
+    if uses.is_empty() { return .None }
+    let scope = import_scope(server, document, types, uri)
+    let choices = import_choices(server, scope, { name => uses.contains(name) })
+    if choices.is_empty() { return .None }
+    // The choice for each name, or `.None` if there are several.
+    let chosen: Map<str, Option<u64>> = []
+    for i in 0..choices.len() {
+        let name = choices[i].name.clone()
+        let choice: Option<u64> = if chosen.contains(name) { .None } else { .Some(i) }
+        chosen.insert(name, choice)
+    }
+
+    let taken = declared_values(document)
+    let reads = ModuleReads { limit: MAX_BULK_READS }
+    let groups: Vec<ImportGroup> = []
+    let added: Set<str> = []
+    for name in uses.keys_view() {
+        let .Some(.Some(i)) = chosen.lookup(name) else { continue }
+        let .Some(start) = uses.lookup(name) else { continue }
+        if taken.contains(name) || types.environment.values.contains(name) { continue }
+        let header = import_header(document, start)
+        let is_service = choices[i].source is .Service
+        let end = if is_service { header.services_end } else { header.end }
+        let .Some(line) = import_line(document, end, start) else { continue }
+        let .Some(statement) = import_statement(server, document, types, scope, header, choices[i], mut reads) else { continue }
+        let at = groups.len()
+        for j in 0..groups.len() {
+            if groups[j].line.at == line.at { at = j }
+        }
+        if at == groups.len() { groups.push(ImportGroup { line }) }
+        if is_service { groups[at].services.push(statement) } else { groups[at].modules.push(statement) }
+        let _ = added.insert(name.clone())
+    }
+    if groups.is_empty() { return .None }
+
+    std.slice.sort_by_key(mut groups, { group => group.line.at })
+    let newline = newline_of(document.text)
+    let changes: Vec<TextChange> = []
+    for group in groups {
+        let statements = group.services.clone()
+        for statement in group.modules { statements.push(statement.clone()) }
+        changes.push(TextChange {
+            span: ByteSpan { start: group.line.at, end: group.line.at },
+            text: "${group.line.before}${std.text.join(statements, newline)}${group.line.after}",
+        })
+    }
+    let fixes: Vec<Diagnostic> = []
+    for problem in problems {
+        if missing_name(document, problem) is .Some(name) && added.contains(name) { fixes.push(problem.clone()) }
+    }
+    .Some(CodeAction { title: "Add all missing requires", kind: ADD_MISSING_REQUIRES, changes, fixes })
+}
+
+/// Where each unknown global is first used, in source order. A type function cannot use the locals
+/// of the file, so nothing in one counts.
+priv fn missing_names(document: Document, problems: [Diagnostic]) -> Map<str, u32> {
+    let wanted: Set<str> = []
+    for problem in problems {
+        if missing_name(document, problem) is .Some(name) { let _ = wanted.insert(name) }
+    }
+    let uses: Map<str, u32> = []
+    if wanted.is_empty() { return uses }
+    let file = parsed_file(document)
+    for reference in document.resolution.references {
+        if reference.target != .Global { continue }
+        let token = file.tokens[reference.token.to_u64()]
+        let name = token_str(file, token)
+        if !wanted.contains(name) || uses.contains(name) { continue }
+        if barrier_at(document.resolution, token.start).raw == 0 { uses.insert(name, token.start) }
+    }
+    uses
+}
+
+/// The unknown global that `problem` is about.
+priv fn missing_name(document: Document, problem: Diagnostic) -> Option<str> {
+    if !(problem.code is "unknown-global" | "undefined-variable") { return .None }
+    let token = spanned_name(document, problem.span)?
+    if (reference_at(document.resolution, token)?).target != .Global { return .None }
+    .Some(token_str(parsed_file(document), document.tokens[token.to_u64()]))
+}
+
+/// The name that takes up exactly `span`.
+priv fn spanned_name(document: Document, span: ByteSpan) -> Option<u32> {
+    let tokens = document.tokens.view_of()
+    let i = std.slice.partition_point(tokens, { token => token.start < span.start })
+    if i == tokens.len() || tokens[i].kind != .Name { return .None }
+    if tokens[i].start == span.start && tokens[i].end == span.end { .Some(i.to_u32()) } else { .None }
+}

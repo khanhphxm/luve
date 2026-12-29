@@ -1,0 +1,258 @@
+namespace luau_lsp
+
+/// The problems of `source` as the file at `uri`, and the bulk actions for them.
+priv fn bulk_offers(mut server: Server, uri: str, source: str) -> (Vec<Diagnostic>, Vec<CodeAction>)
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { SettingsError, jsonrpc.RpcError }
+{
+    let _ = server.documents.remove(uri)
+    server.hover_cache = .None
+    insert_document(mut server.documents, uri.clone(), 1, source.clone())
+    let document = requested_document(mut server.documents, uri)?
+    let policy = report_policy(server.documents, server.roots, document.path.clone() ?? "")?
+    let (problems, _) = source_report(
+        mut server.typed, mut server.maps, mut server.hover_cache, server.roots, server.documents, document, uri, policy,
+    )
+    let types = active_types(
+        mut server.hover_cache, mut server.typed, mut server.maps, server.roots, server.documents, document, uri,
+    )
+    let actions = bulk_actions(server, document, types, uri, problems)
+    (problems, actions)
+}
+
+/// What the action of `kind` turns `source` into, or `.None` if there is none.
+priv fn bulk_text(mut server: Server, uri: str, source: str, kind: str) -> Option<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { SettingsError, jsonrpc.RpcError }
+{
+    let (_, actions) = bulk_offers(mut server, uri, source)?
+    let result: Option<str> = .None
+    for action in actions {
+        if action.kind != kind { continue }
+        assert result.is_none() && !action.changes.is_empty() && !action.fixes.is_empty()
+        let text = ""
+        let at: u64 = 0
+        for change in action.changes {
+            assert change.span.start.to_u64() >= at && change.span.end >= change.span.start
+            text.push(source[at..change.span.start.to_u64()])
+            text.push(change.text)
+            at = change.span.end.to_u64()
+        }
+        text.push(source[at..])
+        assert text != source
+        result = .Some(text)
+    }
+    result
+}
+
+/// The codes of the problems in `source`.
+priv fn problem_codes(mut server: Server, uri: str, source: str) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { SettingsError, jsonrpc.RpcError }
+{
+    let (problems, _) = bulk_offers(mut server, uri, source)?
+    [problem.code.clone() for problem in problems]
+}
+
+test "all missing modules are imported once each, after the imports that are there" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([
+            ("/w/A.luau", "return 1"),
+            ("/w/B.luau", "return 2"),
+            ("/w/Helper.luau", "return { x = 1 }"),
+            ("/w/lib/Second.luau", "return { n = 2 }"),
+        ])?
+        for (source, expected) in [
+            ("--!strict\nprint(Helper)\n", "--!strict\nlocal Helper = require(\"./Helper\")\nprint(Helper)\n"),
+            ("Helper.x = Second.n", "local Helper = require(\"./Helper\")\nlocal Second = require(\"./lib/Second\")\nHelper.x = Second.n"),
+            (
+                "--!strict\r\n-- stays\r\nlocal B = require(\"./B\") -- B first\r\nlocal A = require(\"./A\")\r\nprint(Second.n, Helper.x, Second.n, B, A)\r\n",
+                "--!strict\r\n-- stays\r\nlocal B = require(\"./B\") -- B first\r\nlocal A = require(\"./A\")\r\nlocal Second = require(\"./lib/Second\")\r\nlocal Helper = require(\"./Helper\")\r\nprint(Second.n, Helper.x, Second.n, B, A)\r\n",
+            ),
+            // The first use decides, even if it is before an import.
+            (
+                "--!strict\nprint(Helper)\nlocal A = require(\"./A\")\nprint(Helper, Second, A)",
+                "--!strict\nlocal Helper = require(\"./Helper\")\nprint(Helper)\nlocal A = require(\"./A\")\nlocal Second = require(\"./lib/Second\")\nprint(Helper, Second, A)",
+            ),
+        ] {
+            let source = if source.starts_with("--!strict") { source.clone() } else { "--!strict\n$source" }
+            let expected = if expected.starts_with("--!strict") { expected.clone() } else { "--!strict\n$expected" }
+            let text = bulk_text(mut server, IMPORTER, source, ADD_MISSING_REQUIRES)?
+            assert text == .Some(expected.clone())
+            assert problem_codes(mut server, IMPORTER, expected)?.is_empty()
+        }
+    }
+}
+
+test "missing services come before the missing modules, and both follow the settings" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = place_server()?
+        let uri = "file:///w/Client.luau"
+        let source = "--!strict\nprint(Shared, Players, Beside, RunService)"
+        assert bulk_text(mut server, uri, source, ADD_MISSING_REQUIRES)? == .Some(
+            "--!strict\nlocal Players = game:GetService(\"Players\")\nlocal RunService = game:GetService(\"RunService\")\nlocal Shared = require(game:GetService(\"ReplicatedStorage\").Shared)\nlocal Beside = require(script.Parent.Beside)\nprint(Shared, Players, Beside, RunService)",
+        )
+        server.preferences.imports = false
+        assert bulk_text(mut server, uri, source, ADD_MISSING_REQUIRES)? == .Some(
+            "--!strict\nlocal Players = game:GetService(\"Players\")\nlocal RunService = game:GetService(\"RunService\")\nprint(Shared, Players, Beside, RunService)",
+        )
+        server.preferences.services = false
+        assert bulk_text(mut server, uri, source, ADD_MISSING_REQUIRES)?.is_none()
+    }
+}
+
+test "a name is not imported in bulk if its module is unclear, loaded, or cannot be used there" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([
+            ("/w/Helper.luau", "return {}"),
+            ("/w/a/Twin.luau", "return {}"),
+            ("/w/b/Twin.luau", "return {}"),
+            ("/w/Cyclic.luau", "local main = require(\"./Main\")\nreturn main"),
+        ])?
+        for body in [
+            "print(Twin)",
+            "print(Cyclic)",
+            "local H = require(\"./Helper\")\nprint(H, Helper)",
+            "do local Helper = 1 print(Helper) end\nprint(Helper)",
+            "local require = print\nprint(require, Helper)",
+            "print(Helper) local",
+        ] {
+            assert bulk_text(mut server, IMPORTER, "--!strict\n$body", ADD_MISSING_REQUIRES)?.is_none()
+        }
+    }
+}
+
+test "more modules can be imported in bulk than one suggestion may read" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([])?
+        let source = "--!strict\n"
+        let count = MAX_IMPORT_READS + 4
+        for i in 0..count {
+            std.sys.write_text("/w/Module$i.luau", "return $i")?
+            source.push("print(Module$i)\n")
+        }
+        let .Some(text) = bulk_text(mut server, IMPORTER, source, ADD_MISSING_REQUIRES)? else { assert false }
+        assert problem_codes(mut server, IMPORTER, text)?.is_empty()
+    }
+}
+
+test "unused code goes without anything around it" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([])?
+        for (source, expected) in [
+            ("local one = 1\nlocal two = -2\nreturn 4", "return 4"),
+            ("local x = 1 print(\"kept\")", "print(\"kept\")"),
+            ("print(1) local x = 1 print(2)", "print(1) print(2)"),
+            ("print(1) local x = 1; local y = 2\r\nprint(2)\r\n", "print(1)\r\nprint(2)\r\n"),
+            ("do\r\n\tlocal x = 1;\r\n\tprint(2) -- two\r\nend\r\n", "do\r\n\tprint(2) -- two\r\nend\r\n"),
+            ("print(1) -- one\nlocal x = 1", "print(1) -- one\n"),
+            ("local a, b = 1, 2\nprint(b)", "local b = 2\nprint(b)"),
+            ("local a, b, c = 1, 2, 3\nprint(b)", "local b = 2\nprint(b)"),
+            ("local a, b: number, c\nprint(a)", "local a\nprint(a)"),
+            ("local ok, result = pcall(print)\nprint(ok)", "local ok = pcall(print)\nprint(ok)"),
+            (
+                "@native\nlocal function f(n)\n\t-- Twice\n\tlocal x = 1\n\treturn n * 2\nend\n\nprint(1)",
+                "\nprint(1)",
+            ),
+            ("local f = function() print(1) end\nprint(1)", "print(1)"),
+            ("local t = { 1, a = \"b\", [\"c\"] = { true }, [1] = not nil }\nprint(1)", "print(1)"),
+            ("local insert, day = table.insert, 24 * 60 ^ 2\nprint(1)", "print(1)"),
+        ] {
+            let text = bulk_text(mut server, IMPORTER, source, REMOVE_UNUSED)?
+            assert text == .Some(expected.clone())
+            for code in problem_codes(mut server, IMPORTER, expected)? { assert !code.ends_with("Unused") }
+        }
+        // The other one is as unused, but its value has to be worked out.
+        assert bulk_text(mut server, IMPORTER, "local a, b = 1, tick()", REMOVE_UNUSED)? == .Some("local b = tick()")
+    }
+}
+
+test "removing unused code never joins what was on either side of it" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([])?
+        let texts: Vec<str> = []
+        let expected: Vec<str> = []
+        for (source, text) in [
+            ("do local x = 1;print(\"hi\") end", "do print(\"hi\") end"),
+            ("if ok then local n = 1;go() end", "if ok then go() end"),
+            ("do local t = {}foo() end", "do foo() end"),
+            // Without a space this still parses, but no longer calls `d`.
+            ("a = b local c = 2;d()", "a = b d()"),
+            ("if a then b() else local c = 1;if d then e() end end", "if a then b() else if d then e() end end"),
+            ("do local function f() end;print(4) end", "do print(4) end"),
+            ("do local a=1;local b=2;print(3) end", "do print(3) end"),
+            ("do\tlocal a=1; \tlocal b=2;print(3) end", "do print(3) end"),
+            ("f()local x = 1;g()", "f()g()"),
+            ("local a, b = c, {}d(a)", "local a = c d(a)"),
+            ("local a, b = 1., {}d(a)", "local a = 1. d(a)"),
+            ("local a, b: {}d(a)", "local a d(a)"),
+            ("type L<T> = { T }\nlocal a: L<number>, b= {}\nprint(a)", "type L<T> = { T }\nlocal a: L<number> = {}\nprint(a)"),
+        ] {
+            assert !problem_codes(mut server, IMPORTER, source)?.contains("syntax-error")
+            texts.push(bulk_text(mut server, IMPORTER, source, REMOVE_UNUSED)? ?? "nothing removed")
+            assert !problem_codes(mut server, IMPORTER, text)?.contains("syntax-error")
+            expected.push(text.clone())
+        }
+        assert texts == expected
+    }
+}
+
+test "unused code stays if it may run something, is about a comment, or is for other files" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([("/w/A.luau", "return 1")])?
+        for source in [
+            "local A = require(\"./A\")",
+            "local a = tick()",
+            "local a = { tick() }",
+            "local a = { [nil :: any] = 1 }",
+            "local t = {}\nlocal a = t.b\nprint(t)",
+            "local t = {}\nlocal a = -t\nprint(t)",
+            "local a, b = tick()\nprint(b)",
+            "local a = 1, tick()",
+            "local a = 1\na = tick()",
+            "local a = 1 -- why",
+            "-- About a\nlocal a = 1",
+            "--- Adds\nlocal function add() end\nlocal function sub() end\nprint(sub)",
+            "local a --[[ why ]] = 1",
+            "local a = 1\n-- why\n;print(1)",
+            "print(1)\nlocal a = 1;\n(print)(1)",
+            "export local a = 1",
+            "export function f() end",
+            "function shared_name() end",
+            "local _a = 1",
+            "for i = 1, 2 do end",
+            "local function f(a) end\nf()",
+            "local a = 1 local",
+        ] {
+            assert bulk_text(mut server, IMPORTER, source, REMOVE_UNUSED)?.is_none()
+        }
+    }
+}
+
+test "the unused variables of the Selene rule are removed under its settings" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = linted_server()?
+        assert bulk_text(mut server, IMPORTER, "local count = 1\nprint(1)", REMOVE_UNUSED)? == .Some("print(1)")
+        // A call from its own body does not make a function used.
+        let recursive = "local function f(n) return f(n) end\nprint(1)"
+        assert bulk_text(mut server, IMPORTER, recursive, REMOVE_UNUSED)? == .Some("print(1)")
+        let allowed = "--# selene: allow(unused_variable)\n--!nolint LocalUnused\nlocal count = 1\nprint(1)"
+        assert bulk_text(mut server, IMPORTER, allowed, REMOVE_UNUSED)?.is_none()
+    }
+}
+
+test "problems of an earlier text change nothing" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = files_server([("/w/Helper.luau", "return {}")])?
+        let (problems, actions) = bulk_offers(mut server, IMPORTER, "--!strict\nlocal value = 10\nprint(Helper, 1, 2, 3)")?
+        assert actions.len() == 2
+        for source in ["", "--!strict\nlocal other = 5\nprint(other, 1)", "--!strict\nlocal value = 10\nprint(value , 1)"] {
+            let _ = bulk_offers(mut server, IMPORTER, source)?
+            let document = requested_document(mut server.documents, IMPORTER)?
+            let types = active_types(
+                mut server.hover_cache, mut server.typed, mut server.maps, server.roots, server.documents, document, IMPORTER,
+            )
+            assert bulk_actions(server, document, types, IMPORTER, problems).is_empty()
+        }
+    }
+}

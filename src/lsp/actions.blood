@@ -3,6 +3,9 @@ namespace luau_lsp
 priv const QUICK_FIX: str = "quickfix"
 priv const ORGANIZE_IMPORTS: str = "source.organizeImports"
 
+/// The kinds that every client is told of. `find_actions` has more for those with versioned edits.
+priv const ACTION_KINDS: [str; 2] = [QUICK_FIX, ORGANIZE_IMPORTS]
+
 /// The most problems of one request that fixes are looked for. A fix can parse other files.
 priv const MAX_FIXED_PROBLEMS: u64 = 16
 
@@ -72,12 +75,18 @@ priv fn answer_actions(
         fail jsonrpc.RpcError.invalid_params("the range ends before it starts")
     }
     let range = ByteSpan { start: start.to_u32(), end: end.to_u32() }
-    let actions = find_actions(mut server, request, range)?
+    let actions = find_actions(mut server, request.uri, request.only, range)?
     let document = requested_document(mut server.documents, request.uri)?
     let w = begin_result(id, std.mem.take(mut out))
     w.begin_array()
     for action in actions {
-        write_action(mut w, server, document, request.uri, action)?
+        if server.resolve_actions && action.kind != QUICK_FIX {
+            let digest = action_digest(server, document, request.uri, action)?
+            let serial = remember_offer(mut server.offers, request.uri, range, action, digest)
+            write_action(mut w, server, document, request.uri, action, false, .Some(serial))?
+        } else {
+            write_action(mut w, server, document, request.uri, action, true, .None)?
+        }
     }
     w.end_array()
     w.end_object()
@@ -103,24 +112,58 @@ priv fn action_request(params: [u8]) -> ActionRequest fails { std.json.Bad } {
     ActionRequest { uri: document_uri(params)?, range: cursor.field("range")?.decode<Range>()?, only }
 }
 
-/// Whether the client wants actions of `kind`, by its name or that of a kind around it. Actions
-/// for a whole file are only wanted by name.
-priv fn wants_kind(request: ActionRequest, kind: str) -> bool {
-    let .Some(only) = request.only else { return kind == QUICK_FIX }
-    only.any({ wanted => wanted.is_empty() || wanted == kind || kind.starts_with("$wanted.") })
+/// Whether the client wants actions of `kind`, by its name or that of a kind around it. An empty
+/// name or list asks for whatever fits the range, which leaves out actions for a whole file.
+priv fn wants_kind(only: Option<Vec<str>>, kind: str) -> bool {
+    let fits_range = !kind.starts_with("source.")
+    let .Some(kinds) = only else { return fits_range }
+    if kinds.is_empty() { return fits_range }
+    kinds.any({ wanted => if wanted.is_empty() { fits_range } else { wanted == kind || kind.starts_with("$wanted.") } })
 }
 
-/// Nothing for a file with syntax errors, as what its names mean is unreliable.
+/// Nothing for a file with syntax errors, as what its names mean is unreliable. Refactorings and
+/// actions for every problem are only for clients whose edits name the version that they are for.
 priv fn find_actions(
     mut server: Server,
-    request: ActionRequest,
+    uri: str,
+    only: Option<Vec<str>>,
     range: ByteSpan,
 ) -> Vec<CodeAction> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
-    let fixes = wants_kind(request, QUICK_FIX)
-    let organizes = wants_kind(request, ORGANIZE_IMPORTS)
-    if !fixes && !organizes || parse_mode(request.uri) == .Definition { return [] }
-    let document = requested_document(mut server.documents, request.uri)?
+    let fixes = wants_kind(only, QUICK_FIX)
+    let organizes = wants_kind(only, ORGANIZE_IMPORTS)
+    let versioned = server.document_changes
+    let bulk = versioned && (wants_kind(only, ADD_MISSING_REQUIRES) || wants_kind(only, REMOVE_UNUSED))
+    let inlines = versioned && wants_kind(only, INLINE)
+    let extracts = versioned && wants_kind(only, REFACTOR_EXTRACT)
+    if !(fixes || organizes || bulk || inlines || extracts) || parse_mode(uri) == .Definition { return [] }
+    if open_data(server.documents, uri) { return [] }
+    let document = requested_document(mut server.documents, uri)?
     if !document.tree.errors.is_empty() { return [] }
+    let actions: Vec<CodeAction> = []
+    if fixes || organizes || bulk {
+        actions = report_actions(mut server, uri, only, range, fixes, organizes, bulk)?
+    }
+    if inlines || extracts {
+        let document = requested_document(mut server.documents, uri)?
+        if inlines && inline_action(document, range) is .Some(action) { actions.push(action) }
+        if extracts {
+            for action in move extract_actions(document, range)? { actions.push(move action) }
+        }
+    }
+    actions
+}
+
+/// The actions that depend on the problems, types or settings of the file.
+priv fn report_actions(
+    mut server: Server,
+    uri: str,
+    only: Option<Vec<str>>,
+    range: ByteSpan,
+    fixes: bool,
+    organizes: bool,
+    bulk: bool,
+) -> Vec<CodeAction> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let document = requested_document(mut server.documents, uri)?
     let policy = if document.path is .Some(path) {
         report_policy(server.documents, server.roots, path) catch {
             error => fail jsonrpc.RpcError.new(REQUEST_FAILED, settings_message(error)),
@@ -128,21 +171,26 @@ priv fn find_actions(
     } else {
         ReportPolicy {}
     }
-    let problems: Vec<Diagnostic> = []
-    if fixes {
+    let reported: Vec<Diagnostic> = []
+    if fixes || bulk {
         // The imports of this report are left alone, as they stand for what the client was sent.
         let (found, _) = source_report(
             mut server.typed, mut server.maps, mut server.hover_cache, server.roots, server.documents, document,
-            request.uri, policy,
+            uri, policy,
         )
-        for problem in move found {
+        reported = move found
+    }
+    let problems: Vec<Diagnostic> = []
+    if fixes {
+        for problem in reported {
             if problems.len() == MAX_FIXED_PROBLEMS { break }
-            if range_meets(range, problem.span) { problems.push(move problem) }
+            if range_meets(range, problem.span) { problems.push(problem.clone()) }
         }
     }
-    if problems.is_empty() && !organizes { return [] }
+    let fixes_all = bulk && is_whole_report(reported)
+    if problems.is_empty() && !organizes && !fixes_all { return [] }
     let types = active_types(
-        mut server.hover_cache, mut server.typed, mut server.maps, server.roots, server.documents, document, request.uri,
+        mut server.hover_cache, mut server.typed, mut server.maps, server.roots, server.documents, document, uri,
     )
     let actions: Vec<CodeAction> = []
     let ignore = lint_options(policy).unused_ignore
@@ -150,9 +198,9 @@ priv fn find_actions(
         match problem.code {
             "unknown-global" | "undefined-variable" => {
                 let spelling = spelling_fix(document, types, problem)
-                let only = spelling.is_none()
+                let alone = spelling.is_none()
                 add_action(mut actions, move spelling)
-                add_action(mut actions, import_fix(server, document, types, request.uri, problem, only))
+                add_action(mut actions, import_fix(server, document, types, uri, problem, alone))
             }
             "unknown-property" | "unknown-type" => add_action(mut actions, spelling_fix(document, types, problem)),
             "unused-variable" => add_action(mut actions, unused_fix(document, problem, ignore)),
@@ -170,7 +218,18 @@ priv fn find_actions(
             actions.push(CodeAction { title: "Sort service imports", kind: ORGANIZE_IMPORTS, changes })
         }
     }
+    if fixes_all {
+        for action in move bulk_actions(server, document, types, uri, reported) {
+            if wants_kind(only, action.kind) { actions.push(move action) }
+        }
+    }
     actions
+}
+
+/// Whether no problem was left out of `report` for want of room. The settings can turn off the
+/// problem that says so, so a full report does not count as whole.
+priv fn is_whole_report(report: [Diagnostic]) -> bool {
+    report.len() < MAX_DIAGNOSTICS && !report.any({ problem => problem.code == "too-many-errors" })
 }
 
 /// Whether `span` has part of `range` in it. A cursor also counts at either end of `span`.
@@ -203,12 +262,16 @@ priv fn same_changes(a: [TextChange], b: [TextChange]) -> bool {
     true
 }
 
+/// Writes `action`, with its edit if `complete`. `offer` is the serial by which the client can ask
+/// for the edit.
 priv fn write_action(
     mut w: std.json.Writer,
     server: Server,
     document: Document,
     uri: str,
     action: CodeAction,
+    complete: bool,
+    offer: Option<u64>,
 ) fails { jsonrpc.RpcError } {
     let encoding = server.encoding
     w.begin_object()
@@ -221,6 +284,20 @@ priv fn write_action(
         write_problems(mut w, problems, uri, server.related_information, client_tags(server))?
     }
     if action.preferred { w.field_bool("isPreferred", true) }
+    if offer is .Some(serial) {
+        w.field("data", OfferTicket { session: server.offers.session.clone(), offer: serial })
+    }
+    if complete { write_edit(mut w, server, document, uri, action.changes)? }
+    w.end_object()
+}
+
+priv fn write_edit(
+    mut w: std.json.Writer,
+    server: Server,
+    document: Document,
+    uri: str,
+    changes: [TextChange],
+) fails { jsonrpc.RpcError } {
     w.key("edit")
     w.begin_object()
     if server.document_changes {
@@ -238,10 +315,9 @@ priv fn write_action(
         w.begin_object()
         w.key(uri)
     }
-    write_changes(mut w, document, encoding, action.changes)?
+    write_changes(mut w, document, server.encoding, changes)?
     w.end_object()
     if server.document_changes { w.end_array() }
-    w.end_object()
     w.end_object()
 }
 

@@ -1,0 +1,207 @@
+namespace luau_lsp
+
+/// What is certain about the type of a value. `Primitive` has no metamethods.
+@derive(Copy, Eq, Show)
+priv enum ValueCertainty {
+    Unknown,
+    Number,
+    String,
+    Primitive,
+}
+
+/// What evaluating an expression may do. `acts` is to fail or to run code from elsewhere, which
+/// any metamethod is. `reads` is to depend on something that such code can change.
+@derive(Copy)
+priv struct Effect {
+    acts: bool = false,
+    reads: bool = false,
+    value: ValueCertainty = .Unknown,
+}
+
+/// How a file uses one of its bindings. `captured` is by a function inside the one that has it.
+@derive(Copy)
+priv struct BindingUse {
+    written: bool = false,
+    captured: bool = false,
+    captured_write: bool = false,
+}
+
+/// How a file uses its names. `written_globals` are tokens, and `open_globals` says that globals
+/// may change in ways that the file does not show.
+priv struct NameUses {
+    bindings: Vec<BindingUse>,
+    written_globals: Vec<u32>,
+    open_globals: bool,
+}
+
+/// The most assigned globals that others are compared to. With more, any global may change.
+priv const MAX_WRITTEN_GLOBALS: u64 = 64
+
+priv const NO_EFFECT: Effect = Effect {}
+priv const ANY_EFFECT: Effect = Effect { acts: true, reads: true }
+
+/// The libraries that Luau makes read-only.
+priv const FROZEN_LIBRARIES: [str; 10] =
+    ["math", "string", "table", "bit32", "buffer", "coroutine", "os", "utf8", "vector", "task"]
+
+priv fn name_uses(file: ParsedFile, resolution: Resolution) -> NameUses {
+    let bindings = Vec.filled(resolution.bindings.len(), BindingUse {})
+    let written_globals: Vec<u32> = []
+    let open_globals = false
+    for reference in resolution.references {
+        let writes = reference.access != .Read
+        match reference.target {
+            .Bound(id) => {
+                let found = bindings[id.raw.to_u64()]
+                found.written = found.written || writes
+                found.captured = found.captured || reference.captured
+                found.captured_write = found.captured_write || writes && reference.captured
+                bindings[id.raw.to_u64()] = found
+            }
+            .Global => {
+                if writes { written_globals.push(reference.token) }
+                let name = name_text(file, reference.token)
+                if name == b"getfenv" || name == b"setfenv" || name == b"loadstring" || name == b"_G" {
+                    open_globals = true
+                }
+            }
+            _ => {}
+        }
+    }
+    if written_globals.len() > MAX_WRITTEN_GLOBALS { open_globals = true }
+    NameUses { bindings, written_globals, open_globals }
+}
+
+/// Whether `later` still does the same when it runs before `earlier`, and `earlier` after it.
+priv fn can_swap(earlier: Effect, later: Effect) -> bool {
+    !(later.acts && (earlier.acts || earlier.reads)) && !(earlier.acts && later.reads)
+}
+
+priv fn both_effects(a: Effect, b: Effect) -> Effect {
+    Effect { acts: a.acts || b.acts, reads: a.reads || b.reads }
+}
+
+/// What the children `from..to` of `node` do together.
+priv fn children_effect(file: ParsedFile, resolution: Resolution, uses: NameUses, node: Node, from: u32, to: u32) -> Effect {
+    let total = NO_EFFECT
+    for i in from..to {
+        total = both_effects(total, expression_effect(file, resolution, uses, child_at(file, node, i)))
+    }
+    total
+}
+
+/// Anything that is not known to be harmless counts as able to do everything. The parser's limit
+/// on nesting bounds the recursion.
+priv fn expression_effect(file: ParsedFile, resolution: Resolution, uses: NameUses, node: Node) -> Effect {
+    match node.kind {
+        .Number => Effect { value: .Number },
+        .String => Effect { value: .String },
+        .Boolean | .Nil => Effect { value: .Primitive },
+        .Vararg | .FunctionExpr | .StringPart | .Bindings => NO_EFFECT,
+        .Name => Effect { reads: !is_settled(file, resolution, uses, node.first) },
+        .Group | .Cast => expression_effect(file, resolution, uses, child_at(file, node, 0)),
+        .Unary => {
+            let effect = expression_effect(file, resolution, uses, child_at(file, node, 0))
+            let operand = effect.value
+            match file.tokens[node.first.to_u64()].kind {
+                .ReservedNot => effect.value = .Primitive,
+                .Minus => {
+                    effect.acts = effect.acts || operand != .Number
+                    if operand != .Number { effect.value = .Unknown }
+                }
+                _ => {
+                    effect.acts = effect.acts || operand != .String
+                    effect.value = .Number
+                }
+            }
+            effect
+        }
+        .Binary => binary_effect(file, resolution, uses, node),
+        .Table | .IfExpr | .ElseIf | .Else | .Local | .Values => {
+            children_effect(file, resolution, uses, node, 0, node.child_count)
+        }
+        .Field => {
+            let effect = expression_effect(file, resolution, uses, last_child(file.tree, node))
+            effect.value = .Unknown
+            if file.tokens[node.first.to_u64()].kind != .LBracket { return effect }
+            // A key that is `nil` or not a number fails.
+            let key = child_at(file, node, 0)
+            let sure = bare_value(file.tree, key).kind is .Number | .String
+            effect = both_effects(effect, expression_effect(file, resolution, uses, key))
+            effect.acts = effect.acts || !sure
+            effect
+        }
+        .Interpolation => {
+            let total = Effect { value: .String }
+            for i in 0..node.child_count {
+                let part = child_at(file, node, i)
+                let effect = expression_effect(file, resolution, uses, part)
+                // A table can have a `__tostring`.
+                total.acts = total.acts || effect.acts || part.kind != .StringPart && effect.value == .Unknown
+                total.reads = total.reads || effect.reads
+            }
+            total
+        }
+        .Member => if is_library_member(file, resolution, uses, node) { NO_EFFECT } else { ANY_EFFECT },
+        _ => ANY_EFFECT,
+    }
+}
+
+priv fn binary_effect(file: ParsedFile, resolution: Resolution, uses: NameUses, node: Node) -> Effect {
+    let second = child_at(file, node, 1)
+    let left = expression_effect(file, resolution, uses, child_at(file, node, 0))
+    let right = expression_effect(file, resolution, uses, second)
+    let effect = both_effects(left, right)
+    let numbers = left.value == .Number && right.value == .Number
+    match file.tokens[token_before(file.tokens, second.first).to_u64()].kind {
+        .ReservedAnd | .ReservedOr => {}
+        .Equal | .NotEqual => {
+            effect.acts = effect.acts || left.value == .Unknown && right.value == .Unknown
+            effect.value = .Primitive
+        }
+        .Less | .LessEqual | .Greater | .GreaterEqual => {
+            effect.acts = effect.acts || !numbers && !(left.value == .String && right.value == .String)
+            effect.value = .Primitive
+        }
+        .Dot2 => {
+            effect.acts = effect.acts || !(left.value is .Number | .String && right.value is .Number | .String)
+            effect.value = .String
+        }
+        _ => {
+            effect.acts = effect.acts || !numbers
+            effect.value = .Number
+        }
+    }
+    // Only when it does not act is the type of the result known.
+    if effect.acts && effect.value != .Primitive { effect.value = .Unknown }
+    effect
+}
+
+/// Whether no code that runs meanwhile can change the variable that the name at `token` reads.
+priv fn is_settled(file: ParsedFile, resolution: Resolution, uses: NameUses, token: u32) -> bool {
+    let .Some(reference) = reference_at(resolution, token) else { return false }
+    match reference.target {
+        .Bound(id) => {
+            let found = uses.bindings[id.raw.to_u64()]
+            !found.written || !reference.captured && !found.captured_write
+        }
+        .Global => {
+            if uses.open_globals { return false }
+            let name = name_text(file, token)
+            !uses.written_globals.any({ written => name_text(file, written) == name })
+        }
+        _ => false,
+    }
+}
+
+priv fn is_library_member(file: ParsedFile, resolution: Resolution, uses: NameUses, node: Node) -> bool {
+    let library = child_at(file, node, 0)
+    if library.kind != .Name || !is_settled(file, resolution, uses, library.first) { return false }
+    if !(reference_at(resolution, library.first) is .Some(reference) && reference.target == .Global) { return false }
+    let name = name_text(file, library.first)
+    for frozen in FROZEN_LIBRARIES {
+        let text: [u8] = frozen
+        if text == name { return true }
+    }
+    false
+}
