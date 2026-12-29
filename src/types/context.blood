@@ -1,0 +1,200 @@
+namespace luau_lsp
+
+/// An annotation reaches the value while it is being checked. Argument types are pushed
+/// later, into direct callbacks and table literals, not through arbitrary expressions.
+@derive(Copy, Eq)
+priv enum ContextOrigin {
+    Annotation,
+    Argument,
+}
+
+@derive(Copy)
+priv struct ExpectedReturn {
+    pack: PackId,
+    origin: ContextOrigin,
+}
+
+@derive(Copy)
+priv struct DelayedContext {
+    before: u64,
+    callee: TypeId,
+    arguments: Node,
+}
+
+priv fn spend_context(mut facts: Inference, count: u64) -> bool {
+    if count > facts.context_left { return false }
+    facts.context_left -= count
+    true
+}
+
+priv fn expect_expression(
+    mut facts: Inference,
+    document: Document,
+    node: Node,
+    expected: TypeId,
+    origin: ContextOrigin,
+    owner: Option<u64>,
+) {
+    if facts.context_left == 0 { return }
+    let tree = document.tree
+    let value = ungrouped(tree, node)
+    if !(value.kind is .FunctionExpr | .Table | .IfExpr | .Binary) { return }
+    if value.kind == .Table {
+        facts.context_left -= 1
+        expect_fields(mut facts, document, value, expected, origin, owner)
+        return
+    }
+    expect_lambda(mut facts, document, value, expected, origin, owner)
+}
+
+/// An annotated conditional reaches lambda branches but not fields of a table constructed
+/// inside a branch. Those need their own record annotation.
+priv fn expect_lambda(mut facts: Inference, document: Document, value: Node, expected: TypeId, origin: ContextOrigin, owner: Option<u64>) {
+    if facts.context_left == 0 { return }
+    let tree = document.tree
+    facts.context_left -= 1
+    match value.kind {
+        .FunctionExpr => {
+            let body = last_child_index(tree, value)
+            if origin == .Annotation && find_child(tree, tree.nodes[body.to_u64()], .TypeParameters).is_some() { return }
+            let .Some(index) = signature_index(facts, body) else { return }
+            let pack = facts.types.store.functions[index].parameters
+            let count = facts.types.store.packs[pack.raw.to_u64()].head.len()
+            if !spend_context(mut facts, count) { return }
+            if facts.types.store.nodes[expected.raw.to_u64()] == .Unavailable {
+                let context = CallbackContext {
+                    parameters: Vec.filled(count, Option.Some(expected)),
+                    tail: .Some(.Unavailable),
+                    returns: .None,
+                }
+                contextualize(mut facts, document, body, origin, move context)
+            } else if callback_context(mut facts, document, expected, count, origin, owner) is .Some(context) {
+                contextualize(mut facts, document, body, origin, move context)
+            }
+        }
+        .IfExpr if origin == .Annotation => {
+            for i in 1..value.child_count {
+                let child = child_node(tree, value, i)
+                let arm = if child.kind is .Else | .ElseIf { last_child(tree, child) } else { child }
+                expect_lambda(mut facts, document, ungrouped(tree, arm), expected, origin, owner)
+            }
+        }
+        .Binary if origin == .Annotation && operator_kind(document, value) is .ReservedAnd | .ReservedOr => {
+            expect_lambda(mut facts, document, ungrouped(tree, first_child(tree, value)), expected, origin, owner)
+            expect_lambda(mut facts, document, ungrouped(tree, last_child(tree, value)), expected, origin, owner)
+        }
+        _ => {}
+    }
+}
+
+priv fn expect_list(
+    mut facts: Inference,
+    document: Document,
+    values: Node,
+    pack: PackId,
+    origin: ContextOrigin,
+    owner: Option<u64>,
+) {
+    for i in 0..values.child_count {
+        let value = child_node(document.tree, values, i)
+        if !(value.kind is .FunctionExpr | .Table | .Group | .IfExpr | .Binary) { continue }
+        let .Some(formal) = expected_item(facts.types.store, pack, i.to_u64()) else { break }
+        let expected = callback_bound(facts, formal) ?? formal
+        expect_expression(mut facts, document, value, expected, origin, owner)
+    }
+}
+
+priv fn expect_locals(mut facts: Inference, document: Document, names: Node, values: Node) {
+    for i in 0..std.num.min(names.child_count, values.child_count) {
+        let name = child_node(document.tree, names, i)
+        if name.child_count < 2 { continue }
+        let value = child_node(document.tree, values, i)
+        if !(value.kind is .FunctionExpr | .Table | .Group | .IfExpr | .Binary) { continue }
+        let expected = declared_value(facts, first_child(document.tree, name)) ?? unavailable_type(mut facts.types.store)
+        expect_expression(mut facts, document, value, expected, .Annotation, .None)
+    }
+}
+
+/// A factory's return may not exist yet when its result is called. Record the argument list
+/// before queuing its children so that a resolved callee can type them before their bodies run.
+priv fn delayed_arguments(mut facts: Inference, document: Document, callee: TypeId, arguments: Node) -> TypePack {
+    let delayed = facts.deferred.delaying
+    for child in children_of(document.tree, arguments) {
+        let arg = ungrouped(document.tree, document.tree.nodes[child.to_u64()])
+        if arg.kind is .FunctionExpr | .Table {
+            facts.contexts.push(DelayedContext { before: facts.deferred.callbacks.len(), callee, arguments })
+            facts.deferred.delaying = true
+            break
+        }
+    }
+    let args = expression_list(mut facts, document, arguments)
+    facts.deferred.delaying = delayed
+    args
+}
+
+priv fn callback_bound(facts: Inference, formal: TypeId) -> Option<TypeId> {
+    let ty = formal
+    for _ in 0..MAX_TYPE_DEPTH {
+        if !(facts.types.store.nodes[ty.raw.to_u64()] is .Inferred(_)) { return .Some(ty) }
+        ty = facts.callback_bounds.lookup(ty.raw)?
+    }
+    .None
+}
+
+priv fn resume_arguments(mut facts: Inference, document: Document, context: DelayedContext) {
+    let .Some(source) = context_source(mut facts, document, context.callee, 0) else { return }
+    let fn_type = callable_alias(mut facts, document, source)
+    let .Some(index) = signature_of(facts.types.store, fn_type) else { return }
+    let pack = facts.types.store.functions[index].parameters
+    expect_list(mut facts, document, context.arguments, pack, .Argument, .Some(index))
+}
+
+/// Follow just the producer chain for a delayed callback. Do not solve or consume pending calls:
+/// the surrounding function's parameter bounds still have to be collected.
+priv fn context_source(mut facts: Inference, document: Document, ty: TypeId, depth: u64) -> Option<TypeId> {
+    if depth >= MAX_TYPE_DEPTH || facts.context_left == 0 { return .None }
+    facts.context_left -= 1
+    let .Some(task) = blocked(facts.types.store, ty) else { return .Some(ty) }
+    let traced = traced_type(facts, ty)
+    if traced.ty != ty && signature_of(facts.types.store, traced.ty).is_some() { return .Some(traced.ty) }
+    let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { return .None }
+    match operation {
+        .Apply(_, _) => ready_application(mut facts, document, ty),
+        .Item(pack, index) => {
+            let .Some(pending) = pending_pack(facts.types.store, pack) else {
+                let item = expected_item(facts.types.store, pack, index)?
+                return context_source(mut facts, document, item, depth + 1)
+            }
+            let .Invoke { callee, arguments, .. } = facts.solver.tasks[pending.to_u64()].work else { return .None }
+            let function = context_source(mut facts, document, callee, depth + 1)?
+            let resolved = callable_alias(mut facts, document, function)
+            let signature = signature_of(facts.types.store, resolved)?
+            let result = facts.types.store.functions[signature].returns
+            if !polymorphic(facts.types.store.functions[signature]) {
+                return expected_item(facts.types.store, result, index)
+            }
+            let args: view TypePack = facts.solver.arguments[arguments.to_u64()]
+            if args.tail is .Pending(_) || !spend_context(mut facts, args.head.len()) { return .None }
+            let given = args.clone()
+            let result_type = expected_item(facts.types.store, result, index)?
+            let .Some(function) = signature_of(facts.types.store, result_type) else { return .None }
+            // Only the returned function's inputs matter here. Its body may still be queued,
+            // and a pending return must not block a known callback parameter.
+            let params = facts.types.store.functions[function].parameters
+            let scope = ExplicitBindings { inferred: bind_arguments(mut facts, document, signature, given) }
+            if !facts.types.store.functions[signature].generics.is_empty() {
+                scope.named = infer_named(mut facts, document, signature, given)
+            }
+            let roots: Vec<TypeId> = []
+            push_roots(facts.types, document, params, mut roots)
+            let work = plan_substitution(mut facts, document, move scope, move roots, [], [])
+            let parameters = copied_pack(mut facts, document, mut work, params, 0, 0)
+            let new = facts.types.store.functions.len().to_u32()
+            let copy = facts.types.store.functions[function].clone()
+            copy.parameters = parameters
+            facts.types.store.functions.push(move copy)
+            .Some(add_type(mut facts.types.store, .Function(new)))
+        }
+        _ => .None,
+    }
+}

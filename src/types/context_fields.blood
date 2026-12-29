@@ -1,0 +1,516 @@
+namespace luau_lsp
+
+/// How a table literal holds one of its fields.
+@derive(Copy, Eq)
+priv enum FieldPlace {
+    Named,
+    Indexed,
+    /// A later field has the same name, or the key is malformed.
+    Dropped,
+}
+
+@derive(Copy)
+priv struct LiteralField {
+    /// Without the parentheses around it.
+    value: Node,
+    place: FieldPlace,
+}
+
+priv struct TableLiteral {
+    fields: Vec<LiteralField>,
+    /// The last field with each name.
+    names: Map<Vec<u8>, u64>,
+    indexed: bool,
+}
+
+/// The table types, by index, that an expected type gives a literal.
+priv struct ExpectedTables {
+    tables: Vec<u64> = [],
+    /// These apply only if something that is not known here turns out right.
+    maybe: Vec<u64> = [],
+    any: bool = false,
+    /// Part of the expected type is itself not known.
+    gap: bool = false,
+}
+
+/// What a literal's fields are expected to be, by the position of the field.
+priv struct ExpectedFields {
+    pushed: Vec<Vec<TypeId>>,
+    limits: Vec<Vec<TypeId>>,
+    maybe: Vec<Vec<TypeId>>,
+}
+
+/// Gives the functions and tables directly inside the table literal `node` the types that
+/// `expected` has for them. Luau does this in two ways. It first pushes the type of a field into
+/// its value. An annotation then also limits the finished literal, which reaches fields that the
+/// first step leaves alone. A field of a call's argument only has the first.
+///
+/// Like Luau, passes every field on as an argument. One that comes from an annotation has no owner.
+priv fn expect_fields(
+    mut facts: Inference,
+    document: Document,
+    node: Node,
+    expected: TypeId,
+    origin: ContextOrigin,
+    owner: Option<u64>,
+) {
+    let .Some(literal) = table_literal(mut facts, document, node) else { return }
+    let count = literal.fields.len()
+    let types = ExpectedFields { pushed: no_types(count), limits: no_types(count), maybe: no_types(count) }
+    let found = ExpectedTables {}
+    pushed_tables(mut facts, document, literal, expected, mut found, 0)
+    for table in found.tables { add_fields(mut facts, document, literal, table, true, mut types.pushed) }
+    for table in found.maybe { add_fields(mut facts, document, literal, table, true, mut types.maybe) }
+    let scope: Option<u64> = if origin == .Annotation { .None } else { owner }
+    if scope.is_none() {
+        let limits = ExpectedTables {}
+        limiting_tables(mut facts, document, literal, expected, mut limits, 0)
+        for table in limits.tables { add_fields(mut facts, document, literal, table, false, mut types.limits) }
+        for table in limits.maybe { add_fields(mut facts, document, literal, table, false, mut types.maybe) }
+        if limits.gap { found.gap = true }
+        if limits.any {
+            let any = primitive_type(mut facts.types.store, .Any)
+            for i in 0..count { types.limits[i].push(any) }
+        }
+    }
+    for i in 0..count {
+        let field = literal.fields[i]
+        if field.place == .Dropped || !takes_context(field.value) { continue }
+        let ty = field_type(mut facts, document, field.value, types.pushed[i], types.limits[i], types.maybe[i], found.gap)
+        if ty is .Some(known) { expect_expression(mut facts, document, field.value, known, .Argument, scope) }
+    }
+}
+
+/// Luau has already generalized a function inside any other expression, such as `a and f`.
+priv fn takes_context(value: Node) -> bool {
+    value.kind is .FunctionExpr | .Table
+}
+
+priv fn no_types(count: u64) -> Vec<Vec<TypeId>> {
+    let all: Vec<Vec<TypeId>> = Vec.with_capacity(count)
+    for _ in 0..count { all.push([]) }
+    all
+}
+
+/// `.None` if no field can use a context.
+priv fn table_literal(mut facts: Inference, document: Document, node: Node) -> Option<TableLiteral> {
+    let file = parsed_file(document)
+    let useful = for child in children_of(file.tree, node) {
+        let field = file.tree.nodes[child.to_u64()]
+        if field.kind == .Field && takes_context(ungrouped(file.tree, last_child(file.tree, field))) { break true }
+    } else {
+        false
+    }
+    if !useful || !spend_context(mut facts, node.child_count.to_u64()) { return .None }
+    let literal = TableLiteral { fields: Vec.with_capacity(node.child_count.to_u64()), names: Map.new(), indexed: false }
+    for child in children_of(file.tree, node) {
+        let field = file.tree.nodes[child.to_u64()]
+        if field.kind != .Field { continue }
+        let place = FieldPlace.Dropped
+        let first = first_child(file.tree, field)
+        let bracketed = file.tokens[field.first.to_u64()].kind == .LBracket
+        if field.child_count == 1 && !bracketed || field.child_count == 2 && bracketed && first.kind != .String {
+            place = .Indexed
+            literal.indexed = true
+        } else if field.child_count == 2 && field_name(document, first.first) is .Some(name) {
+            place = .Named
+            let at = literal.fields.len()
+            if literal.names.lookup(name) is .Some(before) { literal.fields[before].place = .Dropped }
+            literal.names.insert(move name, at)
+        }
+        literal.fields.push(LiteralField { value: ungrouped(file.tree, last_child(file.tree, field)), place })
+    }
+    .Some(literal)
+}
+
+/// The bytes of a name, or of a string that stands for one.
+priv fn field_name(document: Document, token: u32) -> Option<Vec<u8>> {
+    let at = document.tokens[token.to_u64()]
+    if at.kind != .Name { return .Some(std.bytes.Bytes.into_vec(literal_bytes(document.text, at)?)) }
+    let name: Vec<u8> = []
+    name.push_bytes(name_text(parsed_file(document), token))
+    .Some(name)
+}
+
+/// Adds what the table type at index `table` has for each field. Only a pushed type falls back to
+/// the indexer for a name that the table does not have. A field that is only written has nothing
+/// to push, and one that is only read does not limit the parameters of its value.
+priv fn add_fields(
+    mut facts: Inference,
+    document: Document,
+    literal: TableLiteral,
+    table: u64,
+    pushes: bool,
+    mut types: Vec<Vec<TypeId>>,
+) {
+    let count = facts.types.store.tables[table].len()
+    if !spend_context(mut facts, count) { return }
+    let unused = if pushes { FieldAccess.Write } else { FieldAccess.Read }
+    let named = Vec.filled(literal.fields.len(), false)
+    let indexer: Option<TypeId> = .None
+    for i in 0..count {
+        let field = facts.types.store.tables[table][i]
+        if field.key is .Name(token) {
+            let .Some(at) = literal_field(mut facts, document, literal, token) else { continue }
+            named[at] = true
+            if field.access != unused { types[at].push(field.value) }
+        } else if indexer.is_none() && field.access != unused {
+            indexer = .Some(field.value)
+        }
+    }
+    let .Some(value) = indexer else { return }
+    if !pushes && !literal.indexed || !spend_context(mut facts, literal.fields.len()) { return }
+    for i in 0..literal.fields.len() {
+        let place = literal.fields[i].place
+        if place == .Indexed || pushes && place == .Named && !named[i] { types[i].push(value) }
+    }
+}
+
+/// The position of the field with the name at `token`, which is in a table type.
+priv fn literal_field(mut facts: Inference, document: Document, literal: TableLiteral, token: u32) -> Option<u64> {
+    let at = document.tokens[token.to_u64()]
+    // The same long name can be compared with many literals.
+    if !spend_context(mut facts, (at.end - at.start).to_u64() / 64) { return .None }
+    let name = field_name(document, token)?
+    literal.names.lookup(name)
+}
+
+/// The one type to expect of `value`, `.None` if Luau has none, or an unavailable type if Luau has
+/// one that is not known here.
+priv fn field_type(
+    mut facts: Inference,
+    document: Document,
+    value: Node,
+    pushed: [TypeId],
+    limits: [TypeId],
+    maybe: [TypeId],
+    gap: bool,
+) -> Option<TypeId> {
+    let usable: Vec<TypeId> = []
+    for ty in pushed {
+        let .Some(open) = opened_expected(mut facts, document, ty) else { return .Some(unavailable_type(mut facts.types.store)) }
+        let fits = match facts.types.store.nodes[open.raw.to_u64()] {
+            .Primitive(_) | .StringLiteral(_) | .BooleanLiteral(_) => false,
+            .Table(_) => value.kind == .Table,
+            .Function(_) => value.kind == .FunctionExpr,
+            _ => true,
+        }
+        if fits { usable.push(ty) }
+    }
+    if !usable.is_empty() {
+        // The first type settles a parameter. Each part of an intersection can add to a table.
+        if value.kind == .FunctionExpr || usable.len() == 1 { return .Some(usable[0]) }
+        let at = add_join(mut facts.types.store, move usable)
+        return .Some(add_type(mut facts.types.store, .Intersection(at)))
+    }
+    if gap || limits.is_empty() && !maybe.is_empty() { return .Some(unavailable_type(mut facts.types.store)) }
+    if limits.is_empty() { return .None }
+    let ty = limits[0]
+    for others in [limits, maybe] {
+        for other in others {
+            if !same_expected(mut facts, document, ty, other) { return .Some(unavailable_type(mut facts.types.store)) }
+        }
+    }
+    if value.kind == .FunctionExpr && opened_expected(mut facts, document, ty) is .Some(open)
+        && facts.types.store.nodes[open.raw.to_u64()] == TypeNode.Primitive(.Any)
+    {
+        return .Some(any_function(mut facts.types.store, open))
+    }
+    .Some(ty)
+}
+
+/// Two members of a union can spell out the same function type.
+priv fn same_expected(mut facts: Inference, document: Document, a: TypeId, b: TypeId) -> bool {
+    let fuel = MAX_TYPE_DEPTH
+    if same_type(facts.types.store, a, b, mut fuel) { return true }
+    for (left, right) in [(a, b), (b, a)] {
+        let answer = subtype(facts.types, document, left, right, mut facts.budget)
+        if answer.suppress || answer.relation != .Yes { return false }
+    }
+    true
+}
+
+/// Inside a table, a function that has to fit `any` takes and returns `any`. Luau does not do this
+/// for a function that is itself annotated as `any`.
+priv fn any_function(mut store: TypeStore, any: TypeId) -> TypeId {
+    let pack = add_pack(mut store, TypePack { head: [], tail: .Variadic(any) })
+    let at = store.functions.len().to_u32()
+    store.functions.push(Signature { generics: [], parameters: pack, returns: pack })
+    add_type(mut store, .Function(at))
+}
+
+/// The type behind the names of aliases, or `.None` if it is not known.
+priv fn opened_expected(mut facts: Inference, document: Document, ty: TypeId) -> Option<TypeId> {
+    let open = opened_context(mut facts, document, ty)
+    if facts.types.store.nodes[open.raw.to_u64()] is .Unavailable | .Pending(_) | .Inferred(_) | .Operation(_) | .Applied(_) {
+        .None
+    } else {
+        .Some(open)
+    }
+}
+
+/// Finds the tables whose fields Luau pushes into `literal`. Of a union, that is the only member
+/// that no field of the literal rules out.
+priv fn pushed_tables(
+    mut facts: Inference,
+    document: Document,
+    literal: TableLiteral,
+    expected: TypeId,
+    mut found: ExpectedTables,
+    depth: u64,
+) {
+    if depth == MAX_TYPE_DEPTH || !spend_context(mut facts, 1) {
+        found.gap = true
+        return
+    }
+    let .Some(open) = opened_expected(mut facts, document, expected) else {
+        found.gap = true
+        return
+    }
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Table(i) => found.tables.push(i.to_u64()),
+        .Intersection(i) => {
+            for at in 0..facts.types.store.joins[i.to_u64()].len() {
+                let part = facts.types.store.joins[i.to_u64()][at]
+                pushed_tables(mut facts, document, literal, part, mut found, depth + 1)
+            }
+        }
+        .Optional(_) | .Union(_) => {
+            let members: Vec<TypeId> = []
+            if !union_members(mut facts, document, open, mut members, depth + 1) { found.gap = true }
+            let left: Vec<u64> = []
+            let total: u64 = 0
+            let certain: u64 = 0
+            for member in members {
+                let parts: Vec<u64> = []
+                if !only_tables(mut facts, document, member, mut parts, depth + 1) { continue }
+                let ruled_out = Relation.No
+                for table in parts {
+                    ruled_out = either_relation(ruled_out, excludes_table(mut facts, document, literal, table))
+                }
+                if ruled_out == .Yes { continue }
+                total += 1
+                if ruled_out == .No { certain += 1 }
+                left.append_move(move parts)
+            }
+            // If the last one left does not fit either, the literal is an error in any case.
+            if total == 1 {
+                found.tables.append_move(move left)
+            } else if certain < 2 {
+                found.maybe.append_move(move left)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Finds the tables that a finished `literal` has to fit. Of a union, those are all the members
+/// with the same fields.
+priv fn limiting_tables(
+    mut facts: Inference,
+    document: Document,
+    literal: TableLiteral,
+    expected: TypeId,
+    mut found: ExpectedTables,
+    depth: u64,
+) {
+    if depth == MAX_TYPE_DEPTH || !spend_context(mut facts, 1) {
+        found.gap = true
+        return
+    }
+    let .Some(open) = opened_expected(mut facts, document, expected) else {
+        found.gap = true
+        return
+    }
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Table(i) => found.tables.push(i.to_u64()),
+        .Primitive(.Any) => found.any = true,
+        .Intersection(i) => {
+            for at in 0..facts.types.store.joins[i.to_u64()].len() {
+                let part = facts.types.store.joins[i.to_u64()][at]
+                limiting_tables(mut facts, document, literal, part, mut found, depth + 1)
+            }
+        }
+        .Optional(_) | .Union(_) => {
+            let members: Vec<TypeId> = []
+            if !union_members(mut facts, document, open, mut members, depth + 1) { found.gap = true }
+            for member in members {
+                let .Table(i) = facts.types.store.nodes[member.raw.to_u64()] else {
+                    limiting_tables(mut facts, document, literal, member, mut found, depth + 1)
+                    continue
+                }
+                match same_fields(mut facts, document, literal, i.to_u64()) {
+                    .Yes => found.tables.push(i.to_u64()),
+                    .No => {}
+                    .Undetermined => found.maybe.push(i.to_u64()),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Adds the members of a union without their aliases, and returns whether all of them are known.
+priv fn union_members(mut facts: Inference, document: Document, ty: TypeId, mut members: Vec<TypeId>, depth: u64) -> bool {
+    if depth >= MAX_TYPE_DEPTH || !spend_context(mut facts, 1) { return false }
+    let .Some(open) = opened_expected(mut facts, document, ty) else { return false }
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Optional(inner) => {
+            members.push(primitive_type(mut facts.types.store, .Nil))
+            union_members(mut facts, document, inner, mut members, depth + 1)
+        }
+        .Union(i) => {
+            let known = true
+            for at in 0..facts.types.store.joins[i.to_u64()].len() {
+                let member = facts.types.store.joins[i.to_u64()][at]
+                if !union_members(mut facts, document, member, mut members, depth + 1) { known = false }
+            }
+            known
+        }
+        _ => {
+            members.push(open)
+            true
+        }
+    }
+}
+
+/// Whether `ty` is a table or an intersection of tables, which it adds to `parts`.
+priv fn only_tables(mut facts: Inference, document: Document, ty: TypeId, mut parts: Vec<u64>, depth: u64) -> bool {
+    if depth >= MAX_TYPE_DEPTH || !spend_context(mut facts, 1) { return false }
+    let .Some(open) = opened_expected(mut facts, document, ty) else { return false }
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Table(i) => {
+            parts.push(i.to_u64())
+            true
+        }
+        .Intersection(i) => {
+            for at in 0..facts.types.store.joins[i.to_u64()].len() {
+                let part = facts.types.store.joins[i.to_u64()][at]
+                if !only_tables(mut facts, document, part, mut parts, depth + 1) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn either_relation(a: Relation, b: Relation) -> Relation {
+    if a == .Yes || b == .Yes { .Yes } else if a == .Undetermined { a } else { b }
+}
+
+/// Whether some field of `literal` can never have the type that the table at index `table` gives
+/// it. A missing field does not count.
+priv fn excludes_table(mut facts: Inference, document: Document, literal: TableLiteral, table: u64) -> Relation {
+    let count = facts.types.store.tables[table].len()
+    if !spend_context(mut facts, count) { return .Undetermined }
+    let result = Relation.No
+    for i in 0..count {
+        let field = facts.types.store.tables[table][i]
+        let .Name(token) = field.key else { continue }
+        if field.access == .Write { continue }
+        let .Some(at) = literal_field(mut facts, document, literal, token) else { continue }
+        let value = literal.fields[at].value
+        result = either_relation(result, excludes_value(mut facts, document, value, field.value, 0))
+        if result == .Yes { return result }
+    }
+    result
+}
+
+/// Whether the expression `value` has no value in common with `expected`.
+priv fn excludes_value(mut facts: Inference, document: Document, value: Node, expected: TypeId, depth: u64) -> Relation {
+    if depth == MAX_TYPE_DEPTH || !spend_context(mut facts, 1) { return .Undetermined }
+    let .Some(open) = opened_expected(mut facts, document, expected) else { return .Undetermined }
+    let node = facts.types.store.nodes[open.raw.to_u64()]
+    if node is .Primitive(.Any | .Unknown) { return .No }
+    if node is .Optional(_) | .Union(_) {
+        let members: Vec<TypeId> = []
+        let all = if union_members(mut facts, document, open, mut members, depth + 1) { Relation.Yes } else { Relation.Undetermined }
+        for member in members {
+            all = both_relations(all, excludes_value(mut facts, document, value, member, depth + 1))
+        }
+        return all
+    }
+    if !is_shape(node) { return .Undetermined }
+    if value.kind == .FunctionExpr { return if node is .Function(_) { .No } else { .Yes } }
+    if value.kind == .Table { return if node is .Table(_) { .Undetermined } else { .Yes } }
+    let .Some(given) = simple_type(mut facts, document, value) else { return .Undetermined }
+    let actual = facts.types.store.nodes[given.raw.to_u64()]
+    if actual is .Primitive(.Any | .Unknown) { return .No }
+    if !is_shape(actual) { return .Undetermined }
+    if actual is .Table(_) && node is .Table(_) { return .Undetermined }
+    if actual is .Function(_) && node is .Function(_) { return .No }
+    if actual is .Table(_) | .Function(_) || node is .Table(_) | .Function(_) { return .Yes }
+    let below = subtype(facts.types, document, given, open, mut facts.budget).relation
+    let above = subtype(facts.types, document, open, given, mut facts.budget).relation
+    match either_relation(below, above) {
+        .Yes => .No,
+        .No => .Yes,
+        .Undetermined => .Undetermined,
+    }
+}
+
+/// The type of a constant or of a variable, without a visit that would record a read.
+priv fn simple_type(mut facts: Inference, document: Document, value: Node) -> Option<TypeId> {
+    match value.kind {
+        .Nil => .Some(primitive_type(mut facts.types.store, .Nil)),
+        .Number => .Some(primitive_type(mut facts.types.store, .Number)),
+        .Interpolation => .Some(primitive_type(mut facts.types.store, .String)),
+        .String | .Boolean => singleton_type(mut facts.types.store, parsed_file(document), value.first),
+        .Name => {
+            let reference = reference_at(document.resolution, value.first)?
+            let .Bound(id) = reference.target else { return .None }
+            // A captured variable can have another value by the time the function runs.
+            if reference.captured || document.resolution.bindings[id.raw.to_u64()].space != .Value { return .None }
+            opened_expected(mut facts, document, flow_value(facts.flow, id)?)
+        }
+        _ => .None,
+    }
+}
+
+/// Whether `literal` and the table at index `table` have the same names, except for those that can
+/// be nil or that an indexer on the other side can hold.
+priv fn same_fields(mut facts: Inference, document: Document, literal: TableLiteral, table: u64) -> Relation {
+    let count = facts.types.store.tables[table].len()
+    if !spend_context(mut facts, count) { return .Undetermined }
+    let named = Vec.filled(literal.fields.len(), false)
+    let indexed = false
+    let all = Relation.Yes
+    for i in 0..count {
+        let field = facts.types.store.tables[table][i]
+        let .Name(token) = field.key else {
+            indexed = true
+            continue
+        }
+        if literal_field(mut facts, document, literal, token) is .Some(at) {
+            named[at] = true
+        } else if !literal.indexed {
+            let absent = if field.access == .Write { Relation.No } else { allows_nil(mut facts, document, field.value) }
+            all = both_relations(all, absent)
+        }
+    }
+    if indexed || all == .No { return all }
+    if !spend_context(mut facts, literal.fields.len()) { return .Undetermined }
+    for i in 0..literal.fields.len() {
+        if literal.fields[i].place != .Named || named[i] { continue }
+        let value = literal.fields[i].value
+        let extra: Relation = match value.kind {
+            // Luau has not yet chosen between the type of one string or boolean and that of all.
+            .String | .Boolean | .Nil => .Yes,
+            .Number | .Interpolation | .Table | .FunctionExpr => .No,
+            _ => if simple_type(mut facts, document, value) is .Some(ty) { allows_nil(mut facts, document, ty) } else { .Undetermined },
+        }
+        all = both_relations(all, extra)
+    }
+    all
+}
+
+priv fn allows_nil(mut facts: Inference, document: Document, ty: TypeId) -> Relation {
+    let members: Vec<TypeId> = []
+    let result = if union_members(mut facts, document, ty, mut members, 0) { Relation.No } else { Relation.Undetermined }
+    for member in members {
+        let node = facts.types.store.nodes[member.raw.to_u64()]
+        if node is .Primitive(.Nil | .Any | .Unknown) { return .Yes }
+        if !is_shape(node) { result = .Undetermined }
+    }
+    result
+}

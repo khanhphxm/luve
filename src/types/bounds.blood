@@ -11,9 +11,8 @@ priv struct Literals {
     /// By binding then token: a test no longer constrains a value written after it.
     tests: Vec<(u32, u32)> = [],
     returns: Vec<ReturnedLiteral>,
-    /// The token of a `Return`, and the `FunctionBody` of a function it returns that has an
-    /// unannotated `...`.
-    rests: Vec<(u32, u32)> = [],
+    /// The same sources keyed by body instead of token, for expectations supplied after this pass.
+    contextual: Vec<(u32, ReturnedLiteral)> = [],
 }
 
 @derive(Copy)
@@ -110,8 +109,15 @@ priv fn collect_demands(mut facts: Inference, document: Document) {
             _ => {}
         }
     }
-    settle_literals(mut facts)
-    facts.literals = no_literals(0)
+    for source in facts.literals.sources { settle_source(mut facts.settled, facts.literals.demands, source) }
+    if facts.literals.contextual.is_empty() {
+        facts.literals = no_literals(0)
+    } else {
+        facts.literals.held = []
+        facts.literals.conditional = []
+        facts.literals.tests = []
+        facts.literals.returns = []
+    }
 }
 
 priv fn observe_local(mut facts: Inference, document: Document, node: Node) {
@@ -210,33 +216,8 @@ priv fn expect_annotations(mut facts: Inference, document: Document, names: Node
             if declared_value(facts, first_child(file.tree, name)) is .Some(expected) {
                 expect_type(mut facts, document, source, expected)
             }
-            continue
         }
-        let bodies: Vec<u32> = []
-        find_rests(document.tree, value, mut bodies)
-        for body in bodies { forget_rest(mut facts, body) }
     }
-}
-
-/// Finds each function that `value` can be and that has an unannotated `...`.
-priv fn find_rests(tree: Tree, value: Node, mut bodies: Vec<u32>) {
-    let node = ungrouped(tree, value)
-    if node.kind is .IfExpr | .ElseIf | .Else | .Binary {
-        for child in children_of(tree, node) { find_rests(tree, tree.nodes[child.to_u64()], mut bodies) }
-        return
-    }
-    if node.kind != .FunctionExpr { return }
-    let body = last_child_index(tree, node)
-    let .Some(parameters) = find_child(tree, tree.nodes[body.to_u64()], .Parameters) else { return }
-    if find_child(tree, parameters, .Vararg) is .Some(rest) && rest.child_count == 0 { bodies.push(body) }
-}
-
-/// An annotation that a function has to fit also gives its `...` a type, in place of `any`.
-priv fn forget_rest(mut facts: Inference, body: u32) {
-    let .Some(ty) = type_of_body(facts.signatures, body) else { return }
-    let .Some(i) = signature_of(facts.types.store, ty) else { return }
-    let parameters = facts.types.store.functions[i].parameters
-    facts.types.store.packs[parameters.raw.to_u64()].tail = .Unavailable
 }
 
 priv fn expect_targets(mut facts: Inference, document: Document, node: Node, end: u32) {
@@ -338,23 +319,12 @@ priv fn defer_return(mut facts: Inference, document: Document, node: Node) {
         let value = child_at(file, values, i)
         if reached_literal(facts, document, value) is .Some(source) {
             facts.literals.returns.push(ReturnedLiteral { token: node.first, slot: i, source })
-            continue
         }
-        let bodies: Vec<u32> = []
-        find_rests(document.tree, value, mut bodies)
-        for body in bodies { facts.literals.rests.push((node.first, body)) }
     }
 }
 
 /// `node` is the `FunctionBody` at index `id`. Functions inside it have taken their own returns.
 priv fn expect_returns(mut facts: Inference, document: Document, node: Node, id: u32) {
-    let annotated = find_child(document.tree, node, .TypeReturn).is_some()
-    let rest = facts.literals.rests.len()
-    while rest > 0 && facts.literals.rests[rest - 1].0 >= node.first {
-        rest -= 1
-        if annotated { forget_rest(mut facts, facts.literals.rests[rest].1) }
-    }
-    facts.literals.rests.truncate(rest)
     let first = facts.literals.returns.len()
     while first > 0 && facts.literals.returns[first - 1].token >= node.first {
         first -= 1
@@ -368,22 +338,34 @@ priv fn expect_returns(mut facts: Inference, document: Document, node: Node, id:
             let item = facts.literals.returns[at]
             if expected_item(facts.types.store, pack, item.slot.to_u64()) is .Some(expected) {
                 expect_type(mut facts, document, item.source, expected)
+            } else if pending_pack(facts.types.store, pack).is_some() {
+                facts.literals.contextual.push((id, item))
             }
         }
     }
     facts.literals.returns.truncate(first)
 }
 
-/// Store facts at the producing expression, not at the variable's last assignment.
-priv fn settle_literals(mut facts: Inference) {
-    if facts.literals.demands.is_empty() { return }
-    for source in facts.literals.sources {
-        if source.demand == std.u32.MAX { continue }
-        let demand: view LiteralDemand = facts.literals.demands[source.demand.to_u64()]
-        let ty = settled_literal(demand.bounds, demand.literal, source.wide)
-        if ty != source.wide {
-            facts.settled.push(TypedRead { token: source.token, ty: .Some(ty) })
+/// The return annotation of a callback can come from its caller after the literal pass.
+priv fn expect_callback_literals(mut facts: Inference, document: Document, body: u32, expected: PackId) {
+    let start = std.slice.partition_point(facts.literals.contextual.view_of(), { item => item.0 < body })
+    for i in start..facts.literals.contextual.len() {
+        let (owner, entry) = facts.literals.contextual[i]
+        if owner != body { break }
+        if expected_item(facts.types.store, expected, entry.slot.to_u64()) is .Some(ty) {
+            expect_type(mut facts, document, entry.source, ty)
+            settle_source(mut facts.settled, facts.literals.demands, facts.literals.sources[entry.source.to_u64()])
         }
     }
-    std.slice.sort_by_key(mut facts.settled, { entry => entry.token })
+}
+
+priv fn settle_source(mut settled: Map<u32, TypeId>, demands: [LiteralDemand], source: LiteralSource) {
+    if source.demand == std.u32.MAX { return }
+    let demand: view LiteralDemand = demands[source.demand.to_u64()]
+    let ty = settled_literal(demand.bounds, demand.literal, source.wide)
+    if ty == source.wide {
+        let _ = settled.remove(source.token)
+    } else {
+        settled.insert(source.token, ty)
+    }
 }

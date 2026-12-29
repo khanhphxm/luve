@@ -1,0 +1,233 @@
+namespace luau_lsp
+
+/// The most union or intersection members that one callback looks at. A recursive alias can have
+/// members without end.
+priv const MAX_CONTEXT_MEMBERS: u64 = 1_024
+
+/// What the place of an anonymous function says about its signature.
+priv struct CallbackContext {
+    /// Generics of the expected function itself. The other parts can mention them, so the anonymous
+    /// function has to bind them.
+    generics: Vec<TypeParameter> = [],
+    /// By position. `.None` leaves a parameter to the body of the function.
+    parameters: Vec<Option<TypeId>>,
+    tail: Option<PackTail>,
+    returns: Option<PackId>,
+}
+
+/// An expected signature, as an index into `store.functions`.
+@derive(Copy)
+priv struct ExpectedSignature {
+    function: u64,
+    /// Another one fits as well, so nothing says which result is wanted.
+    ambiguous: bool = false,
+}
+
+/// The functions among the members of an expected type.
+priv struct ExpectedMembers {
+    functions: Vec<u64> = [],
+    /// Some member also takes nil.
+    optional: bool = false,
+    complete: bool = true,
+}
+
+/// What `expected` says about an anonymous function with `count` parameters before any `...`.
+/// `owner` is the function that takes it as an argument. A call has yet to choose what that
+/// function's generics stand for, so no part of the result mentions them.
+priv fn callback_context(
+    mut facts: Inference,
+    document: Document,
+    expected: TypeId,
+    count: u64,
+    origin: ContextOrigin,
+    owner: Option<u64>,
+) -> Option<CallbackContext> {
+    let chosen = expected_signature(mut facts, document, expected, count, origin)?
+    let hidden = UsedNames {}
+    if owner is .Some(callee) {
+        for generic in facts.types.store.functions[callee].generics { hidden.generics.insert(generic.binding.raw) }
+        for variable in facts.types.store.functions[callee].inferred { hidden.variables.insert(variable.raw) }
+    }
+    let count_generics = facts.types.store.functions[chosen.function].generics.len()
+    if !spend_context(mut facts, count_generics) { return .None }
+    // No declaration binds these, so the anonymous function cannot take them over.
+    for variable in facts.types.store.functions[chosen.function].inferred { hidden.variables.insert(variable.raw) }
+    let source = facts.types.store.functions[chosen.function].parameters.raw.to_u64()
+    let given = facts.types.store.packs[source].head.len()
+    let rest: Option<TypeId> = match facts.types.store.packs[source].tail {
+        .Variadic(ty) | .HiddenAny(ty) if given <= count => if fits_context(mut facts, document, ty, hidden) { .Some(ty) } else { .None },
+        _ => .None,
+    }
+    let known = false
+    let parameters: Vec<Option<TypeId>> = Vec.with_capacity(count)
+    for i in 0..count {
+        let slot = rest
+        if i < given {
+            let ty = facts.types.store.packs[source].head[i].ty
+            slot = if fits_context(mut facts, document, ty, hidden) { .Some(ty) } else { .None }
+        }
+        if slot.is_some() { known = true }
+        parameters.push(slot)
+    }
+    // As an argument, a function's own `...` stays `any`.
+    let tail: Option<PackTail> = if origin == .Annotation && rest is .Some(ty) { .Some(.Variadic(ty)) } else { .None }
+    let results = facts.types.store.functions[chosen.function].returns
+    let returns: Option<PackId> = if !chosen.ambiguous && pack_fits_context(mut facts, document, results, hidden) {
+        .Some(results)
+    } else { .None }
+    if !known && tail.is_none() && returns.is_none() { return .None }
+    let generics = facts.types.store.functions[chosen.function].generics.clone()
+    .Some(CallbackContext { generics, parameters, tail, returns })
+}
+
+/// The signature that Luau 0.751 takes for the expected one. An annotation gives one only if it is
+/// a function, or an optional union, where the first function wins. An argument can also be any
+/// member of a union or intersection. The nearest parameter count wins there, then the first.
+priv fn expected_signature(
+    mut facts: Inference,
+    document: Document,
+    expected: TypeId,
+    count: u64,
+    origin: ContextOrigin,
+) -> Option<ExpectedSignature> {
+    let ty = opened_context(mut facts, document, expected)
+    if signature_of(facts.types.store, ty) is .Some(function) { return .Some(ExpectedSignature { function }) }
+    let members = expected_members(mut facts, document, ty, origin)
+    if !members.complete || members.functions.is_empty() { return .None }
+    let best = ExpectedSignature { function: members.functions[0] }
+    if origin == .Annotation { return if members.optional { .Some(best) } else { .None } }
+    let least = parameter_distance(facts.types.store, best.function, count)
+    for i in 1..members.functions.len() {
+        let function = members.functions[i]
+        let distance = parameter_distance(facts.types.store, function, count)
+        if distance < least {
+            best = ExpectedSignature { function }
+            least = distance
+        } else if distance == least {
+            best.ambiguous = true
+        }
+    }
+    .Some(best)
+}
+
+/// A variadic tail does not count.
+priv fn parameter_distance(store: TypeStore, function: u64, count: u64) -> u64 {
+    let taken = store.packs[store.functions[function].parameters.raw.to_u64()].head.len()
+    if taken < count { count - taken } else { taken - count }
+}
+
+/// Luau reads a union in an annotation in source order, but searches an argument's type level by
+/// level.
+priv fn expected_members(mut facts: Inference, document: Document, root: TypeId, origin: ContextOrigin) -> ExpectedMembers {
+    let found = ExpectedMembers {}
+    let seen: Set<u32> = Set.new()
+    let open: Vec<TypeId> = [root]
+    let at: u64 = 0
+    while at < open.len() {
+        let next = open[at]
+        if origin == .Annotation {
+            next = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+        } else {
+            at += 1
+        }
+        let ty = opened_context(mut facts, document, next)
+        if !seen.insert(ty.raw) { continue }
+        if seen.len() > MAX_CONTEXT_MEMBERS {
+            found.complete = false
+            break
+        }
+        let node = facts.types.store.nodes[ty.raw.to_u64()]
+        // The `?` of a union is one of its members.
+        if node is .Optional(inner) {
+            found.optional = true
+            node = facts.types.store.nodes[inner.raw.to_u64()]
+            if !(node is .Union(_)) {
+                open.push(inner)
+                continue
+            }
+        }
+        match node {
+            .Function(i) => found.functions.push(i.to_u64()),
+            .Primitive(.Nil | .Any | .Unknown) => found.optional = true,
+            .Suppressed(inner) => open.push(inner),
+            .Union(i) => push_context_members(facts.types.store, i.to_u64(), origin, mut open),
+            .Intersection(i) if origin == .Argument => push_context_members(facts.types.store, i.to_u64(), origin, mut open),
+            _ => {}
+        }
+    }
+    found
+}
+
+priv fn push_context_members(store: TypeStore, join: u64, origin: ContextOrigin, mut open: Vec<TypeId>) {
+    let members = store.joins[join].view_of()
+    // One past the limit is enough to notice it.
+    let count = std.num.min(members.len(), MAX_CONTEXT_MEMBERS + 1)
+    for i in 0..count {
+        // An annotation takes the last entry first.
+        open.push(members[if origin == .Annotation { count - 1 - i } else { i }])
+    }
+}
+
+/// The type behind the names of aliases. Opens each application once, however many callbacks expect
+/// it.
+priv fn opened_context(mut facts: Inference, document: Document, ty: TypeId) -> TypeId {
+    let source = unaliased(facts.types, ty)
+    match facts.types.store.nodes[source.raw.to_u64()] {
+        .Applied(_) => {}
+        .Named(id) if document.resolution.bindings[id.raw.to_u64()].kind != .Generic => {}
+        _ => return source,
+    }
+    // A call can have opened the same function type.
+    if facts.callables.lookup(source.raw) is .Some(found) && found != source { return found }
+    if facts.openings.lookup(source.raw) is .Some(found) { return found }
+    let opened = opened_alias(mut facts, document, source) ?? source
+    if signature_of(facts.types.store, opened).is_some() {
+        facts.callables.insert(source.raw, opened)
+    } else {
+        facts.openings.insert(source.raw, opened)
+    }
+    opened
+}
+
+/// Whether `ty` is known and mentions none of the names in `hidden`.
+priv fn fits_context(mut facts: Inference, document: Document, ty: TypeId, hidden: UsedNames) -> bool {
+    match facts.types.store.nodes[ty.raw.to_u64()] {
+        .Pending(_) | .Unavailable => return false,
+        .Named(id) if hidden.generics.contains(id.raw) => return false,
+        .Inferred(variable) => return !hidden.variables.contains(variable.raw),
+        _ => {}
+    }
+    if hidden.generics.len() == 0 && hidden.variables.len() == 0 { return true }
+    if !has_parts(facts.types, document, ty) { return true }
+    let reach = reach_types(mut facts, document, [ty])
+    if reach.open || !reach.complete { return false }
+    for part in reach.types {
+        let used = match facts.types.store.nodes[part.raw.to_u64()] {
+            .Named(id) => hidden.generics.contains(id.raw),
+            .Inferred(variable) => hidden.variables.contains(variable.raw),
+            _ => false,
+        }
+        if used { return false }
+    }
+    for tail in reach.tails {
+        if hidden.generics.contains(tail.0) { return false }
+    }
+    true
+}
+
+priv fn pack_fits_context(mut facts: Inference, document: Document, pack: PackId, hidden: UsedNames) -> bool {
+    let at = pack.raw.to_u64()
+    let fits = match facts.types.store.packs[at].tail {
+        .Pending(_) | .Unavailable => false,
+        .Generic(id) => !hidden.generics.contains(id.raw),
+        .Variadic(ty) | .HiddenAny(ty) => fits_context(mut facts, document, ty, hidden),
+        .Closed => true,
+    }
+    if !fits { return false }
+    for i in 0..facts.types.store.packs[at].head.len() {
+        let ty = facts.types.store.packs[at].head[i].ty
+        if !fits_context(mut facts, document, ty, hidden) { return false }
+    }
+    true
+}

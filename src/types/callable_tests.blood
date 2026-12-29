@@ -1,0 +1,127 @@
+namespace luau_lsp
+
+/// Whether `x` fits where `source` wants `y`.
+priv fn fits_in(source: str, steps: u64) -> Subtype fails { std.sys.IoError } {
+    let document = resolved_text(source)?
+    let types = infer_local_types(document)
+    let file = parsed_file(document)
+    let sides: Vec<TypeId> = []
+    for name in ["x", "y"] {
+        for i in 0..document.resolution.bindings.len() {
+            let binding = document.resolution.bindings[i]
+            if binding.space != .Value || binding_name(file, binding) != std.bytes.of_str(name).view_of() { continue }
+            if types.bindings[i] is .Value(ty) { sides.push(ty) }
+        }
+    }
+    assert sides.len() == 2
+    let budget = ScalarBudget { nodes: steps }
+    subtype(types, document, sides[0], sides[1], mut budget)
+}
+
+priv fn annotation_fits(x: str, y: str) -> Subtype fails { std.sys.IoError } {
+    fits_in("type Fn = (number) -> ()\ntype Take<T> = (T) -> ()\ntype Loop = (Loop, number) -> ()\nlocal x: $x\nlocal y: $y", 4096)?
+}
+
+test "a function takes at least what its type promises and returns no more" {
+    for (x, y, relation, suppress) in [
+        ("(number?) -> ()", "(number) -> ()", Relation.Yes, false),
+        ("(number) -> ()", "(number?) -> ()", .No, false),
+        ("() -> ()", "(number) -> ()", .No, false),
+        ("(number, number?) -> ()", "(number) -> ()", .No, false),
+        ("() -> number", "() -> number?", .Yes, false),
+        ("() -> (number, string)", "() -> number", .No, false),
+        ("() -> ()", "() -> number?", .No, false),
+        ("() -> never", "() -> string", .Yes, false),
+        ("(...number) -> ()", "(number, number) -> ()", .Yes, false),
+        ("(...number) -> ()", "() -> ()", .Yes, false),
+        ("(number) -> ()", "(...number) -> ()", .No, false),
+        ("() -> number", "() -> ...number", .Yes, false),
+        ("() -> ...number", "() -> number", .No, false),
+        ("((number) -> ()) -> ()", "((number?) -> ()) -> ()", .Yes, false),
+        ("((number?) -> ()) -> ()", "((number) -> ()) -> ()", .No, false),
+        ("({ a: number }) -> ()", "({ a: number, b: string }) -> ()", .Yes, false),
+        ("({ a: number? }) -> ()", "({ a: number }) -> ()", .No, false),
+        ("(any) -> any", "(number) -> string", .No, true),
+        ("(number) -> ()", "(any) -> ()", .No, true),
+        ("(number) -> ()", "(...any) -> ()", .No, false),
+    ] {
+        assert annotation_fits(x, y)? == Subtype { relation, suppress }
+    }
+}
+
+test "a function with a body ignores extra arguments" {
+    let short = "local function x(a: number) end\n"
+    assert fits_in("${short}local y: (number, string) -> ()", 4096)?.relation == .Yes
+    assert fits_in("${short}local y: () -> ()", 4096)?.relation == .No
+    assert fits_in("local x: (number, ...string) -> ()\nlocal function y(a: number) end", 4096)?
+        == Subtype { relation: .Yes, suppress: true }
+    assert fits_in("local x: (string) -> ()\nlocal function y(a: number) end", 4096)?.relation == .No
+}
+
+test "a generic function fits each of its instances" {
+    for (x, y, relation) in [
+        ("<T>(T) -> T", "(number) -> number", Relation.Yes),
+        ("<T>(T) -> T", "(number) -> string", .No),
+        ("(number) -> number", "<T>(T) -> T", .No),
+        ("<T>(T) -> T", "<U>(U) -> U", .Yes),
+        ("<A, B>(A, B) -> A", "<A>(A, A) -> A", .Yes),
+        ("<A>(A, A) -> A", "<A, B>(A, B) -> A", .No),
+        ("<A>() -> (A, A)", "() -> (number, string)", .No),
+        ("<A, B>() -> ()", "<T>() -> ()", .No),
+        ("<A, B>((A) -> B, A) -> B", "((number) -> string, number) -> string", .Yes),
+        ("<A, B>((A) -> B, A) -> B", "((number) -> string, number) -> number", .No),
+        ("<T...>(T...) -> T...", "(number, string) -> (number, string)", .Yes),
+        ("<T...>(T...) -> T...", "(number, string) -> number", .No),
+        ("<T...>(T...) -> ()", "(...string) -> ()", .Yes),
+        ("<T...>((T...) -> (), T...) -> ()", "((number) -> (), string) -> ()", .No),
+    ] {
+        assert annotation_fits(x, y)?.relation == relation
+    }
+    assert fits_in("local function x(a) return a end\nlocal y: (number) -> number", 4096)?.relation == .Yes
+}
+
+test "an inner identity must fit both bounds of the outer callback" {
+    let expected = "<T, U>((T) -> U) -> ()"
+    assert annotation_fits(expected, "(<Z>(Z) -> Z) -> ()")?.relation == .No
+    assert annotation_fits(expected, "((number) -> string) -> ()")?.relation == .Yes
+    let source = "local x: <T, U, P...>((string, U) -> (T, P...), P...) -> ()
+local function y(f: <Z>(...Z) -> (Z, Z)) end"
+    assert fits_in(source, 4096)? == Subtype { relation: .No, suppress: true }
+}
+
+test "functions compare through aliases, unions and recursion" {
+    for (x, y, relation) in [
+        ("Fn", "Take<number>", Relation.Yes),
+        ("Take<number?>", "Fn", .Yes),
+        ("Fn?", "Fn", .No),
+        ("Fn", "Fn | string", .Yes),
+        ("Fn & Take<string>", "Fn", .Yes),
+        ("Take<number | string>", "Fn & Take<string>", .Yes),
+        ("Fn", "Fn & Take<string>", .No),
+        ("Fn", "{ number }", .No),
+        ("string", "Fn", .No),
+        ("never", "Fn", .Yes),
+        ("Fn", "unknown", .Yes),
+        ("Loop", "(Loop, number) -> ()", .Yes),
+        ("Loop", "(Loop, string) -> ()", .No),
+    ] {
+        assert annotation_fits(x, y)?.relation == relation
+    }
+}
+
+test "a relation that depends on more than the two types stays open" {
+    let outer = "local function f<T>()\nlocal x: (T) -> ()\nlocal y: (number) -> ()\nend"
+    assert fits_in(outer, 4096)?.relation == .Undetermined
+    assert fits_in("local function x(a: Missing) end\nlocal y: (number) -> ()", 4096)?.relation == .Undetermined
+    // Luau merges the members of an intersection or union of functions.
+    assert annotation_fits("Fn & Take<string>", "(number | string) -> ()")?.relation == .Undetermined
+    assert annotation_fits("Take<boolean>", "Fn | Take<string>")?.relation == .Undetermined
+    let source = "local x: (number, number, number) -> ()\nlocal y: (number, number, string) -> ()"
+    assert fits_in(source, 2)?.relation == .Undetermined
+}
+
+test "a call keeps two different functions apart in a union" {
+    let source = "local function pick<T>(a: T, b: T): T return a end\nlocal f: (number) -> ()\nlocal g: (number?) -> ()\n"
+    assert infers("${source}local v = pick(f, g)", ["v: ((number) -> ()) | ((number?) -> ())"])?
+    assert infers("${source}local v = pick(f, f)", ["v: (number) -> ()"])?
+}

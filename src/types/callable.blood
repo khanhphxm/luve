@@ -1,0 +1,568 @@
+namespace luau_lsp
+
+/// One relation must not use up the budget that the scalars of a whole document share.
+priv const RELATION_STEPS: u64 = 4096
+
+/// A type whose aliases are open. Two spellings of one primitive or generic are equal.
+@derive(Copy, Eq)
+priv enum Operand {
+    Type(Term),
+    Primitive(Primitive),
+    /// A generic that stands for whatever makes the relation hold.
+    Slot(u32),
+    /// The key of a generic or an inferred parameter that stands only for itself.
+    Generic(u64),
+    Gap,
+}
+
+@derive(Copy)
+priv struct Verdict {
+    relation: Relation,
+    /// Some part has an `any`, even if the relation holds.
+    suppress: bool = false,
+    /// `No` is certain, but not whether Luau reports it.
+    vague: bool = false,
+}
+
+priv struct SlotBounds {
+    lower: Vec<Operand> = [],
+    upper: Vec<Operand> = [],
+    /// The first slot of the function that declares this one.
+    frame: u64,
+}
+
+@derive(Copy)
+priv enum BoundEdit {
+    Lower(u64),
+    Upper(u64),
+    Pack(u64),
+}
+
+/// What one relation has learned, in the way of Luau 0.751's `SubtypingEnvironment`. Slots of
+/// `GenericMatch` before `first_type` and `first_pack` belong to a call that is not solved yet.
+priv struct RelationWork {
+    first_type: u64,
+    first_pack: u64,
+    types: Vec<SlotBounds> = [],
+    packs: Vec<Option<PackView>> = [],
+    /// Undoes what a member of a union binds before it turns out not to fit.
+    edits: Vec<BoundEdit> = [],
+    /// The generics of the functions on the right. Any other one is from an enclosing function,
+    /// where Luau's answer depends on the place of the check.
+    rigid: Set<u64> = Set.new(),
+    /// Luau compares a failed union again by its values, which can leave behind bindings that
+    /// nothing here follows.
+    blurred: bool = false,
+    /// How many functions around this one bind generics. Luau then drops a generic that its own
+    /// function does not use, and with it the limit on where the function's bindings count.
+    frames: u64 = 0,
+    /// The pairs that led back to themselves. Like Luau, takes them to hold from then on.
+    assumed: Set<(u32, u32, u32, u32)> = Set.new(),
+    budget: ScalarBudget,
+}
+
+/// Compares two types if one of them has a function outside of tables and other functions.
+priv fn callable_subtype(types: LocalTypes, document: Document, left: TypeId, right: TypeId, mut budget: ScalarBudget) -> Subtype {
+    let fuel = MAX_TYPE_DEPTH
+    if !holds_function(types, left, mut fuel) && !holds_function(types, right, mut fuel) {
+        return Subtype { relation: .Undetermined }
+    }
+    // A relation has no arguments, and never reads the last parameter.
+    let work = new_match(0, [], .Closed, left)
+    work.steps = budget.nodes
+    let answer = relate_terms(types, document, mut work, mut budget, Term { ty: left }, Term { ty: right })
+    budget.nodes = std.num.min(budget.nodes, work.steps)
+    if answer.vague || answer.relation == .Undetermined { return Subtype { relation: .Undetermined } }
+    Subtype { relation: answer.relation, suppress: answer.suppress }
+}
+
+priv fn holds_function(types: LocalTypes, ty: TypeId, mut fuel: u64) -> bool {
+    if fuel == 0 { return false }
+    fuel -= 1
+    match types.store.nodes[ty.raw.to_u64()] {
+        .Function(_) => true,
+        .Optional(inner) | .Suppressed(inner) => holds_function(types, inner, mut fuel),
+        .Union(i) | .Intersection(i) => {
+            for member in types.store.joins[i.to_u64()] {
+                if holds_function(types, member, mut fuel) { return true }
+            }
+            false
+        }
+        .Named(id) => if types.bindings[id.raw.to_u64()] is .Alias(i) {
+            holds_function(types, types.store.aliases[i.to_u64()].body, mut fuel)
+        } else { false },
+        .Applied(i) => {
+            let applied: view AppliedType = types.store.applications[i.to_u64()]
+            for argument in applied.arguments {
+                if argument is .Type(inner) && holds_function(types, inner, mut fuel) { return true }
+            }
+            if types.bindings[applied.alias.raw.to_u64()] is .Alias(j) {
+                holds_function(types, types.store.aliases[j.to_u64()].body, mut fuel)
+            } else { false }
+        }
+        _ => false,
+    }
+}
+
+/// Leaves nothing behind in `work` but the steps it took. Running out of its own steps does not
+/// end the match that asks.
+priv fn relate_terms(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut budget: ScalarBudget,
+    a: Term,
+    b: Term,
+) -> Verdict {
+    let limit = work.steps
+    let steps = std.num.min(limit, RELATION_STEPS)
+    let scopes = work.scopes.len()
+    let complete = work.complete
+    work.steps = steps
+    work.compared.clear()
+    let state = RelationWork { first_type: work.types.len(), first_pack: work.packs.len(), budget }
+    let answer = compare_types(types, document, mut work, mut state, .Type(a), .Type(b), 0)
+    work.scopes.truncate(scopes)
+    work.types.truncate(state.first_type)
+    work.packs.truncate(state.first_pack)
+    work.steps = limit - (steps - work.steps)
+    work.complete = complete
+    budget = state.budget
+    if state.blurred { unsure() } else { answer }
+}
+
+priv fn verdict(holds: bool) -> Verdict {
+    Verdict { relation: if holds { .Yes } else { .No } }
+}
+
+priv fn unsure() -> Verdict {
+    Verdict { relation: .Undetermined }
+}
+
+priv fn both_verdicts(a: Verdict, b: Verdict) -> Verdict {
+    let relation = both_relations(a.relation, b.relation)
+    let suppress = a.suppress || b.suppress
+    let open = a.relation == .Undetermined || b.relation == .Undetermined || a.vague || b.vague
+    Verdict { relation, suppress, vague: relation == .No && !suppress && open }
+}
+
+priv fn either_verdict(a: Verdict, b: Verdict) -> Verdict {
+    if a.relation == .Yes { return a }
+    if b.relation == .Yes { return Verdict { relation: .Yes, suppress: a.suppress } }
+    let suppress = a.suppress || b.suppress
+    if a.relation == .Undetermined || b.relation == .Undetermined { return Verdict { relation: .Undetermined, suppress } }
+    Verdict { relation: .No, suppress, vague: !suppress && (a.vague || b.vague) }
+}
+
+priv fn compare_types(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    sub: Operand,
+    sup: Operand,
+    depth: u64,
+) -> Verdict {
+    if sub == sup && sub != Operand.Gap { return verdict(true) }
+    if !matching_step(mut work, depth) { return unsure() }
+    let a = opened_operand(types, document, mut work, sub)
+    let b = opened_operand(types, document, mut work, sup)
+    if a == b && a != Operand.Gap || a == Operand.Primitive(.Never) || b == Operand.Primitive(.Unknown) { return verdict(true) }
+    if a is .Slot(_) || b is .Slot(_) { return bind_slot(mut state, a, b) }
+    if b == Operand.Primitive(.Any) { return verdict(true) }
+    if a == Operand.Gap || b == Operand.Gap { return unsure() }
+    if a == Operand.Primitive(.Any) {
+        let answer = compare_types(types, document, mut work, mut state, .Primitive(.Unknown), b, depth + 1)
+        return Verdict { relation: answer.relation, suppress: true }
+    }
+    if a is .Generic(_) || b is .Generic(_) {
+        // Like Luau, does not look for the generic in a union on the right.
+        let known = (!(a is .Generic(x)) || state.rigid.contains(x)) && (!(b is .Generic(y)) || state.rigid.contains(y))
+        return if known { verdict(false) } else { unsure() }
+    }
+    let .Type(x) = a else { return compare_shapes(types, document, mut work, mut state, a, b, depth) }
+    if types.store.nodes[x.ty.raw.to_u64()] is .Suppressed(inner) {
+        let answer = compare_types(types, document, mut work, mut state, .Type(Term { ty: inner, scope: x.scope }), b, depth + 1)
+        return Verdict { relation: answer.relation, suppress: true }
+    }
+    let .Type(y) = b else { return compare_shapes(types, document, mut work, mut state, a, b, depth) }
+    if types.store.nodes[y.ty.raw.to_u64()] is .Suppressed(inner) {
+        return compare_types(types, document, mut work, mut state, a, .Type(Term { ty: inner, scope: y.scope }), depth + 1)
+    }
+    // Recursive types have the relation if no part of them breaks it.
+    let pair = (x.ty.raw, x.scope, y.ty.raw, y.scope)
+    if state.assumed.contains(pair) { return verdict(true) }
+    if !work.compared.insert(pair) {
+        let _ = state.assumed.insert(pair)
+        return verdict(true)
+    }
+    let answer = compare_shapes(types, document, mut work, mut state, a, b, depth)
+    let _ = work.compared.remove(pair)
+    answer
+}
+
+/// The type behind the aliases of an operand.
+priv fn opened_operand(types: LocalTypes, document: Document, mut work: GenericMatch, operand: Operand) -> Operand {
+    let .Type(term) = operand else { return operand }
+    let at = settled_term(types.store, work, term)
+    if !(types.store.nodes[at.ty.raw.to_u64()] is .Suppressed(_)) {
+        let .Some(open) = opened_term(types, document, mut work, at) else { return .Gap }
+        at = open
+    }
+    if slot_of(types.store, work, at) is .Some(i) { return .Slot(i.to_u32()) }
+    match types.store.nodes[at.ty.raw.to_u64()] {
+        .Primitive(kind) => .Primitive(kind),
+        .Named(id) => .Generic(id.raw.to_u64()),
+        .Inferred(variable) => .Generic(variable_key(variable)),
+        .Operation(_) | .Pending(_) | .Unavailable => .Gap,
+        _ => .Type(at),
+    }
+}
+
+/// Neither side is a generic, `any`, or a gap.
+priv fn compare_shapes(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    a: Operand,
+    b: Operand,
+    depth: u64,
+) -> Verdict {
+    let left = operand_node(types.store, a)
+    let right = operand_node(types.store, b)
+    if left is .Function(i) && right is .Function(j) && a is .Type(x) && b is .Type(y) {
+        return compare_functions(types, document, mut work, mut state, x, i.to_u64(), y, j.to_u64(), depth)
+    }
+    if left is .Table(i) && right is .Table(j) && a is .Type(x) && b is .Type(y) {
+        return compare_tables(types, document, mut work, mut state, x, i.to_u64(), y, j.to_u64(), depth)
+    }
+    let opaque = left is .Function(_) | .Table(_)
+    if opaque && right is .Function(_) | .Table(_) { return verdict(false) }
+    let upper = if right is .Function(_) | .Table(_) { Option<Scalar>.None } else { closed_values(types, document, mut work, mut state, b, depth) }
+    if opaque && upper is .Some(set) { return verdict(set.mask & SCALAR_OTHER != 0) }
+    let lower = if opaque { Option<Scalar>.None } else { closed_values(types, document, mut work, mut state, a, depth) }
+    if lower is .Some(set) {
+        let suppress = set.suppress
+        if upper is .Some(limit) {
+            let answer = scalar_subtype(set, limit)
+            return Verdict { relation: answer.relation, suppress: answer.suppress }
+        }
+        if right is .Function(_) | .Table(_) {
+            if right is .Table(i) && (set.excluded || !set.strings.is_empty()) {
+                return Verdict { relation: string_table(types.store, document, set, i.to_u64()), suppress }
+            }
+            return Verdict { relation: if set.mask == 0 && !set.excluded && set.strings.is_empty() { .Yes } else { .No }, suppress }
+        }
+    }
+    if left is .Optional(_) | .Union(_) {
+        let members: Vec<Operand> = []
+        push_options(types, document, mut work, a, mut members, depth)
+        let options: Vec<Operand> = []
+        if right is .Optional(_) | .Union(_) { push_options(types, document, mut work, b, mut options, depth) }
+        let all = verdict(true)
+        for member in members {
+            let answer = if options.is_empty() {
+                compare_types(types, document, mut work, mut state, member, b, depth + 1)
+            } else {
+                compare_options(types, document, mut work, mut state, member, options, depth + 1)
+            }
+            // Luau then compares the values of both unions, which leaves out the generics of `a`.
+            if member is .Generic(key) && !options.is_empty() && state.rigid.contains(key)
+                && !members.any({ other => holds_strings(types.store, other) })
+            {
+                continue
+            }
+            all = both_verdicts(all, answer)
+        }
+        return all
+    }
+    if right is .Optional(_) | .Union(_) {
+        let options: Vec<Operand> = []
+        push_options(types, document, mut work, b, mut options, depth)
+        return compare_options(types, document, mut work, mut state, a, options, depth + 1)
+    }
+    if right is .Intersection(i) && b is .Type(y) {
+        let all = verdict(true)
+        for ty in types.store.joins[i.to_u64()] {
+            let member = Operand.Type(Term { ty, scope: y.scope })
+            all = both_verdicts(all, compare_types(types, document, mut work, mut state, a, member, depth + 1))
+        }
+        return all
+    }
+    if left is .Intersection(i) && a is .Type(x) {
+        return compare_members(types, document, mut work, mut state, x, i.to_u64(), b, depth + 1)
+    }
+    unsure()
+}
+
+priv fn operand_node(store: TypeStore, operand: Operand) -> TypeNode {
+    match operand {
+        .Type(term) => store.nodes[term.ty.raw.to_u64()],
+        .Primitive(kind) => .Primitive(kind),
+        _ => .Unavailable,
+    }
+}
+
+/// The values of a type with only scalars in it.
+priv fn closed_values(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    operand: Operand,
+    depth: u64,
+) -> Option<Scalar> {
+    let term = match opened_operand(types, document, mut work, operand) {
+        .Type(term) => term,
+        .Primitive(kind) => return .Some(primitive_scalar(kind)),
+        _ => return .None,
+    }
+    let node = types.store.nodes[term.ty.raw.to_u64()]
+    if node is .Function(_) | .Table(_) { return .None }
+    if is_plain(types.store, term) {
+        let scalars = ScalarWork {}
+        return bounded_scalar(types, document, term.ty, mut state.budget, mut scalars)
+    }
+    if !matching_step(mut work, depth) { return .None }
+    match node {
+        .Optional(ty) => {
+            let set = closed_values(types, document, mut work, mut state, .Type(Term { ty, scope: term.scope }), depth + 1)?
+            set.mask |= SCALAR_NIL
+            .Some(set)
+        }
+        .Suppressed(ty) => {
+            let set = closed_values(types, document, mut work, mut state, .Type(Term { ty, scope: term.scope }), depth + 1)?
+            set.suppress = true
+            .Some(set)
+        }
+        .Negation(ty) => {
+            let set = closed_values(types, document, mut work, mut state, .Type(Term { ty, scope: term.scope }), depth + 1)?
+            .Some(scalar_complement(move set))
+        }
+        .Union(i) | .Intersection(i) => {
+            let op: ScalarOp = if node is .Union(_) { .Union } else { .Intersection }
+            let all = primitive_scalar(if op == .Union { Primitive.Never } else { Primitive.Unknown })
+            for ty in types.store.joins[i.to_u64()] {
+                let set = closed_values(types, document, mut work, mut state, .Type(Term { ty, scope: term.scope }), depth + 1)?
+                all = combine_scalars(move all, move set, op)
+            }
+            .Some(all)
+        }
+        _ => .None,
+    }
+}
+
+/// The members of a union in the order in which Luau tries them.
+priv fn push_options(types: LocalTypes, document: Document, mut work: GenericMatch, operand: Operand, mut options: Vec<Operand>, depth: u64) {
+    let open = opened_operand(types, document, mut work, operand)
+    if !matching_step(mut work, depth) {
+        options.push(.Gap)
+        return
+    }
+    if open is .Type(term) {
+        match types.store.nodes[term.ty.raw.to_u64()] {
+            .Optional(ty) => {
+                push_options(types, document, mut work, .Type(Term { ty, scope: term.scope }), mut options, depth + 1)
+                options.push(.Primitive(.Nil))
+                return
+            }
+            .Union(i) => {
+                for ty in types.store.joins[i.to_u64()] {
+                    push_options(types, document, mut work, .Type(Term { ty, scope: term.scope }), mut options, depth + 1)
+                }
+                return
+            }
+            _ => {}
+        }
+    }
+    options.push(open)
+}
+
+priv fn holds_strings(store: TypeStore, member: Operand) -> bool {
+    operand_node(store, member) is .StringLiteral(_) | .Primitive(.String)
+}
+
+/// The first member that fits is the one that binds generics.
+priv fn compare_options(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    a: Operand,
+    options: [Operand],
+    depth: u64,
+) -> Verdict {
+    if a != Operand.Gap && options.any({ option => option == a }) { return verdict(true) }
+    let result = verdict(false)
+    let functions: u64 = 0
+    let bound = false
+    for option in options {
+        let mark = state.edits.len()
+        let frames = state.frames
+        let assumed = std.mem.take(mut state.assumed)
+        let answer = compare_types(types, document, mut work, mut state, a, option, depth)
+        state.assumed = move assumed
+        if answer.relation == .Yes {
+            // An earlier member might have bound something else.
+            if result.relation == .No || state.edits.len() == mark { return answer }
+            undo_edits(mut state, mark)
+            return unsure()
+        }
+        bound = bound || state.edits.len() > mark
+        undo_edits(mut state, mark)
+        state.frames = frames
+        result = either_verdict(result, answer)
+        match operand_node(types.store, option) {
+            .Function(_) => functions += 1,
+            .Intersection(_) => functions += 2,
+            _ => {}
+        }
+    }
+    if result.relation != .No { return result }
+    if bound { state.blurred = true }
+    // Luau then compares the values of the whole union, where functions merge into one.
+    if operand_node(types.store, a) is .Function(_) { return if functions > 1 { unsure() } else { result } }
+    let .Some(set) = closed_values(types, document, mut work, mut state, a, depth) else { return result }
+    let all = primitive_scalar(.Never)
+    for option in options {
+        if closed_values(types, document, mut work, mut state, option, depth) is .Some(part) {
+            all = combine_scalars(move all, part, .Union)
+        }
+    }
+    if scalar_subset(set, all) { verdict(true) } else { result }
+}
+
+/// Whether some member of the intersection `a` fits `b`.
+priv fn compare_members(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    a: Term,
+    join: u64,
+    b: Operand,
+    depth: u64,
+) -> Verdict {
+    let result = verdict(false)
+    let functions = true
+    let bound = false
+    for ty in types.store.joins[join] {
+        let member = opened_operand(types, document, mut work, .Type(Term { ty, scope: a.scope }))
+        let mark = state.edits.len()
+        let frames = state.frames
+        let assumed = std.mem.take(mut state.assumed)
+        let answer = compare_types(types, document, mut work, mut state, member, b, depth)
+        state.assumed = move assumed
+        if answer.relation == .Yes {
+            if result.relation == .No || state.edits.len() == mark { return answer }
+            undo_edits(mut state, mark)
+            return unsure()
+        }
+        bound = bound || state.edits.len() > mark
+        undo_edits(mut state, mark)
+        state.frames = frames
+        result = either_verdict(result, answer)
+        functions = functions && operand_node(types.store, member) is .Function(_)
+    }
+    if bound { state.blurred = true }
+    // Luau then merges the members, which only matters to a function if all of them are functions.
+    if functions && !(operand_node(types.store, b) is .Function(_)) { result } else { unsure() }
+}
+
+priv fn compare_functions(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    a: Term,
+    left: u64,
+    b: Term,
+    right: u64,
+    depth: u64,
+) -> Verdict {
+    let given: view Signature = types.store.functions[left]
+    let wanted: view Signature = types.store.functions[right]
+    for generic in wanted.generics { let _ = state.rigid.insert(generic.binding.raw.to_u64()) }
+    for variable in wanted.inferred { let _ = state.rigid.insert(variable_key(variable)) }
+    let scope = a.scope
+    let first = state.types.len()
+    let mark = state.edits.len()
+    let frames = state.frames
+    let generic = (!given.generics.is_empty() || !given.inferred.is_empty())
+        && (frames == 0 || uses_generics(types, document, mut work, given))
+    if generic {
+        state.frames += 1
+        scope = signature_scope(types.store, document, mut work, left, scope)
+        while state.types.len() < work.types.len() - state.first_type { state.types.push(SlotBounds { frame: first }) }
+        while state.packs.len() < work.packs.len() - state.first_pack { state.packs.push(.None) }
+    }
+    let taken = PackView { part: signature_part(types.store, given, scope) }
+    let passed = PackView { part: signature_part(types.store, wanted, b.scope) }
+    // Luau forgets an `any` in parameters that fit.
+    let all = either_verdict(verdict(false), compare_packs(types, document, mut work, mut state, passed, taken, depth + 1))
+    if all.relation != .Yes && pack_tip(types.store, work, state, passed) is .Repeated(_, true) {
+        // The extra arguments that a body ignores do not have to fit.
+        let fixed = PackView { part: passed.part, clipped: true }
+        all = either_verdict(all, compare_packs(types, document, mut work, mut state, fixed, taken, depth + 1))
+    }
+    let returned = PackView { part: PackPart { source: .Stored(given.returns), scope } }
+    let expected = PackView { part: PackPart { source: .Stored(wanted.returns), scope: b.scope } }
+    all = both_verdicts(all, compare_packs(types, document, mut work, mut state, returned, expected, depth + 1))
+    for kind in [BindingKind.Generic, .GenericPack] {
+        let count = declared_count(document, wanted, kind)
+        if count == 0 || count == declared_count(document, given, kind) { continue }
+        // Luau compares the counts only if nothing else is different.
+        let alike = both_verdicts(
+            alike_packs(types, document, mut work, state, taken, passed),
+            alike_packs(types, document, mut work, state, returned, expected),
+        )
+        match alike.relation {
+            .Yes => {
+                all.vague = all.vague || all.relation == .Undetermined
+                all.relation = .No
+            }
+            .No => {}
+            .Undetermined => if all.relation != .No { all = both_verdicts(all, unsure()) },
+        }
+    }
+    if !generic { return all }
+    if all.relation != .No { all = both_verdicts(all, settle_bounds(types, document, mut work, mut state, first, depth + 1)) }
+    // Luau keeps what a generic function binds only if it fits.
+    if all.relation != .Yes { undo_edits(mut state, mark) }
+    // A pack stays bound after its function.
+    if all.relation != .Yes || declared_count(document, given, .GenericPack) == 0 { state.frames = frames }
+    all
+}
+
+/// Whether a function mentions one of its own generics.
+priv fn uses_generics(types: LocalTypes, document: Document, mut work: GenericMatch, signature: Signature) -> bool {
+    let next: Vec<TypeId> = []
+    let tails: Vec<BindingId> = []
+    for pack in [signature.parameters, signature.returns] { let _ = push_pack(types.store, pack, mut next, mut tails) }
+    let seen: Set<u32> = Set.new()
+    while next.try_pop() is .Some(ty) {
+        if !seen.insert(ty.raw) { continue }
+        if !matching_step(mut work, 0) { return true }
+        match types.store.nodes[ty.raw.to_u64()] {
+            .Named(id) => if signature.generics.any({ generic => generic.binding == id }) { return true },
+            .Inferred(variable) => if signature.inferred.any({ own => own == variable }) { return true },
+            _ => {}
+        }
+        let _ = push_parts(types, document, ty, mut next, mut tails)
+    }
+    tails.any({ id => signature.generics.any({ generic => generic.binding == id }) })
+}
+
+priv fn signature_part(store: TypeStore, signature: Signature, scope: u32) -> PackPart {
+    let lenient = signature.has_body && store.packs[signature.parameters.raw.to_u64()].tail == .Closed
+    PackPart { source: .Stored(signature.parameters), scope, lenient }
+}
+
+priv fn declared_count(document: Document, signature: Signature, kind: BindingKind) -> u64 {
+    let count = if kind == .Generic { signature.inferred.len() } else { 0 }
+    for generic in signature.generics {
+        if document.resolution.bindings[generic.binding.raw.to_u64()].kind == kind { count += 1 }
+    }
+    count
+}

@@ -1,0 +1,444 @@
+namespace luau_lsp
+
+/// A part of a pack, where `clipped` leaves out the arguments that a body ignores.
+@derive(Copy, Eq)
+priv struct PackView {
+    part: PackPart,
+    clipped: bool = false,
+}
+
+/// What follows the last item of a pack.
+@derive(Copy, Eq)
+priv enum PackTip {
+    Closed,
+    /// Any number of values of one type, and whether they are arguments that a body ignores.
+    Repeated(Operand, bool),
+    Slot(u32),
+    Rigid(BindingId),
+    Gap,
+}
+
+priv fn settled_view(store: TypeStore, work: GenericMatch, view_: PackView) -> PackView {
+    PackView { part: settled_part(store, work, view_.part), clipped: view_.clipped }
+}
+
+priv fn view_item(store: TypeStore, work: GenericMatch, at: PackView) -> Option<Operand> {
+    .Some(.Type(part_item(store, work, at.part)?))
+}
+
+priv fn next_view(store: TypeStore, work: GenericMatch, at: PackView) -> PackView {
+    let next = at
+    next.part.at += 1
+    settled_view(store, work, next)
+}
+
+priv fn past_view(store: TypeStore, work: GenericMatch, at: PackView) -> PackView {
+    let last = settled_view(store, work, at)
+    while part_item(store, work, last.part).is_some() { last = next_view(store, work, last) }
+    last
+}
+
+priv fn pack_tip(store: TypeStore, work: GenericMatch, state: RelationWork, at: PackView) -> PackTip {
+    let part = past_view(store, work, at).part
+    if part.source is .Slot(i) { return if i.to_u64() >= state.first_pack { .Slot(i) } else { .Gap } }
+    let ignored: Option<Operand> = .None
+    if part.source is .Stored(id) {
+        match store.packs[id.raw.to_u64()].tail {
+            .Closed if part.lenient => ignored = .Some(.Primitive(.Any)),
+            .HiddenAny(_) => ignored = .Some(.Primitive(.Any)),
+            _ => {}
+        }
+    }
+    if ignored is .Some(each) { return if at.clipped { .Closed } else { .Repeated(each, true) } }
+    match part_end(store, work, part) {
+        .Closed => .Closed,
+        .Variadic(each) => .Repeated(.Type(each), false),
+        .Rigid(id) => .Rigid(id),
+        .More(_) | .Gap => .Gap,
+    }
+}
+
+/// Every list of values in `sub` must be one of `sup`. Follows Luau in the cases where a mismatch
+/// at the end forgets an `any` before it.
+priv fn compare_packs(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    sub: PackView,
+    sup: PackView,
+    depth: u64,
+) -> Verdict {
+    let a = settled_view(types.store, work, sub)
+    let b = settled_view(types.store, work, sup)
+    if a == b { return verdict(true) }
+    if !matching_step(mut work, depth) { return unsure() }
+    let all = verdict(true)
+    let left = view_item(types.store, work, a)
+    let right = view_item(types.store, work, b)
+    while left is .Some(x) && right is .Some(y) {
+        if !matching_step(mut work, depth) { return unsure() }
+        all = both_verdicts(all, compare_types(types, document, mut work, mut state, x, y, depth + 1))
+        a = next_view(types.store, work, a)
+        b = next_view(types.store, work, b)
+        left = view_item(types.store, work, a)
+        right = view_item(types.store, work, b)
+    }
+    let first = pack_tip(types.store, work, state, a)
+    let second = pack_tip(types.store, work, state, b)
+    if right.is_some() {
+        match first {
+            .Closed | .Rigid(_) => return both_verdicts(all, verdict(false)),
+            .Gap => return both_verdicts(all, unsure()),
+            .Slot(i) => return both_verdicts(all, compare_slot(types, document, mut work, mut state, i, b, false, true, depth)),
+            .Repeated(each, _) => {
+                while right is .Some(y) {
+                    if !matching_step(mut work, depth) { return unsure() }
+                    all = both_verdicts(all, compare_types(types, document, mut work, mut state, each, y, depth + 1))
+                    b = next_view(types.store, work, b)
+                    right = view_item(types.store, work, b)
+                }
+            }
+        }
+    } else if left.is_some() {
+        match second {
+            .Closed => return verdict(false),
+            .Rigid(_) => return both_verdicts(all, verdict(false)),
+            .Gap => return both_verdicts(all, unsure()),
+            .Slot(i) => return both_verdicts(all, compare_slot(types, document, mut work, mut state, i, a, true, true, depth)),
+            .Repeated(each, _) => {
+                while left is .Some(x) {
+                    if !matching_step(mut work, depth) { return unsure() }
+                    all = both_verdicts(all, compare_types(types, document, mut work, mut state, x, each, depth + 1))
+                    a = next_view(types.store, work, a)
+                    left = view_item(types.store, work, a)
+                }
+            }
+        }
+    }
+    match (first, second) {
+        (.Gap, _) | (_, .Gap) => both_verdicts(all, unsure()),
+        (.Closed, .Closed) | (.Closed, .Repeated(_, _)) => all,
+        (.Repeated(x, _), .Repeated(y, _)) => {
+            both_verdicts(all, compare_types(types, document, mut work, mut state, x, y, depth + 1))
+        }
+        (.Repeated(_, _), .Closed) | (.Rigid(_), .Closed) => verdict(false),
+        (.Slot(i), .Closed) => compare_slot(types, document, mut work, mut state, i, b, false, false, depth),
+        (.Slot(i), .Slot(j)) => {
+            let above = state.packs[i.to_u64() - state.first_pack].is_none() && state.packs[j.to_u64() - state.first_pack].is_some()
+            let answer = if above {
+                compare_slot(types, document, mut work, mut state, j, a, true, false, depth)
+            } else {
+                compare_slot(types, document, mut work, mut state, i, b, false, false, depth)
+            }
+            both_verdicts(all, answer)
+        }
+        (.Slot(i), .Repeated(each, _)) => {
+            if accepts_all(types, document, mut work, each) { return all }
+            both_verdicts(all, compare_slot(types, document, mut work, mut state, i, b, false, false, depth))
+        }
+        (.Slot(i), .Rigid(_)) => both_verdicts(all, compare_slot(types, document, mut work, mut state, i, b, false, false, depth)),
+        (_, .Slot(j)) => both_verdicts(all, compare_slot(types, document, mut work, mut state, j, a, true, false, depth)),
+        (.Rigid(x), .Rigid(y)) => both_verdicts(all, verdict(x == y)),
+        (.Rigid(_), .Repeated(each, _)) => both_verdicts(all, verdict(accepts_all(types, document, mut work, each))),
+        (_, .Rigid(_)) => both_verdicts(all, verdict(false)),
+    }
+}
+
+priv fn accepts_all(types: LocalTypes, document: Document, mut work: GenericMatch, each: Operand) -> bool {
+    opened_operand(types, document, mut work, each) is .Primitive(.Any | .Unknown)
+}
+
+/// Compares the pack that a slot stands for with `other`, or binds the slot to it. `above` says
+/// that the slot is on the right.
+priv fn compare_slot(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    slot: u32,
+    other: PackView,
+    above: bool,
+    clip: bool,
+    depth: u64,
+) -> Verdict {
+    let index = slot.to_u64() - state.first_pack
+    if state.packs[index] is .Some(bound) {
+        // Luau does not look for ignored arguments in a pack that has nothing else.
+        let known = PackView { part: bound.part, clipped: bound.clipped || clip && view_item(types.store, work, bound).is_some() }
+        return if above {
+            compare_packs(types, document, mut work, mut state, other, known, depth + 1)
+        } else {
+            compare_packs(types, document, mut work, mut state, known, other, depth + 1)
+        }
+    }
+    let own = PackPart { source: .Slot(slot) }
+    if other.part == own { return verdict(true) }
+    // A pack within itself has no shape.
+    let at = other
+    for _ in 0..=state.packs.len() {
+        let last = past_view(types.store, work, at)
+        if last.part == own { return verdict(false) }
+        let .Slot(next) = pack_tip(types.store, work, state, last) else { break }
+        let .Some(bound) = state.packs[next.to_u64() - state.first_pack] else { break }
+        at = bound
+    }
+    state.packs[index] = .Some(other)
+    state.edits.push(.Pack(index))
+    verdict(true)
+}
+
+priv fn bind_slot(mut state: RelationWork, a: Operand, b: Operand) -> Verdict {
+    for side in [a, b] {
+        if side == Operand.Gap { return unsure() }
+        if side is .Slot(i) && i.to_u64() < state.first_type { return verdict_of(b == Operand.Primitive(.Any)) }
+    }
+    if a is .Slot(i) {
+        let index = i.to_u64() - state.first_type
+        if !state.types[index].upper.contains(b) {
+            state.types[index].upper.push(b)
+            state.edits.push(.Upper(index))
+        }
+    }
+    if b is .Slot(i) {
+        let index = i.to_u64() - state.first_type
+        if !state.types[index].lower.contains(a) {
+            state.types[index].lower.push(a)
+            state.edits.push(.Lower(index))
+        }
+    }
+    verdict(true)
+}
+
+priv fn verdict_of(holds: bool) -> Verdict {
+    if holds { verdict(true) } else { unsure() }
+}
+
+priv fn undo_edits(mut state: RelationWork, mark: u64) {
+    while state.edits.len() > mark {
+        let .Some(edit) = state.edits.try_pop() else { return }
+        match edit {
+            .Lower(i) => { let _ = state.types[i].lower.try_pop() }
+            .Upper(i) => { let _ = state.types[i].upper.try_pop() }
+            .Pack(i) => state.packs[i] = .None,
+        }
+    }
+}
+
+/// Each slot from `first` on must have some type between its bounds. Relating the bounds of one can
+/// add to those of another.
+priv fn settle_bounds(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    first: u64,
+    depth: u64,
+) -> Verdict {
+    let all = verdict(true)
+    let done: Vec<(u64, u64)> = []
+    let changed = true
+    while changed {
+        changed = false
+        let slot = first
+        while slot < state.types.len() {
+            if done.len() <= slot - first { done.push((0, 0)) }
+            let (below, above) = done[slot - first]
+            let lows = state.types[slot].lower.len()
+            let highs = state.types[slot].upper.len()
+            done[slot - first] = (lows, highs)
+            for i in 0..lows {
+                for j in 0..highs {
+                    if i < below && j < above { continue }
+                    if !matching_step(mut work, depth) { return unsure() }
+                    changed = true
+                    let answer = compare_bounds(types, document, mut work, mut state, slot, i, j, depth)
+                    all = both_verdicts(all, answer)
+                    if all.relation == .No { return all }
+                }
+            }
+            slot += 1
+        }
+    }
+    for slot in first..state.types.len() {
+        if state.types[slot].frame != first { continue }
+        if first > 0 && mapped_bounds(types, document, mut work, mut state, slot, depth) is .Some(answer) {
+            all = both_verdicts(all, answer)
+        } else {
+            all = both_verdicts(all, Verdict { relation: inhabited(types, document, mut work, mut state, slot, depth) })
+        }
+    }
+    all
+}
+
+/// After propagating slot inequalities, Luau substitutes an outer variable with its concrete
+/// upper bounds if present, otherwise its lower bounds. Generic edges are not concrete values.
+priv fn mapped_bounds(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    slot: u64,
+    depth: u64,
+) -> Option<Verdict> {
+    let lower = primitive_scalar(.Never)
+    let upper = primitive_scalar(.Unknown)
+    let mapped = false
+    for high in [false, true] {
+        let n = if high { state.types[slot].upper.len() } else { state.types[slot].lower.len() }
+        for i in 0..n {
+            let term = if high { state.types[slot].upper[i] } else { state.types[slot].lower[i] }
+            let part = if term is .Slot(id) {
+                let other = id.to_u64() - state.first_type
+                if state.types[other].frame >= state.types[slot].frame { return .None }
+                mapped = true
+                mapped_values(types, document, mut work, mut state, other, depth)?
+            } else {
+                closed_values(types, document, mut work, mut state, term, depth)?
+            }
+            if high {
+                upper = combine_scalars(move upper, move part, .Intersection)
+            } else {
+                lower = combine_scalars(move lower, move part, .Union)
+            }
+        }
+    }
+    if !mapped { return .None }
+    let empty = upper.mask == 0 && !upper.excluded && upper.strings.is_empty()
+    let yes = !empty && scalar_subset(lower, upper)
+    .Some(Verdict { relation: if yes { .Yes } else { .No }, suppress: !yes && lower.suppress })
+}
+
+priv fn mapped_values(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    slot: u64,
+    depth: u64,
+) -> Option<Scalar> {
+    let high = !state.types[slot].upper.is_empty()
+    let count = if high { state.types[slot].upper.len() } else { state.types[slot].lower.len() }
+    let result = primitive_scalar(if high || count == 0 { Primitive.Unknown } else { Primitive.Never })
+    for i in 0..count {
+        if !matching_step(mut work, depth) { return .None }
+        let term = if high { state.types[slot].upper[i] } else { state.types[slot].lower[i] }
+        if term is .Slot(_) | .Generic(_) { continue }
+        let part = closed_values(types, document, mut work, mut state, term, depth)?
+        result = combine_scalars(move result, move part, if high { .Intersection } else { .Union })
+    }
+    .Some(result)
+}
+
+priv fn compare_bounds(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    slot: u64,
+    low: u64,
+    high: u64,
+    depth: u64,
+) -> Verdict {
+    let lower: Vec<Operand> = []
+    let upper: Vec<Operand> = []
+    push_bound(state, state.types[slot].lower[low], false, state.types[slot].frame, mut lower)
+    push_bound(state, state.types[slot].upper[high], true, state.types[slot].frame, mut upper)
+    let all = verdict(true)
+    for a in lower {
+        for b in upper {
+            all = both_verdicts(all, compare_types(types, document, mut work, mut state, a, b, depth + 1))
+        }
+    }
+    all
+}
+
+/// A slot of a function inside the one that declares `frame` counts as its own bounds.
+priv fn push_bound(state: RelationWork, bound: Operand, above: bool, frame: u64, mut out: Vec<Operand>) {
+    let next: Vec<Operand> = [bound]
+    let seen: Vec<Operand> = []
+    while next.try_pop() is .Some(at) {
+        if seen.contains(at) { continue }
+        seen.push(at)
+        if at is .Slot(i) && state.types[i.to_u64() - state.first_type].frame > frame {
+            let inner: view SlotBounds = state.types[i.to_u64() - state.first_type]
+            for each in if above { inner.upper.view_of() } else { inner.lower.view_of() } { next.push(each) }
+        } else {
+            out.push(at)
+        }
+    }
+}
+
+/// Whether some value is within all upper bounds of a slot, as in `<T>() -> (T, T)` for
+/// `() -> (string, number)`, where none is.
+priv fn inhabited(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    slot: u64,
+    depth: u64,
+) -> Relation {
+    let bounds: Vec<Operand> = []
+    for bound in state.types[slot].upper { push_bound(state, bound, true, state.types[slot].frame, mut bounds) }
+    let set = primitive_scalar(.Unknown)
+    let functions = false
+    let tables: u64 = 0
+    let open: u64 = 0
+    for bound in bounds {
+        let at = opened_operand(types, document, mut work, bound)
+        match operand_node(types.store, at) {
+            .Function(_) => functions = true,
+            .Table(_) => tables += 1,
+            _ => {
+                if closed_values(types, document, mut work, mut state, at, depth) is .Some(part) {
+                    set = combine_scalars(move set, part, .Intersection)
+                } else if !(at is .Slot(_) | .Generic(_)) {
+                    open += 1
+                }
+            }
+        }
+    }
+    let shaped = functions || tables > 0
+    let empty = if shaped { set.mask & SCALAR_OTHER == 0 } else { set.mask == 0 && !set.excluded && set.strings.is_empty() }
+    if empty || functions && tables > 0 { return if set.suppress { .Undetermined } else { .No } }
+    // Tables with one field in common can rule each other out.
+    if tables > 1 || open > 1 || open == 1 && bounds.len() > 1 { .Undetermined } else { .Yes }
+}
+
+/// Whether two packs are built alike, apart from what they mean.
+priv fn alike_packs(types: LocalTypes, document: Document, mut work: GenericMatch, state: RelationWork, a: PackView, b: PackView) -> Verdict {
+    let x = settled_view(types.store, work, a)
+    let y = settled_view(types.store, work, b)
+    let all = verdict(true)
+    loop {
+        let left = view_item(types.store, work, x)
+        let right = view_item(types.store, work, y)
+        if left is .Some(one) && right is .Some(two) {
+            if !matching_step(mut work, 0) { return unsure() }
+            all = both_verdicts(all, alike_operands(types, document, mut work, one, two))
+            x = next_view(types.store, work, x)
+            y = next_view(types.store, work, y)
+            continue
+        }
+        if left.is_some() || right.is_some() { return verdict(false) }
+        break
+    }
+    match (pack_tip(types.store, work, state, x), pack_tip(types.store, work, state, y)) {
+        (.Gap, _) | (_, .Gap) => both_verdicts(all, unsure()),
+        (.Repeated(one, _), .Repeated(two, _)) => both_verdicts(all, alike_operands(types, document, mut work, one, two)),
+        (first, second) => both_verdicts(all, verdict(first == second)),
+    }
+}
+
+priv fn alike_operands(types: LocalTypes, document: Document, mut work: GenericMatch, a: Operand, b: Operand) -> Verdict {
+    let x = opened_operand(types, document, mut work, a)
+    let y = opened_operand(types, document, mut work, b)
+    if x == Operand.Gap || y == Operand.Gap { return unsure() }
+    // Luau finds no two literals, unions, or `unknown` alike.
+    if x is .Primitive(kind) { return verdict(x == y && !(kind is .Unknown | .Never)) }
+    let left = operand_node(types.store, x)
+    let right = operand_node(types.store, y)
+    let open = left is .Function(_) && right is .Function(_) || left is .Table(_) && right is .Table(_)
+    if open || x == y { unsure() } else { verdict(false) }
+}
