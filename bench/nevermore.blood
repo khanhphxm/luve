@@ -1,0 +1,160 @@
+namespace baseline
+
+// Quenty/NevermoreEngine at 0a4956cb18d9bc6146f850bdf396c35a90d11c55. Each local defaults an
+// optional parameter. Changing only that fallback must change the inferred type on the next hover.
+priv struct Probe {
+    file: str,
+    line: u64,
+    name: str,
+    kind: str,
+}
+
+priv struct InvalidProbe {
+    message: str,
+}
+
+priv fn frame(body: str) -> str {
+    "Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+/// One outstanding request, pull diagnostics, no other messages expected.
+priv fn response(mut child: std.sys.PipeChild) -> std.bytes.Bytes needs { std.sys.Process } fails { std.sys.IoError, InvalidProbe } {
+    let data = std.bytes.Bytes.new()
+    let prefix = "Content-Length: "
+    let length: Option<u64> = .None
+    loop {
+        if child.read_within(mut data, 3_000_000_000)? == 0 || data.len() > 65_536 {
+            fail InvalidProbe { message: "missing or oversized response" }
+        }
+        if length.is_none() {
+            let end = std.bytes.find(data, 0, data.len(), "\r\n\r\n")
+            if end == data.len() { continue }
+            let header = data.to_str_range(0, end) catch { _ => fail InvalidProbe { message: "bad response header" } }
+            if !header.starts_with(prefix) { fail InvalidProbe { message: "missing content length" } }
+            length = .Some(std.num.parse_u64(header[prefix.len()..]) catch { _ => fail InvalidProbe { message: "bad content length" } })
+            data.consume(end + 4)
+        }
+        if length is .Some(n) && data.len() >= n {
+            if data.len() != n { fail InvalidProbe { message: "unexpected notification" } }
+            return data
+        }
+    }
+}
+
+priv fn timed_hover(mut child: std.sys.PipeChild, request: str, probe: Probe, expected: str) -> u64
+    needs { std.sys.Process }
+    fails { std.sys.IoError, std.json.Bad, InvalidProbe }
+{
+    let start = std.perf.now_ns()
+    child.write_all(request)?
+    let reply = response(mut child)?
+    let elapsed = std.perf.now_ns() - start
+    let envelope = std.json.Cursor.new(reply)
+    let result = envelope.field("result")?
+    if result.kind()? == .Null {
+        fail InvalidProbe { message: "no hover for ${probe.name} in ${probe.file}" }
+    }
+    let range = result.field("range")?
+    let begin = range.field("start")?
+    let end = range.field("end")?
+    if envelope.field("id")?.as_u64()? != 2 || result.field("contents")?.field("value")?.as_str()? != "${probe.name}: $expected"
+        || begin.field("line")?.as_u64()? != probe.line || begin.field("character")?.as_u64()? != 7
+        || end.field("line")?.as_u64()? != probe.line || end.field("character")?.as_u64()? != 7 + probe.name.len()
+    {
+        fail InvalidProbe { message: "wrong hover for ${probe.file}: ${probe.name} should be $expected" }
+    }
+    elapsed
+}
+
+priv fn exercise(mut child: std.sys.PipeChild, root: str, probe: Probe) -> (u64, u64, u64)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, InvalidProbe }
+{
+    let path = std.path.join(root, probe.file)
+    let text = std.sys.Fs.read_text(path)?
+    let lines = text.split("\n")
+    let prefix = "\tlocal ${probe.name} = "
+    if probe.line >= lines.len() || !lines[probe.line].starts_with(prefix) {
+        fail InvalidProbe { message: "unexpected source at $path, use NevermoreEngine 0a4956cb18" }
+    }
+    let uri = "file://"
+    std.enc.push_percent(mut uri, path, .Path)
+    let doc = "\"uri\":${std.json.encode(uri)}"
+    let open = frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{$doc,\"version\":1,\"languageId\":\"luau\",\"text\":${std.json.encode(text)}}}}")
+    let query = frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{$doc},\"position\":{\"line\":${probe.line},\"character\":7}}}")
+    let cut = lines[probe.line].find(" or ") catch { NotFound { .. } => fail InvalidProbe { message: "missing fallback in $path" } }
+    let fallback = if probe.kind == "string" { "1" } else { "'changed'" }
+    lines[probe.line] = "${lines[probe.line][..cut]} or $fallback"
+    let changed = std.json.encode(std.text.join(lines, "\n"))
+    let edit = frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{$doc,\"version\":2},\"contentChanges\":[{\"text\":$changed}]}}")
+    let first = timed_hover(mut child, "$open$query", probe, probe.kind)?
+    let warm = timed_hover(mut child, query, probe, probe.kind)?
+    let after = timed_hover(mut child, "$edit$query", probe, "number | string")?
+    child.write_all(frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{$doc}}}"))?
+    (first, warm, after)
+}
+
+priv fn nevermore_session(mut child: std.sys.PipeChild, root: str) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, InvalidProbe }
+{
+    let uri = "file://"
+    std.enc.push_percent(mut uri, root, .Path)
+    child.write_all(frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":${std.json.encode(uri)},\"capabilities\":{\"textDocument\":{\"diagnostic\":{}}}}}"))?
+    let init = response(mut child)?
+    if !std.json.Cursor.new(init).field("result")?.field("capabilities")?.field("hoverProvider")?.as_bool()? {
+        fail InvalidProbe { message: "hover unavailable" }
+    }
+    child.write_all(frame(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#))?
+    let out = ""
+    for probe in [
+        Probe { file: "src/access/src/Shared/Commands/AccessCommandUtils.lua", line: 137, name: "pad", kind: "string" },
+        Probe { file: "src/camera/src/Client/Controls/CameraControls.lua", line: 283, name: "strength", kind: "number" },
+        Probe { file: "src/draw/src/Shared/Draw.lua", line: 354, name: "rayDiameter", kind: "number" },
+        Probe { file: "src/flipbook/src/Client/Library/FlipbookLibrary.lua", line: 62, name: "resolvedTheme", kind: "string" },
+        Probe { file: "src/inputobjectutils/src/Client/InputObjectTracker.lua", line: 129, name: "distance", kind: "number" },
+        Probe { file: "src/lipsum/src/Shared/LipsumUtils.lua", line: 189, name: "paragraphCount", kind: "number" },
+        Probe { file: "src/math/src/Shared/Math.lua", line: 46, name: "thisSpread", kind: "number" },
+        Probe { file: "src/performanceutils/src/Shared/PerformanceUtils.lua", line: 89, name: "change", kind: "number" },
+        Probe { file: "src/quaternion/src/Shared/QuaternionObject.lua", line: 259, name: "p", kind: "number" },
+        Probe { file: "src/scrollingframe/src/Client/ScrollingFrame.lua", line: 184, name: "actualStrength", kind: "number" },
+        Probe { file: "src/string/src/Shared/String.lua", line: 79, name: "strPattern", kind: "string" },
+    ] {
+        let (first, warm, after) = exercise(mut child, root, probe)?
+        out.push("file=${probe.file} open_hover_ns=$first warm_hover_ns=$warm edit_hover_ns=$after\n")
+    }
+    child.write_all(frame(r#"{"jsonrpc":"2.0","id":3,"method":"shutdown"}"#))?
+    let shutdown = response(mut child)?
+    if std.json.Cursor.new(shutdown).field("result")?.kind()? != .Null {
+        fail InvalidProbe { message: "shutdown failed" }
+    }
+    child.write_all(frame(r#"{"jsonrpc":"2.0","method":"exit"}"#))?
+    out
+}
+
+priv fn nevermore(server: str, checkout: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let root = std.path.resolve(checkout)?
+    let cmd = std.sys.command(server)
+    cmd.args.push("--stdio")
+    cmd.timeout_ns = 30_000_000_000
+    let child = std.sys.spawn_stdin(cmd)?
+    let out = nevermore_session(mut child, root) catch {
+        InvalidProbe { message } => {
+            std.sys.PipeChild.abort(move child)
+            std.sys.Stdio.eprintln(message)
+            return 1
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.PipeChild.abort(move child)
+            fail std.sys.IoError { path, kind }
+        },
+        std.Malformed { .. } | std.json.Bad { .. } => {
+            std.sys.PipeChild.abort(move child)
+            std.sys.Stdio.eprintln("invalid source or LSP response in Nevermore benchmark")
+            return 1
+        },
+    }
+    if std.sys.PipeChild.close_exit(move child)? != .Code(0) { return 1 }
+    std.sys.Stdio.write_out(out)?
+    0
+}
