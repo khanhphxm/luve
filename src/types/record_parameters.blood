@@ -1,0 +1,366 @@
+namespace luau_lsp
+
+/// What functions do with the fields of their parameters without an annotation. Only what a function
+/// does itself counts, and not what its calls pass.
+priv struct RecordParameters {
+    owners: Vec<RecordOwner> = [],
+    /// Indexes in `owners` by variable.
+    indexes: Map<u32, u32> = [],
+    /// Indexes in `fields` by index in `owners` and name.
+    names: Map<(u32, Vec<u8>), u32> = [],
+}
+
+priv struct RecordOwner {
+    root: VariableId,
+    fields: Vec<RecordField> = [],
+    /// The index in `fields` of the only one without a fixed name.
+    indexer: Option<u32> = .None,
+    /// Something else is asked of the parameter that its fields do not show.
+    partial: bool = false,
+}
+
+@derive(Copy)
+priv struct RecordField {
+    field: TypeField,
+    /// A read came first, so the type is a variable that later uses limit. Otherwise it is the type
+    /// that the first write gave.
+    read_first: bool,
+    /// Reads share a node that no other value has, so that a later write can still add to it.
+    shared: bool = false,
+}
+
+/// The type of a field of the parameter `root`, after a write of `value` or, without one, a read.
+/// `.None` if it is not known.
+priv fn require_field(
+    mut facts: Inference,
+    document: Document,
+    root: VariableId,
+    key: FieldKey,
+    value: Option<TypeId>,
+) -> Option<TypeId> {
+    // The result of a call can still be a parameter of the called function.
+    if !inside(document, facts.parameters.variables[root.raw.to_u64()].body, facts.returns.body) { return .None }
+    let owner = record_index(mut facts, root)
+    if !spend_shape(mut facts, 1) { return abandon_record(mut facts, owner) }
+    let wanted = if key is .Index(ty) { FieldKey.Index(counted_key(mut facts, root, ty)) } else { key }
+    let next = facts.records.owners[owner.to_u64()].fields.len().to_u32()
+    let found = facts.records.owners[owner.to_u64()].indexer
+    if wanted is .Name(token) {
+        let .Some(name) = field_name(document, token) else { return abandon_record(mut facts, owner) }
+        let entry = (owner, name)
+        if facts.records.names.lookup(entry) is .Some(at) {
+            found = .Some(at)
+            // `t.x` spells the field better than `t['x']`.
+            if document.tokens[token.to_u64()].kind == .Name {
+                facts.records.owners[owner.to_u64()].fields[at.to_u64()].field.key = wanted
+            }
+        } else if !indexer_takes(mut facts, document, owner, entry.1) {
+            facts.records.names.insert(move entry, next)
+            found = .None
+        }
+    }
+    let .Some(at) = found else {
+        let read_first = value.is_none()
+        let access: FieldAccess = if read_first && wanted is .Name(_) { .Read } else { .Both }
+        let ty = value ?? field_variable(mut facts, root)
+        let field = TypeField { key: wanted, access, value: ty }
+        facts.records.owners[owner.to_u64()].fields.push(RecordField { field, read_first })
+        if !(wanted is .Name(_)) { facts.records.owners[owner.to_u64()].indexer = .Some(next) }
+        return available_type(facts.types.store, ty)
+    }
+    let known = facts.records.owners[owner.to_u64()].fields[at.to_u64()]
+    // Like Luau, only a write settles which keys the others have to fit.
+    if wanted is .Index(ty) && known.field.key is .Index(first) {
+        if !known.read_first {
+            expect_parameter(mut facts, document, ty, first)
+        } else if !can_hold_parameter(facts.types.store, ty) && !can_hold_parameter(facts.types.store, first)
+            && subtype(facts.types, document, ty, first, mut facts.budget).relation != .Yes
+        {
+            // A table here has only one indexer.
+            return abandon_record(mut facts, owner)
+        }
+    }
+    let .Some(written) = value else {
+        let node = facts.types.store.nodes[known.field.value.raw.to_u64()]
+        if !known.read_first && !known.shared && !(node is .Inferred(_) | .Pending(_) | .Unavailable) {
+            known.field.value = add_type(mut facts.types.store, node)
+            known.shared = true
+            facts.records.owners[owner.to_u64()].fields[at.to_u64()] = known
+        }
+        return available_type(facts.types.store, known.field.value)
+    }
+    let ty = written_field(mut facts, document, owner, known, written)
+    facts.records.owners[owner.to_u64()].fields[at.to_u64()].field.access = .Both
+    facts.records.owners[owner.to_u64()].fields[at.to_u64()].field.value = ty
+    available_type(facts.types.store, ty)
+}
+
+priv fn record_index(mut facts: Inference, root: VariableId) -> u32 {
+    if facts.records.indexes.lookup(root.raw) is .Some(known) { return known }
+    let at = facts.records.owners.len().to_u32()
+    facts.records.owners.push(RecordOwner { root })
+    facts.records.indexes.insert(root.raw, at)
+    at
+}
+
+/// Leaves the parameter without a type, since one of its fields is not known.
+priv fn abandon_record(mut facts: Inference, owner: u32) -> Option<TypeId> {
+    facts.records.owners[owner.to_u64()].partial = true
+    let root = facts.records.owners[owner.to_u64()].root
+    unsupported_parameter(mut facts, facts.parameters.variables[root.raw.to_u64()].ty)
+    .None
+}
+
+/// Whether an earlier use of a computed key already covers `name`.
+priv fn indexer_takes(mut facts: Inference, document: Document, owner: u32, name: [u8]) -> bool {
+    let .Some(at) = facts.records.owners[owner.to_u64()].indexer else { return false }
+    let .Index(key) = facts.records.owners[owner.to_u64()].fields[at.to_u64()].field.key else { return false }
+    takes_name(mut facts, document, key, name) == .Some(true)
+}
+
+/// `#t + 1` is still pending here, but has to be a number, because the use of a field makes `t` a
+/// table.
+priv fn counted_key(mut facts: Inference, root: VariableId, key: TypeId) -> TypeId {
+    let ty = key
+    for _ in 0..MAX_TYPE_DEPTH {
+        let .Some(task) = blocked(facts.types.store, ty) else { return key }
+        let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { return key }
+        match operation {
+            .Unary(.Hash, input) => {
+                if record_owner(facts, input) != .Some(root) { return key }
+                return primitive_type(mut facts.types.store, .Number)
+            }
+            .Binary(.Plus | .Minus, a, b) => {
+                if facts.types.store.nodes[b.raw.to_u64()] != TypeNode.Primitive(.Number) { return key }
+                ty = a
+            }
+            _ => return key,
+        }
+    }
+    key
+}
+
+/// What a field that is already `known` holds after another write.
+priv fn written_field(
+    mut facts: Inference,
+    document: Document,
+    owner: u32,
+    known: RecordField,
+    written: TypeId,
+) -> TypeId {
+    let ty = known.field.value
+    if written == ty { return ty }
+    if known.read_first {
+        raise_field(mut facts, document, ty, written)
+        return ty
+    }
+    let holds = facts.types.store.nodes[ty.raw.to_u64()]
+    let gives = facts.types.store.nodes[written.raw.to_u64()]
+    // Like Luau, an indexer keeps the type of its first value.
+    if !(known.field.key is .Name(_)) || gives is .Inferred(_) {
+        expect_parameter(mut facts, document, written, ty)
+        return ty
+    }
+    if gives == .Unavailable { return written }
+    if holds is .Inferred(_) {
+        // Luau does not add a later value to a parameter that the field got its type from.
+        if facts.records.owners[owner.to_u64()].fields.any({ other => other.read_first && other.field.value == ty }) {
+            expect_parameter(mut facts, document, written, ty)
+        }
+        return ty
+    }
+    if !known.shared {
+        return flow_union(mut facts, document, .Some(ty), .Some(written)) ?? unavailable_type(mut facts.types.store)
+    }
+    let before = add_type(mut facts.types.store, holds)
+    let joined = flow_union(mut facts, document, .Some(before), .Some(written)) ?? unavailable_type(mut facts.types.store)
+    if blocked(facts.types.store, joined) is .Some(task)
+        && facts.solver.tasks[task.to_u64()].work is .Value { operation, .. }
+    {
+        facts.solver.tasks[task.to_u64()].work = .Value { target: ty, operation }
+    }
+    facts.types.store.nodes[ty.raw.to_u64()] = facts.types.store.nodes[joined.raw.to_u64()]
+    // Unions with the old type are out of date.
+    facts.flow.unions = []
+    ty
+}
+
+/// Adds `written` to the variable `ty` of a field that was read before. A value computed from the
+/// field itself, as in `t.n = t.n + 1`, says nothing new about it.
+priv fn raise_field(mut facts: Inference, document: Document, ty: TypeId, written: TypeId) {
+    if blocked(facts.types.store, written) is .Some(task)
+        && facts.types.store.nodes[ty.raw.to_u64()] is .Inferred(id)
+        && facts.solver.tasks[task.to_u64()].work is .Value { operation, .. }
+    {
+        match operation {
+            .Binary(.ReservedOr, a, b) if a == ty => {
+                let rest = scalar_type(mut facts.types.store, truthiness(true))
+                let joined = union_of(mut facts.types.store, [b, rest])
+                expect_parameter(mut facts, document, joined, ty)
+                return
+            }
+            .Binary(.ReservedOr | .ReservedAnd, _, _) => {}
+            .Unary(_, _) | .Binary(_, _, _) => if mentions(mut facts, written, id) { return },
+            _ => {}
+        }
+    }
+    expect_parameter(mut facts, document, written, ty)
+}
+
+/// Gives each parameter the table that the uses of its fields ask for. Call this once, after the
+/// walk of every body and before its demands are related.
+priv fn install_records(mut facts: Inference, document: Document) {
+    if facts.records.owners.is_empty() { return }
+    relay_writes(mut facts, document)
+    let records = std.mem.replace(mut facts.records, RecordParameters {})
+    find_partial(mut facts, document, mut records)
+    for owner in records.owners {
+        if owner.partial { continue }
+        let table = facts.types.store.tables.len().to_u32()
+        let fields = contract_fields(facts, document, owner)
+        facts.types.store.tables.push(move fields)
+        let _ = facts.contract_tables.insert(table)
+        let ty = facts.parameters.variables[owner.root.raw.to_u64()].ty
+        facts.types.store.nodes[ty.raw.to_u64()] = .Table(table)
+    }
+    // A union with such a parameter had no fields before.
+    facts.members.joined = []
+}
+
+/// In `set(row, 1)`, the second argument fixes a field on the caller's parameter. This
+/// is a requirement, never a write to a concrete table passed to `set`.
+priv fn relay_writes(mut facts: Inference, document: Document) {
+    let enclosing = facts.returns
+    for i in 0..facts.solver.tasks.len() {
+        let .Invoke { callee, arguments, token, .. } = facts.solver.tasks[i].work else { continue }
+        let .Some(index) = signature_of(facts.types.store, callee) else { continue }
+        let params = facts.types.store.functions[index].parameters.raw.to_u64()
+        let count = std.num.min(facts.types.store.packs[params].head.len(), facts.solver.arguments[arguments.to_u64()].head.len())
+        if count < 2 { continue }
+        for k in 0..count {
+            let actual = facts.solver.arguments[arguments.to_u64()].head[k].ty
+            let .Some(root) = record_owner(facts, actual) else { continue }
+            let body = facts.parameters.variables[root.raw.to_u64()].body
+            if body == std.u32.MAX { continue }
+            let function = document.tree.nodes[body.to_u64()]
+            if token < function.first || token >= function.end { continue }
+            let formal = facts.types.store.packs[params].head[k].ty
+            let .Some(from) = record_owner(facts, formal) else { continue }
+            if from == root { continue }
+            let .Some(at) = facts.records.indexes.lookup(from.raw) else { continue }
+            for j in 0..facts.records.owners[at.to_u64()].fields.len() {
+                let field = facts.records.owners[at.to_u64()].fields[j].field
+                if field.access != .Both || !(field.key is .Name(_)) { continue }
+                if !spend_shape(mut facts, count) { break }
+                let source = for n in 0..count {
+                    if n != k && facts.types.store.packs[params].head[n].ty == field.value {
+                        break facts.solver.arguments[arguments.to_u64()].head[n].ty
+                    }
+                } else { continue }
+                facts.returns.body = body
+                let _ = require_field(mut facts, document, root, field.key, .Some(source))
+            }
+        }
+    }
+    facts.returns = enclosing
+}
+
+/// The fields in the order of a table constructor, the indexer before the names.
+priv fn contract_fields(facts: Inference, document: Document, owner: RecordOwner) -> Vec<TypeField> {
+    let named: Vec<(Vec<u8>, TypeField)> = Vec.with_capacity(owner.fields.len())
+    let fields: Vec<TypeField> = Vec.with_capacity(owner.fields.len())
+    for item in owner.fields {
+        let field = item.field
+        if field.key is .Name(token) && field_name(document, token) is .Some(name) {
+            named.push((name, field))
+            continue
+        }
+        if field.key is .Index(key) && owner.fields.len() == 1
+            && facts.types.store.nodes[unaliased(facts.types, key).raw.to_u64()] == TypeNode.Primitive(.Number)
+        {
+            field.key = .Array
+        }
+        fields.push(field)
+    }
+    named.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
+    for item in named { fields.push(item.1) }
+    fields
+}
+
+/// A key can turn out to be a number only once the parameters are settled. Call this after that, so
+/// that such a table is also spelled as an array.
+priv fn settle_records(mut facts: Inference) {
+    for table in facts.contract_tables.items_view() {
+        let fields: view Vec<TypeField> = facts.types.store.tables[table.to_u64()]
+        if fields.len() != 1 { continue }
+        let .Index(key) = fields[0].key else { continue }
+        if facts.types.store.nodes[unaliased(facts.types, key).raw.to_u64()] != TypeNode.Primitive(.Number) { continue }
+        facts.types.store.tables[table.to_u64()][0].key = .Array
+    }
+}
+
+/// Finds the parameters that also have to fit something that their fields do not cover, and leaves
+/// those without a type.
+priv fn find_partial(mut facts: Inference, document: Document, mut records: RecordParameters) {
+    for i in 0..facts.parameters.demands.len() {
+        let demand = facts.parameters.demands[i]
+        let .Some(root) = record_owner(facts, demand.actual) else { continue }
+        let .Some(at) = records.indexes.lookup(root.raw) else { continue }
+        if records.owners[at.to_u64()].partial || covers_demand(mut facts, document, mut records, at, demand.expected) { continue }
+        records.owners[at.to_u64()].partial = true
+    }
+    for i in 0..facts.solver.tasks.len() {
+        match facts.solver.tasks[i].work {
+            .Value { operation: .Iterator(source, _, _), .. } => mark_partial(facts, mut records, source),
+            .Invoke { arguments, delayed: true, .. } => {
+                for item in facts.solver.arguments[arguments.to_u64()].head { mark_partial(facts, mut records, item.ty) }
+            }
+            _ => {}
+        }
+    }
+    let expected = unavailable_type(mut facts.types.store)
+    for owner in records.owners {
+        if !owner.partial { continue }
+        let variable = facts.parameters.variables[owner.root.raw.to_u64()]
+        facts.parameters.demands.push(ParameterDemand { actual: variable.ty, expected, body: variable.body })
+    }
+}
+
+priv fn mark_partial(facts: Inference, mut records: RecordParameters, ty: TypeId) {
+    let .Some(root) = record_owner(facts, ty) else { return }
+    if records.indexes.lookup(root.raw) is .Some(at) { records.owners[at.to_u64()].partial = true }
+}
+
+/// Whether the owner at index `at` has every field that `expected` asks for. What takes the table can
+/// also write those that `expected` does not only read.
+priv fn covers_demand(mut facts: Inference, document: Document, mut records: RecordParameters, at: u32, expected: TypeId) -> bool {
+    match facts.types.store.nodes[expected.raw.to_u64()] {
+        .Primitive(.Any | .Unknown) => return true,
+        .Inferred(id) => {
+            let .Some(other) = records.indexes.lookup(id.raw) else { return true }
+            if other == at { return true }
+            for i in 0..records.owners[other.to_u64()].fields.len() {
+                let field = records.owners[other.to_u64()].fields[i].field
+                if !spend_shape(mut facts, 1) || !covers_field(document, mut records, at, field) { return false }
+            }
+            return true
+        }
+        .Unavailable | .Pending(_) => return false,
+        _ => {}
+    }
+    let open = opened_context(mut facts, document, expected)
+    let .Table(index) = facts.types.store.nodes[open.raw.to_u64()] else { return false }
+    for i in 0..facts.types.store.tables[index.to_u64()].len() {
+        let field = facts.types.store.tables[index.to_u64()][i]
+        if !spend_shape(mut facts, 1) || !covers_field(document, mut records, at, field) { return false }
+    }
+    true
+}
+
+priv fn covers_field(document: Document, mut records: RecordParameters, at: u32, field: TypeField) -> bool {
+    let .Name(token) = field.key else { return records.owners[at.to_u64()].indexer.is_some() }
+    let .Some(name) = field_name(document, token) else { return false }
+    let .Some(own) = records.names.lookup((at, move name)) else { return false }
+    if field.access != .Read { records.owners[at.to_u64()].fields[own.to_u64()].field.access = .Both }
+    true
+}

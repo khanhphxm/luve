@@ -1,0 +1,187 @@
+namespace luau_lsp
+
+/// Fields of a parameter are found during the walk, after the parameters of every function. This
+/// moves them next to the parameters of their own function, and gives each copy of a variable the
+/// type that a field contract or a write already decided. Without either, nothing has to move.
+priv fn group_parameters(mut facts: Inference) {
+    let count = facts.parameters.variables.len()
+    let ordered = true
+    let decided = false
+    let last: u32 = 0
+    for i in 0..count {
+        let variable = facts.parameters.variables[i]
+        ordered = ordered && last <= variable.body
+        last = variable.body
+        decided = decided || facts.types.store.nodes[variable.ty.raw.to_u64()] != TypeNode.Inferred(VariableId { raw: i.to_u32() })
+    }
+    if ordered && !decided { return }
+    let ends = decided_types(mut facts)
+    if !ordered { move_variables(mut facts, mut ends) }
+    for node in mut facts.types.store.nodes {
+        if node is .Inferred(id) { node = ends[id.raw.to_u64()] }
+    }
+    for variable in mut facts.parameters.variables {
+        variable.record = facts.types.store.nodes[variable.ty.raw.to_u64()] is .Table(_)
+    }
+}
+
+/// What each variable stands for: itself, an equal variable or another type. Also takes the ones
+/// that are not themselves off the signatures. An equal variable is listed by its own function.
+priv fn decided_types(mut facts: Inference) -> Vec<TypeNode> {
+    let count = facts.parameters.variables.len()
+    let ends: Vec<Option<TypeNode>> = Vec.filled(count, Option.None)
+    let path: Vec<u64> = []
+    for i in 0..count {
+        path.clear()
+        let at = i
+        let end: TypeNode = .Primitive(.Unknown)
+        while true {
+            if ends[at] is .Some(known) {
+                end = known
+                break
+            }
+            // Fields that only get each other's values have no type of their own.
+            ends[at] = .Some(.Primitive(.Unknown))
+            path.push(at)
+            let node = facts.types.store.nodes[facts.parameters.variables[at].ty.raw.to_u64()]
+            if node is .Inferred(id) && id.raw.to_u64() != at {
+                at = id.raw.to_u64()
+                continue
+            }
+            end = node
+            break
+        }
+        for step in path { ends[step] = .Some(end) }
+    }
+    let result: Vec<TypeNode> = Vec.with_capacity(count)
+    for end in ends { result.push(end ?? TypeNode.Unavailable) }
+    for signature in mut facts.types.store.functions {
+        signature.inferred.retain { id => result[id.raw.to_u64()] == TypeNode.Inferred(id) }
+    }
+    result
+}
+
+/// Sorts the variables by function and changes every id to match. `ends` stays in the old order,
+/// which is still the one of the nodes, but its values get the new ids.
+priv fn move_variables(mut facts: Inference, mut ends: Vec<TypeNode>) {
+    let count = facts.parameters.variables.len()
+    let order: Vec<(u32, u32)> = Vec.with_capacity(count)
+    for i in 0..count { order.push((facts.parameters.variables[i].body, i.to_u32())) }
+    order.sort()
+    let places = Vec.filled<u32>(count, 0)
+    let variables: Vec<ParameterVariable> = Vec.with_capacity(count)
+    for (_, old) in order {
+        places[old.to_u64()] = variables.len().to_u32()
+        variables.push(facts.parameters.variables[old.to_u64()])
+    }
+    facts.parameters.variables = move variables
+    for end in mut ends {
+        if end is .Inferred(id) { end = .Inferred(VariableId { raw: places[id.raw.to_u64()] }) }
+    }
+    for signature in mut facts.types.store.functions {
+        for id in mut signature.inferred { id = VariableId { raw: places[id.raw.to_u64()] } }
+    }
+    let literals = std.mem.take(mut facts.parameters.literal_bounds)
+    for ty in literals.keys_view() {
+        let .Some(id) = literals.lookup(ty) else { continue }
+        facts.parameters.literal_bounds.insert(ty, VariableId { raw: places[id.raw.to_u64()] })
+    }
+    let limited = std.mem.take(mut facts.shape_targets.limited)
+    for raw in limited.items_view() {
+        let _ = facts.shape_targets.limited.insert(places[raw.to_u64()])
+    }
+}
+
+/// A caller can only read such a field, so its type can be wider than what the function needs.
+/// Any other field has to have exactly the type, which connects it to the other parameters.
+priv fn only_read(field: TypeField) -> bool {
+    field.access == .Read && field.key is .Name(_)
+}
+
+/// The types that the fields of the parameters in `group` share with what writes them.
+priv fn written_items(facts: Inference, group: ParameterGroup) -> Vec<(WalkItem, u32)> {
+    let items: Vec<(WalkItem, u32)> = []
+    for i in group.start..group.end {
+        let variable = facts.parameters.variables[i]
+        if !variable.record { continue }
+        let .Table(index) = facts.types.store.nodes[variable.ty.raw.to_u64()] else { continue }
+        for field in facts.types.store.tables[index.to_u64()] {
+            if only_read(field) { continue }
+            items.push((.Type(field.value), SIGN_GIVEN))
+            if field.key is .Index(key) { items.push((.Type(key), SIGN_GIVEN)) }
+        }
+    }
+    items
+}
+
+/// What a contract asks of a parameter that another function passes on. A field that the function
+/// only reads can have any type if nothing limits it. One that it also writes, or an indexer, has
+/// the type that the rest of the call decides, which is not known here.
+priv fn caller_contract(mut facts: Inference, document: Document, mut graph: FlowGraph, contract: TypeId) -> TypeId {
+    let walk = new_walk([.Type(contract)])
+    walk_types(mut facts, mut walk)
+    let written = new_walk([])
+    let seen: Set<u32> = []
+    let rest: Vec<TypeId> = [contract]
+    while rest.try_pop() is .Some(ty) {
+        let .Table(index) = facts.types.store.nodes[ty.raw.to_u64()] else { continue }
+        if !seen.insert(ty.raw) { continue }
+        for field in facts.types.store.tables[index.to_u64()] {
+            if only_read(field) {
+                rest.push(field.value)
+                continue
+            }
+            written.rest.push((.Type(field.value), SIGN_GIVEN))
+            if field.key is .Index(key) { written.rest.push((.Type(key), SIGN_GIVEN)) }
+        }
+    }
+    walk_types(mut facts, mut written)
+    let gap = unavailable_type(mut facts.types.store)
+    if !walk.complete || !written.complete { return gap }
+    let scope = ExplicitBindings {}
+    for raw in free_variables(walk) {
+        if facts.parameters.variables[raw.to_u64()].rejected { return gap }
+        let ty = match node_type(mut facts, document, mut graph, raw, 0) {
+            .Known(known) => known,
+            .Gap => return gap,
+            .Variable(_) => {
+                if written.seen_variables.contains((raw, SIGN_GIVEN)) { return gap }
+                primitive_type(mut facts.types.store, .Unknown)
+            }
+        }
+        scope.inferred.push(Replacement { variable: VariableId { raw }, ty })
+    }
+    std.slice.sort_by_key(mut scope.inferred, { entry => entry.variable.raw })
+    replace_variables(mut facts, document, contract, move scope)
+}
+
+/// The parameters with a field contract, each after the index of its function, in that order.
+priv fn record_inputs(facts: Inference) -> Vec<(u64, TypeId)> {
+    let inputs: Vec<(u64, TypeId)> = []
+    for variable in facts.parameters.variables {
+        if !variable.record { continue }
+        if signature_index(facts, variable.body) is .Some(index) { inputs.push((index, variable.ty)) }
+    }
+    std.slice.sort_by_key(mut inputs, { input => input.0 })
+    inputs
+}
+
+/// Finds the variables that a function has to keep for a field that it writes, even if no result
+/// contains them.
+priv fn inspect_record(store: TypeStore, ty: TypeId, mut vars: ResultVariables) {
+    let .Table(index) = store.nodes[ty.raw.to_u64()] else { return }
+    for field in store.tables[index.to_u64()] {
+        if only_read(field) { continue }
+        if field.key is .Index(key) { inspect_type(store, key, mut vars, 1) }
+        inspect_type(store, field.value, mut vars, 1)
+    }
+}
+
+/// Once each variable has its type, gives it to the copies outside the shared nodes.
+priv fn replace_copies(mut facts: Inference) {
+    for i in 0..facts.types.store.nodes.len() {
+        let .Inferred(id) = facts.types.store.nodes[i] else { continue }
+        let shared = facts.parameters.variables[id.raw.to_u64()].ty
+        facts.types.store.nodes[i] = facts.types.store.nodes[shared.raw.to_u64()]
+    }
+}

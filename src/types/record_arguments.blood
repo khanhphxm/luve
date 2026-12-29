@@ -1,0 +1,89 @@
+namespace luau_lsp
+
+/// Whether `ty` is the table that a parameter got from the uses of its fields.
+priv fn is_contract(facts: Inference, ty: TypeId) -> bool {
+    if facts.types.store.nodes[ty.raw.to_u64()] is .Table(i) { facts.contract_tables.contains(i) } else { false }
+}
+
+priv fn takes_contract(facts: Inference, function: u64) -> bool {
+    let formals: view TypePack = facts.types.store.packs[facts.types.store.functions[function].parameters.raw.to_u64()]
+    formals.head.any({ item => is_contract(facts, item.ty) })
+}
+
+/// Reading `t.x` does not depend on a call that supplies `t.y`. Descend only through the
+/// fields in the contract; a projection can use the same table before its other fields settle.
+priv fn inspect_fields(facts: Inference, document: Document, actual: TypeId, formal: TypeId, mut vars: ResultVariables, depth: u64) {
+    if depth == MAX_TYPE_DEPTH || vars.remaining == 0 { return }
+    let store: view TypeStore = facts.types.store
+    let .Table(want) = store.nodes[formal.raw.to_u64()] else { return }
+    let .Table(got) = store.nodes[unaliased(facts.types, actual).raw.to_u64()] else {
+        inspect_type(store, actual, mut vars, depth)
+        return
+    }
+    for expected in store.tables[want.to_u64()] {
+        for item in store.tables[got.to_u64()] {
+            if vars.remaining == 0 { return }
+            vars.remaining -= 1
+            if expected.key is .Name(name) {
+                let .Name(token) = item.key else { continue }
+                if !same_field_name(document, name, token) { continue }
+            } else if item.key is .Name(_) { continue }
+            if blocked(store, item.value) is .Some(task) {
+                vars.blocked = .Some(task)
+            } else if is_contract(facts, expected.value) {
+                inspect_fields(facts, document, item.value, expected.value, mut vars, depth + 1)
+            } else if store.nodes[expected.value.raw.to_u64()] is .Function(_) {
+                inspect_type(store, item.value, mut vars, depth + 1)
+            }
+            if vars.blocked.is_some() { return }
+            break
+        }
+    }
+}
+
+/// Sets what stands for each variable inside a contract. `found` is parallel to `own`, the variables
+/// that `function` binds in increasing order. All parameters are matched together, because one of
+/// them can also be the type of a field in another.
+priv fn bind_fields(
+    mut facts: Inference,
+    document: Document,
+    function: u64,
+    arguments: TypePack,
+    own: [VariableId],
+    mut found: Vec<Option<TypeId>>,
+) {
+    if own.is_empty() || !takes_contract(facts, function) { return }
+    let any = primitive_type(mut facts.types.store, .Any)
+    let work = new_match(facts.solver.remaining_items, arguments.head, arguments.tail, any)
+    let limit = work.steps
+    let scope = signature_scope(facts.types.store, document, mut work, function, 0)
+    let formals = facts.types.store.functions[function].parameters
+    // By index in `own`, the slots to solve.
+    let slots: Vec<Option<u32>> = Vec.filled(own.len(), Option<u32>.None)
+    for item in facts.types.store.packs[formals.raw.to_u64()].head {
+        if !is_contract(facts, item.ty) { continue }
+        for entry in scoped_names(facts, document, mut work, Term { ty: item.ty, scope }) {
+            let at = std.slice.partition_point(own, { variable => variable_key(variable) < entry.key })
+            if at == own.len() || variable_key(own[at]) != entry.key { continue }
+            if entry.value is .Slot(slot) { slots[at] = .Some(slot) }
+        }
+    }
+    let listed = work.complete
+    match_packs(mut facts, document, mut work, PackPart { source: .Arguments }, PackPart { source: .Stored(formals), scope }, 0)
+    for i in 0..own.len() {
+        if slots[i] is .Some(slot) {
+            found[i] = .Some(solved_slot(mut facts, document, mut work, slot.to_u64(), 0))
+        }
+    }
+    let _ = spend_items(mut facts.solver, (limit - work.steps) / STEPS_PER_ITEM)
+    if work.complete { return }
+    for i in 0..own.len() {
+        if !listed || slots[i].is_some() { found[i] = .Some(unavailable_type(mut facts.types.store)) }
+    }
+}
+
+/// Whether `field` of the table at index `table` is there for a match with the one at `other`. A
+/// contract does not see what is only written after the call.
+priv fn is_present(facts: Inference, table: u64, field: TypeField, other: u64) -> bool {
+    !facts.contract_tables.contains(other.to_u32()) || visible_field(facts, table, field)
+}
