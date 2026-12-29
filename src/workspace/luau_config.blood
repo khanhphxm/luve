@@ -1,0 +1,162 @@
+namespace luau_lsp
+
+/// The `luau.aliases` of a `.config.luau`, which Luau would run. Here only a file that does nothing
+/// but return a literal table is read, and anything that would have to run is `Unsupported`, even
+/// where it could not change an alias.
+priv fn parse_luau_config(text: [u8]) -> Vec<Alias> fails { ConfigError } {
+    if text.len() > MAX_CONFIG_BYTES {
+        fail ConfigError.Limit
+    }
+    let tokens = lex(text)
+    let tree = parse(text, tokens, .Source)
+    if !tree.errors.is_empty() {
+        fail ConfigError.Invalid
+    }
+    let file = ParsedFile { source: text, tokens, tree }
+    let config = returned_table(file)?
+    let .Some(luau) = table_entry(file, config, "luau") else { return [] }
+    if luau.kind != .Table {
+        fail ConfigError.Invalid
+    }
+    for id in children_of(tree, luau) {
+        let field = tree.nodes[id.to_u64()]
+        if entry_value(tree, field).kind != .Nil && entry_name(file, field).is_none() {
+            fail ConfigError.Invalid
+        }
+    }
+    let .Some(aliases) = table_entry(file, luau, "aliases") else { return [] }
+    if aliases.kind != .Table {
+        fail ConfigError.Invalid
+    }
+    alias_entries(file, aliases)?
+}
+
+/// The table that the file returns, once every value in it is known to be a literal.
+priv fn returned_table(file: ParsedFile) -> Node fails { ConfigError } {
+    let tree = file.tree
+    let block = tree.nodes[tree.root.to_u64()]
+    if block.child_count == 0 {
+        fail ConfigError.Invalid
+    }
+    // Nothing can follow a `return`, so any other statement comes first.
+    let statement = first_child(tree, block)
+    if statement.kind != .Return {
+        fail ConfigError.Unsupported
+    }
+    if statement.child_count == 0 {
+        fail ConfigError.Invalid
+    }
+    let values = first_child(tree, statement)
+    for id in children_of(tree, values) {
+        check_literal_value(file, tree.nodes[id.to_u64()])?
+    }
+    let config = bare_value(tree, first_child(tree, values))
+    if values.child_count != 1 || config.kind != .Table {
+        fail ConfigError.Invalid
+    }
+    config
+}
+
+/// Table keys must be numbers or strings without NUL, at which Luau would cut a key short.
+priv fn check_literal_value(file: ParsedFile, node: Node) fails { ConfigError } {
+    let tree = file.tree
+    let value = bare_value(tree, node)
+    match value.kind {
+        .String | .Number | .Boolean | .Nil => {}
+        .Unary => {
+            let negates = file.tokens[value.first.to_u64()].kind == .Minus
+            if !negates || bare_value(tree, first_child(tree, value)).kind != .Number {
+                fail ConfigError.Unsupported
+            }
+        }
+        .Table => for id in children_of(tree, value) {
+            let field = tree.nodes[id.to_u64()]
+            if is_bracketed(file, field) {
+                let key = first_child(tree, field)
+                check_literal_value(file, key)?
+                let numeric = bare_value(tree, key).kind is .Number | .Unary
+                if !numeric && entry_name(file, field).is_none() {
+                    fail ConfigError.Invalid
+                }
+            }
+            check_literal_value(file, last_child(tree, field))?
+        },
+        _ => fail ConfigError.Unsupported,
+    }
+}
+
+/// As when Luau builds the table, the last value of a repeated key wins, and `nil` removes the key.
+priv fn alias_entries(file: ParsedFile, table: Node) -> Vec<Alias> fails { ConfigError } {
+    let tree = file.tree
+    let entries: Vec<Alias> = []
+    for id in children_of(tree, table) {
+        let field = tree.nodes[id.to_u64()]
+        let value = entry_value(tree, field)
+        let .Some(name) = entry_name(file, field) else {
+            if value.kind == .Nil {
+                continue
+            }
+            fail ConfigError.Invalid
+        }
+        let _ = entries.try_remove(entries.find_index { entry => entry.name == name } ?? entries.len())
+        if value.kind == .Nil {
+            continue
+        }
+        if entries.len() == MAX_CONFIG_ALIASES {
+            fail ConfigError.Limit
+        }
+        entries.push(Alias { name, target: string_literal(file, value) ?? fail ConfigError.Invalid })
+    }
+    let aliases: Vec<Alias> = []
+    for entry in move entries {
+        let count = aliases.len()
+        add_alias(mut aliases, entry.name, move entry.target)?
+        // Which of two names that differ only in case wins depends on Luau's hash order.
+        if aliases.len() == count {
+            fail ConfigError.Invalid
+        }
+    }
+    aliases
+}
+
+/// The value that `table[name]` would have, or `.None` for `nil`.
+priv fn table_entry(file: ParsedFile, table: Node, name: str) -> Option<Node> {
+    let tree = file.tree
+    let found: Option<Node> = .None
+    for id in children_of(tree, table) {
+        let field = tree.nodes[id.to_u64()]
+        if entry_name(file, field) is .Some(key) && key == name {
+            let value = entry_value(tree, field)
+            found = if value.kind == .Nil { .None } else { .Some(value) }
+        }
+    }
+    found
+}
+
+/// The key of a field, or `.None` if it has none or one that is not a string.
+priv fn entry_name(file: ParsedFile, field: Node) -> Option<str> {
+    if field.child_count == 1 {
+        return .None
+    }
+    let key = first_child(file.tree, field)
+    if is_bracketed(file, field) {
+        return string_literal(file, bare_value(file.tree, key))
+    }
+    let token = file.tokens[key.first.to_u64()]
+    (try std.text.from_utf8_slice(file.source[token.start.to_u64()..token.end.to_u64()])).ok()
+}
+
+priv fn entry_value(tree: Tree, field: Node) -> Node {
+    bare_value(tree, last_child(tree, field))
+}
+
+priv fn is_bracketed(file: ParsedFile, field: Node) -> bool {
+    file.tokens[field.first.to_u64()].kind == .LBracket
+}
+
+priv fn string_literal(file: ParsedFile, value: Node) -> Option<str> {
+    if value.kind != .String {
+        return .None
+    }
+    string_value(file.source, file.tokens[value.first.to_u64()])
+}
