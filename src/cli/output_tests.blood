@@ -178,6 +178,104 @@ test "a list shows paths relative to the directory it is about" {
     assert listed_path("/w", "/w2/a.luau") == "/w2/a.luau"
 }
 
+/// What planning to write to `path` says.
+priv fn planned(base: str, path: str) -> str needs { std.sys.Fs } {
+    try {
+        match plan_output(base, .File(path.clone()))? {
+            .Stdout => "stdout",
+            .Create(destination) => "create $destination",
+            .Replace(destination, _) => "replace $destination",
+        }
+    } catch {
+        CommandError { message } => message,
+    }
+}
+
+test "a result goes to a new file or replaces another, and nothing else is left behind" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        std.sys.write_text("$base/in.luau", "input")?
+        std.sys.write_text("$base/old.luau", "longer than the result")?
+        set_mode("$base/old.luau", 0o664)?
+        let input = read_source_file(base, "in.luau")?.text.id
+        for path in ["new.luau", "old.luau"] {
+            write_output(plan_output(base, .File(path.clone()))?, [input], "result")?
+        }
+        assert texts_in(base)? == "in.luau=input, new.luau=result, old.luau=result"
+        assert std.sys.Fs.lstat("$base/old.luau")?.mode.to_u32() & 0o777 == 0o664
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        write_output(plan_output(base, .Stdout)?, [input], "result")?
+        assert std.sys.Stdio.Capture.stdout_text()? == "result"
+    }
+}
+
+test "an input is refused as output by every name, and so is what cannot be replaced safely" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let real = std.sys.Fs.resolve(base)?
+        std.sys.Fs.make_dir_all("$base/dir")?
+        for name in ["in", "other", "fixed", "twin"] {
+            std.sys.write_text("$base/$name.luau", name)?
+        }
+        std.sys.Fs.symlink("$base/in.luau", "$base/link.luau")?
+        std.sys.Fs.symlink("$base/nowhere", "$base/dangling.luau")?
+        std.sys.Fs.symlink(base, "$base/dir/up")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$base/twin.luau"), std.path.OsPath.from_str("$base/twin2.luau"))?
+        set_mode("$base/fixed.luau", 0o444)?
+
+        for path in ["in.luau", "./dir/../in.luau", "dir/up/in.luau", "$real/in.luau"] {
+            let plan = plan_output(base, .File(path.clone()))?
+            let inputs = [read_source_file(base, "other.luau")?.text.id, read_source_file(base, "in.luau")?.text.id]
+            let written = try write_output(plan, inputs, "result")
+            assert written is .Err(error)
+                && error.message == "$real/in.luau: is also an input, and inputs are never changed"
+        }
+        for (path, reason) in [
+            ("link.luau", "is a symbolic link; name the file it leads to"),
+            ("dangling.luau", "is a symbolic link; name the file it leads to"),
+            ("twin.luau", "has several hard links, so it is not replaced"),
+            ("fixed.luau", "Permission denied"),
+            ("dir", "is a directory"),
+            ("dir/", "is a directory"),
+            ("new/", "is a directory"),
+            ("..", "is a directory"),
+            ("in.luau/new.luau", "is not in a directory"),
+            ("none/new.luau", "its directory: No such file or directory"),
+        ] {
+            assert planned(base, path) == "$path: $reason"
+        }
+        assert std.sys.Fs.read_text("$base/in.luau")? == "in"
+        assert planned(base, "dir/up/other.luau") == "replace $real/other.luau"
+        assert planned(base, "dir/new.luau") == "create $real/dir/new.luau"
+        assert !std.sys.Fs.exists("$base/dir/new.luau")?
+    }
+}
+
+test "an output that changed after it was checked is left alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        std.sys.write_text("$base/in.luau", "input")?
+        std.sys.write_text("$base/old.luau", "old")?
+        let input = read_source_file(base, "in.luau")?.text.id
+        let create = plan_output(base, .File("new.luau"))?
+        let replace = plan_output(base, .File("old.luau"))?
+        std.sys.write_text("$base/new.luau", "own")?
+        std.sys.write_text("$base/other", "own")?
+        std.sys.Fs.rename("$base/other", "$base/old.luau")?
+        for plan in [create, replace] {
+            let written = try write_output(plan, [input], "result")
+            assert written is .Err(error) && error.message.ends_with("changed while the command ran, so it is not replaced")
+        }
+        assert texts_in(base)? == "in.luau=input, new.luau=own, old.luau=own"
+    }
+}
+
 test "a new owner or group is accepted only if nobody gains or loses access" {
     let mine: (u32, u32) = (501, 20)
     let cases: Vec<(u32, (u32, u32), bool)> = [
@@ -190,5 +288,25 @@ test "a new owner or group is accepted only if nobody gains or loses access" {
     ]
     for (mode, after, kept) in cases {
         assert keeps_access(mode, mine, after) == kept
+    }
+}
+
+test "an output that was written to is left alone even if its size and time look the same" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        std.sys.write_text("$base/out.luau", "old")?
+        let plan = plan_output(base, .File("out.luau"))?
+        let before = std.sys.Fs.lstat("$base/out.luau")?
+        {
+            let fd = std.sys.Fs.open("$base/out.luau", .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.write_at(fd, 0, "own")?
+            std.sys.Fs.set_times_fd(fd, .Omit, .At(before.modified))?
+        }
+        let written = try write_output(plan, [], "result")
+        assert written is .Err(error) && error.message.ends_with("changed while the command ran, so it is not replaced")
+        assert texts_in(base)? == "out.luau=own"
     }
 }

@@ -1,0 +1,182 @@
+namespace luau_lsp
+
+/// The bytes of short names, in the order they are used. A name does not start with the last 11.
+priv const NAME_BYTES: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+priv const NAME_STARTS: u64 = 52
+
+/// No file has room for enough variables to need a longer name.
+priv const MAX_SHORT_NAME_BYTES: u64 = 6
+
+/// How often the variables that share a slot are named.
+@derive(Copy)
+priv struct SlotUse {
+    slot: u64,
+    count: u64,
+}
+
+/// Gives the variables that only this file can name shorter names, unless that would not make the
+/// file shorter.
+///
+/// Every variable takes the first slot after those of the variables around it, so two that share
+/// one are never visible together. The slots used most get the shortest names, none of which the
+/// file uses for anything but a property or a label.
+priv fn shorten_names(file: ParsedFile, resolution: Resolution, mut edits: Vec<TokenEdit>) {
+    // With an error, what a name refers to is not certain.
+    if !resolution.errors.is_empty() {
+        return
+    }
+    let counts = name_counts(resolution)
+    let fixed_functions = uses_debug(file, resolution)
+    let slots: Vec<Option<u64>> = Vec.with_capacity(resolution.bindings.len())
+    let uses: Vec<SlotUse> = []
+    let taken: Vec<u64> = []
+    let next: Vec<u64> = Vec.filled(resolution.scopes.len(), 0)
+    let old_bytes: u64 = 0
+    for i in 0..resolution.bindings.len() {
+        let binding = resolution.bindings[i]
+        let name = binding_name(file, binding)
+        // An underscore marks a variable as unused on purpose.
+        let unused = counts[i] == 1 && name[0] == '_'
+        if !is_private(binding) || unused || fixed_functions && binding.kind == .Function {
+            take_name(mut taken, name)
+            slots.push(.None)
+            continue
+        }
+        let slot = free_slot(resolution.scopes, next, binding.scope)
+        next[binding.scope.raw.to_u64()] = slot + 1
+        slots.push(.Some(slot))
+        if slot == uses.len() {
+            uses.push(SlotUse { slot, count: 0 })
+        }
+        uses[slot].count += counts[i]
+        old_bytes += name.len() * counts[i]
+    }
+    for reference in resolution.references {
+        if reference.target != .Member && target_slot(slots, reference.target).is_none() {
+            take_name(mut taken, name_text(file, reference.token))
+        }
+    }
+    taken.sort()
+    let names: Vec<u64> = Vec.filled(uses.len(), 0)
+    if assign_names(mut uses, taken, mut names) >= old_bytes {
+        return
+    }
+    for i in 0..slots.len() {
+        if slots[i] is .Some(slot) {
+            edits[resolution.bindings[i].token.to_u64()] = .Shorten(names[slot])
+        }
+    }
+    for reference in resolution.references {
+        if target_slot(slots, reference.target) is .Some(slot) {
+            edits[reference.token.to_u64()] = .Shorten(names[slot])
+        }
+    }
+}
+
+/// How many times each binding is named, its declaration included.
+priv fn name_counts(resolution: Resolution) -> Vec<u64> {
+    let counts: Vec<u64> = Vec.filled(resolution.bindings.len(), 1)
+    for reference in resolution.references {
+        if bound_target(reference.target) is .Some(id) {
+            counts[id.raw.to_u64()] += 1
+        }
+    }
+    counts
+}
+
+/// Whether the file may use the `debug` library, which can tell the names of functions.
+priv fn uses_debug(file: ParsedFile, resolution: Resolution) -> bool {
+    for reference in resolution.references {
+        if reference.target is .Global | .Member && name_text(file, reference.token) == b"debug" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_private(binding: Binding) -> bool {
+    binding.kind is .Local | .Function | .Parameter | .Loop && !binding.exported
+}
+
+priv fn target_slot(slots: [Option<u64>], target: Target) -> Option<u64> {
+    if target is .Bound(id) { slots[id.raw.to_u64()] } else { .None }
+}
+
+/// The first slot after those in use where `scope` is now. `next` has that for each scope alone,
+/// or 0 for one without variables.
+priv fn free_slot(scopes: [Scope], next: [u64], scope: ScopeId) -> u64 {
+    let slot = next[scope.raw.to_u64()]
+    let around = scopes[scope.raw.to_u64()].parent
+    while around is .Some(id) {
+        slot = std.num.max(slot, next[id.raw.to_u64()])
+        around = scopes[id.raw.to_u64()].parent
+    }
+    slot
+}
+
+/// Sets the name of each slot to one that is not in `taken`, which is sorted. Returns how many bytes
+/// all their uses take.
+priv fn assign_names(mut uses: Vec<SlotUse>, taken: [u64], mut names: Vec<u64>) -> u64 {
+    std.slice.sort_by_key(mut uses, { entry => (std.u64.MAX - entry.count, entry.slot) })
+    let bytes: u64 = 0
+    let index: u64 = 0
+    let passed: u64 = 0
+    let spelling = std.bytes.Bytes.with_capacity(MAX_SHORT_NAME_BYTES)
+    for entry in uses {
+        loop {
+            while passed < taken.len() && taken[passed] < index {
+                passed += 1
+            }
+            spelling.clear()
+            push_short_name(mut spelling, index)
+            let free = passed == taken.len() || taken[passed] != index
+            if free && name_kind(spelling) == .Name {
+                break
+            }
+            index += 1
+        }
+        names[entry.slot] = index
+        bytes += spelling.len() * entry.count
+        index += 1
+    }
+    bytes
+}
+
+/// Adds the index of `name` to `taken`, if it is one that `push_short_name` can spell.
+priv fn take_name(mut taken: Vec<u64>, name: [u8]) {
+    if name.len() > MAX_SHORT_NAME_BYTES {
+        return
+    }
+    let value = name_digit(name[0])
+    if value >= NAME_STARTS {
+        return
+    }
+    let shorter: u64 = 0
+    let count = NAME_STARTS
+    for byte in name[1..] {
+        shorter += count
+        count *= NAME_BYTES.len()
+        value = value * NAME_BYTES.len() + name_digit(byte)
+    }
+    taken.push(shorter + value)
+}
+
+priv fn name_digit(byte: u8) -> u64 {
+    std.bytes.find_byte(NAME_BYTES, 0, NAME_BYTES.len(), byte)
+}
+
+/// Spells the name at `index` in the list of all names, which has the shorter ones first.
+priv fn push_short_name(mut out: std.bytes.Bytes, index: u64) {
+    let rest = index
+    let place: u64 = 1
+    while rest >= NAME_STARTS * place {
+        rest -= NAME_STARTS * place
+        place *= NAME_BYTES.len()
+    }
+    out.push_byte(NAME_BYTES.byte(rest / place))
+    while place > 1 {
+        rest %= place
+        place /= NAME_BYTES.len()
+        out.push_byte(NAME_BYTES.byte(rest / place))
+    }
+}
