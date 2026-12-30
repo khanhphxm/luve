@@ -1,5 +1,11 @@
 namespace luau_lsp
 
+/// The new text of a file, all of it.
+priv struct FileReplacement {
+    file: SourceFile,
+    bytes: std.bytes.Bytes,
+}
+
 /// Prints the result of a command, once it is complete.
 priv fn print_result(bytes: [u8]) needs { std.sys.Stdio } fails { CommandError } {
     std.sys.Stdio.write_out(bytes) catch {
@@ -11,4 +17,132 @@ priv fn print_result(bytes: [u8]) needs { std.sys.Stdio } fails { CommandError }
 priv fn report_command_error(error: CommandError) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("luau-lsp: ${error.message}")
     2
+}
+
+/// `path` as a list shows it: relative to `directory` if it is below it. Both are absolute.
+priv fn listed_path(directory: str, path: str) -> view str from { path } {
+    if is_below(path, directory) { path_below(directory, path) } else { path }
+}
+
+/// Replaces the files whose text changes, each completely or not at all, and leaves the others alone.
+/// Changes nothing if any file is no longer as it was read. If replacing one fails after that, the
+/// error names those replaced before.
+priv fn replace_files(replacements: [FileReplacement]) needs { std.sys.Fs, std.os.Libc } fails { CommandError } {
+    for change in replacements {
+        if changes_text(change) {
+            require_unchanged(change.file)?
+        }
+    }
+    let replaced: Vec<str> = []
+    for change in replacements {
+        if !changes_text(change) {
+            continue
+        }
+        replace_file(change) catch {
+            CommandError { message } => {
+                if !replaced.is_empty() {
+                    message.push("\nluau-lsp: already replaced: ${std.text.join(replaced, ", ")}")
+                }
+                fail CommandError { message }
+            },
+        }
+        replaced.push(change.file.path.clone())
+    }
+}
+
+priv fn changes_text(change: FileReplacement) -> bool {
+    !std.bytes.eq(change.bytes, change.file.text.bytes)
+}
+
+priv fn replace_file(change: FileReplacement) needs { std.sys.Fs, std.os.Libc } fails { CommandError } {
+    let staged = stage_replacement(change.file.path, change.file.stat, change.bytes)?
+    // Another program may have saved the file since. Only the rename is left after this.
+    require_unchanged(change.file) catch {
+        CommandError { message } => {
+            staged.abort()
+            fail CommandError { message }
+        },
+    }
+    publish_replacement(move staged, change.file.path)?
+}
+
+/// Fails unless the file is still the one that was read, with the same text and permissions.
+priv fn require_unchanged(file: SourceFile) needs { std.sys.Fs } fails { CommandError } {
+    let (stat, bytes) = read_regular(file.path, .ReadWriteNoFollow) catch {
+        std.sys.IoError { kind, .. } => fail command_error(file.path, kind.message()),
+    }
+    if !is_same_file(file.stat, stat) || !std.bytes.eq(bytes, file.text.bytes) {
+        fail changed_meanwhile(file.path)
+    }
+}
+
+/// Whether `now` is the file `before`, with the same permissions and still without another name.
+priv fn is_same_file(before: std.sys.Stat, now: std.sys.Stat) -> bool {
+    now.kind == .File && now.file_id() == before.file_id() && now.nlink == 1 && now.mode == before.mode
+}
+
+priv fn changed_meanwhile(path: str) -> CommandError {
+    command_error(path, "changed while the command ran, so it is not replaced")
+}
+
+/// Whether a file with the permissions `mode` can be used by the same people if its owner and group
+/// go from `before` to `after`.
+priv fn keeps_access(mode: u32, before: (u32, u32), after: (u32, u32)) -> bool {
+    let (old_owner, old_group) = before
+    let (new_owner, new_group) = after
+    // The group does not matter if it may do just what everyone may.
+    old_owner == new_owner && (old_group == new_group || (mode >> 3) & 0o7 == mode & 0o7)
+}
+
+priv fn owner_and_group(stat: std.sys.CStat) -> (u32, u32) {
+    (std.sys.stat_uid(stat), std.sys.stat_gid(stat))
+}
+
+/// Writes `bytes` next to the file at `path`, with the permissions in `stat`, for `publish_replacement`.
+/// Its owner and group cannot be set, so this fails if with those it gets, other people could use it.
+priv fn stage_replacement(path: str, stat: std.sys.Stat, bytes: [u8]) -> std.sys.AtomicFile
+    needs { std.sys.Fs, std.os.Libc }
+    fails { CommandError }
+{
+    let mode = stat.mode.to_u32() & 0o777
+    let staged = std.sys.AtomicFile.create(path, mode) catch {
+        std.sys.IoError { kind, .. } => fail command_error(path, kind.message()),
+    }
+    try {
+        let before = owner_and_group(std.os.lstat(path)?)
+        if !keeps_access(mode, before, owner_and_group(staged.borrow_fd().fstat()?)) {
+            fail command_error(path, "its owner or group would change, so it is not replaced")
+        }
+        staged.write_all(bytes)?
+        if mode != 0 {
+            // The umask may have taken bits away.
+            std.os.fchmod(staged.borrow_fd().raw_fd(), mode)?
+        }
+        // Flushed here and not when it is published, as what another program saves between the last
+        // check and the rename is lost, and flushing a large result takes a while.
+        let fd = std.os.from_raw(staged.borrow_fd().raw_fd())
+        let flushed = try std.sys.Fs.sync(fd, .Ordered)
+        let _ = std.os.into_raw(move fd)
+        flushed?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            staged.abort()
+            fail command_error(path, kind.message())
+        },
+        std.os.Errno { .. } => {
+            staged.abort()
+            fail command_error(path, "its permissions could not be kept")
+        },
+        CommandError { message } => {
+            staged.abort()
+            fail CommandError { message }
+        },
+    }
+    move staged
+}
+
+priv fn publish_replacement(move staged: std.sys.AtomicFile, path: str) needs { std.sys.Fs } fails { CommandError } {
+    staged.commit() catch {
+        std.sys.IoError { kind, .. } => fail command_error(path, kind.message()),
+    }
 }

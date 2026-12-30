@@ -1,0 +1,164 @@
+namespace luau_lsp
+
+priv fn command_refusal(result: Result<str, CommandError>) -> str {
+    match result {
+        .Ok(value) => "accepted $value",
+        .Err(error) => error.message.clone(),
+    }
+}
+
+priv fn text_with(bytes: [u8]) -> SourceText fails { CommandError } {
+    let owned = std.bytes.Bytes.new()
+    owned.push_bytes(bytes)
+    split_source_text("x.luau", owned, .None)?
+}
+
+test "a byte order mark and a first line for the shell are kept but are not source" {
+    let cases: Vec<(str, str, u64)> = [
+        ("local x", "local x", 0),
+        ("", "", 0),
+        ("\u{FEFF}local x", "local x", 0),
+        ("#!/usr/bin/env luau\n--!strict\n", "--!strict\n", 1),
+        ("\u{FEFF}#!/bin/luau -x\r\n\r\nlocal x\r\n", "\r\nlocal x\r\n", 1),
+        ("#!/bin/luau", "", 0),
+        ("\n#!/bin/luau", "\n#!/bin/luau", 0),
+    ]
+    for (text, body, first_line) in cases {
+        let source = text_with(text)?
+        assert std.text.from_utf8_slice(source_body(source))? == body
+        assert source.first_line == first_line
+        let result = std.bytes.Bytes.new()
+        result.push_bytes(source_body(source))
+        assert with_source_prefix(source, result).to_str()? == text
+        let prefix = text[0..text.len() - body.len()]
+        let changed = std.bytes.Bytes.new()
+        changed.push_str("return 1")
+        assert with_source_prefix(source, changed).to_str()? == "${prefix}return 1"
+    }
+}
+
+test "standard input is read as text" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("local x = \"é\"\r\n")
+        assert std.text.from_utf8_slice(source_body(read_stdin_source()?))? == "local x = \"é\"\r\n"
+    }
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed([0x61, 0xFF])
+        let read = try read_stdin_source()
+        assert read is .Err(error) && error.message == "<stdin>: is not UTF-8 text (byte 1)"
+    }
+}
+
+test "standard input that is too large is refused, not cut off" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(Vec.filled<u8>(MAX_COMMAND_SOURCE_BYTES + 1, 0x20))
+        let read = try read_stdin_source()
+        assert read is .Err(error) && error.message == "<stdin>: is larger than 16 MiB"
+    }
+}
+
+test "a file is read from where the command runs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        std.sys.Fs.make_dir_all("$base/src")?
+        std.sys.write_text("$base/src/a.luau", "return 1")?
+        let real = std.sys.Fs.resolve(base)?
+        for (cwd, path) in [(base.clone(), "src/a.luau"), ("$base/src", "./a.luau"), ("$base/src", "../src//a.luau"), ("/", "$base/src/a.luau")] {
+            let file = read_source_file(cwd, path)?
+            assert file.path == "$real/src/a.luau"
+            assert std.text.from_utf8_slice(source_body(file.text))? == "return 1"
+        }
+    }
+}
+
+test "what is not a readable text file is refused by the name it was given" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        std.sys.Fs.make_dir_all("$base/dir")?
+        std.sys.Fs.write("$base/binary.luau", [0x2D, 0x2D, 0xFF])?
+        std.sys.write_text("$base/a.luau", "return 1")?
+        std.sys.Fs.symlink("$base/a.luau", "$base/link.luau")?
+        std.sys.Fs.symlink("$base/nowhere", "$base/dangling.luau")?
+        std.sys.Fs.write("$base/large.luau", Vec.filled<u8>(MAX_COMMAND_SOURCE_BYTES + 1, 0x20))?
+        for (path, reason) in [
+            ("missing.luau", "No such file or directory"),
+            ("dir", "is a directory"),
+            ("binary.luau", "is not UTF-8 text (byte 2)"),
+            ("link.luau", "is a symbolic link; name the file it leads to"),
+            ("dangling.luau", "No such file or directory"),
+            ("large.luau", "is larger than 16 MiB"),
+        ] {
+            let read = try { read_source_file(base, path)?.path }
+            assert command_refusal(read) == "$path: $reason"
+        }
+    }
+}
+
+test "a file of the largest size is read whole" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        std.sys.Fs.write("$base/a.luau", Vec.filled<u8>(MAX_COMMAND_SOURCE_BYTES, 0x20))?
+        assert read_source_file(base, "a.luau")?.text.bytes.len() == MAX_COMMAND_SOURCE_BYTES
+    }
+}
+
+test "a directory outside the project is found under its own path, not that of a link" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let real = std.sys.Fs.resolve(base)?
+        std.sys.Fs.make_dir_all("$base/game/src")?
+        std.sys.Fs.make_dir_all("$base/game2")?
+        std.sys.write_text("$base/game/src/a.luau", "")?
+        std.sys.Fs.symlink("$base/game", "$base/alias")?
+        std.sys.Fs.symlink("$base/game2", "$base/game/out")?
+
+        std.sys.Fs.symlink("$base/game/src", "$base/game2/in")?
+
+        // As for the system, `..` after a link leaves the directory that it leads to.
+        for root in ["game", "alias", "./game/src/..", "game2/in/.."] {
+            let found = select_in_project(base, .Some(root.clone()), ["game/src/a.luau", "alias/src", "game/src"])?
+            assert found.root == "$real/game"
+            assert std.text.join(found.paths, " ") == "$real/game/src/a.luau $real/game/src"
+        }
+        assert select_in_project("$base/game", .None, ["."])?.paths[0] == "$real/game"
+
+        for path in ["game2", "..", "game/out", base.clone()] {
+            let found = try { select_in_project(base, .Some("game"), [path.clone()])?.root }
+            if path == ".." {
+                assert command_refusal(found).starts_with("..: is outside the project directory")
+            } else {
+                assert command_refusal(found) == "$path: is outside the project directory $real/game"
+            }
+        }
+        assert command_refusal(try { select_in_project(base, .Some("game/src/a.luau"), [])?.root }) == "game/src/a.luau: is not a directory"
+        assert command_refusal(try { select_in_project(base, .Some("none"), [])?.root }) == "none: No such file or directory"
+    }
+}
+
+test "a check searches directories in the project under its settings, and others on their own" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let real = std.sys.Fs.resolve(base)?
+        std.sys.Fs.make_dir_all("$base/game/src")?
+        std.sys.Fs.make_dir_all("$base/other")?
+        std.sys.write_text("$base/other/b.luau", "")?
+        let found = select_to_check("$base/game", ["src", "../other/b.luau", "../other", ".", "src", "../other/b.luau"])?
+        assert std.text.join(found.files, " ") == "$real/other/b.luau"
+        assert found.searches.len() == 2
+        assert found.searches[0].root == "$real/other"
+        assert std.text.join(found.searches[0].paths, " ") == "$real/other"
+        assert found.searches[1].root == "$real/game"
+        assert std.text.join(found.searches[1].paths, " ") == "$real/game/src $real/game"
+        assert select_to_check(base, ["other/b.luau"])?.searches.is_empty()
+    }
+}

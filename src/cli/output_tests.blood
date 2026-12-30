@@ -1,0 +1,194 @@
+namespace luau_lsp
+
+/// `file` with `text` as its new text.
+priv fn replaced_with(move file: SourceFile, text: str) -> FileReplacement {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    FileReplacement { file, bytes }
+}
+
+/// Reads `a.luau` and `b.luau` in `base`, as `old a` and `old b`, to be replaced with `new a` and `new b`.
+priv fn two_replacements(base: str) -> Vec<FileReplacement>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.NotFound, CommandError }
+{
+    let replacements: Vec<FileReplacement> = []
+    for name in ["a", "b"] {
+        std.sys.write_text("$base/$name.luau", "old $name")?
+        let files = read_files_to_replace(base, ["$name.luau"])?
+        replacements.push(replaced_with(files.pop()?, "new $name"))
+    }
+    replacements
+}
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
+}
+
+/// The names and texts of the files in `directory`.
+priv fn texts_in(directory: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let texts: Vec<str> = []
+    for entry in std.sys.Fs.list(directory)? {
+        texts.push("${entry.name}=${std.sys.Fs.read_text("$directory/${entry.name}")?}")
+    }
+    texts.sort()
+    std.text.join(texts, ", ")
+}
+
+priv fn replacing_error(replacements: [FileReplacement]) -> str needs { std.sys.Fs, std.os.Libc } {
+    replace_files(replacements) catch {
+        CommandError { message } => return message,
+    }
+    "replaced"
+}
+
+test "files are replaced whole, with their permissions, and nothing else is left behind" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        std.sys.write_text("$base/a.luau", "old, and longer than what follows")?
+        std.sys.write_text("$base/b.luau", "same")?
+        set_mode("$base/a.luau", 0o666)?
+        let same = std.sys.Fs.lstat("$base/b.luau")?
+        // A file that is named twice is replaced once.
+        let files = read_files_to_replace(base, ["a.luau", "b.luau", "./a.luau"])?
+        assert files.len() == 2
+        let b = files.pop()?
+        let a = files.pop()?
+        replace_files([replaced_with(a, "new"), replaced_with(b, "same")])?
+        assert texts_in(base)? == "a.luau=new, b.luau=same"
+        assert std.sys.Fs.lstat("$base/a.luau")?.mode.to_u32() & 0o777 == 0o666
+        assert std.sys.Fs.lstat("$base/b.luau")? == same
+    }
+}
+
+test "a file that would not be replaced as expected is refused before anything is written" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        std.sys.write_text("$base/a.luau", "old")?
+        std.sys.write_text("$base/linked.luau", "old")?
+        std.sys.write_text("$base/fixed.luau", "old")?
+        std.sys.Fs.make_dir_all("$base/dir")?
+        std.sys.Fs.symlink("$base/a.luau", "$base/link.luau")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$base/linked.luau"), std.path.OsPath.from_str("$base/second.luau"))?
+        set_mode("$base/fixed.luau", 0o444)?
+        for (path, reason) in [
+            ("dir", "is a directory"),
+            ("link.luau", "is a symbolic link; name the file it leads to"),
+            ("second.luau", "has several hard links, so it is not replaced"),
+            ("fixed.luau", "Permission denied"),
+        ] {
+            let read = read_files_to_replace(base, ["a.luau", path.clone()]) catch {
+                CommandError { message } => {
+                    assert message == "$path: $reason"
+                    continue
+                },
+            }
+            assert read.is_empty()
+        }
+        // Reading them is no problem.
+        assert read_source_file(base, "second.luau")?.text.bytes.len() == 3
+        assert read_source_file(base, "fixed.luau")?.text.bytes.len() == 3
+    }
+}
+
+test "if one file changed since it was read, none is replaced" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let stale = "$base/b.luau"
+        let reason = "changed while the command ran, so it is not replaced"
+
+        let replacements = two_replacements(base)?
+        std.sys.write_text(stale, "own b")?
+        assert replacing_error(replacements).ends_with("/b.luau: $reason")
+        assert texts_in(base)? == "a.luau=old a, b.luau=own b"
+
+        // The same text in another file, as after a save by an editor.
+        replacements = two_replacements(base)?
+        std.sys.write_text("$base/other", "old b")?
+        std.sys.Fs.rename("$base/other", stale)?
+        assert replacing_error(replacements).ends_with("/b.luau: $reason")
+        assert texts_in(base)? == "a.luau=old a, b.luau=old b"
+
+        replacements = two_replacements(base)?
+        set_mode(stale, 0o755)?
+        assert replacing_error(replacements).ends_with("/b.luau: $reason")
+
+        replacements = two_replacements(base)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(stale), std.path.OsPath.from_str("$base/second"))?
+        assert replacing_error(replacements).ends_with("/b.luau: $reason")
+        std.sys.Fs.remove("$base/second")?
+
+        replacements = two_replacements(base)?
+        std.sys.Fs.remove(stale)?
+        std.sys.Fs.symlink("$base/a.luau", stale)?
+        assert replacing_error(replacements) != "replaced"
+        std.sys.Fs.remove(stale)?
+        assert replacing_error(replacements).ends_with("/b.luau: No such file or directory")
+        assert texts_in(base)? == "a.luau=old a"
+    }
+}
+
+test "an error after the first file names what was replaced" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let real = std.sys.Fs.resolve(base)?
+        std.sys.write_text("$base/a.luau", "old a")?
+        std.sys.Fs.make_dir_all("$base/fixed")?
+        std.sys.write_text("$base/fixed/b.luau", "old b")?
+        let files = read_files_to_replace(base, ["a.luau", "fixed/b.luau"])?
+        // The file itself can be written, but no other can be put in its place.
+        set_mode("$base/fixed", 0o555)?
+        let b = files.pop()?
+        let a = files.pop()?
+        let error = replacing_error([replaced_with(a, "new a"), replaced_with(b, "new b")])
+        set_mode("$base/fixed", 0o755)?
+        assert error == "$real/fixed/b.luau: Permission denied\nluau-lsp: already replaced: $real/a.luau"
+        assert std.sys.Fs.read_text("$base/a.luau")? == "new a"
+        assert texts_in("$base/fixed")? == "b.luau=old b"
+    }
+}
+
+test "a result that cannot be printed is an error" {
+    provide { std.sys.Stdio.Capture } {
+        print_result("return 1\r\n")?
+        assert std.sys.Stdio.Capture.stdout_text()? == "return 1\r\n"
+        assert report_command_error(command_error("a.luau", "is a directory")) == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "luau-lsp: a.luau: is a directory\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "return 1\r\n"
+    }
+    provide { std.sys.Stdio.Full } {
+        let printed = try print_result("return 1")
+        assert printed is .Err(error) && error.message.starts_with("<stdout>: ")
+    }
+}
+
+test "a list shows paths relative to the directory it is about" {
+    assert listed_path("/w", "/w/src/a.luau") == "src/a.luau"
+    assert listed_path("/", "/a.luau") == "a.luau"
+    assert listed_path("/w", "/w2/a.luau") == "/w2/a.luau"
+}
+
+test "a new owner or group is accepted only if nobody gains or loses access" {
+    let mine: (u32, u32) = (501, 20)
+    let cases: Vec<(u32, (u32, u32), bool)> = [
+        (0o640, mine, true),
+        (0o644, (0, 20), false),
+        (0o644, (501, 12), true),
+        (0o600, (501, 12), true),
+        (0o664, (501, 12), false),
+        (0o640, (501, 12), false),
+    ]
+    for (mode, after, kept) in cases {
+        assert keeps_access(mode, mine, after) == kept
+    }
+}

@@ -1,0 +1,219 @@
+namespace luau_lsp
+
+/// Whitespace waits until the next text, so none is ever left at the end of a line.
+priv struct Printer {
+    out: std.bytes.Bytes,
+    crlf: bool,
+    tabs: bool,
+    column: u64,
+    indent: u64,
+    space: bool,
+    /// Line breaks before the next text, at most two.
+    breaks: u64,
+    /// Whether each open group is broken.
+    broken: Vec<bool>,
+}
+
+priv fn print_layout(file: ParsedFile, l: Layout) -> std.bytes.Bytes {
+    let source = file.source
+    let p = Printer {
+        out: std.bytes.Bytes.with_capacity(source.len() + source.len() / 8 + 2),
+        crlf: uses_crlf(file),
+        tabs: l.tab_lines > l.space_lines,
+        column: 0,
+        indent: 0,
+        space: false,
+        breaks: 0,
+        broken: [],
+    }
+    for i in 0..l.ops.len() {
+        let op = l.ops[i]
+        match op.kind {
+            .Token => print_token(mut p, source, file.tokens[op.a.to_u64()]),
+            .Kept => {
+                let last = file.tokens[op.b.to_u64() - 1]
+                print_kept(mut p, source, file.tokens[op.a.to_u64()].start.to_u64(), last.end.to_u64())
+            }
+            .Byte => print_byte(mut p, op.a.to_u8()),
+            .BrokenByte => if is_broken(p) {
+                print_byte(mut p, op.a.to_u8())
+                p.space = op.b > 0
+            },
+            .Space => p.space = true,
+            .Line => if is_broken(p) { request_break(mut p) } else { p.space = true },
+            .Soft => if is_broken(p) { request_break(mut p) },
+            .Fill => if is_broken(p) && !fits_until_break(l.ops, i + 1, next_column(p) + 1) {
+                request_break(mut p)
+            } else {
+                p.space = true
+            },
+            .Hard => request_break(mut p),
+            .Blank => if p.breaks > 0 {
+                p.breaks = 2
+            },
+            .Open => {
+                let start = next_column(p)
+                let end = start + op.a.to_u64()
+                let close = op.b.to_u64()
+                let fits = fits_until_break(l.ops, close, end)
+                let signature = l.ops[i + 1].b.to_u64()
+                if fits && signature > 0 {
+                    // Parameters break before a return type does, if that is enough.
+                    let returns = flat_width(l.ops[close..signature])
+                    let closing = p.indent * INDENT_WIDTH + 1
+                    fits = fits_until_break(l.ops, signature, end + returns)
+                        || !fits_until_break(l.ops, signature, closing + returns)
+                }
+                p.broken.push(!fits && start + l.ops[i + 1].a.to_u64() > LINE_WIDTH)
+            }
+            .Head => {}
+            .Close => {
+                let _ = p.broken.pop() ?? false
+            }
+            .Indent => if is_broken(p) {
+                p.indent += 1
+            },
+            .Dedent => if is_broken(p) {
+                p.indent -= 1
+            },
+            .Nest => p.indent += 1,
+            .Unnest => p.indent -= 1,
+        }
+    }
+    if !p.out.is_empty() {
+        print_line_break(mut p)
+    }
+    p.out
+}
+
+/// Whether the file's line breaks are `\r\n`. The first one between tokens decides, since only
+/// those are printed anew, and one inside a token only if there is no other.
+priv fn uses_crlf(file: ParsedFile) -> bool {
+    let start: u64 = 0
+    for token in file.tokens {
+        let end = token.start.to_u64()
+        let at = std.bytes.find_byte(file.source, start, end, '\n')
+        if at < end {
+            return at > 0 && file.source[at - 1] == '\r'
+        }
+        start = token.end.to_u64()
+    }
+    let at = std.bytes.find_byte(file.source, 0, file.source.len(), '\n')
+    at > 0 && at < file.source.len() && file.source[at - 1] == '\r'
+}
+
+priv fn is_broken(p: Printer) -> bool {
+    !p.broken.is_empty() && p.broken[p.broken.len() - 1]
+}
+
+priv fn request_break(mut p: Printer) {
+    if p.breaks == 0 {
+        p.breaks = 1
+    }
+}
+
+/// The column of the next text.
+priv fn next_column(p: Printer) -> u64 {
+    if p.breaks > 0 || p.out.is_empty() {
+        p.indent * INDENT_WIDTH
+    } else if p.space {
+        p.column + 1
+    } else {
+        p.column
+    }
+}
+
+/// The columns that operations without forced breaks take on one line.
+priv fn flat_width(ops: [LayoutOp]) -> u64 {
+    let width: u64 = 0
+    for op in ops {
+        match op.kind {
+            .Token => width += op.b.to_u64(),
+            .Byte | .Space | .Line | .Fill => width += 1,
+            _ => {}
+        }
+    }
+    width
+}
+
+/// Whether what follows `from` fits after `column`, up to where the line can next break.
+priv fn fits_until_break(ops: [LayoutOp], from: u64, column: u64) -> bool {
+    let end = column
+    for i in from..ops.len() {
+        if end > LINE_WIDTH {
+            return false
+        }
+        match ops[i].kind {
+            .Line | .Soft | .Fill | .Hard => return true,
+            .Token => end += ops[i].b.to_u64(),
+            .Byte | .Space => end += 1,
+            _ => {}
+        }
+    }
+    end <= LINE_WIDTH
+}
+
+priv fn print_token(mut p: Printer, source: [u8], token: Token) {
+    let start = token.start.to_u64()
+    let end = token.end.to_u64()
+    if token.kind == .Comment {
+        while std.bytes.is_space(source[end - 1]) {
+            end -= 1
+        }
+    }
+    let text = source[start..end]
+    print_gap(mut p)
+    p.out.push_bytes(text)
+    let line = last_line(text)
+    p.column = if line == 0 { p.column + columns(text) } else { columns(text[line..]) }
+}
+
+/// Prints part of the source as it is, with its indentation if it starts a line.
+priv fn print_kept(mut p: Printer, source: [u8], start: u64, end: u64) {
+    let from = start
+    let indent = p.indent
+    if p.breaks > 0 && own_line_start(source, start) is .Some(line) {
+        from = line
+        p.indent = 0
+    }
+    print_gap(mut p)
+    p.indent = indent
+    p.out.push_bytes(source[from..end])
+}
+
+priv fn print_byte(mut p: Printer, byte: u8) {
+    print_gap(mut p)
+    p.out.push_byte(byte)
+    p.column += 1
+}
+
+priv fn print_gap(mut p: Printer) {
+    // Nothing goes before the first text of the file.
+    if p.out.is_empty() {
+        p.breaks = 0
+        p.space = false
+        return
+    }
+    if p.breaks > 0 {
+        for _ in 0..p.breaks {
+            print_line_break(mut p)
+        }
+        p.column = p.indent * INDENT_WIDTH
+        let (byte, count): (u8, u64) = if p.tabs { ('\t', p.indent) } else { (' ', p.column) }
+        for _ in 0..count {
+            p.out.push_byte(byte)
+        }
+    } else if p.space {
+        p.out.push_byte(' ')
+        p.column += 1
+    }
+    p.breaks = 0
+    p.space = false
+}
+
+priv fn print_line_break(mut p: Printer) {
+    if p.crlf {
+        p.out.push_byte('\r')
+    }
+    p.out.push_byte('\n')
+}

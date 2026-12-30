@@ -1,0 +1,156 @@
+namespace luau_lsp
+
+/// Carries out `luau-lsp format` and gives its exit status, which is 1 if a check finds text that is
+/// not formatted. `cwd` is absolute. Nothing is printed or written unless every file named is valid.
+priv fn run_format(cwd: str, request: FormatRequest) -> u8
+    needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, ConfigFiles }
+    fails { CommandError }
+{
+    match request {
+        .Print(.Stdin) => {
+            print_result(format_text("<stdin>", read_stdin_source()?)?)?
+            0
+        },
+        .Print(.File(path)) => {
+            print_result(format_text(path, read_source_file(cwd, path)?.text)?)?
+            0
+        },
+        .CheckStdin => {
+            let text = read_stdin_source()?
+            let unformatted: Vec<str> = []
+            if !std.bytes.eq(format_text("<stdin>", text)?, text.bytes) {
+                unformatted.push("<stdin>")
+            }
+            report_unformatted(unformatted)?
+        },
+        .CheckPaths(paths) => report_unformatted(unformatted_files(cwd, paths)?)?,
+        .Write(paths) => {
+            format_files(cwd, paths)?
+            0
+        },
+    }
+}
+
+/// `text` formatted, with its byte order mark and `#!` line. `path` is what the user calls it. Fails
+/// rather than give a result that means something else, or that would be formatted differently again.
+priv fn format_text(path: str, text: SourceText) -> std.bytes.Bytes
+    needs { std.sys.Random }
+    fails { CommandError }
+{
+    let document = command_document(path, text)?
+    let made = format_source(parsed_file(document))
+    if std.bytes.eq(made, source_body(text)) {
+        return text.bytes.clone()
+    }
+    let CheckedOutput { text: result, document: reread } = checked_output(path, with_source_prefix(text, made))?
+    if !same_syntax(parsed_file(document), parsed_file(reread)) {
+        fail command_error(path, "formatting would change what it means, which is a bug in luau-lsp")
+    }
+    if !std.bytes.eq(format_source(parsed_file(reread)), source_body(result)) {
+        fail command_error(path, "formatting it again would change it again, which is a bug in luau-lsp")
+    }
+    result.bytes
+}
+
+/// Whether two files without syntax errors differ at most in what formatting may change: the space
+/// between tokens and at the end of comments, and separators that leave the syntax tree as it is.
+priv fn same_syntax(before: ParsedFile, after: ParsedFile) -> bool {
+    if before.tree.nodes.len() != after.tree.nodes.len() || before.tree.children != after.tree.children {
+        return false
+    }
+    for i in 0..before.tree.nodes.len() {
+        let a = before.tree.nodes[i]
+        let b = after.tree.nodes[i]
+        if a.kind != b.kind || a.child_start != b.child_start || a.child_count != b.child_count {
+            return false
+        }
+    }
+    let i = skip_separators(before.tokens, 0)
+    let j = skip_separators(after.tokens, 0)
+    while i < before.tokens.len() && j < after.tokens.len() {
+        if before.tokens[i].kind != after.tokens[j].kind
+            || !std.bytes.eq(lasting_text(before, before.tokens[i]), lasting_text(after, after.tokens[j])) {
+            return false
+        }
+        i = skip_separators(before.tokens, i + 1)
+        j = skip_separators(after.tokens, j + 1)
+    }
+    i == before.tokens.len() && j == after.tokens.len()
+}
+
+/// The first token from `at` on that is not one of those that formatting may add, drop or exchange.
+priv fn skip_separators(tokens: [Token], at: u64) -> u64 {
+    let next = at
+    while next < tokens.len() && is_optional_separator(tokens[next].kind) {
+        next += 1
+    }
+    next
+}
+
+priv fn is_optional_separator(kind: TokenKind) -> bool {
+    match kind {
+        .Semicolon | .Comma | .Pipe | .Ampersand => true,
+        _ => false,
+    }
+}
+
+/// The text of `token`, without the space at the end of a comment.
+priv fn lasting_text(file: ParsedFile, token: Token) -> [u8] from { file } {
+    let end = token.end.to_u64()
+    if token.kind == .Comment {
+        while std.bytes.is_space(file.source[end - 1]) {
+            end -= 1
+        }
+    }
+    file.source[token.start.to_u64()..end]
+}
+
+/// Formats the files at `paths` in place. All are read and formatted before the first is replaced.
+priv fn format_files(cwd: str, paths: [str])
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc }
+    fails { CommandError }
+{
+    let base = locate_operand(cwd, ".")?.path
+    let changes: Vec<FileReplacement> = []
+    for file in read_files_to_replace(cwd, paths)? {
+        let bytes = format_text(listed_path(base, file.path), file.text)?
+        changes.push(FileReplacement { file: file.clone(), bytes })
+    }
+    replace_files(changes)?
+}
+
+/// Which of the files at `paths`, or below them, are not formatted: as they are listed, in the order of
+/// their absolute paths. A file that is named itself counts even if the project's settings exclude it.
+priv fn unformatted_files(cwd: str, paths: [str]) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { CommandError }
+{
+    let base = locate_operand(cwd, ".")?.path
+    let CheckSelection { files, searches } = select_to_check(cwd, paths)?
+    for search in searches {
+        let found = select_sources(search.root, search.paths) catch {
+            AnalysisError { message } => fail CommandError { message },
+        }
+        files.append_move(move found)
+    }
+    files.sort()
+    files.dedup()
+    let unformatted: Vec<str> = []
+    for path in files {
+        let listed = listed_path(base, path)
+        let text = read_source_file(base, path)?.text
+        if !std.bytes.eq(format_text(listed, text)?, text.bytes) {
+            unformatted.push(visible_text(listed))
+        }
+    }
+    unformatted
+}
+
+/// Lists what a check found, one per line, and gives its exit status.
+priv fn report_unformatted(names: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CommandError } {
+    if names.is_empty() {
+        return 0
+    }
+    print_result("${std.text.join(names, "\n")}\n")?
+    1
+}

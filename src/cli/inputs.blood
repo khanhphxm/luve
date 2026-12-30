@@ -1,8 +1,32 @@
 namespace luau_lsp
 
+/// The largest source text that a command reads.
+priv const MAX_COMMAND_SOURCE_BYTES: u64 = 16_777_216
+/// How large the files that one command replaces may be together, as all are held at once.
+priv const MAX_REPLACED_BYTES: u64 = 134_217_728
+
 /// Why a command could not be carried out, as it is shown.
 priv struct CommandError {
     message: str,
+}
+
+/// UTF-8 text that may start with a byte order mark and a `#!` line, which are not Luau.
+priv struct SourceText {
+    bytes: std.bytes.Bytes,
+    /// Where the Luau source starts.
+    body: u64,
+    /// The zero-based line on which it starts.
+    first_line: u64,
+    /// Which file it was read from, even if as standard input.
+    id: Option<std.sys.FileId>,
+}
+
+/// A regular file as it was when it was read.
+priv struct SourceFile {
+    /// Absolute, and without links.
+    path: str,
+    stat: std.sys.Stat,
+    text: SourceText,
 }
 
 /// The project directory and what to look at in it. All are absolute, and without links.
@@ -10,6 +34,14 @@ priv struct ProjectSelection {
     root: str,
     /// Files and directories, each `root` or below it, without repetition.
     paths: Vec<str>,
+}
+
+/// What `format --check` looks at. All paths are absolute, and without links.
+priv struct CheckSelection {
+    /// The files named one by one, without repetition.
+    files: Vec<str>,
+    /// Where to look for more. `paths` is never empty.
+    searches: Vec<ProjectSelection>,
 }
 
 priv struct LocatedPath {
@@ -43,6 +75,27 @@ priv fn select_in_project(cwd: str, root: Option<str>, paths: [str]) -> ProjectS
     ProjectSelection { root: directory.path, paths: selected }
 }
 
+/// Sorts out what `format --check` was given. A directory below `cwd` is searched as part of it, so
+/// that the project's settings apply, and any other on its own.
+priv fn select_to_check(cwd: str, paths: [str]) -> CheckSelection needs { std.sys.Fs } fails { CommandError } {
+    let project = ProjectSelection { root: locate_operand(cwd, ".")?.path, paths: [] }
+    let selection = CheckSelection { files: [], searches: [] }
+    for path in paths {
+        let located = locate_operand(cwd, path)?
+        if located.kind == .File {
+            add_root(mut selection.files, located.path)
+        } else if located.path == project.root || is_below(located.path, project.root) {
+            add_root(mut project.paths, located.path)
+        } else {
+            selection.searches.push(ProjectSelection { root: located.path.clone(), paths: [located.path] })
+        }
+    }
+    if !project.paths.is_empty() {
+        selection.searches.push(project)
+    }
+    selection
+}
+
 /// Finds the file or directory at `path`, relative to `cwd`. A link may lead to a directory, but not
 /// to a file.
 priv fn locate_operand(cwd: str, path: str) -> LocatedPath needs { std.sys.Fs } fails { CommandError } {
@@ -62,4 +115,119 @@ priv fn locate_operand(cwd: str, path: str) -> LocatedPath needs { std.sys.Fs } 
         std.sys.IoError { kind, .. } => fail command_error(path, kind.message()),
         CommandError { message } => fail CommandError { message },
     }
+}
+
+priv fn read_stdin_source() -> SourceText needs { std.sys.Fs, std.sys.Stdio } fails { CommandError } {
+    let bytes = std.sys.Stdio.read_all_bytes(MAX_COMMAND_SOURCE_BYTES) catch {
+        std.sys.IoError { kind, .. } => fail command_error(
+            "<stdin>",
+            if kind == .Invalid { too_large() } else { kind.message() },
+        ),
+    }
+    let stat = std.sys.stdin_stat()
+    split_source_text("<stdin>", bytes, if stat is .Some(opened) { opened.file_id() } else { .None })?
+}
+
+/// Reads the file at `path`, relative to `cwd`.
+priv fn read_source_file(cwd: str, path: str) -> SourceFile needs { std.sys.Fs } fails { CommandError } {
+    open_source_file(cwd, path, .ReadNonBlockNoFollow)?
+}
+
+/// Reads the files at `paths`, relative to `cwd`, that are to be replaced. A file named twice is read
+/// once. Fails if any of them cannot be replaced safely.
+priv fn read_files_to_replace(cwd: str, paths: [str]) -> Vec<SourceFile>
+    needs { std.sys.Fs }
+    fails { CommandError }
+{
+    let files: Vec<SourceFile> = []
+    let total: u64 = 0
+    for path in paths {
+        let file = open_source_file(cwd, path, .ReadWriteNoFollow)?
+        if files.any({ other => other.text.id == file.text.id }) {
+            continue
+        }
+        total += file.text.bytes.len()
+        if total > MAX_REPLACED_BYTES {
+            fail CommandError { message: "the files are larger than ${MAX_REPLACED_BYTES / 1_048_576} MiB together" }
+        }
+        files.push(file)
+    }
+    files
+}
+
+/// Opening with `.ReadWriteNoFollow` changes nothing, but fails if the file is read-only. It is then
+/// also refused if it has another name, which would keep the old text.
+priv fn open_source_file(cwd: str, path: str, how: std.sys.OpenHow) -> SourceFile
+    needs { std.sys.Fs }
+    fails { CommandError }
+{
+    let located = locate_operand(cwd, path)?
+    if located.kind == .Dir {
+        fail command_error(path, "is a directory")
+    }
+    let (stat, bytes) = read_regular(located.path, how) catch {
+        std.sys.IoError { kind, .. } => fail command_error(path, kind.message()),
+    }
+    if bytes.len() > MAX_COMMAND_SOURCE_BYTES {
+        fail command_error(path, too_large())
+    }
+    let id = stat.file_id()
+    if id.is_none() {
+        fail command_error(path, "cannot be told apart from other files")
+    }
+    if how == .ReadWriteNoFollow && stat.nlink != 1 {
+        fail command_error(path, "has several hard links, so it is not replaced")
+    }
+    SourceFile { path: located.path, stat, text: split_source_text(path, bytes, id)? }
+}
+
+/// The regular file at `path`, up to one byte more than a source may have.
+priv fn read_regular(path: str, how: std.sys.OpenHow) -> (std.sys.Stat, std.bytes.Bytes)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let fd = std.sys.Fs.open(path, how)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    (stat, std.sys.Fs.read_regular_bounded_fd(fd, MAX_COMMAND_SOURCE_BYTES + 1)?)
+}
+
+priv fn too_large() -> str {
+    "is larger than ${MAX_COMMAND_SOURCE_BYTES / 1_048_576} MiB"
+}
+
+/// `bytes`, read from the file `id` by the name `name`, with where the source in them starts.
+priv fn split_source_text(name: str, move bytes: std.bytes.Bytes, id: Option<std.sys.FileId>) -> SourceText
+    fails { CommandError }
+{
+    std.bytes.validate_utf8(bytes) catch {
+        std.Malformed { at, .. } => fail command_error(name, "is not UTF-8 text (byte $at)"),
+    }
+    let start: u64 = if std.bytes.starts_with(bytes, "\u{FEFF}") { 3 } else { 0 }
+    if !std.bytes.starts_with(bytes.view_of()[start..], "#!") {
+        return SourceText { bytes, body: start, first_line: 0, id }
+    }
+    match std.bytes.find_byte_opt(bytes.view_of()[start..], '\n') {
+        .Some(end) => SourceText { bytes, body: start + end + 1, first_line: 1, id },
+        .None => {
+            let end = bytes.len()
+            SourceText { bytes, body: end, first_line: 0, id }
+        },
+    }
+}
+
+/// The Luau source in `text`.
+priv fn source_body(text: SourceText) -> [u8] from { text } {
+    text.bytes.view_of()[text.body..]
+}
+
+/// `body`, made from the source in `text`, after the byte order mark and `#!` line of `text`.
+priv fn with_source_prefix(text: SourceText, move body: std.bytes.Bytes) -> std.bytes.Bytes {
+    if text.body == 0 {
+        return body
+    }
+    let whole = std.bytes.Bytes.with_capacity(text.body + body.len())
+    whole.push_bytes(text.bytes.view_of()[0..text.body])
+    whole.push_bytes(body)
+    whole
 }

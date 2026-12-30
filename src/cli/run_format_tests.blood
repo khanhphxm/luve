@@ -1,0 +1,195 @@
+namespace luau_lsp
+
+priv const UGLY: str = "local   x=1"
+priv const NEAT: str = "local x = 1\n"
+
+/// The exit status of `luau-lsp format` in `cwd`. Clears what was printed before.
+priv fn format_status(cwd: str, request: FormatRequest) -> u8
+    needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.os.Libc, ConfigFiles }
+{
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    run_format(cwd, request) catch {
+        CommandError { message } => report_command_error(CommandError { message }),
+    }
+}
+
+priv fn syntax_kept(before: str, after: str) -> bool needs { std.sys.Random } fails { CommandError } {
+    let old = command_document("a.luau", text_with(before)?)?
+    let new = command_document("a.luau", text_with(after)?)?
+    same_syntax(parsed_file(old), parsed_file(new))
+}
+
+test "standard input and a file print the same text and change nothing" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.os.Libc, ConfigFiles.Host,
+    } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        std.sys.write_text("$base/a.luau", UGLY)?
+        assert format_status(base, .Print(.File("a.luau"))) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == NEAT
+        std.sys.Stdio.Capture.feed_text(UGLY)
+        assert format_status(base, .Print(.Stdin)) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == NEAT
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert texts_in(base)? == "a.luau=$UGLY"
+    }
+}
+
+test "what stands before the source, directives and line breaks are kept" {
+    provide { std.sys.Random.Live } {
+        for (text, expected) in [
+            ("\u{FEFF}local   x=1", "\u{FEFF}local x = 1\n"),
+            ("#!/bin/luau\nlocal   x=1", "#!/bin/luau\nlocal x = 1\n"),
+            ("\u{FEFF}#!/bin/luau\r\n--!strict\r\nlocal   x=1\r\n", "\u{FEFF}#!/bin/luau\r\n--!strict\r\nlocal x = 1\r\n"),
+            ("#!/bin/luau", "#!/bin/luau"),
+            ("", ""),
+            ("local s   = \"\\u{1F31F} \\z  é\"", "local s = \"\\u{1F31F} \\z  é\"\n"),
+        ] {
+            let formatted = format_text("a.luau", text_with(text)?)?
+            assert formatted.to_str()? == expected
+            assert format_text("a.luau", text_with(expected)?)?.to_str()? == expected
+        }
+    }
+}
+
+test "a syntax error is reported at its place in the file, and nothing is printed" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.os.Libc, ConfigFiles.Host,
+    } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        std.sys.write_text("$base/a.luau", "#!/bin/luau\nlocal x = 1\nlocal = 7")?
+        assert format_status(base, .Print(.File("a.luau"))) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("luau-lsp: a.luau:3:7: syntax error: ")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        for text in ["local = 1", "function f(\n", "local s = \"open", "x = 1 \0 print(9)"] {
+            for request in [FormatRequest.Print(.Stdin), FormatRequest.CheckStdin] {
+                std.sys.Stdio.Capture.feed_text(text)
+                assert format_status(base, request) == 2
+                assert std.sys.Stdio.Capture.stderr_text()?.starts_with("luau-lsp: <stdin>:")
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+            }
+        }
+    }
+}
+
+test "declarations are only valid in a definition file" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.os.Libc, ConfigFiles.Host,
+    } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        // A `#` in a path does not end it.
+        for name in ["a.d.luau", "b.luau", "c#1.d.luau"] {
+            std.sys.write_text("$base/$name", "declare   x:number")?
+        }
+        assert format_status(base, .Print(.File("a.d.luau"))) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "declare x: number\n"
+        assert format_status(base, .Print(.File("c#1.d.luau"))) == 0
+        assert format_status(base, .Print(.File("b.luau"))) == 2
+    }
+}
+
+test "a check lists what is not formatted in order, and changes nothing" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.os.Libc, ConfigFiles.Host,
+    } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        let real = std.sys.Fs.resolve(base)?
+        for directory in ["game/src", "game/drop", "other"] {
+            std.sys.Fs.make_dir_all("$base/$directory")?
+        }
+        std.sys.write_text("$base/game/luau-lsp.json", "{\"exclude\": [\"drop/**\"]}")?
+        for name in ["game/src/b.luau", "game/src/a.lua", "game/drop/c.luau", "other/d.luau"] {
+            std.sys.write_text("$base/$name", UGLY)?
+        }
+        std.sys.write_text("$base/game/src/neat.luau", NEAT)?
+        std.sys.write_text("$base/game/src/notes.txt", "local = 1")?
+        let game = "$base/game"
+
+        assert format_status(game, .CheckPaths(["src"])) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == "src/a.lua\nsrc/b.luau\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        // A file is listed once, and also if it is excluded but named.
+        assert format_status(game, .CheckPaths(["../other", "src/b.luau", ".", "drop/c.luau"])) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == "drop/c.luau\nsrc/a.lua\nsrc/b.luau\n$real/other/d.luau\n"
+        assert format_status(game, .CheckPaths(["src/neat.luau"])) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Fs.read_text("$game/src/a.lua")? == UGLY
+
+        std.sys.Stdio.Capture.feed_text(UGLY)
+        assert format_status(game, .CheckStdin) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == "<stdin>\n"
+        std.sys.Stdio.Capture.feed_text(NEAT)
+        assert format_status(game, .CheckStdin) == 0
+
+        // One that cannot be checked leaves no list that looks complete.
+        std.sys.write_text("$game/src/z.luau", "local = 1")?
+        assert format_status(game, .CheckPaths(["src"])) == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("luau-lsp: src/z.luau:1:7: ")
+        std.sys.write_text("$game/luau-lsp.json", "{\"exclude\": 1}")?
+        assert format_status(game, .CheckPaths(["src"])) == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "files are formatted in place, and none if one of them cannot be" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Random.Live, std.os.Libc, ConfigFiles.Host,
+    } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        std.sys.write_text("$base/a.luau", UGLY)?
+        std.sys.write_text("$base/b.luau", "#!/bin/luau\n$UGLY")?
+        std.sys.write_text("$base/bad.luau", "local = 1")?
+        for last in ["bad.luau", "none.luau", "."] {
+            assert format_status(base, .Write(["a.luau", "b.luau", last.clone()])) == 2
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert std.sys.Stdio.Capture.stderr_text()?.starts_with("luau-lsp: ")
+            assert texts_in(base)? == "a.luau=$UGLY, b.luau=#!/bin/luau\n$UGLY, bad.luau=local = 1"
+        }
+        assert format_status(base, .Write(["a.luau", "b.luau"])) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert texts_in(base)? == "a.luau=$NEAT, b.luau=#!/bin/luau\n$NEAT, bad.luau=local = 1"
+        let before = std.sys.Fs.lstat("$base/a.luau")?
+        assert format_status(base, .Write(["a.luau"])) == 0
+        assert std.sys.Fs.lstat("$base/a.luau")? == before
+        assert format_status(base, .CheckPaths(["a.luau", "b.luau"])) == 0
+    }
+}
+
+test "only spacing and separators that mean nothing may differ" {
+    provide { std.sys.Random.Live } {
+        for (before, after) in [
+            ("local x=1;", "local x = 1\n"),
+            ("t = {1,2}", "t = {\n    1;\n    2,\n}"),
+            ("type T = A|B", "type T =\n    | A\n    | B"),
+            ("-- note  \nx = 1", "-- note\nx = 1"),
+        ] {
+            assert syntax_kept(before, after)?
+        }
+        for (before, after) in [
+            ("x = 1", "x = 2"),
+            ("x = 'a'", "x = \"a\""),
+            ("x = 1 -- note", "x = 1"),
+            ("--!strict\nx = 1", "x = 1"),
+            ("-- a\nx = 1", "-- b\nx = 1"),
+            ("f(a, (b))", "f(a (b))"),
+            ("f();(g)()", "f()(g)()"),
+            ("type T = A | B", "type T = A & B"),
+            ("return a", "return a, a"),
+            ("x = (a)", "x = a"),
+        ] {
+            assert !syntax_kept(before, after)?
+        }
+    }
+}

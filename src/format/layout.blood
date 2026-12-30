@@ -1,0 +1,429 @@
+namespace luau_lsp
+
+/// The width that lines are wrapped to where the syntax offers a place to.
+priv const LINE_WIDTH: u64 = 100
+
+priv const INDENT_WIDTH: u64 = 4
+
+/// The recorded width of something that cannot be on one line.
+priv const NO_FIT: u32 = std.u32.MAX
+
+@derive(Copy, Eq)
+priv enum LayoutKind {
+    /// Token `a`, which is `b` columns wide.
+    Token,
+    /// The source from token `a` up to token `b`, unchanged.
+    Kept,
+    /// The byte `a`.
+    Byte,
+    /// The byte `a`, then `b` spaces, only in a broken group.
+    BrokenByte,
+    Space,
+    /// A space, or a line break in a broken group.
+    Line,
+    /// Nothing, or a line break in a broken group.
+    Soft,
+    /// As `Line`, but in a broken group still a space when what follows fits.
+    Fill,
+    Hard,
+    /// Turns the line break just before it into a blank line.
+    Blank,
+    /// Starts a group, which `a` columns hold on one line. The next operation is its `Head`.
+    Open,
+    /// The group can also stay unbroken around its one broken part if `a` columns are free. If `b`
+    /// is not 0, the group holds parameters, and what follows it before `b` is the return type.
+    Head,
+    Close,
+    /// Indents only in a broken group.
+    Indent,
+    Dedent,
+    Nest,
+    Unnest,
+}
+
+@derive(Copy)
+priv struct LayoutOp {
+    kind: LayoutKind,
+    a: u32 = 0,
+    b: u32 = 0,
+}
+
+/// A place in the operations: the columns before it if nothing broke, and the forced line breaks.
+@derive(Copy)
+priv struct LayoutPoint {
+    op: u64,
+    width: u64,
+    breaks: u64,
+}
+
+/// The part of a group that may break while the rest stays on one line, such as a function passed
+/// as the last argument.
+@derive(Copy)
+priv struct Hug {
+    /// The end of its first line.
+    header: LayoutPoint,
+    end: LayoutPoint,
+}
+
+/// The operations that lay out a file, and a cursor over its tokens. Every token is emitted in
+/// order, so the syntax tree only decides what goes between them. Comments are not in the tree:
+/// they wait between `comment` and `at` until the layout reaches a place for them.
+priv struct Layout {
+    ops: Vec<LayoutOp>,
+    /// The next token that is not a comment.
+    at: u64,
+    /// No comment before this token is still waiting.
+    comment: u64,
+    width: u64,
+    breaks: u64,
+    /// The end of the first line of the last table, function or call that `can_hug`.
+    header: LayoutPoint,
+    /// Where the last parameters start in `ops`.
+    parameters: u64,
+    /// Whether nothing has been laid out in the current block or table yet.
+    fresh: bool,
+    /// Whether the cursor is in the hole of an interpolated string, where only blocks and
+    /// comments break lines.
+    in_hole: bool,
+    /// How many lines of the source that are laid out anew start with a tab, and with a space.
+    tab_lines: u64,
+    space_lines: u64,
+}
+
+/// Formats a file without syntax errors. Only spacing changes, along with separators that do not
+/// matter: a table ends in `,` if it spans lines, `;` goes unless the next statement needs it, and
+/// a type union that spans lines starts with its operator. An empty file stays empty. A file
+/// indented mostly with tabs keeps tabs. Statements under a `-- stylua: ignore` stay as they are.
+priv fn format_source(file: ParsedFile) -> std.bytes.Bytes
+requires file.tree.errors.is_empty()
+{
+    let l = Layout {
+        ops: Vec.with_capacity(file.tokens.len() * 3),
+        at: skip_comments(file.tokens, 0),
+        comment: 0,
+        width: 0,
+        breaks: 0,
+        header: LayoutPoint { op: 0, width: 0, breaks: 0 },
+        parameters: 0,
+        fresh: true,
+        in_hole: false,
+        tab_lines: 0,
+        space_lines: 0,
+    }
+    lay_statements(file, mut l, file.tree.nodes[file.tree.root.to_u64()])
+    lay_comments(file, mut l, true)
+    print_layout(file, l)
+}
+
+@inline
+priv fn next_kind(file: ParsedFile, l: Layout) -> TokenKind {
+    file.tokens[l.at].kind
+}
+
+priv fn layout_point(l: Layout) -> LayoutPoint {
+    LayoutPoint { op: l.ops.len(), width: l.width, breaks: l.breaks }
+}
+
+@inline
+priv fn push_op(mut l: Layout, kind: LayoutKind) {
+    l.ops.push(LayoutOp { kind })
+}
+
+priv fn lay_space(mut l: Layout) {
+    l.width += 1
+    push_op(mut l, .Space)
+}
+
+priv fn lay_byte(mut l: Layout, byte: u8) {
+    l.width += 1
+    l.ops.push(LayoutOp { kind: .Byte, a: byte.to_u32() })
+}
+
+priv fn lay_broken_byte(mut l: Layout, byte: u8, spaces: u32) {
+    if !l.in_hole {
+        l.ops.push(LayoutOp { kind: .BrokenByte, a: byte.to_u32(), b: spaces })
+    }
+}
+
+priv fn lay_line(file: ParsedFile, mut l: Layout) {
+    lay_trailing_comments(file, mut l)
+    l.width += 1
+    push_op(mut l, if l.in_hole { .Space } else { .Line })
+}
+
+priv fn lay_soft(file: ParsedFile, mut l: Layout) {
+    lay_trailing_comments(file, mut l)
+    if !l.in_hole {
+        push_op(mut l, .Soft)
+    }
+}
+
+priv fn lay_fill(file: ParsedFile, mut l: Layout) {
+    lay_trailing_comments(file, mut l)
+    l.width += 1
+    push_op(mut l, .Fill)
+}
+
+priv fn lay_hard(file: ParsedFile, mut l: Layout) {
+    lay_trailing_comments(file, mut l)
+    push_break(mut l)
+}
+
+priv fn push_break(mut l: Layout) {
+    l.breaks += 1
+    push_op(mut l, .Hard)
+}
+
+priv fn lay_indent(mut l: Layout) {
+    if !l.in_hole {
+        push_op(mut l, .Indent)
+    }
+}
+
+priv fn lay_dedent(mut l: Layout) {
+    if !l.in_hole {
+        push_op(mut l, .Dedent)
+    }
+}
+
+priv fn begin_group(mut l: Layout) -> LayoutPoint {
+    let start = layout_point(l)
+    if !l.in_hole {
+        push_op(mut l, .Open)
+        l.ops.push(LayoutOp { kind: .Head, a: NO_FIT })
+    }
+    start
+}
+
+priv fn end_group(mut l: Layout, start: LayoutPoint, hug: Option<Hug>) {
+    if l.in_hole {
+        return
+    }
+    l.ops[start.op].a = if l.breaks == start.breaks { column_count(l.width - start.width) } else { NO_FIT }
+    l.ops[start.op].b = l.ops.len().to_u32()
+    if hug is .Some(part) && part.header.breaks == start.breaks && part.end.breaks == l.breaks {
+        l.ops[start.op + 1].a = column_count(part.header.width - start.width)
+    }
+    push_op(mut l, .Close)
+}
+
+priv fn column_count(width: u64) -> u32 {
+    std.num.min(width, NO_FIT.to_u64() - 1).to_u32()
+}
+
+/// Lays out the token at the cursor, after the comments before it.
+priv fn lay_token(file: ParsedFile, mut l: Layout) {
+    lay_comments(file, mut l, false)
+    let at = l.at
+    push_token(file, mut l, at)
+    l.at = skip_comments(file.tokens, at + 1)
+    l.comment = at + 1
+    l.fresh = false
+}
+
+priv fn push_token(file: ParsedFile, mut l: Layout, at: u64) {
+    let token = file.tokens[at]
+    let start = token.start.to_u64()
+    if own_line_start(file.source, start) is .Some(line) && line < start {
+        if file.source[line] == '\t' {
+            l.tab_lines += 1
+        } else {
+            l.space_lines += 1
+        }
+    }
+    let text = file.source[start..token.end.to_u64()]
+    let width = match token.kind {
+        // Nothing can follow it on its line, and code is not wrapped to make room for it.
+        .Comment => 0,
+        .BlockComment | .RawString | .QuotedString | .InterpStringSimple | .InterpStringBegin | .InterpStringMid | .InterpStringEnd => outer_columns(text),
+        _ => text.len(),
+    }
+    l.width += width
+    l.ops.push(LayoutOp { kind: .Token, a: at.to_u32(), b: column_count(width) })
+}
+
+/// Where the line of `at` starts, if only tabs and spaces come before `at` on it.
+priv fn own_line_start(source: [u8], at: u64) -> Option<u64> {
+    let start = at
+    while start > 0 && (source[start - 1] == ' ' || source[start - 1] == '\t') {
+        start -= 1
+    }
+    if start == 0 || source[start - 1] == '\n' { .Some(start) } else { .None }
+}
+
+/// The columns that `text` takes on its first line and, if there are more, on its last.
+priv fn outer_columns(text: [u8]) -> u64 {
+    let first = std.bytes.find_byte(text, 0, text.len(), '\n')
+    if first == text.len() {
+        return columns(text)
+    }
+    columns(text[..first]) + columns(text[last_line(text)..])
+}
+
+/// Where the last line of `text` starts.
+priv fn last_line(text: [u8]) -> u64 {
+    let start = text.len()
+    while start > 0 && text[start - 1] != '\n' {
+        start -= 1
+    }
+    start
+}
+
+/// Counts code points.
+priv fn columns(text: [u8]) -> u64 {
+    let count: u64 = 0
+    for byte in text {
+        if byte & 0xC0 != 0x80 {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Passes the separator at the cursor without laying it out, which is up to the caller. A comment
+/// on the same line just before it stays before it. Others go after it, as a `,` cannot follow
+/// them on their line.
+priv fn pass_separator(file: ParsedFile, mut l: Layout) {
+    let touches = true
+    for i in l.comment..l.at {
+        if is_comment(file, i) && ends_line(file, i) {
+            touches = false
+        }
+    }
+    if touches {
+        while comment_waits(file, mut l) {
+            lay_space(mut l)
+            let at = l.comment
+            push_token(file, mut l, at)
+            l.comment += 1
+        }
+    }
+    l.at = skip_comments(file.tokens, l.at + 1)
+}
+
+priv fn lay_comma(file: ParsedFile, mut l: Layout) {
+    pass_separator(file, mut l)
+    lay_byte(mut l, ',')
+}
+
+@inline
+priv fn is_comment(file: ParsedFile, at: u64) -> bool {
+    file.tokens[at].kind is .Comment | .BlockComment
+}
+
+/// Moves `comment` to the next waiting comment, if any, over separators already laid out.
+priv fn comment_waits(file: ParsedFile, mut l: Layout) -> bool {
+    while l.comment < l.at {
+        if is_comment(file, l.comment) {
+            return true
+        }
+        l.comment += 1
+    }
+    false
+}
+
+/// How many line breaks are between token `at` and the one before it. The file starts a line.
+priv fn breaks_before(file: ParsedFile, at: u64) -> u64 {
+    if at == 0 {
+        return 1
+    }
+    let start = file.tokens[at - 1].end.to_u64()
+    std.bytes.count_byte(file.source[start..file.tokens[at].start.to_u64()], '\n')
+}
+
+/// Whether the token after `at` is on another line.
+priv fn ends_line(file: ParsedFile, at: u64) -> bool {
+    file.tokens[at].kind == .Comment || file.tokens[at + 1].kind == .Eof || breaks_before(file, at + 1) > 0
+}
+
+@derive(Copy)
+priv struct CommentRun {
+    end: u64,
+    /// Whether a line break follows it, rather than the token at the cursor.
+    ends_line: bool,
+}
+
+/// The waiting comments that share a line with the first.
+priv fn comment_run(file: ParsedFile, l: Layout) -> CommentRun {
+    for i in l.comment..l.at {
+        if ends_line(file, i) {
+            return CommentRun { end: i + 1, ends_line: true }
+        }
+    }
+    CommentRun { end: l.at, ends_line: false }
+}
+
+/// Lays out waiting comments up to `end` with a space between them.
+priv fn lay_comment_run(file: ParsedFile, mut l: Layout, end: u64) {
+    let first = true
+    for i in l.comment..end {
+        if is_comment(file, i) {
+            if !first {
+                lay_space(mut l)
+            }
+            first = false
+            push_token(file, mut l, i)
+        }
+    }
+    l.comment = end
+}
+
+/// Lays out the comments that end the line of the last token.
+priv fn lay_trailing_comments(file: ParsedFile, mut l: Layout) {
+    if !comment_waits(file, mut l) || breaks_before(file, l.comment) > 0 {
+        return
+    }
+    let run = comment_run(file, l)
+    if run.ends_line {
+        lay_space(mut l)
+        lay_comment_run(file, mut l, run.end)
+        push_break(mut l)
+    }
+}
+
+/// Lays out every waiting comment. `closing` says that the token at the cursor closes what they
+/// are in, so that they do not belong to it.
+priv fn lay_comments(file: ParsedFile, mut l: Layout, closing: bool) {
+    lay_trailing_comments(file, mut l)
+    while comment_waits(file, mut l) {
+        let breaks = breaks_before(file, l.comment)
+        let run = comment_run(file, l)
+        let own_line = run.ends_line || closing && breaks > 0
+        if own_line {
+            push_break(mut l)
+        } else if !after_opening(file, l) {
+            lay_space(mut l)
+        }
+        if breaks > 1 && !l.fresh {
+            push_op(mut l, .Blank)
+        }
+        lay_comment_run(file, mut l, run.end)
+        l.fresh = false
+        if own_line {
+            push_break(mut l)
+        } else if !closing {
+            lay_space(mut l)
+        }
+    }
+}
+
+/// Whether a comment here needs no space before it.
+priv fn after_opening(file: ParsedFile, l: Layout) -> bool {
+    if l.ops.is_empty() {
+        return true
+    }
+    let last = l.ops[l.ops.len() - 1]
+    match last.kind {
+        .Soft => true,
+        .Token => file.tokens[last.a.to_u64()].kind is .LParen | .LBracket | .Less,
+        _ => false,
+    }
+}
+
+/// Starts a statement or a field, which keeps one of the blank lines before it.
+priv fn start_item(file: ParsedFile, mut l: Layout) {
+    lay_comments(file, mut l, false)
+    if !l.fresh && breaks_before(file, l.at) > 1 {
+        push_op(mut l, .Blank)
+    }
+}
