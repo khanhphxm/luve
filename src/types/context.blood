@@ -22,6 +22,14 @@ priv struct DelayedContext {
     offset: u64,
 }
 
+/// The first write in source order to each named field of an open table, as an index into
+/// `facts.writes`. `close_shapes` adds the fields only after the bodies of callbacks have run.
+priv struct DeclaredFields {
+    writes: Map<(u32, Vec<u8>), u32> = [],
+    /// How many of `facts.writes` this has seen.
+    seen: u64 = 0,
+}
+
 priv fn spend_context(mut facts: Inference, count: u64) -> bool {
     if count > facts.context_left { return false }
     facts.context_left -= count
@@ -153,6 +161,71 @@ priv fn resume_arguments(mut facts: Inference, document: Document, context: Dela
     expect_list(mut facts, document, context.arguments, pack, context.offset, .Argument, .Some(index))
 }
 
+/// What the field `name` of `owner` holds at the token `site`, with the writes that open tables
+/// still wait for. A field that might come from another write is `.Unknown`.
+priv fn early_member(mut facts: Inference, document: Document, owner: TypeId, name: Vec<u8>, site: u32, depth: u64) -> MemberRead {
+    if depth >= MAX_TYPE_DEPTH || !spend_context(mut facts, 1) { return .Unknown }
+    let open = opened_context(mut facts, document, owner)
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Optional(inner) => early_member(mut facts, document, inner, name, site, depth + 1),
+        .Table(table) => {
+            let known = table_member(mut facts, document, table, name)
+            if known == .Absent { early_field(mut facts, document, table, name, site) } else { known }
+        }
+        .Metatable(i) => {
+            let parts = facts.types.store.metatables[i.to_u64()]
+            let own = early_member(mut facts, document, parts.base, name, site, depth + 1)
+            if own != .Absent { return own }
+            let hook = early_member(mut facts, document, parts.meta, std.bytes.of_str("__index"), site, depth + 1)
+            let .Found(source) = hook else { return .Unknown }
+            early_member(mut facts, document, source, name, site, depth + 1)
+        }
+        _ => .Unknown,
+    }
+}
+
+/// As in `finish_writes`, the first write decides the type of a field.
+priv fn early_field(mut facts: Inference, document: Document, table: u32, name: Vec<u8>, site: u32) -> MemberRead {
+    let .Some(shape) = facts.shapes.lookup(table) else { return .Absent }
+    while facts.declared_fields.seen < facts.writes.len() {
+        let at = facts.declared_fields.seen
+        facts.declared_fields.seen += 1
+        let write = facts.writes[at]
+        let .Name(token) = write.key else { continue }
+        let .Table(owner) = facts.types.store.nodes[write.owner.raw.to_u64()] else { continue }
+        let .Some(key) = field_name(document, token) else { continue }
+        // Bodies run after the code around them, so writes are not in source order here.
+        if facts.declared_fields.writes.lookup((owner, key.clone())) is .Some(first) && facts.writes[first.to_u64()].token < write.token {
+            continue
+        }
+        facts.declared_fields.writes.insert((owner, move key), at.to_u32())
+    }
+    let .Some(first) = facts.declared_fields.writes.lookup((table, name.clone())) else { return .Absent }
+    let write = facts.writes[first.to_u64()]
+    if write.body == shape.body && always_before(document, write.token, site) { .Found(write.value) } else { .Unknown }
+}
+
+/// Whether the statement at `token` always runs once its function does, and is not after `site` in
+/// that same function. Another function can run at any time, so there the order says nothing.
+priv fn always_before(document: Document, token: u32, site: u32) -> bool {
+    let scopes = document.resolution.scopes.view_of()
+    let at = scope_around(document, token)
+    while scopes[at].kind == .Block && scopes[at].parent is .Some(parent) { at = parent.raw.to_u64() }
+    if !(scopes[at].kind is .Chunk | .Function) { return false }
+    let reader = scope_around(document, site)
+    while !(scopes[reader].kind is .Chunk | .Function) && scopes[reader].parent is .Some(parent) { reader = parent.raw.to_u64() }
+    reader != at || token < site
+}
+
+/// The innermost scope around a token. Scopes are in the order of their starts.
+priv fn scope_around(document: Document, token: u32) -> u64 {
+    let scopes = document.resolution.scopes.view_of()
+    let offset = document.tokens[token.to_u64()].start
+    let at = std.slice.partition_point(scopes, { scope => scope.start <= offset }) - 1
+    while scopes[at].end <= offset && scopes[at].parent is .Some(parent) { at = parent.raw.to_u64() }
+    at
+}
+
 /// Follow just the producer chain for a delayed callback. Do not solve or consume pending calls:
 /// the surrounding function's parameter bounds still have to be collected.
 priv fn context_source(mut facts: Inference, document: Document, ty: TypeId, depth: u64) -> Option<TypeId> {
@@ -165,6 +238,10 @@ priv fn context_source(mut facts: Inference, document: Document, ty: TypeId, dep
     match operation {
         .Member(owner, token) => {
             let resolved = context_source(mut facts, document, owner, depth + 1)?
+            let name = type_field_name(facts.types.store, document, token)?
+            if early_member(mut facts, document, resolved, name, token, 0) is .Found(value) {
+                return context_source(mut facts, document, value, depth + 1)
+            }
             annotated_member(mut facts, document, resolved, token)
         }
         .Apply(_, _) => ready_application(mut facts, document, ty),
