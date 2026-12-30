@@ -1,0 +1,112 @@
+namespace luau_lsp
+
+/// Follows the name of the loader, which does what `require` does in the `luau` program, down to its
+/// errors. Each module runs in a coroutine of its own, so it cannot yield to the code that requires it.
+/// Only a value is kept: a module that failed or returned `nil` runs again when it is next required.
+/// The modules are outside this function, so they see none of its names.
+priv const BUNDLE_RUNTIME: str = """
+ = (function(modules)
+	local create, resume, status = coroutine.create, coroutine.resume, coroutine.status
+	local error, select, type = error, select, type
+	local loaded = {}
+	local function finish(thread, ok, ...)
+		if not ok then
+			local reason = ...
+			if type(reason) == "string" or type(reason) == "number" then
+				return nil, "error while running module: " .. reason
+			end
+			return nil, "unknown error while running module"
+		elseif status(thread) ~= "dead" then
+			return nil, "module can not yield"
+		elseif select("#", ...) ~= 1 then
+			return nil, "module must return a single value"
+		end
+		return (...)
+	end
+	return function(id)
+		local value = loaded[id]
+		if value == nil then
+			local thread, failure = create(modules[id]), nil
+			value, failure = finish(thread, resume(thread))
+			if failure then
+				error(failure, 2)
+			end
+			loaded[id] = value
+		end
+		return value
+	end
+end)({
+"""
+
+/// `modules` starts with the entry, which stays the main function: its arguments, results and exports
+/// are those of the bundle. The others follow in the order that their first `require` appears in.
+priv fn write_bundle(modules: [BundledModule], loader_names: [str]) -> std.bytes.Bytes {
+    let size: u64 = BUNDLE_RUNTIME.len()
+    for module in modules {
+        size += module.text.len() + 64
+    }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_bytes(modules[0].shebang)
+    if modules.len() == 1 {
+        write_module(mut out, modules[0], 0, "")
+        return out
+    }
+    let loader = free_loader_name(loader_names)
+    // Luau only reads directives before the first statement.
+    let directives_end = modules[0].directives_end.to_u64()
+    out.push_bytes(modules[0].text.view_of()[..directives_end])
+    if out.len() > 0 {
+        out.push_byte('\n')
+    }
+    out.push_str("local $loader\n$loader")
+    out.push_str(BUNDLE_RUNTIME)
+    for i in 1..modules.len() {
+        // Quoted, a line break in the path cannot end the comment.
+        out.push_str("\tfunction(...) -- ")
+        push_quoted(mut out, modules[i].label)
+        out.push_byte('\n')
+        write_module(mut out, modules[i], 0, loader)
+        out.push_str("\nend,\n")
+    }
+    // Without the semicolon, an entry that starts with a parenthesis would call the loader.
+    out.push_str("});\n")
+    write_module(mut out, modules[0], directives_end, loader)
+    out
+}
+
+priv fn free_loader_name(taken: [str]) -> str {
+    let name = BUNDLE_LOADER.clone()
+    let suffix: u64 = 2
+    while taken.any({ other => other == name }) {
+        name = "$BUNDLE_LOADER$suffix"
+        suffix += 1
+    }
+    name
+}
+
+/// Writes the text of `module` from the offset `from`, which no edit comes before.
+priv fn write_module(mut out: std.bytes.Bytes, module: BundledModule, from: u64, loader: str) {
+    let text = module.text.view_of()
+    let at = from
+    for edit in module.edits {
+        out.push_bytes(text[at..edit.start.to_u64()])
+        at = edit.end.to_u64()
+        match edit.change {
+            .Load(index) => {
+                out.push_str(loader)
+                out.push_byte('(')
+                out.push_u64(index)
+                out.push_byte(')')
+            },
+            .Nil => {
+                out.push_str("nil")
+                // What it replaces can end with a bracket, which needs no space after it.
+                if is_name_continue(byte_at(text, at)) {
+                    out.push_byte(' ')
+                }
+            },
+            .Remove => {},
+        }
+    }
+    out.push_bytes(text[at..])
+}

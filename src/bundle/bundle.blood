@@ -1,0 +1,358 @@
+namespace luau_lsp
+
+priv const MAX_BUNDLE_MODULES: u64 = 4096
+
+/// The most bytes of source that a bundle can hold.
+priv const MAX_BUNDLE_BYTES: u64 = 33_554_432
+
+/// The most modules that can wait for each other to load. Luau refuses 200 nested coroutines, and the
+/// code that runs the bundle may be in some already.
+priv const MAX_BUNDLE_DEPTH: u64 = 100
+
+priv struct BundleInput {
+    path: str,
+    file: std.sys.FileId,
+}
+
+/// `inputs` has the entry, every module and data file in the bundle, and every sourcemap, alias or
+/// project configuration that could have decided which ones those are. Writing `code` to a file with one
+/// of these identities, however its path is spelled, would destroy what it was made from.
+priv struct Bundle {
+    code: std.bytes.Bytes,
+    inputs: Vec<BundleInput>,
+}
+
+/// `label` is the path relative to the root. `text` lacks a byte order mark and the `shebang`, but keeps
+/// the line break after it, so lines stay the same. `edits` is in source order.
+priv struct BundledModule {
+    label: str,
+    shebang: std.bytes.Bytes,
+    text: std.bytes.Bytes,
+    edits: Vec<BundleEdit>,
+    directives_end: u32,
+    /// The most modules that wait for each other when this one loads, or 0 until that is known.
+    height: u64 = 0,
+}
+
+/// How the modules use one global. In a bundle they share it, but on their own each has its own.
+@derive(Copy)
+priv struct SharedGlobal {
+    is_shared: bool,
+    /// The module that first assigns it, and where.
+    writer: Option<(u64, u32)>,
+}
+
+/// `modules` is by path. Nothing is removed from it, so the index of a module stays the same.
+priv struct Bundler {
+    roots: Vec<str>,
+    maps: MapCache,
+    /// Always empty: only what is on disk is bundled.
+    documents: std.SecureMap<str, Document>,
+    modules: std.SecureMap<str, BundledModule>,
+    files: Map<std.sys.FileId, u64>,
+    /// The paths looked at for `Bundle.inputs`. Directories and missing files have no identity.
+    noted: std.SecureMap<str, Option<std.sys.FileId>>,
+    globals: std.SecureMap<str, SharedGlobal>,
+    loader_names: Vec<str>,
+    size: u64,
+}
+
+/// One Luau file that does what the file `entry` does without reading any other. Both paths are
+/// absolute and normalized, and `entry` is below `root`. Every module that `entry` can reach through
+/// `require` is included, and runs only when it is required. Fails if any of them cannot be known, or
+/// could do something else in a bundle than on its own.
+priv fn bundle_source(root: str, entry: str) -> Bundle
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let roots: Vec<str> = [root.clone()]
+    let .Some(path) = workspace_path(roots, entry) else {
+        fail bundle_error(entry, "it is outside the root $root")
+    }
+    if path == root || module_path(path).is_none() {
+        fail bundle_error(entry, "the entry must be a .luau or .lua file")
+    }
+    let b = try {
+        Bundler {
+            roots: move roots,
+            maps: empty_maps(),
+            documents: std.SecureMap.new()?,
+            modules: std.SecureMap.new()?,
+            files: [],
+            noted: std.SecureMap.new()?,
+            globals: std.SecureMap.new()?,
+            loader_names: [],
+            size: 0,
+        }
+    } catch {
+        std.sys.IoError { .. } => fail bundle_error(entry, "the system random source failed"),
+    }
+    let _ = add_module(mut b, path, 1)?
+    check_shared_globals(b)?
+    let inputs: Vec<BundleInput> = []
+    for i in 0..b.noted.len() {
+        if b.noted.values_view()[i] is .Some(file) {
+            inputs.push(BundleInput { path: b.noted.keys_view()[i].clone(), file })
+        }
+    }
+    Bundle { code: write_bundle(b.modules.values_view(), b.loader_names), inputs }
+}
+
+/// Adds what is at `path`, if it is a file, to the inputs.
+priv fn note_input(mut b: Bundler, path: str) needs { std.sys.Fs } fails { jsonrpc.RpcError } {
+    if b.noted.index_of_str_opt(path).is_some() {
+        return
+    }
+    let found = if_present(try std.sys.Fs.stat(path)) catch {
+        _ => fail bundle_error(path, "it cannot be read"),
+    }
+    let file: Option<std.sys.FileId> = if found is .Some(stat) && stat.kind == .File {
+        .Some(stat.file_id() ?? fail bundle_error(path, "it cannot be told apart from other files"))
+    } else {
+        .None
+    }
+    b.noted.insert(path.clone(), file)
+}
+
+/// Adds the configurations that can apply to the module at `path`, whether or not one was needed.
+priv fn note_configs(mut b: Bundler, path: str)
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let directory = std.path.parent(path) ?? "/"
+    if b.noted.index_of_str_opt(directory).is_some() {
+        return
+    }
+    if may_have_project(b.documents, b.roots[0], path) {
+        let settings = load_settings(b.documents, b.roots[0], path) catch {
+            error => fail bundle_error(path, config_error_message(location_error(error))),
+        }
+        for layer in settings.layers {
+            note_input(mut b, layer.path)?
+        }
+    }
+    // The directories above one that was noted were noted with it.
+    while b.noted.index_of_str_opt(directory).is_none() {
+        b.noted.insert(directory.clone(), .None)
+        for name in [".luaurc", ".config.luau"] {
+            note_input(mut b, std.path.join(directory, name))?
+        }
+        if directory == b.roots[0] {
+            break
+        }
+        directory = std.path.parent(directory) ?? "/"
+    }
+}
+
+priv fn bundle_error(label: str, reason: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError.new(REQUEST_FAILED, "Cannot bundle $label: $reason")
+}
+
+priv fn bundle_error_at(label: str, text: [u8], offset: u32, reason: str) -> jsonrpc.RpcError {
+    let line = std.bytes.count_byte(text[..offset.to_u64()], '\n') + 1
+    bundle_error("$label:$line", reason)
+}
+
+priv fn module_error_at(module: BundledModule, offset: u32, reason: str) -> jsonrpc.RpcError {
+    bundle_error_at(module.label, module.text, offset, reason)
+}
+
+/// Adds the module at `path` and all it leads to. `depth` counts the modules on the way from the entry
+/// to it, with both.
+priv fn add_module(mut b: Bundler, path: str, depth: u64) -> u64
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let index = b.modules.len()
+    let sites = load_module(mut b, path)?
+    let importer = file_uri(path)
+    let height: u64 = 1
+    for site in sites {
+        let target_path = bundled_import(mut b, index, importer, site)?
+        let known = b.modules.index_of_str_opt(target_path)
+        if known is .Some(seen) && b.modules.values_view()[seen].height == 0 {
+            let target = b.modules.values_view()[seen].label.clone()
+            fail module_error_at(b.modules.values_view()[index], site.start, "cyclic 'require': $target is still loading here")
+        }
+        if known.is_none() && depth == MAX_BUNDLE_DEPTH {
+            fail module_error_at(b.modules.values_view()[index], site.start, "modules require each other more than $MAX_BUNDLE_DEPTH deep")
+        }
+        let target = known ?? add_module(mut b, target_path, depth + 1)?
+        height = std.num.max(height, 1 + b.modules.values_view()[target].height)
+        if height > MAX_BUNDLE_DEPTH {
+            fail module_error_at(b.modules.values_view()[index], site.start, "modules require each other more than $MAX_BUNDLE_DEPTH deep")
+        }
+        let modules = b.modules.values_view_mut()
+        modules[index].edits.push(BundleEdit { start: site.start, end: site.end, change: .Load(target) })
+    }
+    let modules = b.modules.values_view_mut()
+    modules[index].edits.sort_by({ a, b => a.start.cmp(b.start) })
+    modules[index].height = height
+    index
+}
+
+/// The path of the module that `site` in the module `index` loads.
+priv fn bundled_import(mut b: Bundler, index: u64, importer: str, site: BundleSite) -> str
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let resolved = resolve_import(mut b.maps, b.roots, b.documents, importer, site.import, true) catch {
+        MapError.Limit | MapError.Invalid | MapError.Unavailable =>
+            fail module_error_at(b.modules.values_view()[index], site.start, SOURCEMAP_REASON),
+        error => fail module_error_at(b.modules.values_view()[index], site.start, config_error_message(error)),
+    }
+    if resolved is .Some(uri) && file_path(uri) is .Some(path) {
+        return path
+    }
+    let reason = match site.import {
+        .Path(specifier) => "'$specifier' does not lead to exactly one module inside the root",
+        .InstancePath(_) => "the Rojo sourcemap has no single ModuleScript with a file inside the root for this instance",
+    }
+    fail module_error_at(b.modules.values_view()[index], site.start, reason)
+}
+
+priv const SOURCEMAP_REASON: str = "the Rojo sourcemap is invalid, cannot be read, or gives a file to several instances"
+
+/// Reads the module at `path` and adds it without its imports, which are returned.
+priv fn load_module(mut b: Bundler, path: str) -> Vec<BundleSite>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let label = std.path.relative(b.roots[0], path)
+    let index = b.modules.len()
+    if index == MAX_BUNDLE_MODULES {
+        fail bundle_error(label, "there are more than $MAX_BUNDLE_MODULES modules")
+    }
+    if parse_mode(path) == .Definition {
+        fail bundle_error(label, "a definition file has no code to run")
+    }
+    check_instance(mut b, path, label)?
+    note_configs(mut b, path)?
+    let (file, read) = read_bundled(b.roots[0], path) catch {
+        ModuleError.Unavailable => fail bundle_error(label, "it is missing, is a link, changed while it was read, or cannot be read"),
+        ModuleError.Limit => fail bundle_error(label, "it is larger than $MAX_MODULE_BYTES bytes"),
+        ModuleError.InvalidText => fail bundle_error(label, "it is not valid UTF-8"),
+    }
+    if b.files.lookup(file) is .Some(same) {
+        let other = b.modules.values_view()[same].label.clone()
+        fail bundle_error(label, "it is the same file as $other, so whether they are one module is unclear")
+    }
+    let text = move read
+    if data_module_path(path) {
+        let .Some(converted) = mapped_data_source(path, text) else {
+            fail bundle_error(label, "its data is malformed or too large")
+        }
+        text = move converted
+    }
+    b.size += text.len()
+    if b.size > MAX_BUNDLE_BYTES {
+        fail bundle_error(label, "the modules have more than $MAX_BUNDLE_BYTES bytes in total")
+    }
+    let mark: u64 = if text.view_of().starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    let start = if text.view_of()[mark..].starts_with(b"#!") {
+        std.bytes.find_byte(text, mark, text.len(), '\n')
+    } else {
+        mark
+    }
+    let shebang = copied_bytes(text.view_of()[mark..start])
+    let document = closed_document(if start == 0 { move text } else { copied_bytes(text.view_of()[start..]) })
+    let scanned = try cached_resolution(mut document, .Source, false)
+    if scanned.is_err() {
+        fail bundle_error(label, "the system random source failed")
+    }
+    let scan = scan_bundled(document, index == 0) catch {
+        BundleIssue { offset, reason } => fail bundle_error_at(label, document.text, offset, reason),
+    }
+    let BundleScan { sites, edits, globals, loader_names, directives_end } = move scan
+    record_globals(mut b, index, globals)
+    for name in move loader_names {
+        b.loader_names.push(move name)
+    }
+    b.files.insert(file, index)
+    b.noted.insert(path.clone(), .Some(file))
+    b.modules.insert(path.clone(), BundledModule {
+        label: move label,
+        shebang: move shebang,
+        text: std.mem.replace(mut document.text, std.bytes.Bytes.new()),
+        edits: move edits,
+        directives_end,
+    })
+    sites
+}
+
+priv fn copied_bytes(text: [u8]) -> std.bytes.Bytes {
+    let copy = std.bytes.Bytes.with_capacity(text.len())
+    copy.push_bytes(text)
+    copy
+}
+
+/// Refuses a file that several instances share. Each of them is a module of its own, but they have
+/// the same path.
+priv fn check_instance(mut b: Bundler, path: str, label: str)
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let used: Option<str> = .None
+    try {
+        if map_location(b.documents, b.roots[0], path)? is .Some(location)
+            && current_map(mut b.maps, b.roots[0], location, true)? is .Some(map)
+        {
+            let _ = mapped_script(map, label)?
+            used = .Some(location.path.clone())
+        }
+    } catch {
+        MapError.Limit | MapError.Invalid | MapError.Unavailable => fail bundle_error(label, SOURCEMAP_REASON),
+        error => fail bundle_error(label, config_error_message(error)),
+    }
+    if used is .Some(map_path) {
+        note_input(mut b, map_path)?
+    }
+}
+
+priv fn read_bundled(root: str, path: str) -> (std.sys.FileId, std.bytes.Bytes)
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ModuleError }
+{
+    let opened = open_module(root, path) catch { _ => fail .Unavailable }
+    let .Some(fd) = opened else { fail .Unavailable }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = module_stat(fd)?
+    if stat.kind != .File {
+        fail .Unavailable
+    }
+    if stat.len > MAX_MODULE_BYTES {
+        fail .Limit
+    }
+    let .Some(file) = stat.file_id() else { fail .Unavailable }
+    (file, read_module(fd, stat)?)
+}
+
+priv fn record_globals(mut b: Bundler, index: u64, globals: [BundleGlobal]) {
+    for global in globals {
+        let writer: Option<(u64, u32)> = if global.written is .Some(offset) { .Some((index, offset)) } else { .None }
+        if b.globals.index_of_str_opt(global.name) is .Some(at) {
+            let shared = b.globals.values_view_mut()
+            shared[at].is_shared = true
+            if shared[at].writer.is_none() {
+                shared[at].writer = writer
+            }
+        } else {
+            b.globals.insert(global.name.clone(), SharedGlobal { is_shared: false, writer })
+        }
+    }
+}
+
+/// On its own, a module that assigns a global changes it for no other module.
+priv fn check_shared_globals(b: Bundler) fails { jsonrpc.RpcError } {
+    let globals = b.globals.values_view()
+    for i in 0..globals.len() {
+        if globals[i].is_shared && globals[i].writer is .Some((module, offset)) {
+            let name = b.globals.keys_view()[i].clone()
+            fail module_error_at(
+                b.modules.values_view()[module],
+                offset,
+                "it assigns the global '$name', which another module in the bundle also uses: make it a local",
+            )
+        }
+    }
+}
