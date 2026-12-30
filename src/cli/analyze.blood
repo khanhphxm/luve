@@ -1,0 +1,218 @@
+namespace luau_lsp
+
+/// Why there is no complete result, for the user. No part of a result may be shown then.
+@derive(Eq, Show)
+priv struct AnalysisError {
+    message: str,
+}
+
+/// What an editor would show for one file.
+priv struct FileReport {
+    /// Relative to the root of the analysis, as the disk spells it.
+    path: str,
+    /// How many of `diagnostics` are errors.
+    errors: u64,
+    /// A JSON array of LSP `Diagnostic`s with UTF-16 positions. It names the file by its absolute URI.
+    diagnostics: std.bytes.Bytes,
+}
+
+/// Analyzes the files of one root on disk. Keeps the types of the modules it has seen, and checks
+/// that they are current whenever it needs them.
+priv struct Analyzer {
+    root: str,
+    server: Server,
+    /// How much more source it may read.
+    remaining: u64 = MAX_SEARCH_BYTES,
+}
+
+/// `root` is an absolute, normalized path.
+priv fn new_analyzer(root: str) -> Analyzer needs { std.sys.Random } fails { AnalysisError } {
+    let server = new_server() catch {
+        std.sys.IoError { .. } => fail AnalysisError { message: "the system random source failed" },
+    }
+    server.roots = [root.clone()]
+    Analyzer { root: root.clone(), server }
+}
+
+/// The reports of what `select_sources` finds, in its order. Fails if even one file, or anything that
+/// its types depend on, could not be used.
+priv fn analyze_sources(root: str, inputs: [str]) -> Vec<FileReport>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { AnalysisError }
+{
+    let paths = select_sources(root, inputs)?
+    let analyzer = new_analyzer(root)?
+    let reports: Vec<FileReport> = Vec.with_capacity(paths.len())
+    for path in paths {
+        reports.push(analyze_file(mut analyzer, path)?)
+    }
+    reports
+}
+
+/// As `analyze_sources`, but takes the reports that are still current from the cache in `directory`,
+/// and keeps the others there. `program` is from `program_digest`.
+priv fn analyze_with_cache(root: str, inputs: [str], directory: str, program: [u8; 32]) -> Vec<FileReport>
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, ConfigFiles }
+    fails { AnalysisError, CacheError }
+{
+    let cache = open_analysis_cache(directory, root, program)?
+    let paths = select_sources(root, inputs)?
+    let analyzer = new_analyzer(root)?
+    let reports = reuse_reports(mut analyzer, mut cache, paths)?
+    save_analysis_cache(mut cache)?
+    reports
+}
+
+/// The reports of `paths`, from `cache` or else from `analyzer`, which are for the same root.
+priv fn reuse_reports(mut analyzer: Analyzer, mut cache: AnalysisCache, paths: [str]) -> Vec<FileReport>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { AnalysisError }
+{
+    let log = new_input_log()
+    defer std.sync.Shared.release_mutex(move log)
+    let reports: Vec<FileReport> = Vec.with_capacity(paths.len())
+    for path in paths {
+        if cached_report(cache, path) is .Some(known) {
+            spend_cached(mut analyzer, cache, path)?
+            reports.push(FileReport {
+                path: path_below(analyzer.root, path).to_owned(),
+                errors: known.errors,
+                diagnostics: known.diagnostics.clone(),
+            })
+            continue
+        }
+        let report = provide { std.sys.Fs.Observed(log.share()) } { analyze_file(mut analyzer, path)? }
+        keep_report(mut cache, path, take_observed(log), report.errors, report.diagnostics)
+        reports.push(report)
+    }
+    reports
+}
+
+/// Counts a file with a cached report like one that is analyzed, so that a cache never decides whether
+/// a project is too large.
+priv fn spend_cached(mut analyzer: Analyzer, cache: AnalysisCache, path: str)
+    needs { std.sys.Fs, ConfigFiles }
+    fails { AnalysisError }
+{
+    let .Some(entry) = cache.inputs.entries.get_view(path) else { return }
+    let name = path_below(analyzer.root, path)
+    // An ignored file is not read. Only definition files are kept in the cache even so.
+    if entry.kind == .Shared {
+        let project = load_settings(analyzer.server.documents, analyzer.root, path) catch {
+            error => fail unchecked(name, settings_message(error)),
+        }
+        if file_settings(project, path).ignored { return }
+    }
+    spend_job(mut analyzer.remaining, entry.stat.len) catch {
+        error => fail unchecked(name, error.message),
+    }
+}
+
+/// The report of the file at `path`, one that `select_sources` returned for the same root.
+priv fn analyze_file(mut analyzer: Analyzer, path: str) -> FileReport
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { AnalysisError }
+{
+    let name = path_below(analyzer.root, path).to_owned()
+    let uri = file_uri(path)
+    let found = disk_problems(mut analyzer.server, path, uri, mut analyzer.remaining) catch {
+        ModuleError.Unavailable => fail unchecked(name, unread_reason(.Unavailable)),
+        ModuleError.Limit => fail unchecked(name, unread_reason(.Limit)),
+        ModuleError.InvalidText => fail unchecked(name, unread_reason(.InvalidText)),
+        error => fail unchecked(name, error.message),
+    }
+    let .Some(problems) = found else { fail unchecked(name, "it was removed during the analysis") }
+    check_inputs(mut analyzer.server, analyzer.root, path)?
+    let errors: u64 = 0
+    for diagnostic in problems.diagnostics {
+        if diagnostic.severity == .Error {
+            errors += 1
+        }
+    }
+    let w = std.json.Writer.new()
+    write_problems(mut w, problems, uri, true, DiagnosticTags { unnecessary: true, deprecated: true }) catch {
+        error => fail unchecked(name, error.message),
+    }
+    FileReport { path: name, errors, diagnostics: std.json.Writer.finish_bytes(move w) }
+}
+
+priv fn unchecked(name: str, reason: str) -> AnalysisError {
+    AnalysisError { message: "$name was not checked: $reason" }
+}
+
+/// Fails if something that the types of the file at `path` depend on could not be used, once it was
+/// analyzed. An editor then leaves out the problems that it cannot be sure of, and shows the cause
+/// elsewhere, if at all. Here nothing else would tell that the report is incomplete.
+priv fn check_inputs(mut server: Server, root: str, path: str)
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { AnalysisError }
+{
+    let name = path_below(root, path)
+    let project = load_settings(server.documents, root, path) catch {
+        error => fail unchecked(name, settings_message(error)),
+    }
+    if file_settings(project, path).ignored || parse_mode(path) == .Definition {
+        return
+    }
+    let location = map_location(server.documents, root, path) catch {
+        _ => fail unchecked(name, "its project configuration cannot be used"),
+    }
+    if location is .Some(at) {
+        let _ = current_map(mut server.maps, root, at, true) catch {
+            MapError.Limit => fail unchecked(name, "the sourcemap ${path_below(root, at.path)} is too large"),
+            MapError.Invalid => fail unchecked(name, "the sourcemap ${path_below(root, at.path)} is invalid"),
+            MapError.Unavailable => fail unchecked(name, "the sourcemap ${path_below(root, at.path)} cannot be read"),
+        }
+    }
+    if !configured_options(server.documents, server.roots, path, .Some(.Nocheck)).reliable {
+        fail unchecked(name, "a .luaurc or .config.luau that applies to it is invalid, or cannot be read without running it")
+    }
+    let request = server.typed.request
+    let profile = profile_for(
+        mut server.typed.environments, mut server.maps, server.documents, server.roots, path, request,
+    )
+    check_profile(server, root, name, path, profile)?
+    for entry in server.typed.entries {
+        if entry.touched == request && !entry.path.is_empty() {
+            check_profile(server, root, name, entry.path, entry.profile)?
+        }
+    }
+}
+
+/// Fails if `profile`, the environment of the module at `path`, lacks something that was configured.
+/// `name` is the file that needs the module.
+priv fn check_profile(server: Server, root: str, name: str, path: str, profile: ProfileId)
+    needs { std.sys.Fs, ConfigFiles }
+    fails { AnalysisError }
+{
+    if !profile.reliable {
+        fail unchecked(name, environment_fault(server.documents, root, path))
+    }
+    if profile.slot == 0 {
+        return
+    }
+    let entry: view Profile = server.typed.environments.profiles[profile.slot.to_u64() - 1]
+    if entry.custom.issue is .Some(issue) {
+        fail unchecked(name, issue)
+    }
+}
+
+/// Why `profile_for` found the environment of the file at `path` unreliable.
+priv fn environment_fault(documents: std.SecureMap<str, Document>, root: str, path: str) -> str
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let project = load_settings(documents, root, path) catch { error => return settings_message(error) }
+    let settings = file_settings(project, path)
+    if !supported_version(project, settings) {
+        return "the configured Roblox API version is not available; the installed snapshot is $STUDIO_VERSION"
+    }
+    let _ = definition_sources(documents, root, project, settings) catch { error => return settings_message(error) }
+    if settings.definitions is .Some(origin) && source_patch(project, origin).definitions is .Some(items) {
+        for item in items {
+            if item.starts_with("https://") {
+                let _ = read_remote(root, item) catch { error => return "$item: ${settings_message(error)}" }
+            }
+        }
+    }
+    "the Rojo project or sourcemap that may apply to ${path_below(root, path)} cannot be used"
+}

@@ -1,0 +1,169 @@
+namespace luau_lsp
+
+priv const CACHE_SUFFIX: str = ".luau-analysis"
+/// Reports past this are found again by the next run.
+priv const MAX_CACHE_BYTES: u64 = 67_108_864
+
+/// To be raised with every change to what follows it in the file. The program that wrote the file is
+/// in it too, so this only matters to builds of the same program.
+priv const CACHE_HEADER: str = "luau-lsp analysis cache 1\n"
+priv const DIGEST_BYTES: u64 = 32
+
+/// The file for `root` in `directory`. One that another program wrote is replaced, not kept beside.
+priv fn cache_path(directory: str, root: str) -> str {
+    child_path(directory, "${std.enc.hex_32(std.hash.blake3(root))}$CACHE_SUFFIX")
+}
+
+/// Refuses a link in place of `directory`, though those above it are followed.
+priv fn open_cache_directory(directory: str) -> std.os.Fd needs { std.sys.Fs } fails { CacheError } {
+    try {
+        std.sys.Fs.make_dir_all(directory)?
+        let fd = std.sys.Fs.open(directory, .ReadNonBlockNoFollow)?
+        return require_directory(move fd)?
+    } catch {
+        _ => fail unusable_cache(directory),
+    }
+}
+
+priv fn unusable_cache(directory: str) -> CacheError {
+    CacheError { message: "cannot use the cache directory $directory" }
+}
+
+/// `.None` if there is no file at `path` in `directory`, or none that this program could have written.
+priv fn read_cache_file(directory: std.os.Fd, path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs, ConfigFiles } {
+    let .Ok(opened) = try open_below(directory, path, false) else { return .None }
+    let .Some(fd) = move opened else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.read_regular_bounded_fd(fd, MAX_CACHE_BYTES)).ok()
+}
+
+/// Puts `body` at `path` in `directory` in one step, so that no other process reads half of it.
+priv fn write_cache_file(directory: std.os.Fd, path: str, body: [u8])
+    needs { std.sys.Fs, std.sys.Random, std.os.Libc }
+    fails { CacheError }
+{
+    let place = std.path.parent(path) ?? "/"
+    if !std.sys.Fs.allow_native_child_mutations(directory) { fail unusable_cache(place) }
+    // Only lent: `into_raw` gives the descriptor up without closing it.
+    let lent = std.os.DirFd.from_raw(directory.borrow().raw_fd())
+    let written = try publish_copy(lent, std.path.file_name_view(path) ?? "", body)
+    let _ = std.os.DirFd.into_raw(move lent)
+    if written.is_err() { fail unusable_cache(place) }
+}
+
+/// The reports of `cache` whose inputs are the same in `after`, with the digests of those inputs.
+priv fn encode_reports(cache: AnalysisCache, after: InputSnapshot) -> std.bytes.Bytes {
+    // Reports share most of their inputs, so each is written once and then goes by its number.
+    let numbers: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    let files = std.bytes.Bytes.new()
+    cache.inputs.entries.for_each { path, entry =>
+        if entry.kind == .Directory || !same_entry_stat(entry, after, path) { return }
+        numbers.insert(path.clone(), numbers.len().to_u32())
+        push_text(mut files, path)
+        files.push_bytes(entry.digest ?? OVERSIZED)
+    }
+    let count: u32 = 0
+    let reports = std.bytes.Bytes.new()
+    let room = MAX_CACHE_BYTES - std.num.min(MAX_CACHE_BYTES, files.len() + 1024)
+    cache.reports.for_each { path, report =>
+        let .Some(subject) = numbers.get_cloned(path) else { return }
+        let size = report.inputs.len() * 4 + report.diagnostics.len() + 24
+        if reports.len() + size > room { return }
+        let encoded = std.bytes.Bytes.with_capacity(size)
+        encoded.push_u32_le(subject)
+        encoded.push_u32_le(report.inputs.len().to_u32())
+        for input in report.inputs {
+            let .Some(number) = numbers.get_cloned(input) else { return }
+            encoded.push_u32_le(number)
+        }
+        encoded.push_u64_le(report.errors)
+        push_text(mut encoded, report.diagnostics)
+        reports.push_bytes(encoded)
+        count += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(files.len() + reports.len() + 256)
+    out.push_str(CACHE_HEADER)
+    out.push_bytes(cache.program)
+    out.push_bytes(cache.inputs.structure)
+    out.push_u32_le(numbers.len().to_u32())
+    out.push_bytes(files)
+    out.push_u32_le(count)
+    out.push_bytes(reports)
+    out.push_bytes(std.hash.blake3(out))
+    out
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(text)
+}
+
+/// The reports in `bytes` that hold for `inputs`. `.None` if `bytes` is damaged, or was written by
+/// another program or for another structure. The paths in it are only compared with those of `inputs`.
+priv fn decode_reports(
+    bytes: [u8],
+    program: [u8; 32],
+    inputs: InputSnapshot,
+) -> Option<std.BTreeMap<str, CachedReport>> {
+    if bytes.len() < CACHE_HEADER.len() + DIGEST_BYTES { return .None }
+    let end = bytes.len() - DIGEST_BYTES
+    if !same_bytes(std.hash.blake3(bytes[..end]), bytes[end..]) { return .None }
+    let r = std.bytes.Reader.new(bytes[..end])
+    if !same_bytes(r.take(CACHE_HEADER.len())?, CACHE_HEADER)
+        || !same_bytes(r.take(DIGEST_BYTES)?, program)
+        || !same_bytes(r.take(DIGEST_BYTES)?, inputs.structure) {
+        return .None
+    }
+    // `.None` for a file that is gone or changed.
+    let files: Vec<Option<str>> = []
+    for _ in 0..r.u32_le()? {
+        let path = take_text(mut r)?
+        let digest = r.take(DIGEST_BYTES)?
+        let current = inputs.entries.get_view(path) is .Some(entry)
+            && entry.digest is .Some(known) && same_bytes(known, digest)
+        files.push(if current { .Some(path) } else { .None })
+    }
+    let reports: std.BTreeMap<str, CachedReport> = std.BTreeMap.new()
+    for _ in 0..r.u32_le()? {
+        let subject = files.get_view(r.u32_le()?.to_u64())?.clone()
+        let current = subject.is_some()
+        let used: Vec<str> = []
+        for _ in 0..r.u32_le()? {
+            match files.get_view(r.u32_le()?.to_u64())? {
+                .Some(path) => used.push(path.clone()),
+                .None => current = false,
+            }
+        }
+        let errors = r.u64_le()?
+        let length = r.u32_le()?.to_u64()
+        let diagnostics = r.take(length)?
+        if !is_json_array(diagnostics) { return .None }
+        if current && subject is .Some(path) {
+            let kept = std.bytes.Bytes.with_capacity(length)
+            kept.push_bytes(diagnostics)
+            reports.insert(path.clone(), CachedReport { inputs: used, errors, diagnostics: kept })
+        }
+    }
+    if r.is_empty() { .Some(reports) } else { .None }
+}
+
+priv fn same_bytes(left: [u8], right: [u8]) -> bool {
+    left == right
+}
+
+priv fn take_text(mut r: std.bytes.Reader) -> Option<str> {
+    let length = r.u32_le()?.to_u64()
+    (try std.text.from_utf8_slice(r.take(length)?)).ok()
+}
+
+priv fn is_json_array(text: [u8]) -> bool {
+    let p = std.json.Pull.new(text)
+    try {
+        if !(p.peek_kind()? is .Array) { return false }
+        p.skip_value()?
+        std.bytes.validate_utf8(text)?
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => return false,
+    }
+    p.at_end()
+}

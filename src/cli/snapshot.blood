@@ -1,0 +1,237 @@
+namespace luau_lsp
+
+/// Past this, no reader of a source, a configuration or a sourcemap accepts a file, whatever it holds.
+priv const MAX_INPUT_BYTES: u64 = MAX_SOURCEMAP_BYTES
+/// How much text one snapshot may cover.
+priv const MAX_SNAPSHOT_BYTES: u64 = 1_073_741_824
+
+/// The digest of every file longer than `MAX_INPUT_BYTES`.
+priv const OVERSIZED: [u8; 32] = [0; 32]
+
+@derive(Copy, Eq)
+priv enum InputKind {
+    Directory,
+    Tracked,
+    Shared,
+}
+
+priv struct InputEntry {
+    kind: InputKind,
+    /// As it was right before and right after its contents were read.
+    stat: std.sys.Stat,
+    /// `.None` for a directory, and for a file that could not be read or changed meanwhile.
+    digest: Option<[u8; 32]> = .None,
+    /// Whether an earlier snapshot read the same file. A write in the same tick of the file system's
+    /// clock as the first read leaves the stat as it was, but one after a second read cannot.
+    confirmed: bool = false,
+}
+
+/// What an analysis below `root` could read at one moment.
+priv struct InputSnapshot {
+    root: str,
+    /// `root` without symbolic links.
+    physical: str = "",
+    /// Stands for the name and kind of everything below the root, where the root lies, and what the
+    /// shared inputs hold.
+    structure: [u8; 32] = OVERSIZED,
+    /// The directories, and the files whose contents matter, by path.
+    entries: std.BTreeMap<str, InputEntry> = std.BTreeMap.new(),
+    /// The paths of `entries`. `.None` for a file with several, as a later change may part them.
+    paths: std.BTreeMap<std.sys.FileId, Option<str>> = std.BTreeMap.new(),
+    /// The symbolic links, in lower case. Nothing is known of what lies below them.
+    links: std.BTreeSet<str> = std.BTreeSet.new(),
+    /// Whether everything could be read. If not, no analysis may be kept or reused.
+    complete: bool = true,
+    count: u64 = 0,
+    bytes: u64 = 0,
+}
+
+/// Reads everything below `root`, which is normalized and may be a link itself. Links below it are
+/// not followed, and `.git` directories are not entered. Contents are taken from `previous` where the
+/// file is sure to be the same one, unchanged; without it, every file is read.
+priv fn snapshot_inputs(root: str, previous: Option<InputSnapshot>) -> InputSnapshot
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let physical = std.sys.Fs.resolve(root) catch {
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    let directory = match move open_directory(root, root)? {
+        .Some(opened) => move opened,
+        .None => fail .Unavailable,
+    }
+    defer std.sys.Fs.close_quiet(move directory)
+    let found = InputSnapshot { root: root.clone(), physical }
+    let hash = std.hash.Blake3.new()
+    hash_text(mut hash, root)
+    hash_text(mut hash, found.physical)
+    scan_inputs(mut found, mut hash, previous, directory, root, 0)?
+    found.structure = hash.finish()
+    found
+}
+
+/// Adds what `directory`, open from `path`, holds, `depth` levels below the root.
+priv fn scan_inputs(
+    mut found: InputSnapshot,
+    mut hash: std.hash.Blake3,
+    previous: Option<InputSnapshot>,
+    directory: std.os.Fd,
+    path: str,
+    depth: u64,
+) needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    add_snapshot_entry(mut found, path, InputEntry { kind: .Directory, stat: opened_stat(directory)? })
+    let entries = list_directory(directory, path, MAX_SOURCE_ENTRIES - found.count) catch {
+        error => {
+            if error == .Limit { fail .Limit }
+            found.complete = false
+            []
+        },
+    }
+    found.count += entries.len()
+    entries.sort_by({ a, b => std.Ord.cmp(a.name, b.name) })
+    for entry in entries {
+        let role: InputRole = if entry.kind == .File { input_role(path, entry.name) } else { .Named }
+        if role == .Ignored { continue }
+        hash.update(match entry.kind {
+            .File => "f",
+            .Dir => "d",
+            .Symlink => "l",
+            .Other => "o",
+        })
+        hash_text(mut hash, entry.name)
+        let below = child_path(path, entry.name)
+        if entry.kind == .Symlink {
+            found.links.insert(std.text.ascii_lower_str(below))
+        } else if entry.kind == .Dir && entry.name != ".git" {
+            if depth == MAX_SOURCE_DEPTH { fail .Limit }
+            let opened = open_below(directory, below, true) catch {
+                error => if error == .Limit { fail .Limit } else { .None },
+            }
+            let .Some(child) = move opened else {
+                // It is gone, or may not be read. Whatever else changes is still worth noticing.
+                found.complete = false
+                continue
+            }
+            defer std.sys.Fs.close_quiet(move child)
+            scan_inputs(mut found, mut hash, previous, child, below, depth + 1)?
+        } else if role == .Tracked || role == .Shared {
+            let kind: InputKind = if role == .Shared { .Shared } else { .Tracked }
+            let digest = scan_file(mut found, previous, directory, below, kind)?
+            if kind == .Shared {
+                hash.update(if digest.is_some() { "+" } else { "-" })
+                hash.update(digest ?? OVERSIZED)
+            }
+        }
+    }
+    hash.update("e")
+}
+
+/// Adds the file at `path` in `parent`, and gives its digest.
+priv fn scan_file(
+    mut found: InputSnapshot,
+    previous: Option<InputSnapshot>,
+    parent: std.os.Fd,
+    path: str,
+    kind: InputKind,
+) -> Option<[u8; 32]> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let opened = open_below(parent, path, false) catch {
+        error => if error == .Limit { fail .Limit } else { .None },
+    }
+    let .Some(fd) = move opened else {
+        found.complete = false
+        return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = opened_stat(fd)?
+    if stat.kind != .File {
+        found.complete = false
+        return .None
+    }
+    if stat.len > MAX_SNAPSHOT_BYTES - found.bytes { fail .Limit }
+    let entry = InputEntry { kind, stat }
+    if stat.len > MAX_INPUT_BYTES {
+        entry.digest = .Some(OVERSIZED)
+    } else {
+        found.bytes += stat.len
+        let known: Option<InputEntry> = if previous is .Some(earlier) { earlier.entries.get_cloned(path) } else { .None }
+        if known is .Some(old) && old.stat == stat && old.digest.is_some() {
+            // Virtual file systems, and some old ones, do not say when a file was last changed.
+            entry.confirmed = stat.changed.ns != 0
+            if old.confirmed { entry.digest = old.digest }
+        }
+        if entry.digest.is_none() { entry.digest = file_digest(fd, stat) }
+    }
+    if entry.digest.is_none() { found.complete = false }
+    let digest = entry.digest
+    add_snapshot_entry(mut found, path, move entry)
+    digest
+}
+
+/// `.None` if the file open as `fd` cannot be read or is no longer as `stat` says.
+priv fn file_digest(fd: std.os.Fd, stat: std.sys.Stat) -> Option<[u8; 32]> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_regular_bounded_fd(fd, MAX_INPUT_BYTES)?
+        if std.sys.Fs.stat_fd(fd)? == stat { .Some(std.hash.blake3(text)) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn add_snapshot_entry(mut found: InputSnapshot, path: str, move entry: InputEntry) {
+    if entry.stat.file_id() is .Some(id) {
+        let only: Option<str> = if found.paths.contains(id) { .None } else { .Some(path.clone()) }
+        found.paths.insert(id, only)
+    }
+    found.entries.insert(path.clone(), entry)
+}
+
+/// Whether both snapshots show the same project to an analysis. Times do not count.
+priv fn same_inputs(left: InputSnapshot, right: InputSnapshot) -> bool {
+    if left.structure != right.structure || left.complete != right.complete
+        || left.entries.len() != right.entries.len() {
+        return false
+    }
+    let same = true
+    left.entries.for_each { path, entry =>
+        same = same && right.entries.get_view(path) is .Some(other) && other.digest == entry.digest
+    }
+    same
+}
+
+/// Whether nothing below the root was written between the snapshots, not even to be put back as it
+/// was. Writes to tracked files do not count unless `tracked`, nor do those in the directory `except`.
+priv fn undisturbed(
+    before: InputSnapshot,
+    after: InputSnapshot,
+    tracked: bool,
+    except: Option<std.sys.FileId>,
+) -> bool {
+    if before.structure != after.structure { return false }
+    let same = true
+    before.entries.for_each { path, entry =>
+        if entry.kind == .Tracked && !tracked { return }
+        if entry.kind == .Directory && except.is_some() && entry.stat.file_id() == except { return }
+        same = same && same_entry_stat(entry, after, path)
+    }
+    same
+}
+
+/// Whether the file at `path` was not written between the snapshots, one of which found `entry` there.
+priv fn same_entry_stat(entry: InputEntry, after: InputSnapshot, path: str) -> bool {
+    after.entries.get_view(path) is .Some(other) && other.stat == entry.stat && other.digest == entry.digest
+}
+
+/// Whether the snapshot would differ if a lookup of `path`, normalized, found something else.
+priv fn covers_lookup(inputs: InputSnapshot, path: str) -> bool {
+    if path == inputs.root || path == inputs.physical { return true }
+    if !is_below(path, inputs.root) { return false }
+    // The disk may ignore case.
+    let folded = std.text.ascii_lower_str(path)
+    if below_git(path_below(inputs.root, folded)) { return false }
+    if input_role("", std.path.file_name_view(folded) ?? "") == .Ignored { return false }
+    if inputs.links.is_empty() { return true }
+    for at in inputs.root.len() + 1..folded.len() {
+        if folded.byte(at) == '/' && inputs.links.contains(folded[..at].clone()) { return false }
+    }
+    true
+}

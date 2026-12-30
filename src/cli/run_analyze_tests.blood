@@ -1,0 +1,257 @@
+namespace luau_lsp
+
+/// Fails every write to standard output after the first `count`, which ends a watch.
+priv layer std.sys.Stdio.Closing(count: u64): std.sys.Stdio needs { std.sys.Stdio } {
+    let written: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        if written.fetch_add(1, .Relaxed) >= count {
+            fail std.sys.IoError { kind: .BrokenPipe, path: "<stdout>" }
+        }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    ..
+}
+
+priv struct CommandRun {
+    /// 2 if the command failed.
+    status: u8,
+    out: str,
+    /// Why it failed.
+    error: str,
+}
+
+priv fn json_request(move paths: Vec<str>, move cache_dir: Option<str>) -> AnalyzeRequest {
+    AnalyzeRequest { paths, root: .None, cache_dir, json: true, watch: false }
+}
+
+/// Runs a command that does not watch in `root`.
+priv fn run_once(root: str, request: AnalyzeRequest) -> CommandRun
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, ConfigFiles }
+    fails { std.Malformed }
+{
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Scripted(root.clone(), []) } {
+        let error = ""
+        let status = run_analyze(root, request) catch {
+            CommandError { message } => {
+                error = message
+                2
+            },
+        }
+        CommandRun { status, out: std.sys.Stdio.Capture.stdout_text()?, error }
+    }
+}
+
+/// What a watch of `root` prints, up to `count` reports, while `steps` happen. See `Scripted`. Needs a
+/// new `Capture`.
+priv fn watch_output(root: str, mut request: AnalyzeRequest, steps: Vec<str>, count: u64) -> (Vec<str>, str)
+    needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.os.Libc, ConfigFiles }
+    fails { std.Malformed }
+{
+    request.watch = true
+    provide { std.sys.Stdio.Closing(count), std.sys.Clock.Scripted(root.clone(), steps) } {
+        let ended = try run_analyze(root, request)
+        assert ended is .Err(error) && error.message.starts_with("<stdout>: ")
+    }
+    (std.sys.Stdio.Capture.stdout_text()?.lines(), std.sys.Stdio.Capture.stderr_text()?)
+}
+
+/// A run with the cache in `directory` must print what one without a cache does.
+priv fn agreed(root: str, directory: str) -> CommandRun
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, ConfigFiles }
+    fails { std.Malformed }
+{
+    let fresh = run_once(root, json_request(["."], .None))?
+    let cached = run_once(root, json_request(["."], .Some(directory.clone())))?
+    assert cached.out == fresh.out && cached.status == fresh.status && cached.error == fresh.error
+    cached
+}
+
+test "runs with a cache print what runs without one do, after every kind of change" {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        with_project() { root, directory =>
+            save_project(root)?
+            std.sys.Fs.remove("$root/Lone.luau")?
+            assert agreed(root, directory)?.status == 0
+            assert agreed(root, directory)?.status == 0
+
+            // As long as before, and with the old time restored.
+            let value = "$root/red/Value.luau"
+            let modified = std.sys.Fs.stat(value)?.modified
+            save_input(root, "red/Value.luau", "return {count='1'}")?
+            std.sys.Fs.set_times(value, .Omit, .At { value: modified })?
+            let stale = agreed(root, directory)?
+            assert stale.status == 1 && stale.out.contains("type-mismatch")
+            save_input(root, "red/Value.luau", "return {count=123}")?
+            assert agreed(root, directory)?.status == 0
+
+            save_input(root, "extra.d.luau", "declare score: string")?
+            assert agreed(root, directory)?.status == 1
+            save_input(root, "luau-lsp.json", r#"{"types":{"definitions":["./extra.d.luau"]},"diagnostics":{"ignore":["spec/**"]}}"#)?
+            assert agreed(root, directory)?.status == 0
+            save_input(root, "luau-lsp.json", "{")?
+            let broken = agreed(root, directory)?
+            assert broken.status == 2 && broken.out == "" && broken.error.contains("luau-lsp.json")
+            save_input(root, "luau-lsp.json", r#"{"exclude":["spec/**"]}"#)?
+            let repaired = agreed(root, directory)?
+            assert repaired.status == 0 && !repaired.out.contains("spec/Test.luau")
+        }?
+    }
+}
+
+test "a run prints the report that the cache holds, for the files it was asked about" {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        with_project() { root, directory =>
+            save_input(root, "a.luau", "return 1")?
+            save_input(root, "b.luau", "return 1")?
+            let request = json_request(["a.luau"], .Some(directory.clone()))
+            assert run_once(root, request)?.out == "{\"files\":[{\"path\":\"a.luau\",\"diagnostics\":[]}]}\n"
+
+            let physical = std.sys.Fs.resolve(root)?
+            let cache = open_analysis_cache(directory, physical, program_digest()?)?
+            let path = "$physical/a.luau"
+            assert cached_report(cache, path).is_some() && cached_report(cache, "$physical/b.luau").is_none()
+            // No analysis gives this, so finding it again shows where it came from.
+            cache.reports.insert(path.clone(), CachedReport {
+                inputs: [path], errors: 1, diagnostics: std.bytes.Bytes.from_vec(std.bytes.of_str("[\"marked\"]")),
+            })
+            cache.changed = true
+            save_analysis_cache(mut cache)?
+            let second = run_once(root, request)?
+            assert second.out == "{\"files\":[{\"path\":\"a.luau\",\"diagnostics\":[\"marked\"]}]}\n"
+            assert second.status == 1
+        }?
+    }
+}
+
+/// Why the files of `root` cannot be analyzed if only `remaining` bytes of source may be read.
+priv fn limit_fault(root: str, directory: str, remaining: u64) -> str
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, ConfigFiles }
+    fails { AnalysisError, CacheError }
+{
+    let cache = open_analysis_cache(directory, root, TEST_PROGRAM)?
+    let analyzer = new_analyzer(root)?
+    analyzer.remaining = remaining
+    match try reuse_reports(mut analyzer, mut cache, select_sources(root, [])?) {
+        .Ok(_) => {
+            save_analysis_cache(mut cache)?
+            "none"
+        },
+        .Err(error) => error.message,
+    }
+}
+
+test "the limit on source counts files with cached reports, but not ignored ones" {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        with_project() { root, directory =>
+            // 8 bytes each. The two in `skip` are not read.
+            save_input(root, "luau-lsp.json", r#"{"diagnostics":{"ignore":["skip/**"]}}"#)?
+            for name in ["a.luau", "b.luau", "c.d.luau", "skip/a.luau", "skip/b.d.luau"] {
+                save_input(root, name, if name.ends_with(".d.luau") { "--      " } else { "return 1" })?
+            }
+            let uncached = limit_fault(root, directory, 23)?
+            assert uncached.starts_with("c.d.luau was not checked: ")
+            assert limit_fault(root, directory, 24)? == "none"
+            assert limit_fault(root, directory, 24)? == "none"
+            assert limit_fault(root, directory, 23)? == uncached
+        }?
+    }
+}
+
+test "a watch prints one whole report for each change, and none while nothing changes" {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        with_project() { root, outside =>
+            // The cache may lie in the project. Writing to it is no change.
+            for directory in [outside.clone(), "$root/.cache"] {
+                save_input(root, "a.luau", "return require('./b')")?
+                save_input(root, "b.luau", "return 1")?
+                let steps: Vec<str> = ["", "", "b.luau=local x = 1", "", "", "b.luau=return 1", "", "c.luau=return 1", "", "c.luau", "", "a.luau=", ""]
+                let request = json_request(["."], .Some(directory.clone()))
+                let (lines, errors) = provide { std.sys.Stdio.Capture } { watch_output(root, mut request, steps, 5)? }
+                let clean = r#"{"path":"a.luau","diagnostics":[]},{"path":"b.luau","diagnostics":[]}"#
+                assert lines.len() == 5 && errors == ""
+                assert lines[0] == "{\"files\":[$clean]}"
+                assert lines[1].contains("illegal-require") && lines[1].contains("LocalUnused")
+                assert lines[2] == lines[0]
+                assert lines[3] == "{\"files\":[$clean,{\"path\":\"c.luau\",\"diagnostics\":[]}]}"
+                assert lines[4] == lines[0]
+            }
+        }?
+    }
+}
+
+test "a watch outlasts settings, a sourcemap and a path that cannot be used for a while" {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        with_project() { root, directory =>
+            save_input(root, "a.luau", "return 1")?
+            save_input(root, "luau-lsp.json", "{")?
+            save_input(root, "sourcemap.json", map_with("Data.json"))?
+            let steps: Vec<str> = [
+                "luau-lsp.json={}", "",
+                "sourcemap.json={", "",
+                "sourcemap.json=${map_with("Data.json")}", "",
+                "a.luau", "",
+                "a.luau=return 2", "",
+                "a.luau=return 3", "",
+            ]
+            let request = json_request(["a.luau"], .Some(directory.clone()))
+            let (lines, errors) = provide { std.sys.Stdio.Capture } { watch_output(root, mut request, steps, 3)? }
+            assert lines == ["{\"files\":[{\"path\":\"a.luau\",\"diagnostics\":[]}]}" for _ in 0..3]
+            let shown = errors.lines()
+            assert shown.len() == 3
+            assert shown[0].contains("luau-lsp.json") && shown[1].contains("sourcemap.json") && shown[2].contains("a.luau")
+        }?
+    }
+}
+
+test "text from a watch says when the problems are gone" {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        with_project() { root, _ =>
+            save_input(root, "a.luau", "local x = 1 +")?
+            let request = json_request(["."], .None)
+            request.json = false
+            let once = run_once(root, request)?
+            assert once.out == "a.luau:1:14 error[syntax-error] Expected an expression.\n" && once.status == 1
+            let (lines, _) = provide { std.sys.Stdio.Capture } {
+                watch_output(root, mut request, ["a.luau=return 1", "", "a.luau=return 2", ""], 2)?
+            }
+            assert lines == [
+                "a.luau:1:14 error[syntax-error] Expected an expression.",
+                "Checked 1 file: 1 error. Watching for changes.",
+                "Checked 1 file: 0 errors. Watching for changes.",
+            ]
+        }?
+    }
+}
+
+test "a root, path or cache directory that cannot be used ends the command, even a watch" {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+        with_project() { root, directory =>
+            save_input(root, "a.luau", "return 1")?
+            std.sys.Fs.make_dir_all(directory)?
+            std.sys.Fs.symlink(directory, "$root/link")?
+            let requests = [
+                (AnalyzeRequest { paths: ["."], root: .Some("gone"), cache_dir: .None, json: true, watch: false }, "gone"),
+                (AnalyzeRequest { paths: ["."], root: .Some("a.luau"), cache_dir: .None, json: true, watch: false }, "a.luau"),
+                (json_request(["gone.luau"], .None), "gone.luau"),
+                (json_request([".."], .None), "outside"),
+                (json_request(["."], .Some("a.luau")), "a.luau"),
+                (json_request(["."], .Some("link")), "link"),
+                (json_request(["."], .Some("")), "cache directory"),
+            ]
+            for (request, reason) in requests {
+                for watch in [false, true] {
+                    // The clock traps if a watch starts.
+                    let run = run_once(root, AnalyzeRequest {
+                        paths: request.paths.clone(),
+                        root: request.root.clone(),
+                        cache_dir: request.cache_dir.clone(),
+                        json: true,
+                        watch,
+                    })?
+                    assert run.status == 2 && run.out == "" && run.error.contains(reason)
+                }
+            }
+            assert std.sys.Fs.read_text("$root/a.luau")? == "return 1"
+        }?
+    }
+}

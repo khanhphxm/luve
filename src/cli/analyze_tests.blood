@@ -1,0 +1,179 @@
+namespace luau_lsp
+
+priv fn put_all(files: [(str, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (path, text) in files {
+        put_text(path, text)?
+    }
+}
+
+/// The text output for `inputs` in the root `/w`.
+priv fn analyzed_text(inputs: [str]) -> str
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { AnalysisError, std.Malformed }
+{
+    reports_text(analyze_sources("/w", inputs)?)?.to_str()?
+}
+
+/// Why the analysis of `/w` fails.
+priv fn analysis_fault(inputs: [str] = []) -> str needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    match try analyze_sources("/w", inputs) {
+        .Ok(_) => "",
+        .Err(error) => error.message,
+    }
+}
+
+/// The `items` with which a server answers `textDocument/diagnostic` for the file at `path`, opened as
+/// it is on disk.
+priv fn editor_items(path: str) -> str
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, jsonrpc.Error }
+{
+    let server = server_in(.Running)?
+    server.roots = ["/w"]
+    server.pull_diagnostics = true
+    server.related_information = true
+    server.diagnostic_unnecessary = true
+    server.diagnostic_deprecated = true
+    let uri = file_uri(path)
+    insert_document(mut server.documents, uri.clone(), 1, std.sys.Fs.read_text(path)?)
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/diagnostic\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"}}}"
+    let out = std.bytes.Bytes.new()
+    assert handle_message(std.bytes.of_str(body), mut server, mut out).is_none()
+    let .Result { raw } = jsonrpc.parse_response_bytes(out)?.outcome else { assert false }
+    std.text.from_utf8_slice(std.json.Cursor.new(raw).field("items")?.raw()?)?
+}
+
+/// A workspace that needs aliases, inherited and scoped settings, a sourcemap and a data file.
+priv fn put_project() needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_all([
+        ("/w/configs/base.json", r#"{"types":{"definitions":["../types/host.d.luau"]},"diagnostics":{"severity":{"LocalUnused":"error"}}}"#),
+        (
+            "/w/luau-lsp.jsonc",
+            r#"{
+                // Comments are fine here.
+                "extends": "./configs/base.json",
+                "exclude": ["vendor/**"],
+                "diagnostics": {"ignore": ["generated/**"]},
+                "overrides": [
+                    {"files": ["game/**"], "environment": "roblox"},
+                    {"files": ["tools/**"], "types": {"definitions": ["types/tool.d.luau"]}}
+                ]
+            }"#,
+        ),
+        ("/w/.luaurc", r#"{"languageMode":"strict","aliases":{"shared":"./shared"}}"#),
+        ("/w/sourcemap.json", modules_map([("Main", "game/Main.luau"), ("Util", "game/Util.luau"), ("Data", "game/Data.json")])),
+        ("/w/types/host.d.luau", "declare host: { port: number }"),
+        ("/w/types/tool.d.luau", "declare tool: { name: string }"),
+        ("/w/shared/Count.luau", "return { count = 1 }"),
+        ("/w/app/Main.luau", "local Count = require('@shared/Count')\nlocal name: string = Count.count\nlocal port: string = host.port\nreturn { name, port, tool }"),
+        ("/w/app/Unused.luau", "local spare = 1"),
+        ("/w/app/Wide.luau", "local wide: number =\n    1\n--[[😀]] wide = 'é'\nreturn wide"),
+        ("/w/game/Data.json", r#"{"limit":5}"#),
+        ("/w/game/Main.luau", "local Util = require(script.Parent.Util)\nlocal Data = require(script.Parent.Data)\nlocal a: string = Util.size\nlocal b: string = Data.limit\nreturn { a, b, workspace }"),
+        ("/w/game/Util.luau", "return { size = 2 }"),
+        ("/w/generated/Bad.luau", "local broken: number = 'a'\nreturn broken"),
+        ("/w/tools/Build.luau", "local name: number = tool.name\nreturn { name, host }"),
+        ("/w/tools/Syntax.luau", "local x = 1 +"),
+        ("/w/vendor/Bad.luau", "local broken: number = 'a'\nreturn broken"),
+    ])?
+}
+
+test "files on disk get exactly the diagnostics that an editor shows, by the settings of each" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_project()?
+        let reports = analyze_sources("/w", [])?
+        for report in reports {
+            assert report.diagnostics.to_str()? == editor_items("/w/${report.path}")?
+        }
+        assert [report.path.clone() for report in reports] == [
+            "app/Main.luau", "app/Unused.luau", "app/Wide.luau", "game/Main.luau", "game/Util.luau", "generated/Bad.luau",
+            "shared/Count.luau", "tools/Build.luau", "tools/Syntax.luau", "types/host.d.luau", "types/tool.d.luau",
+        ]
+        assert [report.errors for report in reports] == [3, 1, 1, 2, 0, 0, 0, 2, 1, 0, 0]
+        assert reports_status(reports) == 1
+    }
+}
+
+test "text output names the place, severity and code of each problem, and what it relates to" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_project()?
+        assert analyzed_text(["/w/app", "/w/game", "/w/tools"])?.lines() == [
+            "app/Main.luau:2:22 error[type-mismatch] Expected 'string', got 'number'.",
+            "app/Main.luau:3:22 error[type-mismatch] Expected 'string', got 'number'.",
+            "app/Main.luau:4:22 error[unknown-global] Unknown global 'tool'.",
+            "app/Unused.luau:1:7 error[LocalUnused] Variable 'spare' is never used. Start its name with '_' if that is intended.",
+            "app/Wide.luau:3:17 error[type-mismatch] Expected 'number', got 'string'.",
+            "  app/Wide.luau:1:7 note: Expected type comes from here.",
+            "game/Main.luau:3:19 error[type-mismatch] Expected 'string', got 'number'.",
+            "game/Main.luau:4:19 error[type-mismatch] Expected 'string', got 'number'.",
+            "tools/Build.luau:1:22 error[type-mismatch] Expected 'number', got 'string'.",
+            "tools/Build.luau:2:16 error[unknown-global] Unknown global 'host'.",
+            "tools/Syntax.luau:1:14 error[syntax-error] Expected an expression.",
+        ]
+    }
+}
+
+test "problems that are no errors leave the status at 0" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_text("/w/Spare.luau", "local spare = 1")?
+        let reports = analyze_sources("/w", [])?
+        assert reports_text(reports)?.to_str()?.starts_with("Spare.luau:1:7 warning[LocalUnused] ")
+        assert reports_status(reports) == 0
+        put_text("/w/Spare.luau", "return 1")?
+        assert reports_json(analyze_sources("/w", [])?).to_str()? == "{\"files\":[{\"path\":\"Spare.luau\",\"diagnostics\":[]}]}\n"
+    }
+}
+
+test "a file that cannot be checked fails the analysis and is named, unless it is ignored" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_text("/w/Good.luau", "return 1")?
+        std.sys.Fs.write("/w/Bytes.luau", [0xFF, 0xFE])?
+        assert analysis_fault() == "Bytes.luau was not checked: it is not valid UTF-8"
+        assert analysis_fault(["/w/Good.luau"]) == ""
+        put_text("/w/Bytes.luau", std.text.repeat(" ", MAX_MODULE_BYTES + 1))?
+        assert analysis_fault() == "Bytes.luau was not checked: it is larger than 2 MiB"
+        put_text("/w/luau-lsp.json", r#"{"diagnostics":{"ignore":["Bytes.luau"]}}"#)?
+        assert analysis_fault() == ""
+    }
+}
+
+test "an input that cannot be used fails the analysis, though the editor only shows less" {
+    let missed: Vec<str> = []
+    for (path, text, reason) in [
+        ("/w/luau-lsp.json", "{", "luau-lsp.json"),
+        ("/w/luau-lsp.json", r#"{"types":{"definitions":["missing.d.luau"]}}"#, "missing.d.luau"),
+        ("/w/luau-lsp.json", r#"{"types":{"definitions":["bad.d.luau"]}}"#, "NonExistent"),
+        ("/w/luau-lsp.json", r#"{"types":{"definitions":["https://example.com/types.d.luau"]}}"#, "https://example.com/types.d.luau"),
+        ("/w/luau-lsp.json", r#"{"environment":"roblox","roblox":{"apiVersion":"0.1.0.1"}}"#, "API version"),
+        ("/w/sourcemap.json", "{", "sourcemap.json is invalid"),
+        ("/w/default.project.json", "{", "Rojo project"),
+        ("/w/.luaurc", "{", ".luaurc"),
+        // It would have to be run.
+        ("/w/.config.luau", "local names = { 'mystery' } return { luau = { globals = names } }", ".config.luau"),
+    ] {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            put_text("/w/bad.d.luau", "declare load: NonExistent")?
+            put_text("/w/Main.luau", "return mystery")?
+            put_text(path, text)?
+            let fault = analysis_fault(["/w/Main.luau"])
+            if !fault.contains(reason) {
+                missed.push("$reason: $fault")
+            }
+        }
+    }
+    assert std.text.join(missed, "\n") == ""
+}
+
+test "a module with unusable settings of its own fails the files that need it, and no others" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_all([
+            ("/w/lib/luau-lsp.json", r#"{"types":{"definitions":["missing.d.luau"]}}"#),
+            ("/w/lib/Lib.luau", "return { value = 1 }"),
+            ("/w/Uses.luau", "return require('./lib/Lib')"),
+            ("/w/Alone.luau", "return 1"),
+        ])?
+        let fault = analysis_fault(["/w/Uses.luau"])
+        assert fault.starts_with("Uses.luau was not checked: ") && fault.contains("missing.d.luau")
+        assert analysis_fault(["/w/Alone.luau"]) == ""
+    }
+}

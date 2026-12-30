@@ -1,0 +1,115 @@
+namespace luau_lsp
+
+/// The Luau files that `inputs` name, as absolute paths, sorted and each once. An input is a file, or
+/// a directory with all below it. Without any, `root` is searched. All paths given are absolute and
+/// normalized. Only configurations at or below `root` count, and what they leave out is left out even
+/// if an input names it, as an editor's scan of the workspace would. Fails rather than pass over an
+/// input that is missing, or a directory that cannot be read.
+priv fn select_sources(root: str, inputs: [str]) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { AnalysisError }
+{
+    let documents = std.SecureMap.new<str, Document>() catch {
+        std.sys.IoError { .. } => fail AnalysisError { message: "the system random source failed" },
+    }
+    let is_directory = try { directory_stat(root)? is .Some(stat) && stat.kind == .Dir } catch {
+        ConfigError.Invalid | ConfigError.Unsupported | ConfigError.Ambiguous | ConfigError.Cycle
+        | ConfigError.Unavailable | ConfigError.Limit => false,
+    }
+    if !is_directory {
+        fail AnalysisError { message: "the root $root is not a directory that can be read" }
+    }
+    let search = SourceSearch {
+        paths: [],
+        configs: [],
+        path_bytes: 0,
+        entries: 0,
+        reached: [false],
+        heeds_settings: true,
+        open_projects: [],
+    }
+    if inputs.is_empty() {
+        add_input(mut search, documents, root, root)?
+    }
+    for input in inputs {
+        add_input(mut search, documents, root, input)?
+    }
+    let paths = move search.paths
+    paths.sort()
+    paths.dedup()
+    paths
+}
+
+priv fn add_input(
+    mut search: SourceSearch,
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    input: str,
+) needs { std.sys.Fs, ConfigFiles } fails { AnalysisError } {
+    let .Some(path) = workspace_path([root.clone()], input) else {
+        fail AnalysisError { message: "$input lies outside the root $root" }
+    }
+    let exists = has_entry(path) catch {
+        _ => fail AnalysisError { message: "$input cannot be read" },
+    }
+    if !exists {
+        fail AnalysisError { message: "$input does not exist" }
+    }
+    let found = find_input(mut search, documents, root, path) catch {
+        ConfigError.Limit => fail AnalysisError { message: "$input has too many files or is too deep" },
+        ConfigError.Invalid | ConfigError.Unsupported | ConfigError.Ambiguous | ConfigError.Cycle | ConfigError.Unavailable =>
+            fail AnalysisError { message: "$input cannot be searched: a directory cannot be read" },
+        error => fail AnalysisError { message: "$input cannot be searched: ${settings_message(error)}" },
+    }
+    if !found {
+        fail AnalysisError {
+            message: "$input is not a directory or a .luau or .lua file, or lies behind a symbolic link or in .git",
+        }
+    }
+}
+
+/// Adds the sources at `path`, which is `root` or below it, unless a directory on the way or the file
+/// itself is left out. Returns false if the directories on the way do not list it.
+priv fn find_input(
+    mut search: SourceSearch,
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+) -> bool needs { std.sys.Fs, ConfigFiles } fails { ConfigError, SettingsError } {
+    let policy = SourcePolicy { root: root.clone(), project: ProjectSettings {} }
+    let directory = root.clone()
+    let depth: u64 = 0
+    let from: u64 = if root == "/" { 1 } else { root.len() + 1 }
+    while from < path.len() {
+        if directory_project(documents, root, directory)? is .Some(project) {
+            policy.project = project
+        }
+        let end = glob_segment_end(path, from)
+        let entries = list_below(root, directory)?
+        if end == path.len() && listed_name(entries, path[from..end], false) is .Some(name) {
+            let source = child_path(directory, name)
+            if discovers_file(policy.project, source) {
+                count_path(mut search, source)?
+                search.paths.push(source)
+            }
+            return true
+        }
+        let .Some(name) = listed_name(entries, path[from..end], true) else { return false }
+        directory = child_path(directory, name)
+        if excludes_directory(policy.project, directory) {
+            return true
+        }
+        if depth == MAX_SOURCE_DEPTH {
+            fail ConfigError.Limit
+        }
+        depth += 1
+        from = end + 1
+    }
+    let opened = match move open_directory(root, directory)? {
+        .Some(fd) => move fd,
+        .None => return false,
+    }
+    defer std.sys.Fs.close_quiet(move opened)
+    find_sources(mut search, documents, [root.clone()], policy, opened, directory, depth)?
+    true
+}
