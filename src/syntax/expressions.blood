@@ -17,6 +17,7 @@ priv fn parse_prefix(mut p: Parser) {
     parse_chain(mut p, true)
 }
 
+@inline(always)
 priv fn parse_arguments(mut p: Parser) {
     let m = mark(p)
     match peek(p) {
@@ -29,9 +30,14 @@ priv fn parse_arguments(mut p: Parser) {
         }
         .LBrace => parse_table(mut p),
         .RawString | .QuotedString => parse_literal(mut p, .String),
-        _ => missing(mut p, "Expected '(', '{' or <string> when parsing function call"),
+        _ => missing_arguments(mut p),
     }
     finish(mut p, m, .Arguments)
+}
+
+@cold
+priv fn missing_arguments(mut p: Parser) {
+    missing(mut p, "Expected '(', '{' or <string> when parsing function call")
 }
 
 /// A `Field` holds a value, or a key and a value. The key of `[key] = value` is an expression, and
@@ -50,26 +56,39 @@ priv fn parse_table(mut p: Parser) {
         if !starts_field(peek(p)) || peek(p) == .BrokenInterpDoubleBrace && at_hole_end(p, p.pos) {
             break
         }
-        // Without a separator, a line no deeper than the table's own is likelier the next
-        // statement after an unclosed table.
-        if line_break(p) {
-            let limit = margin ?? indentation(p.source, brace)
-            margin = .Some(limit)
-            if indentation(p.source, p.tokens[p.pos].start.to_u64()) <= limit {
-                break
-            }
+        if !continues_table(mut p, brace, mut margin) {
+            break
         }
-        problem(mut p, "Expected ',' after table constructor element")
     }
     close(mut p, .RBrace)
     finish(mut p, m, .Table)
 }
 
-priv fn parse_condition(mut p: Parser) {
-    if peek(p) != .ReservedLocal && !(word(p, b"const") && ahead(p) == .Name) {
-        parse_expression(mut p)
-        return
+/// Reports the separator that is missing before a field, unless the field is likelier the next
+/// statement after an unclosed table: one on a line no deeper than the table's own. `margin` keeps
+/// the indentation of the line with the `brace`.
+@cold
+priv fn continues_table(mut p: Parser, brace: u64, mut margin: Option<u64>) -> bool {
+    if line_break(p) {
+        let limit = margin ?? indentation(p.source, brace)
+        margin = .Some(limit)
+        if indentation(p.source, p.tokens[p.pos].start.to_u64()) <= limit {
+            return false
+        }
     }
+    problem(mut p, "Expected ',' after table constructor element")
+    true
+}
+
+priv fn parse_condition(mut p: Parser) {
+    if peek(p) == .ReservedLocal || peek(p) == .Name && ahead(p) == .Name && word(p, b"const") {
+        parse_condition_binding(mut p)
+    } else {
+        parse_expression(mut p)
+    }
+}
+
+priv fn parse_condition_binding(mut p: Parser) {
     let m = mark(p)
     bump(mut p)
     let bindings = mark(p)
@@ -102,15 +121,15 @@ priv fn parse_expressions(mut p: Parser) {
 /// Takes only operators that bind tighter than `limit`. Each one counts toward the nesting limit,
 /// since the tree nests to the left even though the parser does not recurse.
 priv fn parse_subexpression(mut p: Parser, limit: u64) {
+    if parse_lone_operand(mut p) {
+        return
+    }
     let depth = p.depth
     if !enter(mut p) {
         return
     }
     let m = mark(p)
-    if peek(p) is .ReservedNot | .Minus | .Hash || at_bang(p) {
-        if at_bang(p) {
-            suggest(mut p, "Unexpected '!'", "Use 'not' instead.")
-        }
+    if peek(p) is .ReservedNot | .Minus | .Hash || peek(p) == .Error && correct_bang(mut p) {
         bump(mut p)
         parse_subexpression(mut p, UNARY_PRECEDENCE)
         finish(mut p, m, .Unary)
@@ -128,13 +147,7 @@ priv fn parse_subexpression(mut p: Parser, limit: u64) {
             break
         }
         if operator != peek(p) {
-            // Only the first character is marked: `bump` reports a `!` unless it has an error.
-            match operator {
-                .ReservedAnd => suggest(mut p, "Unexpected '&&'", "Use 'and' instead."),
-                .ReservedOr => suggest(mut p, "Unexpected '||'", "Use 'or' instead."),
-                _ => suggest(mut p, "Unexpected '!='", "Use '~=' instead."),
-            }
-            bump(mut p)
+            correct_operator(mut p, operator)
         }
         bump(mut p)
         parse_subexpression(mut p, right)
@@ -146,12 +159,66 @@ priv fn parse_subexpression(mut p: Parser, limit: u64) {
     p.depth = depth
 }
 
-/// The operator at the cursor, where `&&`, `||` and `!=` count as what they stand for in Luau.
-priv fn binary_operator(p: Parser) -> TokenKind {
-    let token = p.tokens[p.pos]
-    if !(token.kind is .Ampersand | .Pipe | .Error) {
-        return token.kind
+/// Parses an expression of one token, which most are. Returns false and does nothing if the token
+/// after it does not rule out anything longer, or for any other expression.
+@inline(always)
+priv fn parse_lone_operand(mut p: Parser) -> bool {
+    let k: NodeKind = match peek(p) {
+        .Name => .Name,
+        .Number => .Number,
+        .QuotedString => .String,
+        .ReservedNil => .Nil,
+        .ReservedTrue | .ReservedFalse => .Boolean,
+        _ => return false,
     }
+    if !ends_expression(p.tokens[p.pos + 1].kind) || p.depth >= MAX_DEPTH {
+        return false
+    }
+    if k is .Number | .String {
+        check_literal(mut p)
+    }
+    leaf(mut p, k)
+    true
+}
+
+/// Whether no expression goes on with this token, nor is it a sign that one is missing before it.
+priv fn ends_expression(k: TokenKind) -> bool {
+    k is .RParen | .Comma | .RBrace | .RBracket | .Semicolon
+        | .ReservedThen | .ReservedDo | .ReservedEnd | .ReservedLocal | .ReservedReturn
+        | .ReservedIf | .ReservedElse | .ReservedElseif | .ReservedFunction | .ReservedFor
+}
+
+/// Reports a `!` in place of `not`. Returns false for anything else.
+@cold
+priv fn correct_bang(mut p: Parser) -> bool {
+    let found = at_bang(p)
+    if found {
+        suggest(mut p, "Unexpected '!'", "Use 'not' instead.")
+    }
+    found
+}
+
+/// Reports the two tokens at the cursor that stand for `operator`, and consumes the first.
+@cold
+priv fn correct_operator(mut p: Parser, operator: TokenKind) {
+    // Only the first character is marked: `bump` reports a `!` unless it has an error.
+    match operator {
+        .ReservedAnd => suggest(mut p, "Unexpected '&&'", "Use 'and' instead."),
+        .ReservedOr => suggest(mut p, "Unexpected '||'", "Use 'or' instead."),
+        _ => suggest(mut p, "Unexpected '!='", "Use '~=' instead."),
+    }
+    bump(mut p)
+}
+
+/// The operator at the cursor, where `&&`, `||` and `!=` count as what they stand for in Luau.
+@inline
+priv fn binary_operator(p: Parser) -> TokenKind {
+    if peek(p) is .Ampersand | .Pipe | .Error { foreign_operator(p) } else { peek(p) }
+}
+
+@cold
+priv fn foreign_operator(p: Parser) -> TokenKind {
+    let token = p.tokens[p.pos]
     let next = p.tokens[p.pos + 1]
     if next.start != token.end {
         return token.kind
@@ -166,6 +233,7 @@ priv fn binary_operator(p: Parser) -> TokenKind {
 
 /// How tightly an operator holds its left and right operands, or zeros for any other token. An
 /// operator that holds the left one tighter is right associative.
+@inline(always)
 priv fn precedence(operator: TokenKind) -> (u64, u64) {
     match operator {
         .ReservedOr => (1, 1),
@@ -183,6 +251,7 @@ priv fn at_bang(p: Parser) -> bool {
     peek(p) == .Error && p.source[p.tokens[p.pos].start.to_u64()] == '!'
 }
 
+@inline(always)
 priv fn parse_operand(mut p: Parser) {
     match peek(p) {
         .ReservedNil => leaf(mut p, .Nil),
@@ -194,7 +263,7 @@ priv fn parse_operand(mut p: Parser) {
         .BrokenString | .BrokenComment | .BrokenUnicode | .Error => leaf(mut p, .Error),
         .Dot3 => {
             if !p.vararg {
-                problem(mut p, "Cannot use '...' outside of a vararg function")
+                stray_vararg(mut p)
             }
             leaf(mut p, .Vararg)
         }
@@ -203,6 +272,11 @@ priv fn parse_operand(mut p: Parser) {
         .ReservedFunction | .Attribute | .AttributeOpen => parse_function_expression(mut p),
         _ => parse_chain(mut p, false),
     }
+}
+
+@cold
+priv fn stray_vararg(mut p: Parser) {
+    problem(mut p, "Cannot use '...' outside of a vararg function")
 }
 
 priv fn parse_literal(mut p: Parser, k: NodeKind) {
@@ -235,11 +309,11 @@ priv fn parse_if_expression(mut p: Parser) {
         finish(mut p, branch, .ElseIf)
     }
     let last = mark(p)
-    let found = eat(mut p, .ReservedElse)
-    if !found {
-        problem(mut p, "Expected 'else' when parsing if then else expression")
+    if eat(mut p, .ReservedElse) {
+        parse_expression(mut p)
+    } else {
+        parse_without(mut p, "Expected 'else' when parsing if then else expression")
     }
-    parse_after(mut p, found)
     p.depth = depth
     finish(mut p, last, .Else)
     finish(mut p, m, .IfExpr)
@@ -248,20 +322,22 @@ priv fn parse_if_expression(mut p: Parser) {
 priv fn parse_choice(mut p: Parser) {
     bump(mut p)
     parse_condition(mut p)
-    let found = eat(mut p, .ReservedThen)
-    if !found {
-        problem(mut p, "Expected 'then' when parsing if then else expression")
-    }
-    parse_after(mut p, found)
-}
-
-/// The expression that a keyword or `=` introduces. If that was not `found`, the next line belongs
-/// to something else, and only `Missing` is emitted.
-priv fn parse_after(mut p: Parser, found: bool) {
-    if found || !line_break(p) {
+    if eat(mut p, .ReservedThen) {
         parse_expression(mut p)
     } else {
+        parse_without(mut p, "Expected 'then' when parsing if then else expression")
+    }
+}
+
+/// Reports with `message` that the keyword or `=` before an expression is missing, and parses the
+/// expression. The next line belongs to something else, so there only `Missing` is emitted.
+@cold
+priv fn parse_without(mut p: Parser, message: str) {
+    problem(mut p, message)
+    if line_break(p) {
         empty(mut p)
+    } else {
+        parse_expression(mut p)
     }
 }
 
@@ -308,6 +384,7 @@ priv fn parse_interpolation(mut p: Parser) {
 }
 
 /// Suffixes count toward the nesting limit for the same reason as binary operators.
+@inline(always)
 priv fn parse_chain(mut p: Parser, statement: bool) {
     let m = mark(p)
     if peek(p) == .LParen {
@@ -318,7 +395,7 @@ priv fn parse_chain(mut p: Parser, statement: bool) {
     } else if peek(p) == .Name && (statement || !starts_assignment(p)) {
         leaf(mut p, .Name)
     } else {
-        missing(mut p, "Expected an expression")
+        missing_expression(mut p)
         return
     }
     let depth = p.depth
@@ -326,9 +403,15 @@ priv fn parse_chain(mut p: Parser, statement: bool) {
     p.depth = depth
 }
 
+@cold
+priv fn missing_expression(mut p: Parser) {
+    missing(mut p, "Expected an expression")
+}
+
 /// Returns false when no suffix follows. A line break before `(` is an error either way. A
 /// statement still takes it as a call, as Luau does; an expression leaves it to start the next
 /// statement.
+@inline(always)
 priv fn parse_suffix(mut p: Parser, m: Mark, statement: bool) -> bool {
     match peek(p) {
         .Dot => {
@@ -349,14 +432,14 @@ priv fn parse_suffix(mut p: Parser, m: Mark, statement: bool) -> bool {
             }
             if peek(p) == .LParen && line_break(p) {
                 // Only a call can follow a method name, so a `;` would not help.
-                suggest(mut p, AMBIGUOUS_CALL, "Move '(' to the previous line.")
+                ambiguous_call(mut p, "Move '(' to the previous line.")
             }
             parse_arguments(mut p)
             finish(mut p, m, .Call)
         }
         .LParen => {
             if line_break(p) {
-                suggest(mut p, AMBIGUOUS_CALL, "Use ';' to separate statements.")
+                ambiguous_call(mut p, "Use ';' to separate statements.")
                 if !statement {
                     return false
                 }
@@ -374,19 +457,30 @@ priv fn parse_suffix(mut p: Parser, m: Mark, statement: bool) -> bool {
     true
 }
 
-priv const AMBIGUOUS_CALL: str = "Ambiguous syntax: this could be a function call or a new statement"
+@cold
+priv fn ambiguous_call(mut p: Parser, move help: str) {
+    suggest(mut p, "Ambiguous syntax: this could be a function call or a new statement", help)
+}
 
 /// The separator at the cursor and the name after it. `assignable` says that the name can end the
 /// target of an assignment.
+@inline(always)
 priv fn parse_key(mut p: Parser, assignable: bool) {
-    let separator = p.tokens[p.pos]
     bump(mut p)
     if peek(p) == .Name && (assignable || !starts_assignment(p)) {
         leaf(mut p, .Name)
-        return
+    } else {
+        missing_key(mut p)
     }
+}
+
+/// The cursor is past the separator.
+@cold
+priv fn missing_key(mut p: Parser) {
+    let separator = p.tokens[p.after - 1]
     let token = p.tokens[p.pos]
-    let keyword = token.kind != .Name && is_name_start(byte_at(p.source, token.start.to_u64()))
+    // Completion ends the tokens where the typed word starts, so `Eof` can stand on a name.
+    let keyword = !(token.kind is .Name | .Eof) && is_name_start(byte_at(p.source, token.start.to_u64()))
     // `a.end` is an unfinished name such as `a.ending`, but in `a. end` the keyword is real.
     if keyword && token.start == separator.end {
         problem(mut p, "Expected a name, got a reserved word")
@@ -398,6 +492,7 @@ priv fn parse_key(mut p: Parser, assignable: bool) {
 
 /// Whether the current line starts with `name =`. No operand can be followed by `=`, so where one
 /// is due, it is missing and this is the next statement or table field.
+@inline(always)
 priv fn starts_assignment(p: Parser) -> bool {
     line_break(p) && ahead(p) == .Assign
 }
@@ -426,11 +521,11 @@ priv fn parse_field(mut p: Parser) {
         finish(mut p, m, .Field)
         return
     }
-    let found = eat(mut p, .Assign)
-    if !found {
-        problem(mut p, "Expected '=' when parsing table field")
+    if eat(mut p, .Assign) {
+        parse_expression(mut p)
+    } else {
+        parse_without(mut p, "Expected '=' when parsing table field")
     }
-    parse_after(mut p, found)
     finish(mut p, m, .Field)
 }
 

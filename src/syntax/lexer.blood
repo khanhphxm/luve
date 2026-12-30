@@ -3,21 +3,196 @@ namespace luau_lsp
 /// Splits `source`, valid UTF-8 whose length fits a `u32`, into tokens that end with one empty
 /// `Eof`. Only whitespace falls between tokens. Every other byte, including those of comments and
 /// invalid text, belongs to exactly one token.
+///
+/// Reads 64 bytes at a time into masks with one bit per byte. Names, numbers and punctuation whose
+/// first and last byte settle what they are come straight from the masks. The others are special:
+/// `short_string` and then `scan_special` take those one at a time.
+// Masks wrap on purpose. Positions cannot, as `source` fits a `u32`.
+@overflow(wrap)
 priv fn lex(source: [u8]) -> Vec<Token> {
-    let tokens: Vec<Token> = []
+    // Real sources have about six bytes per token, and few have less than four.
+    let tokens: Vec<Token> = Vec.with_capacity(source.len() / 4 + 16)
     // One entry per open brace while inside an interpolated string: true for a hole, false for a
     // plain brace within one.
     let braces: Vec<bool> = []
-    let at: u64 = 0
+    // The last bytes of the source up to index 72, then bytes that are not ASCII. Those are special,
+    // so `scan_special` finds the end.
+    let tail: [u8; 216] = [0xff; 216]
+    for i in 1..=std.num.min(source.len(), 72) {
+        tail[72 - i] = source[source.len() - i]
+    }
+
+    // To index a constant copies all of it in a dev build.
+    let keyword_keys: [u64] = KEYWORD_KEYS
+    let token_kinds: [TokenKind] = TOKEN_KINDS
+
+    let ahead = read_marks(block_at(source, tail, 0), 0, 0)
     loop {
-        while std.bytes.is_space(byte_at(source, at)) {
-            at += 1
+        // Marks take long to make, and each block starts where the one before ends. Made this early,
+        // the next ones are ready when the tokens of this block are.
+        let marks = ahead
+        ahead = read_marks(block_at(source, tail, marks.next), marks.next, marks.next_line)
+        let block = block_at(source, tail, marks.base)
+        let live = std.u64.MAX
+        loop {
+            let special = marks.specials & live
+            let before_special = (special & (0 - special)) - 1
+            let plain = marks.plain & live & before_special
+            while plain != 0 {
+                let bit = plain.trailing_zeros()
+                plain &= plain - 1
+                let last = (marks.lasts >> bit).trailing_zeros()
+                let word = std.bytes.load_u64_le(block, bit)
+                let key = token_key(word, last)
+                let slot = token_slot(key)
+                let keyword = keyword_keys[slot] == key && last < 8
+                let start = marks.base + bit
+                tokens.push(
+                    Token {
+                        kind: token_kinds[if keyword { KEYWORD_KINDS + slot } else { word & 255 }],
+                        start: start.to_u32(),
+                        end: (start + last + 1).to_u32(),
+                        line_before: marks.after_line >> bit & 1 != 0,
+                    },
+                )
+            }
+            if special == 0 {
+                break
+            }
+
+            let bit = special.trailing_zeros()
+            let at = marks.base + bit
+            let line_before = marks.after_line >> bit & 1 != 0
+            let len = short_string(source, at)
+            if len != 0 {
+                tokens.push(Token { kind: .QuotedString, start: at.to_u32(), end: (at + len).to_u32(), line_before })
+                at += len
+            } else if !scan_special(source, mut at, line_before, mut tokens, mut braces) {
+                return tokens
+            }
+            let bit_after = at - marks.base
+            if bit_after >= 64 || marks.joined >> bit_after & 1 != 0 {
+                ahead = read_marks(block_at(source, tail, at), at, 0)
+                break
+            }
+            live = std.u64.MAX << bit_after
         }
+    }
+}
+
+/// 64 bytes to mark, then the rest of a word that starts at the last of them.
+@inline(always)
+@overflow(wrap)
+priv fn block_at(source: [u8], tail: [u8], base: u64) -> [u8] {
+    if base + 72 <= source.len() {
+        source[base..base + 72]
+    } else {
+        let from = base + 72 - source.len()
+        tail[from..from + 72]
+    }
+}
+
+/// What 64 bytes from `base` hold, with one bit per byte. `base` is where a token or the whitespace
+/// before it starts.
+@derive(Copy)
+priv struct Marks {
+    base: u64,
+    /// The first byte of every token but the last one if it touches the end of the block, as that
+    /// one may go on.
+    plain: u64,
+    /// The last byte of every token.
+    lasts: u64,
+    /// The first byte of every token that needs a closer look.
+    specials: u64,
+    /// Every byte with a line feed in the whitespace right before it, if it is not whitespace.
+    after_line: u64,
+    /// Every byte for which the other marks are wrong if a special token ends right before it.
+    joined: u64,
+    /// The base of the next block, and 1 if a line feed lies in the whitespace right before that.
+    next: u64,
+    next_line: u64,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_marks(block: [u8], base: u64, line: u64) -> Marks {
+    let bytes = std.simd.u8x64.load(block, 0)
+    let low = bytes & std.simd.u8x64.splat(15)
+    let high = bytes >> std.simd.u8x64.splat(4)
+    let text = std.simd.u8x64.swizzle(std.simd.u8x64.from_array(TEXT_LOWS), low)
+        & std.simd.u8x64.swizzle(std.simd.u8x64.from_array(TEXT_HIGHS), high)
+    let look = std.simd.u8x64.swizzle(std.simd.u8x64.from_array(LOOK_LOWS), low)
+        & std.simd.u8x64.swizzle(std.simd.u8x64.from_array(LOOK_HIGHS), high)
+    let points = (text == std.simd.u8x64.splat(0)).bitmask()
+    let digits = (text == std.simd.u8x64.splat(DIGIT)).bitmask()
+    let spaces = (text >= std.simd.u8x64.splat(SPACE)).bitmask()
+    let line_feeds = (text >= std.simd.u8x64.splat(LINE_FEED)).bitmask()
+    let names = ~(points | spaces)
+    let openers = (look >= std.simd.u8x64.splat(OPENER)).bitmask()
+    let operators = ~((look == std.simd.u8x64.splat(0)).bitmask() | openers)
+
+    let starts = points | (names & ~(names << 1))
+    // The sum carries through a number to the byte after it, where `.`, `+` or `-` may go on.
+    let numbers = digits & starts
+    let after_numbers = (numbers + names) & ~names
+    let odd_numbers = if after_numbers & operators != 0 { numbers } else { 0 }
+    let odd_operators = operators & (operators | digits) >> 1
+    // A name that fills the block has no last byte in it.
+    let endless = if names == std.u64.MAX { 1 } else { 0 }
+    // The sum carries from a line feed through the whitespace after it to the byte that follows.
+    let carried = spaces + line_feeds + line
+    let after_line = carried & ~spaces
+    let held = ((~spaces >> 63) << 63) >> starts.leading_zeros()
+    let skip = held.trailing_zeros()
+    Marks {
+        base,
+        plain: starts & ~held,
+        lasts: points | (names & ~(names >> 1)),
+        specials: (openers | odd_operators | odd_numbers) & starts | endless,
+        after_line,
+        joined: (names & names << 1) | spaces << 1,
+        next: base + skip,
+        next_line: if held == 0 {
+            // After a line feed, a block of only line feeds adds up to all ones: past the end, yet not below `spaces`.
+            if carried < spaces || line_feeds == std.u64.MAX { 1 } else { 0 }
+        } else {
+            after_line >> (skip & 63) & 1
+        },
+    }
+}
+
+/// The length of the double-quoted string at `start` when it has at most 31 bytes and no backslash
+/// inside, or 0. More than half of all special tokens are such strings.
+@inline(always)
+@overflow(wrap)
+priv fn short_string(source: [u8], start: u64) -> u64 {
+    if start + 33 > source.len() || source[start] != '"' {
+        return 0
+    }
+    let inner = std.simd.u8x32.load(source, start + 1)
+    let quotes = inner == std.simd.u8x32.splat('"')
+    let others = (inner == std.simd.u8x32.splat('\\')) | (inner < std.simd.u8x32.splat(' '))
+    let stops = (quotes | others).bitmask()
+    let last = start + 1 + stops.trailing_zeros().to_u64()
+    if stops != 0 && source[last] == '"' { last + 1 - start } else { 0 }
+}
+
+/// Makes the token at `at` and, if it opens a hole of an interpolated string, every token up to the
+/// end of that string. Returns false once it has made the `Eof`.
+@inline(never)
+priv fn scan_special(source: [u8], mut at: u64, line_before: bool, mut tokens: Vec<Token>, mut braces: Vec<bool>) -> bool {
+    let line = line_before
+    loop {
         let start = at
         let kind = if at < source.len() { scan(source, mut at, mut braces) } else { TokenKind.Eof }
-        tokens.push(Token { kind, start: start.to_u32(), end: at.to_u32() })
-        if kind == .Eof {
-            return tokens
+        tokens.push(Token { kind, start: start.to_u32(), end: at.to_u32(), line_before: line })
+        if kind == .Eof || braces.is_empty() {
+            return kind != .Eof
+        }
+        line = false
+        while std.bytes.is_space(byte_at(source, at)) {
+            line = line || source[at] == '\n'
+            at += 1
         }
     }
 }
@@ -174,64 +349,4 @@ priv fn is_identifier(text: [u8]) -> bool {
         }
     }
     true
-}
-
-/// Contextual keywords such as `type`, `export` and `continue` are names.
-priv fn name_kind(name: [u8]) -> TokenKind {
-    match name[0] {
-        'a' => if name == b"and" { .ReservedAnd } else { .Name },
-        'b' => if name == b"break" { .ReservedBreak } else { .Name },
-        'd' => if name == b"do" { .ReservedDo } else { .Name },
-        'e' => if name == b"end" {
-            .ReservedEnd
-        } else if name == b"else" {
-            .ReservedElse
-        } else if name == b"elseif" {
-            .ReservedElseif
-        } else {
-            .Name
-        },
-        'f' => if name == b"function" {
-            .ReservedFunction
-        } else if name == b"for" {
-            .ReservedFor
-        } else if name == b"false" {
-            .ReservedFalse
-        } else {
-            .Name
-        },
-        'i' => if name == b"if" {
-            .ReservedIf
-        } else if name == b"in" {
-            .ReservedIn
-        } else {
-            .Name
-        },
-        'l' => if name == b"local" { .ReservedLocal } else { .Name },
-        'n' => if name == b"nil" {
-            .ReservedNil
-        } else if name == b"not" {
-            .ReservedNot
-        } else {
-            .Name
-        },
-        'o' => if name == b"or" { .ReservedOr } else { .Name },
-        'r' => if name == b"return" {
-            .ReservedReturn
-        } else if name == b"repeat" {
-            .ReservedRepeat
-        } else {
-            .Name
-        },
-        't' => if name == b"then" {
-            .ReservedThen
-        } else if name == b"true" {
-            .ReservedTrue
-        } else {
-            .Name
-        },
-        'u' => if name == b"until" { .ReservedUntil } else { .Name },
-        'w' => if name == b"while" { .ReservedWhile } else { .Name },
-        _ => .Name,
-    }
 }

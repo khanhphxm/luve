@@ -17,6 +17,8 @@ priv struct Parser {
     source: [u8],
     tokens: [Token],
     pos: u64,
+    /// The kind of the token at `pos`.
+    kind: TokenKind,
     /// One past the last consumed token, so before any comments that precede `pos`.
     after: u64,
     loop_depth: u64,
@@ -24,6 +26,9 @@ priv struct Parser {
     /// Whether an interpolated string around the cursor is still open.
     in_hole: bool,
     depth: u64,
+    /// The first backslash after the start of the token that `has_escape` last had to search from, or
+    /// the end of the source.
+    next_escape: u64,
     /// Set once the nesting limit has skipped the rest of the file, which leaves every enclosing
     /// construct unclosed. Those errors would only repeat the first.
     stopped: bool,
@@ -41,20 +46,24 @@ priv struct Mark {
 /// Builds the syntax tree of a whole file from its tokens, as `lex` returns them. Invalid syntax
 /// ends up in `errors` and in `Error` and `Missing` nodes, never in a missing tree.
 priv fn parse(source: [u8], tokens: [Token], mode: ParseMode) -> Tree {
+    // Only the smallest files have more than 1.25 nodes per token.
+    let capacity = tokens.len() + tokens.len() / 4
     let p = Parser {
         source,
         tokens,
         pos: 0,
+        kind: tokens[0].kind,
         after: 0,
         loop_depth: 0,
         vararg: true,
         in_hole: false,
         depth: 0,
+        next_escape: 0,
         stopped: false,
-        open: [],
+        open: Vec.with_capacity(64),
         tree: Tree {
-            nodes: Vec.with_capacity(tokens.len()),
-            children: Vec.with_capacity(tokens.len()),
+            nodes: Vec.with_capacity(capacity),
+            children: Vec.with_capacity(capacity),
             errors: [],
             root: 0,
             mode,
@@ -73,7 +82,7 @@ priv fn children_of(tree: Tree, node: Node) -> [u32] from { tree } {
 
 @inline
 priv fn peek(p: Parser) -> TokenKind {
-    p.tokens[p.pos].kind
+    p.kind
 }
 
 priv fn ahead(p: Parser) -> TokenKind {
@@ -87,7 +96,17 @@ priv fn word(p: Parser, text: [u8]) -> bool {
     peek(p) == .Name && token_text(p) == text
 }
 
+/// Whether a `\n` lies between the last consumed token and the cursor, maybe in a comment.
+@inline
 priv fn line_break(p: Parser) -> bool {
+    if p.after == p.pos {
+        return p.pos > 0 && p.tokens[p.pos].line_before
+    }
+    breaks_in_comments(p)
+}
+
+@inline(never)
+priv fn breaks_in_comments(p: Parser) -> bool {
     if p.after == 0 {
         return false
     }
@@ -96,18 +115,31 @@ priv fn line_break(p: Parser) -> bool {
     std.bytes.find_byte(p.source, start, end, '\n') < end
 }
 
+@inline(always)
 priv fn bump(mut p: Parser) {
-    match peek(p) {
-        .Eof => return,
-        // Reported this late so that the grammar can say what `!` should have been.
-        .Error => problem(mut p, "Unexpected character"),
-        _ => {}
+    if peek(p) is .Eof | .Error && !can_pass(mut p) {
+        return
     }
     p.pos += 1
     p.after = p.pos
-    settle(mut p)
+    p.kind = p.tokens[p.pos].kind
+    if peek(p) is .Comment | .BlockComment | .BrokenString | .BrokenComment | .BrokenUnicode | .BrokenInterpDoubleBrace {
+        settle(mut p)
+    }
 }
 
+/// Whether there is a token after the one at the cursor, an `Eof` or an `Error`. The latter is
+/// reported this late so that the grammar can say what `!` should have been.
+@cold
+priv fn can_pass(mut p: Parser) -> bool {
+    if peek(p) == .Eof {
+        return false
+    }
+    problem(mut p, "Unexpected character")
+    true
+}
+
+@inline
 priv fn eat(mut p: Parser, k: TokenKind) -> bool {
     if peek(p) != k {
         return false
@@ -151,6 +183,7 @@ priv fn add_error(mut p: Parser, first: u64, end: u64, message: str, move help: 
     })
 }
 
+@cold
 priv fn missing(mut p: Parser, message: str) {
     problem(mut p, message)
     empty(mut p)
@@ -167,6 +200,7 @@ priv fn unexpected(mut p: Parser, message: str) {
 
 /// Guards one level of recursion. When it returns true, the caller owes a `leave`. When it returns
 /// false, it has emitted `Missing` and skipped the rest of the file, and the caller must return.
+@inline
 priv fn enter(mut p: Parser) -> bool {
     if deepen(mut p) {
         return true
@@ -178,17 +212,23 @@ priv fn enter(mut p: Parser) -> bool {
 /// Guards a loop that wraps one mark again and again, which nests the tree without recursion. The
 /// caller restores `depth` after the loop. When it returns false, it has skipped the rest of the
 /// file and emitted nothing, and the loop must end.
+@inline
 priv fn deepen(mut p: Parser) -> bool {
-    if p.depth < MAX_DEPTH {
-        p.depth += 1
-        return true
+    if p.depth >= MAX_DEPTH {
+        skip_rest(mut p)
+        return false
     }
+    p.depth += 1
+    true
+}
+
+@cold
+priv fn skip_rest(mut p: Parser) {
     suggest(mut p, "Exceeded allowed recursion depth", "Simplify the code.")
     while peek(p) != .Eof {
         bump(mut p)
     }
     p.stopped = true
-    false
 }
 
 priv fn leave(mut p: Parser) {
@@ -202,29 +242,55 @@ priv fn mark(p: Parser) -> Mark {
 
 /// Emits a node that starts at `m` and takes every node emitted since as a child. `m` can be used
 /// again to wrap that node in turn.
+// Every node goes through this, and a call costs as much as the work.
+@inline(always)
 priv fn finish(mut p: Parser, m: Mark, k: NodeKind) {
     let end = if p.pos > m.pos { p.after } else { m.pos }
-    let child_start = p.tree.children.len()
-    for i in m.open..p.open.len() {
-        p.tree.children.push(p.open[i])
+    let count = p.open.len() - m.open
+    if count == 0 {
+        emit_childless(mut p, k, m.pos, end)
+        return
     }
-    p.open.truncate(m.open)
-    p.open.push(p.tree.nodes.len().to_u32())
+    let id = p.tree.nodes.len().to_u32()
+    let child_start = p.tree.children.len()
+    p.tree.children.push(p.open[m.open])
+    if count > 1 {
+        for i in m.open + 1..p.open.len() {
+            p.tree.children.push(p.open[i])
+        }
+        p.open.truncate(m.open + 1)
+    }
+    p.open[m.open] = id
     p.tree.nodes.push(Node {
         kind: k,
         first: m.pos.to_u32(),
         end: end.to_u32(),
         child_start: child_start.to_u32(),
-        child_count: (p.tree.children.len() - child_start).to_u32(),
+        child_count: count.to_u32(),
     })
 }
 
-priv fn leaf(mut p: Parser, k: NodeKind) {
-    let m = mark(p)
-    bump(mut p)
-    finish(mut p, m, k)
+@inline
+priv fn emit_childless(mut p: Parser, k: NodeKind, first: u64, end: u64) {
+    p.open.push(p.tree.nodes.len().to_u32())
+    p.tree.nodes.push(Node {
+        kind: k,
+        first: first.to_u32(),
+        end: end.to_u32(),
+        child_start: p.tree.children.len().to_u32(),
+        child_count: 0,
+    })
 }
 
+/// Emits the token at the cursor, which must not be `Eof`, as a node.
+@inline(always)
+priv fn leaf(mut p: Parser, k: NodeKind) {
+    let first = p.pos
+    bump(mut p)
+    emit_childless(mut p, k, first, first + 1)
+}
+
+@inline
 priv fn name(mut p: Parser) {
     if peek(p) == .Name {
         leaf(mut p, .Name)
@@ -277,10 +343,11 @@ priv fn last_kind(p: Parser) -> NodeKind {
 }
 
 priv fn empty(mut p: Parser) {
-    let m = mark(p)
-    finish(mut p, m, .Missing)
+    let at = p.pos
+    emit_childless(mut p, .Missing, at, at)
 }
 
+@cold
 priv fn absent(mut p: Parser, k: TokenKind) {
     // Checked first so that no message is built only to be dropped.
     if can_report(p, p.pos, p.pos + 1) {
@@ -315,8 +382,10 @@ priv fn skip_comments(tokens: [Token], at: u64) -> u64 {
 
 /// Moves off comments onto the next token. A broken one is reported here, before the grammar can
 /// complain about it, so that the error says what is wrong with the token itself.
+@inline(never)
 priv fn settle(mut p: Parser) {
     p.pos = skip_comments(p.tokens, p.pos)
+    p.kind = p.tokens[p.pos].kind
     match peek(p) {
         .BrokenString => {
             let token = p.tokens[p.pos]
