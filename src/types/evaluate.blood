@@ -63,6 +63,34 @@ priv fn flow_expression(mut facts: Inference, document: Document, node: Node) ->
     }
 }
 
+// Expressions nest up to `MAX_DEPTH`, and each level keeps the frames of the functions that evaluate
+// it. The native development backend copies `facts.types` or `facts.types.store` into the frame that
+// lends it to a call, which is 3 KB or 1.5 KB. So those functions lend all of `facts` instead, as to these.
+
+priv fn type_or_unavailable(mut facts: Inference, ty: Option<TypeId>) -> TypeId {
+    ty ?? unavailable_type(mut facts.types.store)
+}
+
+priv fn awaits_type(facts: Inference, ty: TypeId) -> bool {
+    blocked(facts.types.store, ty).is_some()
+}
+
+priv fn called_signature(facts: Inference, callee: TypeId) -> Option<u64> {
+    signature_of(facts.types.store, callee)
+}
+
+priv fn keeps_builtin(facts: Inference, name: str) -> bool {
+    builtin_active(facts.types, name)
+}
+
+priv fn never_returns(facts: Inference, document: Document, call: Node) -> bool {
+    terminating_call(facts.types, document, call)
+}
+
+priv fn is_class(facts: Inference, ty: TypeId) -> bool {
+    class_index(facts.types, ty).is_some()
+}
+
 priv fn visit_values(mut facts: Inference, document: Document, node: Node) {
     for child in children_of(document.tree, node) {
         let _ = flow_expression(mut facts, document, document.tree.nodes[child.to_u64()])
@@ -96,58 +124,20 @@ priv fn flow_read(mut facts: Inference, document: Document, token: u32) -> Optio
 priv fn flow_call(mut facts: Inference, document: Document, node: Node) -> Option<PackId> {
     let target = first_child(document.tree, node)
     let arguments = last_child(document.tree, node)
-    if target.kind == .Name && names_global(document, target, b"require")
-        && builtin_active(facts.types, "require")
-    {
+    if calls_require(facts, document, target) {
         visit_values(mut facts, document, arguments)
         let at = facts.types.imports.sites.lookup(node.first)?
         return facts.types.imports.modules[at.to_u64()].pack
     }
-    if metatable_call(document, node) && builtin_active(facts.types, if arguments.child_count == 1 { "getmetatable" } else { "setmetatable" }) {
+    if calls_metatable_builtin(facts, document, node) {
         return metatable_builtin(mut facts, document, node, arguments)
     }
     let (receiver, callee) = flow_callee(mut facts, document, target)
-    if asserted_condition(facts.types, document, node) is .Some(condition) {
-        let args = expression_list(mut facts, document, arguments)
-        if callee is .Some(ty) { let _ = record_call(mut facts, document, node, ty, receiver, args) }
-        let first = list_item(mut facts, args, 0)
-        refine_condition(mut facts, document, condition, true)
-        let argument = ungrouped(document.tree, condition)
-        let ty = if argument.kind == .Name && target_at(document, argument.first) is .Some(.Bound(id)) {
-            flow_value(facts.flow, id)?
-        } else { narrowed_type(mut facts, document, first?, truthiness(true))? }
-        if callee is .Some(function) && first is .Some(given) {
-            keep_assertion(mut facts, document, node, function, args, given, ty)
-        }
-        let pack = TypePack { head: [PackItem { label: .None, ty }], tail: .Closed }
-        return .Some(add_pack(mut facts.types.store, move pack))
+    if asserted_condition(facts, document, node) is .Some(condition) {
+        return flow_assertion(mut facts, document, node, condition, callee, receiver)
     }
     let .Some(fn_type) = callee else {
-        let function = ungrouped(document.tree, first_child(document.tree, node))
-        if names_global(document, function, b"print")
-            || names_global(document, function, b"type") || names_global(document, function, b"typeof")
-        {
-            visit_values(mut facts, document, arguments)
-        } else if facts.parameters.variables.is_empty() {
-            visit_unknown(mut facts, document, node)
-        } else {
-            let checked = facts.types.mode == .Strict
-            let given = TypePack { head: [], tail: .Closed }
-            // An unresolved API may impose a bound. Do not misrepresent its argument as a
-            // universally quantified parameter just because the signature is not loaded yet.
-            for child in children_of(document.tree, arguments) {
-                let arg = document.tree.nodes[child.to_u64()]
-                if flow_expression(mut facts, document, arg) is .Some(ty) {
-                    if checked { given.head.push(PackItem { label: .None, ty }) }
-                    if facts.types.store.nodes[ty.raw.to_u64()] is .Pending(_) | .Inferred(_) {
-                        unsupported_parameter(mut facts, ty)
-                    }
-                } else {
-                    unsupported_items(mut facts, document, arg)
-                }
-            }
-            if !given.head.is_empty() { keep_unknown(mut facts, document, node, move given) }
-        }
+        flow_unresolved_call(mut facts, document, node)
         return .None
     }
     let fn_id = invoked_type(mut facts, document, fn_type)
@@ -156,42 +146,117 @@ priv fn flow_call(mut facts: Inference, document: Document, node: Node) -> Optio
         let given = argument_list(mut facts, document, arguments, receiver)
         return require_method(mut facts, document, fn_id, variable, move given)
     }
-    let store = facts.types.store
-    if store.nodes[fn_id.raw.to_u64()] is .Pending(_) | .Intersection(_) | .Union(_) || maybe_meta(facts.types, fn_id) {
-        let args = delayed_arguments(mut facts, document, fn_id, arguments, receiver)
-        if receiver.is_none() { observe_insert(mut facts, document, fn_id, args, node.first) }
-        let site = CallSite {
-            token: callee_token(document.tree, target),
-            arguments: last_child_index(document.tree, node),
-            offset: receiver_offset(receiver),
-            check: record_call(mut facts, document, node, fn_type, receiver, args),
-        }
-        // A free parameter can take its upper bound from an overload. Once generalized,
-        // it is no longer a variable that the call can constrain.
-        if facts.types.store.nodes[fn_id.raw.to_u64()] is .Intersection(_)
-            && args.head.any({ item => facts.types.store.nodes[item.ty.raw.to_u64()] is .Inferred(_) })
-            && !has_syntax_error(parsed_file(document), arguments.first, arguments.end)
-        {
-            let choice = choose_overload(mut facts, document, fn_id, args, arguments, site.offset)
-            if choice is .Unique(selected) && signature_of(facts.types.store, selected) is .Some(index) {
-                settle_choice(mut facts, site.check, choice)
-                if site.token is .Some(token) { record_choice(mut facts.types, token, fn_id, choice) }
-                constrain_arguments(mut facts, document, index, args)
-                return .Some(facts.types.store.functions[index].returns)
+    if awaits_callee(facts, fn_id) {
+        return .Some(flow_deferred_call(mut facts, document, node, fn_type, fn_id, receiver))
+    }
+    flow_known_call(mut facts, document, node, fn_type, fn_id, receiver)
+}
+
+priv fn calls_require(facts: Inference, document: Document, target: Node) -> bool {
+    target.kind == .Name && names_global(document, target, b"require") && keeps_builtin(facts, "require")
+}
+
+/// Whether what `callee` returns can only be told once more of the file is inferred.
+priv fn awaits_callee(facts: Inference, callee: TypeId) -> bool {
+    facts.types.store.nodes[callee.raw.to_u64()] is .Pending(_) | .Intersection(_) | .Union(_) || maybe_meta(facts.types, callee)
+}
+
+/// For a call of the global `assert`, which checks `condition`.
+priv fn flow_assertion(
+    mut facts: Inference, document: Document, node: Node, condition: Node, callee: Option<TypeId>, receiver: Option<TypeId>,
+) -> Option<PackId> {
+    let arguments = last_child(document.tree, node)
+    let args = expression_list(mut facts, document, arguments)
+    if callee is .Some(ty) { let _ = record_call(mut facts, document, node, ty, receiver, args) }
+    let first = list_item(mut facts, args, 0)
+    refine_condition(mut facts, document, condition, true)
+    let argument = ungrouped(document.tree, condition)
+    let ty = if argument.kind == .Name && target_at(document, argument.first) is .Some(.Bound(id)) {
+        flow_value(facts.flow, id)?
+    } else { narrowed_type(mut facts, document, first?, truthiness(true))? }
+    if callee is .Some(function) && first is .Some(given) {
+        keep_assertion(mut facts, document, node, function, args, given, ty)
+    }
+    let pack = TypePack { head: [PackItem { label: .None, ty }], tail: .Closed }
+    .Some(add_pack(mut facts.types.store, move pack))
+}
+
+/// For a callee without a type.
+priv fn flow_unresolved_call(mut facts: Inference, document: Document, node: Node) {
+    let arguments = last_child(document.tree, node)
+    let function = ungrouped(document.tree, first_child(document.tree, node))
+    if names_global(document, function, b"print")
+        || names_global(document, function, b"type") || names_global(document, function, b"typeof")
+    {
+        visit_values(mut facts, document, arguments)
+    } else if facts.parameters.variables.is_empty() {
+        visit_unknown(mut facts, document, node)
+    } else {
+        let checked = facts.types.mode == .Strict
+        let given = TypePack { head: [], tail: .Closed }
+        // An unresolved API may impose a bound. Do not misrepresent its argument as a
+        // universally quantified parameter just because the signature is not loaded yet.
+        for child in children_of(document.tree, arguments) {
+            let arg = document.tree.nodes[child.to_u64()]
+            if flow_expression(mut facts, document, arg) is .Some(ty) {
+                if checked { given.head.push(PackItem { label: .None, ty }) }
+                if facts.types.store.nodes[ty.raw.to_u64()] is .Pending(_) | .Inferred(_) {
+                    unsupported_parameter(mut facts, ty)
+                }
+            } else {
+                unsupported_items(mut facts, document, arg)
             }
         }
-        return .Some(pending_invocation(mut facts, fn_id, move args, node.first, .Some(site)))
+        if !given.head.is_empty() { keep_unknown(mut facts, document, node, move given) }
     }
-    let .Some(index) = signature_of(store, fn_id) else {
+}
+
+/// For a callee that `awaits_callee`, or that has to be chosen from an overload.
+priv fn flow_deferred_call(
+    mut facts: Inference, document: Document, node: Node, fn_type: TypeId, fn_id: TypeId, receiver: Option<TypeId>,
+) -> PackId {
+    let arguments = last_child(document.tree, node)
+    let args = delayed_arguments(mut facts, document, fn_id, arguments, receiver)
+    if receiver.is_none() { observe_insert(mut facts, document, fn_id, args, node.first) }
+    let site = CallSite {
+        token: callee_token(document.tree, first_child(document.tree, node)),
+        arguments: last_child_index(document.tree, node),
+        offset: receiver_offset(receiver),
+        check: record_call(mut facts, document, node, fn_type, receiver, args),
+    }
+    // A free parameter can take its upper bound from an overload. Once generalized,
+    // it is no longer a variable that the call can constrain.
+    if facts.types.store.nodes[fn_id.raw.to_u64()] is .Intersection(_)
+        && args.head.any({ item => facts.types.store.nodes[item.ty.raw.to_u64()] is .Inferred(_) })
+        && !has_syntax_error(parsed_file(document), arguments.first, arguments.end)
+    {
+        let choice = choose_overload(mut facts, document, fn_id, args, arguments, site.offset)
+        if choice is .Unique(selected) && called_signature(facts, selected) is .Some(index) {
+            settle_choice(mut facts, site.check, choice)
+            if site.token is .Some(token) { record_choice(mut facts.types, token, fn_id, choice) }
+            constrain_arguments(mut facts, document, index, args)
+            return facts.types.store.functions[index].returns
+        }
+    }
+    pending_invocation(mut facts, fn_id, move args, node.first, .Some(site))
+}
+
+/// For a callee that is a single function, or cannot be called.
+priv fn flow_known_call(
+    mut facts: Inference, document: Document, node: Node, fn_type: TypeId, fn_id: TypeId, receiver: Option<TypeId>,
+) -> Option<PackId> {
+    let target = first_child(document.tree, node)
+    let arguments = last_child(document.tree, node)
+    let .Some(index) = called_signature(facts, fn_id) else {
         unsupported_parameter(mut facts, fn_id)
         visit_arguments(mut facts, document, node, fn_type, receiver)
         return .None
     }
-    let params = store.functions[index].parameters
-    let returns = store.functions[index].returns
-    let special = store.functions[index].builtin != .Ordinary || store.functions[index].engine_call == .FromExisting
-    let generic = polymorphic(store.functions[index])
-    let args = if !store.functions[index].inferred.is_empty() {
+    let params = facts.types.store.functions[index].parameters
+    let returns = facts.types.store.functions[index].returns
+    let special = facts.types.store.functions[index].builtin != .Ordinary || facts.types.store.functions[index].engine_call == .FromExisting
+    let generic = polymorphic(facts.types.store.functions[index])
+    let args = if !facts.types.store.functions[index].inferred.is_empty() {
         delayed_arguments(mut facts, document, fn_id, arguments, receiver)
     } else {
         expect_list(mut facts, document, arguments, params, receiver_offset(receiver), .Argument, .Some(index))
@@ -286,7 +351,7 @@ priv fn flow_statement(mut facts: Inference, document: Document, node: Node) -> 
                     } else {
                         context_method(mut facts, document, target, body, member)
                     }
-                    if owner is .Some(ty) && name.kind == .Name && (awaiting_write(facts, ty) || blocked(facts.types.store, ty).is_some()) {
+                    if owner is .Some(ty) && name.kind == .Name && (awaiting_write(facts, ty) || awaits_type(facts, ty)) {
                         let signature = body_signature(facts, document, node)
                         record_write(mut facts, document, ty, .Name(name.first), name.first, signature)
                     }
@@ -306,7 +371,7 @@ priv fn flow_statement(mut facts: Inference, document: Document, node: Node) -> 
             let call = first_child(tree, node)
             if call.kind == .Call {
                 let _ = flow_call(mut facts, document, call)
-                if terminating_call(facts.types, document, call) { return .Throw }
+                if never_returns(facts, document, call) { return .Throw }
             } else {
                 let _ = flow_expression(mut facts, document, call)
             }
