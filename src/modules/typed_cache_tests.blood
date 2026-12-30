@@ -1,0 +1,280 @@
+namespace luau_lsp
+
+priv const KEPT_OTHER: str = "file:///w/Other.luau"
+priv const KEPT_MODULE: str = "file:///w/Module.luau"
+priv const KEPT_USE: str = "--!strict\nlocal got = require('./Module').value\nreturn got"
+priv const KEPT_USE_URI: str = "file:///w/Use.luau"
+
+/// The hover on the name that the second line of `uri` declares, and whether it was answered from
+/// types that were kept while the user was in another document. Only those have been measured.
+priv fn revisit(mut server: Server, uri: str) -> (str, bool)
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error, std.json.Bad }
+{
+    let shown = imported_hover(mut server, uri, 1, 6)? ?? "-"
+    let .Some(active) = server.hover_cache else { assert false }
+    assert active.uri == uri
+    (move shown, active.bytes != 0)
+}
+
+priv fn problem_messages(mut server: Server, uri: str) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let found = document_problems(
+        mut server.documents, server.roots, mut server.typed, mut server.maps, mut server.hover_cache, .Utf16, uri,
+    )?
+    let .Some(problems) = found else { assert false }
+    [item.message.clone() for item in problems.diagnostics]
+}
+
+/// Main, which shows the value of a module on disk, and another document that the user went on to.
+priv fn left_main() -> Server
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { std.sys.IoError, std.NotFound, jsonrpc.Error, std.json.Bad }
+{
+    let server = searched_server([
+        ("/w/Main.luau", KEPT_USE.clone()),
+        ("/w/Module.luau", "return { value = 1 }"),
+        ("/w/Other.luau", "\nlocal other = true"),
+        ("/w/lib/Module.luau", "return { value = 'text' }"),
+    ], ["/w/Main.luau", "/w/Other.luau"])?
+    assert revisit(mut server, TYPE_MAIN)? == ("got: number", false)
+    assert revisit(mut server, KEPT_OTHER)?.0 == "other: boolean"
+    server
+}
+
+test "every document in a round of eight keeps its types until the user is back" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let files: Vec<(str, str)> = [("/w/Module.luau", "return { value = 1 }")]
+        let open: Vec<str> = []
+        for i in 0..8 {
+            files.push(("/w/Use$i.luau", KEPT_USE.clone()))
+            open.push("/w/Use$i.luau")
+        }
+        let server = searched_server(files, open)?
+        let uris = ["file:///w/Use$i.luau" for i in 0..8]
+        for uri in uris { assert revisit(mut server, uri)? == ("got: number", false) }
+        for uri in uris { assert revisit(mut server, uri)? == ("got: number", true) }
+        // A pass over the whole workspace is not the user moving on.
+        let _ = workspace_reports(mut server, [])?
+        for uri in uris { assert revisit(mut server, uri)? == ("got: number", true) }
+    }
+}
+
+test "types kept for a document follow what changed while the user was away" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let untouched = left_main()?
+        assert revisit(mut untouched, TYPE_MAIN)? == ("got: number", true)
+
+        let unsaved = left_main()?
+        notify(mut unsaved, did_open(KEPT_MODULE, 1, "return { value = 'text' }"))
+        assert revisit(mut unsaved, TYPE_MAIN)? == ("got: string", false)
+        assert revisit(mut unsaved, KEPT_OTHER)? == ("other: boolean", true)
+        notify(mut unsaved, did_change(KEPT_MODULE, 2, "return { value = true }"))
+        assert revisit(mut unsaved, TYPE_MAIN)? == ("got: boolean", false)
+
+        // Nothing announces the next two.
+        let saved = left_main()?
+        std.sys.write_text("/w/Module.luau", "return { value = 'on disk' }")?
+        assert revisit(mut saved, TYPE_MAIN)? == ("got: string", false)
+
+        let gone = left_main()?
+        std.sys.Fs.remove("/w/Module.luau")?
+        assert revisit(mut gone, TYPE_MAIN)?.0 != "got: number"
+    }
+}
+
+test "types kept for a document end with its text, even under the same version" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let edited = left_main()?
+        notify(mut edited, did_change(TYPE_MAIN, 2, "--!strict\\nlocal got = 'edited'"))
+        assert revisit(mut edited, TYPE_MAIN)?.0 == "got: string"
+
+        let reopened = left_main()?
+        // Publishing the reports would turn to Main in between.
+        reopened.pull_diagnostics = true
+        notify(mut reopened, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"$TYPE_MAIN\"}}}")
+        notify(mut reopened, did_open(TYPE_MAIN, 1, "--!strict\\nlocal got = 'again'"))
+        assert revisit(mut reopened, KEPT_OTHER)?.0 == "other: boolean"
+        assert revisit(mut reopened, TYPE_MAIN)?.0 == "got: string"
+    }
+}
+
+test "types kept for a document follow its settings and the instances from Studio" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = studio_server(STUDIO_LINE)?
+        insert_document(mut server.documents, KEPT_OTHER.clone(), 1, "\nlocal other = true")
+        for class_name in ["Folder", "Part"] {
+            let shown = engine_hover("found: $class_name")?
+            assert sent_studio(mut server, studio_json("FromStudio", class_name, ""))
+            assert revisit(mut server, TYPE_MAIN)? == (shown.clone(), false)
+            let _ = revisit(mut server, KEPT_OTHER)?
+            assert revisit(mut server, TYPE_MAIN)? == (shown.clone(), true)
+            let _ = revisit(mut server, KEPT_OTHER)?
+        }
+        // No notification comes with this one.
+        std.sys.write_text("/w/luau-lsp.json", "{\"environment\":\"standard\"}")?
+        let (shown, kept) = revisit(mut server, TYPE_MAIN)?
+        assert !kept && !shown.contains("Roblox")
+    }
+}
+
+test "a broken document is still reported without its damage after the user was away" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let source = "--!strict\nlocal text: string = 1\nlocal = 2\nreturn text"
+        let server = searched_server(
+            [("/w/Main.luau", move source), ("/w/Other.luau", "\nlocal other = true")], ["/w/Main.luau", "/w/Other.luau"],
+        )?
+        let before = problem_messages(mut server, TYPE_MAIN)?
+        assert before.len() > 1
+        let _ = revisit(mut server, TYPE_MAIN)?
+        let _ = revisit(mut server, KEPT_OTHER)?
+        focus_types(mut server, TYPE_MAIN)
+        assert server.hover_cache.is_some()
+        assert problem_messages(mut server, TYPE_MAIN)? == before
+    }
+}
+
+/// 32 small documents, and the server that they are open in.
+priv fn many_open() -> (Server, Vec<str>) fails { std.sys.IoError } {
+    let server = server_in(.Running)?
+    let uris = ["file:///w/Use$i.luau" for i in 0..32]
+    for uri in uris { insert_document(mut server.documents, uri.clone(), 1, "\nlocal got = 1") }
+    (move server, move uris)
+}
+
+priv fn open_long(mut server: Server, uri: str) fails { std.Malformed } {
+    let text = std.bytes.Bytes.from_vec(Vec.filled(1_500_000, ' ')).to_str()?
+    insert_document(mut server.documents, uri.clone(), 1, move text)
+}
+
+test "a report on every open document pushes out no types that the user needed" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let (server, uris) = many_open()?
+        server.pull_diagnostics = true
+        open_long(mut server, "file:///w/Long.luau")?
+        let _ = revisit(mut server, uris[0])?
+        for i in 1..uris.len() {
+            let .Result { .. } = ask_here(mut server, "diagnostic", uris[i], "null", "null")? else { assert false }
+        }
+        assert server.parked.entries.len() == 1
+        assert revisit(mut server, uris[0])? == ("got: number", true)
+        // The report itself does not end what an earlier question began.
+        let .Result { .. } = ask_here(mut server, "diagnostic", uris[0], "null", "null")? else { assert false }
+        let _ = revisit(mut server, uris[1])?
+        assert revisit(mut server, uris[0])? == ("got: number", true)
+    }
+}
+
+test "the more text is open, the fewer types are kept" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let (server, uris) = many_open()?
+        for uri in uris { let _ = revisit(mut server, uri)? }
+        let before = server.parked.bytes
+        for i in 0..3 {
+            open_long(mut server, "file:///w/Long$i.luau")?
+            // The last two take turns, so that each is the one that the user just left.
+            assert revisit(mut server, uris[30 + i % 2])?.1
+            assert server.parked.bytes < before
+            before = server.parked.bytes
+        }
+    }
+}
+
+/// How many times the server holds types of the document at `uri`.
+priv fn held_types(server: Server, uri: str) -> u64 {
+    let held: u64 = if server.hover_cache is .Some(active) && active.uri == uri { 1 } else { 0 }
+    for types in server.parked.entries { if types.uri == uri { held += 1 } }
+    held
+}
+
+test "types end with their document however often one of its actions was resolved from another" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for pull in [false, true] {
+            for rounds in [4u64, 2, 1] {
+                let server = resolving_server()?
+                server.pull_diagnostics = pull
+                insert_document(mut server.documents, KEPT_OTHER.clone(), 1, "\nlocal other = true")
+                let listed = listed_action(mut server, "source")?
+                for _ in 0..rounds {
+                    assert revisit(mut server, KEPT_OTHER)?.0 == "other: boolean"
+                    assert resolve_code(mut server, listed)? == 0
+                }
+                notify(mut server, did_close(IMPORTER))
+                notify(mut server, did_open(IMPORTER, 1, "local RunService = 1"))
+                assert imported_hover(mut server, IMPORTER, 0, 6)? == .Some("RunService: number")
+                assert held_types(server, IMPORTER) == 1
+                assert resolve_code(mut server, listed)? == CONTENT_MODIFIED
+                // Resolving is about the document of the action, so the other one was only left.
+                assert revisit(mut server, KEPT_OTHER)? == ("other: boolean", true)
+            }
+        }
+    }
+}
+
+test "new settings leave one set of types for each document that was used since" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = left_main()?
+        project_changed(mut server)
+        let uris = [KEPT_OTHER, TYPE_MAIN]
+        for uri in uris { let _ = revisit(mut server, uri)? }
+        let _ = studio_frames(mut server)?
+        for uri in uris { assert held_types(server, uri) == 1 }
+        for uri in uris {
+            assert revisit(mut server, uri)?.1
+            assert held_types(server, uri) == 1
+        }
+    }
+}
+
+test "types that only completion began are finished or dropped like any others" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = resolving_server()?
+        insert_document(mut server.documents, KEPT_OTHER.clone(), 1, "\nlocal other = true")
+        insert_document(mut server.documents, KEPT_USE_URI.clone(), 1, "\nlocal x = math.floor(1)")
+        let .Result { .. } = ask_here(mut server, "completion", KEPT_USE_URI, "{\"line\":1,\"character\":15}", "null")? else {
+            assert false
+        }
+        assert server.hover_cache is .Some(begun) && begun.uri == KEPT_USE_URI && !begun.inferred
+        let _ = revisit(mut server, KEPT_OTHER)?
+        assert held_types(server, KEPT_USE_URI) == 1
+        project_changed(mut server)
+        let .Result { .. } = ask_here(mut server, "completion", KEPT_USE_URI, "{\"line\":1,\"character\":15}", "null")? else {
+            assert false
+        }
+        let _ = revisit(mut server, KEPT_OTHER)?
+        let _ = studio_frames(mut server)?
+        assert held_types(server, KEPT_USE_URI) == 1
+        assert revisit(mut server, KEPT_USE_URI)?.0 == "x: number"
+        notify(mut server, did_close(KEPT_USE_URI))
+        assert held_types(server, KEPT_USE_URI) == 0
+        notify(mut server, did_open(KEPT_USE_URI, 1, "\\nlocal x = 'text'"))
+        assert revisit(mut server, KEPT_USE_URI)?.0 == "x: string"
+    }
+}
+
+test "types that are kept stay within what the open text leaves for them" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        let uris: Vec<str> = []
+        for i in 0..32 {
+            uris.push("file:///w/Use$i.luau")
+            insert_document(mut server.documents, uris[i].clone(), 1, "\nlocal got = $i")
+        }
+        for uri in uris { let _ = revisit(mut server, uri)? }
+        let few = server.parked.bytes
+        assert few > MIN_PARKED_BYTES && few <= MAX_PARKED_BYTES
+        let long = std.bytes.Bytes.from_vec(Vec.filled(1_500_000, ' ')).to_str()?
+        insert_document(mut server.documents, "file:///w/Long.luau", 1, move long)
+        assert revisit(mut server, uris[30])?.1
+        assert server.parked.bytes <= MIN_PARKED_BYTES
+        assert revisit(mut server, uris[31])? == ("got: number", true)
+        assert revisit(mut server, uris[0])? == ("got: number", false)
+        for uri in uris {
+            notify(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"}}}")
+        }
+        assert server.parked.entries.is_empty() && server.parked.bytes == 0
+        assert server.hover_cache.is_none()
+    }
+}

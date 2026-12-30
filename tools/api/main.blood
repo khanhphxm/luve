@@ -53,7 +53,8 @@ priv fn snapshot(build: str, version: str, bytes: [u8]) -> str fails { std.json.
     }
     let root = std.json.Cursor.new(bytes)
     let classes = root.field("Classes")?
-    let rows: Vec<str> = []
+    let known: Vec<ApiClass> = []
+    let places: Map<str, u64> = Map.new()
     while classes.next_elem()? is .Some(class) {
         let name = column(class, "Name")?
         let base = column(class, "Superclass")?
@@ -63,10 +64,28 @@ priv fn snapshot(build: str, version: str, bytes: [u8]) -> str fails { std.json.
         if tags.contains("NotCreatable") { bits += 2 }
         if tags.contains("Deprecated") { bits += 4 }
         let parent = if base == "<<<ROOT>>>" { "" } else { base }
-        let row = "$name|$parent|$bits"
-        let members = class.field("Members")?
-        while members.next_elem()? is .Some(member) { append_member(mut row, member)? }
+        let list = class.field("Members")?
+        let members: Vec<ApiMember> = []
+        while list.next_elem()? is .Some(member) {
+            if api_member(member)? is .Some(found) { members.push(move found) }
+        }
+        places.insert(name.clone(), known.len())
+        known.push(ApiClass { name, parent, bits, members })
+    }
+    let rows: Vec<str> = []
+    let services: Vec<str> = []
+    for class in known {
+        let row = "${class.name}|${class.parent}|${class.bits}"
+        for member in class.members {
+            let flags = member.flags
+            if declares(known, places, class.parent, member.name) { flags += 256 }
+            row.push(";${member.label}$flags|${member.name}|${member.types}")
+        }
         rows.push(move row)
+        // A service is also a field of the data model, unless a member there has its name.
+        if class.bits & 1 != 0 && !declares(known, places, "DataModel", class.name) {
+            services.push("${class.name}|${class.parent}")
+        }
     }
     let enums = root.field("Enums")?
     let items: Vec<str> = []
@@ -85,6 +104,7 @@ priv fn snapshot(build: str, version: str, bytes: [u8]) -> str fails { std.json.
     let text = "namespace luau_lsp\n\n// Studio API facts: https://setup.rbxcdn.com/$build-API-Dump.json\n\n"
     text.push("priv const STUDIO_BUILD: str = \"$build\"\npriv const STUDIO_VERSION: str = \"$version\"\n")
     emit(mut text, "CLASS", move rows)?
+    emit(mut text, "SERVICE", move services)?
     emit(mut text, "ENUM", move items)?
     text
 }
@@ -96,9 +116,33 @@ priv fn emit(mut out: str, group: str, move rows: Vec<str>) fails { BadSnapshot 
         let y = b.find("|") ?? b.len()
         std.text.cmp(a[..x], b[..y])
     })
-    out.push("\npriv const ${group}_ROWS: [str; ${rows.len()}] = [\n")
-    for row in rows { out.push("    r##\"$row\"##,\n") }
-    out.push("]\n")
+    out.push("\npriv const ${group}_ROWS: ApiRows = ApiRows {\n    text: r##\"")
+    out.push(std.text.join(rows, "\n"))
+    out.push("\"##,\n}\n")
+}
+
+priv struct ApiClass {
+    name: str,
+    parent: str,
+    bits: u64,
+    members: Vec<ApiMember>,
+}
+
+priv struct ApiMember {
+    label: str,
+    flags: u64,
+    name: str,
+    types: str,
+}
+
+/// Whether `class` or any of its ancestors has a row for the member `name`.
+priv fn declares(known: Vec<ApiClass>, places: Map<str, u64>, class: str, name: str) -> bool {
+    let above: view str = class
+    while places.lookup(above) is .Some(place) {
+        for member in known[place].members { if member.name == name { return true } }
+        above = known[place].parent
+    }
+    false
 }
 
 priv fn column(obj: std.json.Cursor, key: str) -> str fails { std.json.Bad, BadSnapshot } {
@@ -128,17 +172,17 @@ priv fn level(value: str) -> u64 fails { BadSnapshot } {
     }
 }
 
-priv fn append_member(mut row: str, member: std.json.Cursor) fails { std.json.Bad, BadSnapshot } {
+priv fn api_member(member: std.json.Cursor) -> Option<ApiMember> fails { std.json.Bad, BadSnapshot } {
     let security = member.field("Security")?
     let tags = tag_list(member)?
-    if tags.contains("NotScriptable") { return }
+    if tags.contains("NotScriptable") { return .None }
     let (read, write) = if security.kind()? is .Object {
         (level(security.field("Read")?.as_str()?)?, level(security.field("Write")?.as_str()?)?)
     } else {
         let required = level(security.as_str()?)?
         (required, required)
     }
-    if read >= 4 && write >= 4 { return }
+    if read >= 4 && write >= 4 { return .None }
     let flags = read + (if tags.contains("ReadOnly") { 7 } else { write }) * 8
     if tags.contains("Deprecated") { flags += 64 }
     if tags.contains("Hidden") { flags += 128 }
@@ -150,31 +194,32 @@ priv fn append_member(mut row: str, member: std.json.Cursor) fails { std.json.Ba
         _ => fail BadSnapshot {},
     }
     let name = column(member, "Name")?
-    row.push(";$label$flags|$name|")
     if label == "P" {
-        row.push(type_name(member.field("ValueType")?.decode<ApiType>()?)?)
-        return
+        let types = type_name(member.field("ValueType")?.decode<ApiType>()?)?
+        return .Some(ApiMember { label, flags, name, types })
     }
+    let types = ""
     if member.opt_field("ReturnType")? is .Some(result) {
         if result.kind()? is .Array {
-            row.push("(")
+            types.push("(")
             let list = result
             let comma = false
             while list.next_elem()? is .Some(item) {
-                if comma { row.push(",") }
-                row.push(type_name(item.decode<ApiType>()?)?)
+                if comma { types.push(",") }
+                types.push(type_name(item.decode<ApiType>()?)?)
                 comma = true
             }
-            row.push(")")
-        } else { row.push(type_name(result.decode<ApiType>()?)?) }
-    } else { row.push("()") }
+            types.push(")")
+        } else { types.push(type_name(result.decode<ApiType>()?)?) }
+    } else { types.push("()") }
     let params = member.field("Parameters")?
     while params.next_elem()? is .Some(param) {
         let key = column(param, "Name")?
         let ty = type_name(param.field("Type")?.decode<ApiType>()?)?
-        row.push("|$key|$ty")
-        if !ty.ends_with("?") && !ty.starts_with("...") && ty != "any" && param.opt_field("Default")?.is_some() { row.push("?") }
+        types.push("|$key|$ty")
+        if !ty.ends_with("?") && !ty.starts_with("...") && ty != "any" && param.opt_field("Default")?.is_some() { types.push("?") }
     }
+    .Some(ApiMember { label, flags, name, types })
 }
 
 priv fn type_name(ty: ApiType) -> str fails { BadSnapshot } {

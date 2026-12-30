@@ -1,0 +1,133 @@
+namespace luau_lsp
+
+/// One completion at the `^` in `marked`, and the problems of the document after it.
+priv struct MemberAnswer {
+    items: str,
+    problems: str,
+    /// Whether completion needed the types of the whole document.
+    inferred: bool,
+}
+
+/// With `solved`, the document has all of its types before completion asks for any.
+priv fn member_answer(marked: str, settings: str, solved: bool) -> MemberAnswer
+    fails { std.sys.IoError, NotFound, jsonrpc.Error, jsonrpc.RpcError }
+{
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let (text, place) = split_caret(marked)?
+        let server = searched_server([
+            ("/w/luau-lsp.json", settings.clone()),
+            ("/w/defs.d.luau", "$AMBIENT_DEFINITIONS\ndeclare Vector2: { own: number }"),
+            ("/w/Module.luau", "return { value = 1 }"),
+            ("/w/Main.luau", move text),
+        ], ["/w/Main.luau"])?
+        server.snippets = true
+        if solved { let _ = problem_messages(mut server, TYPE_MAIN)? }
+        let position = "{\"line\":${place.line},\"character\":${place.character}}"
+        let .Result { raw } = ask_here(mut server, "completion", TYPE_MAIN, position, "null")? else { assert false }
+        let .Some(cache) = server.hover_cache else { assert false }
+        let inferred = cache.inferred
+        let problems = std.text.join(problem_messages(mut server, TYPE_MAIN)?, "\n")
+        MemberAnswer { items: move raw, problems, inferred }
+    }
+}
+
+priv const MEMBER_ROBLOX: str = r#"{"environment":"roblox","types":{"disabledGlobals":["math.floor","game.PlaceId"]}}"#
+priv const MEMBER_REPLACED: str = r#"{"environment":"roblox","types":{"definitions":["defs.d.luau"]}}"#
+
+test "members of a global are the same before and after the document is inferred" {
+    for marked in [
+        "local x = math.f^",
+        "local x = 1 + math.a^",
+        "local x = (math.a^)",
+        "math.a^(1)",
+        "local a, b = 1, table.c^",
+        "local x\nx = string.f^",
+        "local function f() return math.a^ end",
+        "return game:G^()",
+        "game:^GetService(\"Players\")",
+        "game:GetS^(\"Players\")",
+        "local x = game.^PlaceId",
+        "local x = Vector3.^new(1)",
+        "local x = Enum.M^",
+        "local x = script.P^",
+        "local m = math\nm.extra = 1\nlocal x = math.^extra",
+        "function math.extra() end\nlocal x = math.^extra",
+        "if typeof(game) == 'string' then local x = game.W^ end",
+        "local got: string = require('./Module').value\nlocal x = Instance.n^",
+        "--!strict\nlocal n: string = 1\nlocal p = workspace:F^('a')\nreturn n, p, workspace.Name, game.Players",
+    ] {
+        let cold = member_answer(marked, MEMBER_ROBLOX, false)?
+        let warm = member_answer(marked, MEMBER_ROBLOX, true)?
+        assert !cold.inferred && warm.inferred
+        assert cold.items == warm.items
+        assert cold.items.contains("\"label\"")
+        assert cold.problems == warm.problems
+    }
+}
+
+test "members that something else can decide wait for the types of the document" {
+    for marked in [
+        // Not a global, or one that the file replaces.
+        "local math = { mine = 1 }\nlocal x = math.m^",
+        "math = { mine = 1 }\nlocal x = math.m^",
+        "local x = math.pi.a^",
+        "local x = (math).a^",
+        "local x = missing.a^",
+        "local x = settings.v^",
+        "local x = Vector2.o^",
+        "local x = print.a^",
+        // What fits comes first.
+        "local x: number = math.a^",
+        "local t: { v: number } = { v = math.a^ }",
+        "local t: { number } = { math.a^ }",
+        "local function f(): number return math.a^ end",
+        "local f: () -> number = function() return math.a^ end",
+        "local function f(n: number) end\nf(math.a^)",
+        "local function f(n: number) end\nf((math.a^))",
+        "local x: number = if true then math.a^ else 1",
+        "local x = 1 == math.a^",
+        "local t: { v: number } = { v = 1 }\nt.v = math.a^",
+        "local x: number\nx = math.a^",
+        "local x: string, y: number = '', math.a^",
+        // Visited in another way, or damaged.
+        "local x: typeof(math.a^)",
+        "type function f() return math.a^ end",
+        "local x = math.^",
+        "local x = math.a^\nlocal = 1",
+    ] {
+        for settings in [MEMBER_REPLACED, AMBIENT_SETTINGS] {
+            let cold = member_answer(marked, settings, false)?
+            let warm = member_answer(marked, settings, true)?
+            assert cold.inferred && cold.items == warm.items && cold.problems == warm.problems
+        }
+    }
+}
+
+test "an environment that completion left behind follows the text and the settings" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server([
+            ("/w/luau-lsp.json", "{\"environment\":\"roblox\"}"),
+            ("/w/Main.luau", "\nlocal got = game.Workspace"),
+            ("/w/Other.luau", "\nlocal other = true"),
+        ], ["/w/Main.luau", "/w/Other.luau"])?
+        let members = r#"{"line":1,"character":17}"#
+        let .Result { raw: first } = ask_here(mut server, "completion", TYPE_MAIN, members, "null")? else { assert false }
+        let .Some(started) = server.hover_cache else { assert false }
+        assert !started.inferred
+        // Another document in between, and then the rest of the types of this one.
+        assert revisit(mut server, KEPT_OTHER)?.0 == "other: boolean"
+        assert revisit(mut server, TYPE_MAIN)? == (engine_hover("got: Workspace")?, false)
+        let .Result { raw: again } = ask_here(mut server, "completion", TYPE_MAIN, members, "null")? else { assert false }
+        assert first == again
+
+        notify(mut server, did_change(TYPE_MAIN, 2, "\\nlocal got = game.Players"))
+        let _ = ask_here(mut server, "completion", TYPE_MAIN, members, "null")?
+        std.sys.write_text("/w/luau-lsp.json", "{\"environment\":\"standard\"}")?
+        let .Result { raw: standard } = ask_here(mut server, "completion", TYPE_MAIN, members, "null")? else { assert false }
+        assert std.json.decode<OfferedList>(standard)?.items.is_empty() && !std.json.decode<OfferedList>(first)?.items.is_empty()
+        std.sys.write_text("/w/luau-lsp.json", "{\"environment\":\"roblox\"}")?
+        let _ = ask_here(mut server, "completion", TYPE_MAIN, members, "null")?
+        notify(mut server, did_change(TYPE_MAIN, 3, "\\nlocal got = 'edited'"))
+        assert revisit(mut server, TYPE_MAIN)?.0 == "got: string"
+    }
+}

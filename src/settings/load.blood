@@ -42,6 +42,15 @@ priv fn load_project(
     ProjectSettings { layers }
 }
 
+/// How many directories a search keeps open. For those further up, it walks from the root again.
+priv const MAX_HELD_DIRECTORIES: u64 = 16
+
+/// A directory that a search has yet to look in, and the length of its path.
+priv linear struct HeldDirectory {
+    fd: std.os.Fd,
+    end: u64,
+}
+
 /// The path of the configuration that applies to the file at `path`, on disk or open. A directory
 /// with two of them has none that applies, and hides those above it.
 priv fn nearest_project(
@@ -53,15 +62,71 @@ priv fn nearest_project(
         fail .Outside
     }
     let directory = if path == root { path.clone() } else { std.path.parent(path) ?? "/" }
+    let held: Vec<HeldDirectory> = Vec.new_linear()
+    let found = try search_upward(documents, root, move directory, mut held)
+    Vec.drain_with(move held) { move above => close_held(move above) }
+    try { found? } catch { e => fail settings_error(e) }
+}
+
+/// Looks in `directory` and those above it, up to `root`. Leaves those it did not get to in `held`.
+priv fn search_upward(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    move directory: str,
+    mut held: Vec<HeldDirectory>,
+) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let current = move directory
     loop {
-        let found = try { project_in(documents, root, directory)? } catch {
-            e => fail settings_error(e),
-        }
-        if found.is_some() || directory == root {
+        let on_disk = take_directory(root, current, mut held)?
+        defer close_opened(move on_disk)
+        let found = project_at(documents, on_disk, current)?
+        if found.is_some() || current == root {
             return found
         }
-        directory = std.path.parent(directory) ?? "/"
+        current = std.path.parent(current) ?? "/"
     }
+}
+
+/// Opens `directory`, or takes it from `held` if the walk to one below it passed it. `.None` if it
+/// is not on disk.
+priv fn take_directory(root: str, directory: str, mut held: Vec<HeldDirectory>) -> Option<std.os.Fd>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let last = held.pop_linear() catch {
+        std.NotFound { .. } => return hold_walk(root, directory, mut held)?,
+    }
+    if last.end == directory.len() {
+        let HeldDirectory { fd, .. } = move last
+        return .Some(move fd)
+    }
+    // The walk ended above `directory`.
+    held.push_linear(move last)
+    .None
+}
+
+/// Opens `directory`, and adds the nearest of those above it to `held`, the topmost first.
+priv fn hold_walk(root: str, directory: str, mut held: Vec<HeldDirectory>) -> Option<std.os.Fd>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let first = directory.len()
+    for _ in 0..MAX_HELD_DIRECTORIES {
+        let .Some(slash) = std.bytes.rfind_byte(directory[..first], '/') else { break }
+        first = slash
+    }
+    walk_directory(root, directory) { move fd, end =>
+        if end >= first {
+            held.push_linear(HeldDirectory { fd: move fd, end })
+        } else {
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }?
+}
+
+priv fn close_held(move above: HeldDirectory) needs { std.sys.Fs } {
+    let HeldDirectory { fd, .. } = move above
+    std.sys.Fs.close_quiet(move fd)
 }
 
 /// The configuration that `directory` itself holds.
@@ -72,6 +137,15 @@ priv fn project_in(
 ) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
     let on_disk = open_directory(root, directory)?
     defer close_opened(move on_disk)
+    project_at(documents, on_disk, directory)?
+}
+
+/// As `project_in`, with `directory` already open if it is on disk.
+priv fn project_at(
+    documents: std.SecureMap<str, Document>,
+    on_disk: Option<std.os.Fd>,
+    directory: str,
+) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
     let prefix = if directory == "/" { "" } else { directory }
     let jsonc = "$prefix/${PROJECT_JSONC}"
     let json = "$prefix/${PROJECT_JSON}"

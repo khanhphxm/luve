@@ -1,0 +1,183 @@
+namespace luau_lsp
+
+/// What the syntax of the open documents and the types of those that the user left may take together.
+/// Once the syntax leaves less than the minimum of it, the types shrink in proportion instead: there
+/// is always room for a few small documents, and ever less as more text is open.
+priv const MAX_PARKED_BYTES: u64 = 8_388_608
+priv const MIN_PARKED_BYTES: u64 = 2_097_152
+/// About how many bytes of syntax a document keeps for each byte of its text.
+priv const SYNTAX_PER_TEXT: u64 = 8
+
+/// The types of open documents other than the one in `Server.hover_cache`, the last left at the end.
+/// `active_types` still checks them before use, but it cannot tell a document that was closed and
+/// opened again under the same version. So whatever clears `Server.hover_cache` must clear these too,
+/// and the server never holds types of a document twice: before `active_types` fills
+/// `Server.hover_cache`, `focus_types` must turn it to that document. A pass over documents that the
+/// user did not ask about fills a cache from `lend_types` instead.
+priv struct ParkedTypes {
+    entries: Vec<HoverCache> = [],
+    bytes: u64 = 0,
+    /// Whether the types in `Server.hover_cache` served more than a report. Others are not kept: an
+    /// editor asks for the report of every open document, and most are never looked at again.
+    asked: bool = false,
+}
+
+/// Turns `server.hover_cache` to the open document that a request is about. `active_types` cannot do
+/// this: it also runs on what `recover` makes of a document, which has the same URI and version but
+/// other types.
+priv fn focus_request(mut server: Server, method: Method, params: [u8]) {
+    let uri = document_uri(params) catch { std.json.Bad { .. } => return }
+    if server.documents.index_of_str_opt(uri).is_none() { return }
+    focus_types(mut server, uri)
+    if method != .Diagnostic { server.parked.asked = true }
+}
+
+priv fn focus_types(mut server: Server, uri: str) {
+    if server.hover_cache is .Some(active) && active.uri == uri { return }
+    let left = std.mem.take(mut server.hover_cache)
+    server.hover_cache = unpark_types(mut server.parked, uri)
+    let asked = std.mem.replace(mut server.parked.asked, server.hover_cache.is_some())
+    if asked && move left is .Some(types) { park_types(mut server, move types) }
+}
+
+/// Takes the types that are kept for `uri`, active or not. Reports that no request asked for use
+/// this with `return_types`, so that a pass over many documents pushes none of the kept types out.
+priv fn lend_types(mut server: Server, uri: str) -> Option<HoverCache> {
+    if server.hover_cache is .Some(active) {
+        if active.uri == uri { return std.mem.take(mut server.hover_cache) }
+    } else {
+        // `return_types` will make these the active ones.
+        server.parked.asked = true
+    }
+    unpark_types(mut server.parked, uri)
+}
+
+priv fn return_types(mut server: Server, move types: HoverCache) {
+    if server.hover_cache.is_none() {
+        server.hover_cache = .Some(move types)
+    } else {
+        park_types(mut server, move types)
+    }
+}
+
+priv fn forget_types(mut server: Server, uri: str) {
+    if server.hover_cache is .Some(active) && active.uri == uri { server.hover_cache = .None }
+    let _ = unpark_types(mut server.parked, uri)
+}
+
+priv fn forget_all_types(mut server: Server) {
+    server.hover_cache = .None
+    server.parked = ParkedTypes {}
+}
+
+priv fn unpark_types(mut parked: ParkedTypes, uri: str) -> Option<HoverCache> {
+    let at = std.slice.find_index(parked.entries.view_of(), { entry => entry.uri == uri })?
+    let types = parked.entries.try_remove(at)?
+    parked.bytes -= types.bytes
+    .Some(move types)
+}
+
+priv fn park_types(mut server: Server, move types: HoverCache) {
+    let _ = unpark_types(mut server.parked, types.uri)
+    if types.bytes == 0 { types.bytes = types_bytes(types) }
+    let limit = parked_limit(server.documents)
+    let fits = types.bytes <= limit
+    let room = if fits { limit - types.bytes } else { limit }
+    while server.parked.bytes > room {
+        let .Some(oldest) = server.parked.entries.try_remove(0) else { assert false }
+        server.parked.bytes -= oldest.bytes
+    }
+    if !fits { return }
+    server.parked.bytes += types.bytes
+    server.parked.entries.push(move types)
+}
+
+priv fn parked_limit(documents: std.SecureMap<str, Document>) -> u64 {
+    let full = MAX_PARKED_BYTES - MIN_PARKED_BYTES
+    let syntax: u64 = 0
+    for document in documents.values_view() { syntax += document.text.len() * SYNTAX_PER_TEXT }
+    if syntax < full { MAX_PARKED_BYTES - syntax } else { MIN_PARKED_BYTES * full / syntax }
+}
+
+/// About what `cache` keeps allocated.
+priv fn types_bytes(cache: HoverCache) -> u64 {
+    let types: view LocalTypes = cache.types
+    let bytes = std.mem.size_of<HoverCache>() + text_bytes(cache.uri) + list_bytes(cache.sites)
+        + list_bytes(cache.inputs) + names_bytes(cache.globals)
+    for site in cache.sites { bytes += import_bytes(site) }
+    bytes += list_bytes(types.issues) + list_bytes(types.faults) + list_bytes(types.signatures)
+        + list_bytes(types.bindings) + list_bytes(types.reads) + map_bytes(types.engine_calls)
+        + map_bytes(types.receivers) + map_bytes(types.openings) + map_bytes(types.sites)
+    for issue in types.issues {
+        bytes += text_bytes(issue.code) + text_bytes(issue.message)
+        if issue.help is .Some(help) { bytes += text_bytes(help) }
+    }
+    bytes + imports_bytes(types.imports) + ambient_bytes(types.environment) + store_bytes(types.store)
+}
+
+priv fn imports_bytes(imports: ImportedTypes) -> u64 {
+    let bytes = map_bytes(imports.sites) + list_bytes(imports.modules)
+    for module in imports.modules {
+        bytes += map_bytes(module.exports) + keys_bytes(module.exports.keys_view())
+        if module.unread is .Some(names) { bytes += names_bytes(names) }
+    }
+    bytes
+}
+
+priv fn ambient_bytes(ambient: Ambient) -> u64 {
+    let bytes = map_bytes(ambient.values) + set_bytes(ambient.builtin) + set_bytes(ambient.hidden)
+        + map_bytes(ambient.deprecated) + map_bytes(ambient.origins)
+        + keys_bytes(ambient.values.keys_view()) + keys_bytes(ambient.builtin.items_view())
+        + keys_bytes(ambient.hidden.items_view()) + keys_bytes(ambient.deprecated.keys_view())
+        + keys_bytes(ambient.deprecated.values_view()) + keys_bytes(ambient.origins.keys_view())
+    for location in ambient.origins.values_view() { bytes += text_bytes(location.uri) }
+    bytes
+}
+
+priv fn store_bytes(store: TypeStore) -> u64 {
+    let bytes = text_bytes(store.class_path) + list_bytes(store.classes) + map_bytes(store.engine_names)
+        + map_bytes(store.mapped) + map_bytes(store.enum_names) + set_bytes(store.hidden_members)
+        + set_bytes(store.deprecated_members) + list_bytes(store.words) + list_bytes(store.external)
+        + map_bytes(store.qualified) + map_bytes(store.ambient_types) + list_bytes(store.declarations)
+        + set_bytes(store.generic_names) + list_bytes(store.primitives) + list_bytes(store.nodes)
+        + list_bytes(store.packs) + list_bytes(store.joins) + list_bytes(store.tables)
+        + list_bytes(store.metatables) + set_bytes(store.shared_prototypes) + list_bytes(store.typeofs)
+        + list_bytes(store.functions) + list_bytes(store.operations) + list_bytes(store.applications)
+        + list_bytes(store.aliases) + keys_bytes(store.engine_names.keys_view())
+        + keys_bytes(store.ambient_types.keys_view())
+    for class in store.classes { bytes += text_bytes(class.name) + text_bytes(class.origin) }
+    for instance in store.mapped.values_view() {
+        bytes += map_bytes(instance.children) + keys_bytes(instance.children.keys_view())
+            + set_bytes(instance.ambiguous) + keys_bytes(instance.ambiguous.items_view())
+    }
+    for word in store.words { bytes += list_bytes(word.spelling) }
+    for pack in store.packs { bytes += list_bytes(pack.head) }
+    for join in store.joins { bytes += list_bytes(join) }
+    for table in store.tables { bytes += list_bytes(table) }
+    for function in store.functions {
+        bytes += list_bytes(function.generics) + list_bytes(function.inferred) + list_bytes(function.packs)
+    }
+    for application in store.applications { bytes += list_bytes(application.arguments) }
+    for alias in store.aliases { bytes += list_bytes(alias.generics) }
+    bytes
+}
+
+priv fn list_bytes<T>(list: Vec<T>) -> u64 { list.cap() * std.mem.size_of<T>() }
+
+/// Beside its keys and values, a map keeps about nine bytes for each slot of its index.
+priv fn map_bytes<K, V>(map: Map<K, V>) -> u64 {
+    map.capacity() * (std.mem.size_of<K>() + std.mem.size_of<V>() + 9)
+}
+
+priv fn set_bytes<T>(items: Set<T>) -> u64 { items.len() * (std.mem.size_of<T>() + 9) * 2 }
+
+/// A short text is kept inside the `str` itself.
+priv fn text_bytes(text: str) -> u64 { if text.len() > 23 { text.len() } else { 0 } }
+
+priv fn keys_bytes(keys: [str]) -> u64 {
+    let bytes: u64 = 0
+    for key in keys { bytes += text_bytes(key) }
+    bytes
+}
+
+priv fn names_bytes(names: Vec<str>) -> u64 { list_bytes(names) + keys_bytes(names) }
