@@ -11,7 +11,7 @@ commit, so two runs give the same files. The corpora are:
   lute                                       As it is, with the aliases of its .luaurc. Not a Roblox project
   rojo-plugin                                Rojo's Studio plugin, with a sourcemap made by rojo
 
-"roblox" uses our built-in Roblox types, and "definitions" the definition file of luau-lsp.
+"roblox" uses our built-in Roblox types, and "definitions" the definition file of luve.
 
 The first two find modules through loaders that analyzers do not follow, so this rewrites their requires to
 relative paths. Lines keep their numbers. It is not always known which module is meant:
@@ -106,7 +106,7 @@ def write_corpus(out, name, files, definitions):
             os.makedirs(os.path.dirname(os.path.join(root, path)), exist_ok=True)
             with open(os.path.join(root, path), 'w', encoding='utf8', newline='') as file:
                 file.write(text)
-        with open(os.path.join(root, 'luau-lsp.jsonc'), 'w') as file:
+        with open(os.path.join(root, 'luve.jsonc'), 'w') as file:
             json.dump(settings, file)
         if mode == 'definitions':
             shutil.copy(definitions, os.path.join(root, 'globalTypes.d.luau'))
@@ -227,7 +227,7 @@ def rojo_plugin(out, _):
     copy_tree(os.path.join(source, 'plugin'), os.path.join(target, 'plugin'))
     shutil.copy(os.path.join(source, 'plugin.project.json'), os.path.join(target, 'default.project.json'))
     subprocess.run(['rojo', 'sourcemap', '--include-non-scripts', '-o', 'sourcemap.json'], cwd=target, check=True)
-    with open(os.path.join(target, 'luau-lsp.jsonc'), 'w') as file:
+    with open(os.path.join(target, 'luve.jsonc'), 'w') as file:
         json.dump(SETTINGS['roblox'], file)
     print('rojo-plugin: copied, with a sourcemap')
 

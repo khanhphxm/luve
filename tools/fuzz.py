@@ -442,7 +442,7 @@ def check_format(binary, batch, root):
     failed = {}
     # Nothing is written if one file is refused, and only the first refused is named.
     while (done := run([binary, 'format', '--write', *paths], root)).returncode:
-        refused = re.match(r'luau-lsp: (\d+\.luau)[:\d]*: (.*)', done.stderr)
+        refused = re.match(r'luve: (\d+\.luau)[:\d]*: (.*)', done.stderr)
         if not refused or refused[1] not in paths:
             raise Failure('format: ' + re.sub(r'\d+', 'N', done.stderr.split('\n')[0]), done.stderr[:1500])
         failed[paths.pop(refused[1])] = Failure('format: ' + refused[2], done.stderr)
@@ -536,7 +536,7 @@ def shrink_modules(statements, still_fails):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('binary', help='a build of luau-lsp')
+    parser.add_argument('binary', help='a build of luve')
     parser.add_argument('--seed', type=int, default=0, help='the first seed')
     parser.add_argument('--count', type=int, default=500, help='how many programs of each sort')
     parser.add_argument('--oracle', metavar='LUAU_ANALYZE', help='excuse what Luau itself reports differently when split')

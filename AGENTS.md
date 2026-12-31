@@ -1,6 +1,7 @@
-# luau-lsp
+# luve
 
-A Luau language server and formatter written entirely in Blood.
+A Luau toolkit written entirely in Blood: language server, analyzer, formatter,
+minifier and bundler on one shared core.
 
 ## Development
 
