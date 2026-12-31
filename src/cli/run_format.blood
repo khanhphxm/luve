@@ -3,22 +3,24 @@ namespace luau_lsp
 /// Carries out `luau-lsp format` and gives its exit status, which is 1 if a check finds text that is
 /// not formatted. `cwd` is absolute. Nothing is printed or written unless every file named is valid.
 priv fn run_format(cwd: str, request: FormatRequest) -> u8
-    needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, ConfigFiles }
+    needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, ConfigFiles }
     fails { CommandError }
 {
     match request {
         .Print(.Stdin) => {
-            print_result(format_text("<stdin>", read_stdin_source()?)?)?
+            let text = read_stdin_source()?
+            print_result(format_text("<stdin>", text)? ?? text.bytes)?
             0
         },
         .Print(.File(path)) => {
-            print_result(format_text(path, read_source_file(cwd, path)?.text)?)?
+            let text = read_source_file(cwd, path)?.text
+            print_result(format_text(path, text)? ?? text.bytes)?
             0
         },
         .CheckStdin => {
             let text = read_stdin_source()?
             let unformatted: Vec<str> = []
-            if !std.bytes.eq(format_text("<stdin>", text)?, text.bytes) {
+            if format_text("<stdin>", text)?.is_some() {
                 unformatted.push("<stdin>")
             }
             report_unformatted(unformatted)?
@@ -31,14 +33,15 @@ priv fn run_format(cwd: str, request: FormatRequest) -> u8
     }
 }
 
-/// `text` formatted, with its byte order mark and `#!` line. `path` is what the user calls it. Fails
-/// rather than give a result that means something else, or that would be formatted differently again.
-priv fn format_text(path: str, text: SourceText) -> std.bytes.Bytes fails { CommandError } {
+/// `text` formatted, with its byte order mark and `#!` line, or `.None` if it already is. `path` is what
+/// the user calls it. Fails rather than give a result that means something else, or that would be
+/// formatted differently again.
+priv fn format_text(path: str, text: SourceText) -> Option<std.bytes.Bytes> fails { CommandError } {
     let syntax = command_syntax(path, text)?
     let file = text_file(text, syntax)
     let made = format_source(file)
     if std.bytes.eq(made, source_body(text)) {
-        return text.bytes.clone()
+        return .None
     }
     let CheckedOutput { text: result, syntax: reread } = checked_output(path, with_source_prefix(text, made))?
     if !same_syntax(file, text_file(result, reread)) {
@@ -47,7 +50,63 @@ priv fn format_text(path: str, text: SourceText) -> std.bytes.Bytes fails { Comm
     if !std.bytes.eq(format_source(text_file(result, reread)), source_body(result)) {
         fail command_error(path, "formatting it again would change it again, which is a bug in luau-lsp")
     }
-    result.bytes
+    .Some(result.bytes)
+}
+
+/// What several threads made of a list of files so far. Its steps are numbered in the order in which one
+/// thread would take them, so that the failure reported is the one that it would meet first.
+priv struct FormatProgress<T> {
+    /// The first step known to fail. Those after it are not needed.
+    failed_step: u64 = std.u64.MAX,
+    error: Option<CommandError> = .None,
+    /// Per file. Empty after a failure, as nothing is then done with them.
+    results: Vec<Option<T>>,
+}
+
+priv fn is_needed<T: std.Portable + std.Storable>(progress: std.sync.Mutex<FormatProgress<T>>, step: u64) -> bool {
+    progress.with { mut known => step < known.failed_step }
+}
+
+priv fn note_failure<T: std.Portable + std.Storable>(progress: std.sync.Mutex<FormatProgress<T>>, step: u64, error: CommandError) {
+    progress.with { mut known =>
+        if step < known.failed_step {
+            known.failed_step = step
+            known.error = .Some(error.clone())
+            known.results = []
+        }
+    }
+}
+
+priv fn note_result<T: std.Portable + std.Storable>(progress: std.sync.Mutex<FormatProgress<T>>, file: u64, move result: Option<T>) {
+    let made = result
+    progress.with { mut known =>
+        if known.error.is_none() {
+            known.results[file] = std.mem.take(mut made)
+        }
+    }
+}
+
+/// The results, in the order of the files.
+priv fn finished_results<T: std.Portable + std.Storable>(move progress: std.sync.Mutex<FormatProgress<T>>) -> Vec<T>
+    fails { CommandError }
+{
+    let FormatProgress { error, results, .. } = std.sync.Mutex.into_inner(move progress)
+    if error is .Some(first) {
+        fail first
+    }
+    let made: Vec<T> = []
+    for result in move results {
+        if result is .Some(value) {
+            made.push(value)
+        }
+    }
+    made
+}
+
+/// Limits how much text is formatted at once, which takes many times its size in memory. The largest
+/// file has room for itself.
+priv fn formatting_room() -> std.sync.Semaphore {
+    std.sync.Semaphore.new(MAX_COMMAND_SOURCE_BYTES)
 }
 
 /// Whether two files without syntax errors differ at most in what formatting may change: the space
@@ -103,24 +162,54 @@ priv fn lasting_text(file: ParsedFile, token: Token) -> [u8] from { file } {
     file.source[token.start.to_u64()..end]
 }
 
-/// Formats the files at `paths` in place. All are read and formatted before the first is replaced.
+/// Formats the files at `paths` in place. All are read and formatted before the first is replaced. A
+/// file that cannot be read is reported before one that cannot be formatted.
 priv fn format_files(cwd: str, paths: [str])
-    needs { std.sys.Fs, std.os.Libc }
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks }
     fails { CommandError }
 {
     let base = locate_operand(cwd, ".")?.path
-    let changes: Vec<FileReplacement> = []
-    for file in read_files_to_replace(cwd, paths)? {
-        let bytes = format_text(listed_path(base, file.path), file.text)?
-        changes.push(FileReplacement { file: file.clone(), bytes })
+    let FilesToReplace { files, refusal } = find_files_to_replace(cwd, paths)
+    // All files are read, then none is formatted if some were refused, then all are formatted.
+    let first_format = files.len() + 1
+    let progress = std.sync.Mutex.new(FormatProgress<FileReplacement> {
+        failed_step: if refusal.is_some() { files.len() } else { std.u64.MAX },
+        error: refusal,
+        results: [.None for _ in files],
+    })
+    let room = formatting_room()
+    std.tasks.for_n_unordered(files.len(), std.os.cpu_count()) { i =>
+        if !is_needed(progress, i) {
+            return
+        }
+        let file = open_source_file(files[i].name, files[i].path, .ReadWriteNoFollow) catch {
+            error => return note_failure(progress, i, error),
+        }
+        room.with_permit(file.text.bytes.len()) {
+            if is_needed(progress, first_format + i) {
+                match try format_replacement(base, file) {
+                    .Ok(change) => note_result(progress, i, change),
+                    .Err(error) => note_failure(progress, first_format + i, error),
+                }
+            }
+        }
     }
+    let changes = finished_results(move progress)?
     replace_files(changes)?
+}
+
+/// What is to replace `file`, unless it is formatted already.
+priv fn format_replacement(base: str, move file: SourceFile) -> Option<FileReplacement> fails { CommandError } {
+    match format_text(listed_path(base, file.path), file.text)? {
+        .Some(bytes) => .Some(FileReplacement { file, bytes }),
+        .None => .None,
+    }
 }
 
 /// Which of the files at `paths`, or below them, are not formatted: as they are listed, in the order of
 /// their absolute paths. A file that is named itself counts even if the project's settings exclude it.
 priv fn unformatted_files(cwd: str, paths: [str]) -> Vec<str>
-    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, ConfigFiles }
     fails { CommandError }
 {
     let base = locate_operand(cwd, ".")?.path
@@ -133,15 +222,25 @@ priv fn unformatted_files(cwd: str, paths: [str]) -> Vec<str>
     }
     files.sort()
     files.dedup()
-    let unformatted: Vec<str> = []
-    for path in files {
-        let listed = listed_path(base, path)
-        let text = read_source_file(base, path)?.text
-        if !std.bytes.eq(format_text(listed, text)?, text.bytes) {
-            unformatted.push(visible_text(listed))
+    let progress = std.sync.Mutex.new(FormatProgress<str> { results: [.None for _ in files] })
+    let room = formatting_room()
+    std.tasks.for_n_unordered(files.len(), std.os.cpu_count()) { i =>
+        if !is_needed(progress, i) {
+            return
+        }
+        let listed = listed_path(base, files[i])
+        try {
+            let text = open_source_file(files[i], files[i], .ReadNonBlockNoFollow)?.text
+            room.with_permit(text.bytes.len()) {
+                if is_needed(progress, i) && format_text(listed, text)?.is_some() {
+                    note_result(progress, i, .Some(visible_text(listed)))
+                }
+            }
+        } catch {
+            error => note_failure(progress, i, error),
         }
     }
-    unformatted
+    finished_results(move progress)?
 }
 
 /// Lists what a check found, one per line, and gives its exit status.

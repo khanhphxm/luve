@@ -46,7 +46,21 @@ priv struct CheckSelection {
 
 priv struct LocatedPath {
     path: str,
-    kind: std.sys.FileKind,
+    stat: std.sys.Stat,
+}
+
+/// A file as the user named it, and where that is.
+priv struct NamedFile {
+    name: str,
+    path: str,
+}
+
+/// The files that a command is to replace, as far as they could be found.
+priv struct FilesToReplace {
+    /// Each once, in the order in which they were named.
+    files: Vec<NamedFile>,
+    /// Why there are no more. An error in one of `files` comes before it.
+    refusal: Option<CommandError>,
 }
 
 priv fn command_error(path: str, reason: str) -> CommandError {
@@ -61,7 +75,7 @@ priv fn select_in_project(cwd: str, root: Option<str>, paths: [str]) -> ProjectS
 {
     let named = root ?? "."
     let directory = locate_operand(cwd, named)?
-    if directory.kind != .Dir {
+    if directory.stat.kind != .Dir {
         fail command_error(named, "is not a directory")
     }
     let selected: Vec<str> = []
@@ -82,7 +96,7 @@ priv fn select_to_check(cwd: str, paths: [str]) -> CheckSelection needs { std.sy
     let selection = CheckSelection { files: [], searches: [] }
     for path in paths {
         let located = locate_operand(cwd, path)?
-        if located.kind == .File {
+        if located.stat.kind == .File {
             add_root(mut selection.files, located.path)
         } else if located.path == project.root || is_below(located.path, project.root) {
             add_root(mut project.paths, located.path)
@@ -101,16 +115,16 @@ priv fn select_to_check(cwd: str, paths: [str]) -> CheckSelection needs { std.sy
 priv fn locate_operand(cwd: str, path: str) -> LocatedPath needs { std.sys.Fs } fails { CommandError } {
     let full = if path.starts_with("/") { path.clone() } else { std.path.join(cwd, path) }
     try {
-        let entry = std.sys.Fs.lstat(full)?.kind
+        let entry = std.sys.Fs.lstat(full)?
         let resolved = std.sys.Fs.resolve(full)?
-        let kind = if entry == .Symlink { std.sys.Fs.lstat(resolved)?.kind } else { entry }
-        if entry == .Symlink && kind != .Dir {
+        let stat = if entry.kind == .Symlink { std.sys.Fs.lstat(resolved)? } else { entry }
+        if entry.kind == .Symlink && stat.kind != .Dir {
             fail command_error(path, "is a symbolic link; name the file it leads to")
         }
-        if kind != .Dir && kind != .File {
+        if stat.kind != .Dir && stat.kind != .File {
             fail command_error(path, "is not a regular file")
         }
-        LocatedPath { path: resolved, kind }
+        LocatedPath { path: resolved, stat }
     } catch {
         std.sys.IoError { kind, .. } => fail command_error(path, kind.message()),
         CommandError { message } => fail CommandError { message },
@@ -130,56 +144,80 @@ priv fn read_stdin_source() -> SourceText needs { std.sys.Fs, std.sys.Stdio } fa
 
 /// Reads the file at `path`, relative to `cwd`.
 priv fn read_source_file(cwd: str, path: str) -> SourceFile needs { std.sys.Fs } fails { CommandError } {
-    open_source_file(cwd, path, .ReadNonBlockNoFollow)?
+    open_source_file(path, locate_file(cwd, path)?.path, .ReadNonBlockNoFollow)?
 }
 
-/// Reads the files at `paths`, relative to `cwd`, that are to be replaced. A file named twice is read
-/// once. Fails if any of them cannot be replaced safely.
-priv fn read_files_to_replace(cwd: str, paths: [str]) -> Vec<SourceFile>
-    needs { std.sys.Fs }
-    fails { CommandError }
-{
-    let files: Vec<SourceFile> = []
-    let seen: Set<Option<std.sys.FileId>> = Set.new()
-    let total: u64 = 0
-    for path in paths {
-        let file = open_source_file(cwd, path, .ReadWriteNoFollow)?
-        if !seen.insert(file.text.id) {
-            continue
-        }
-        total += file.text.bytes.len()
-        if total > MAX_REPLACED_BYTES {
-            fail CommandError { message: "the files are larger than ${MAX_REPLACED_BYTES / 1_048_576} MiB together" }
-        }
-        files.push(file)
-    }
-    files
+/// How many threads work on files at once if they mostly call the system, which more would slow down.
+priv fn file_worker_count() -> u64 needs { std.os.Libc } {
+    (std.os.cpu_count() + 1) / 2
 }
 
-/// Opening with `.ReadWriteNoFollow` changes nothing, but fails if the file is read-only. It is then
-/// also refused if it has another name, which would keep the old text.
-priv fn open_source_file(cwd: str, path: str, how: std.sys.OpenHow) -> SourceFile
-    needs { std.sys.Fs }
-    fails { CommandError }
-{
+priv fn locate_file(cwd: str, path: str) -> LocatedPath needs { std.sys.Fs } fails { CommandError } {
     let located = locate_operand(cwd, path)?
-    if located.kind == .Dir {
+    if located.stat.kind == .Dir {
         fail command_error(path, "is a directory")
     }
-    let (stat, bytes) = read_regular(located.path, how) catch {
-        std.sys.IoError { kind, .. } => fail command_error(path, kind.message()),
+    located
+}
+
+/// Finds the files at `paths`, relative to `cwd`, that are to be replaced. A file named twice counts
+/// once.
+priv fn find_files_to_replace(cwd: str, paths: [str]) -> FilesToReplace
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks }
+{
+    let located: Vec<Result<LocatedPath, CommandError>> = std.tasks.for_n_bounded(paths.len(), file_worker_count()) { i =>
+        try locate_file(cwd, paths[i])
+    }
+    let found = FilesToReplace { files: [], refusal: .None }
+    let seen: Set<std.sys.FileId> = Set.new()
+    let total: u64 = 0
+    let at: u64 = 0
+    for result in move located {
+        let LocatedPath { path, stat } = result? catch {
+            CommandError { message } => {
+                found.refusal = .Some(CommandError { message })
+                break
+            },
+        }
+        let name = paths[at].clone()
+        at += 1
+        // One without an id is refused when it is read.
+        if stat.file_id() is .Some(id) && !seen.insert(id) {
+            continue
+        }
+        found.files.push(NamedFile { name, path })
+        total += stat.len
+        if total > MAX_REPLACED_BYTES {
+            found.refusal = .Some(CommandError {
+                message: "the files are larger than ${MAX_REPLACED_BYTES / 1_048_576} MiB together",
+            })
+            break
+        }
+    }
+    found
+}
+
+/// Reads the file at `path`, which the user calls `name`. Opening with `.ReadWriteNoFollow` is for one
+/// that is to be replaced: it changes nothing, but fails if the file is read-only. It is then also
+/// refused if it has another name, which would keep the old text.
+priv fn open_source_file(name: str, path: str, how: std.sys.OpenHow) -> SourceFile
+    needs { std.sys.Fs }
+    fails { CommandError }
+{
+    let (stat, bytes) = read_regular(path, how) catch {
+        std.sys.IoError { kind, .. } => fail command_error(name, kind.message()),
     }
     if bytes.len() > MAX_COMMAND_SOURCE_BYTES {
-        fail command_error(path, too_large())
+        fail command_error(name, too_large())
     }
     let id = stat.file_id()
     if id.is_none() {
-        fail command_error(path, "cannot be told apart from other files")
+        fail command_error(name, "cannot be told apart from other files")
     }
     if how == .ReadWriteNoFollow && stat.nlink != 1 {
-        fail command_error(path, "has several hard links, so it is not replaced")
+        fail command_error(name, "has several hard links, so it is not replaced")
     }
-    SourceFile { path: located.path, stat, text: split_source_text(path, bytes, id)? }
+    SourceFile { path: path.clone(), stat, text: split_source_text(name, bytes, id)? }
 }
 
 /// The regular file at `path`, up to one byte more than a source may have.

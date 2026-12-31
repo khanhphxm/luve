@@ -1,6 +1,6 @@
 namespace luau_lsp
 
-/// The new text of a file, all of it.
+/// The new text of a file, all of it. It differs from the old.
 priv struct FileReplacement {
     file: SourceFile,
     bytes: std.bytes.Bytes,
@@ -24,38 +24,71 @@ priv fn listed_path(directory: str, path: str) -> view str from { path } {
     if is_below(path, directory) { path_below(directory, path) } else { path }
 }
 
-/// Replaces the files whose text changes, each completely or not at all, and leaves the others alone.
-/// Changes nothing if any file is no longer as it was read. If replacing one fails after that, the
-/// error names those replaced before.
-priv fn replace_files(replacements: [FileReplacement]) needs { std.sys.Fs, std.os.Libc } fails { CommandError } {
-    for change in replacements {
-        if changes_text(change) {
-            require_unchanged(change.file)?
+/// Replaces the files, each completely or not at all. Changes nothing if any of them is no longer as it
+/// was read. If replacing one fails after that, none after it is replaced, and the error names those
+/// before it, which were.
+priv fn replace_files(replacements: [FileReplacement])
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks }
+    fails { CommandError }
+{
+    let checks: Vec<Result<(), CommandError>> = std.tasks.for_n_bounded(replacements.len(), file_worker_count()) { i =>
+        try require_unchanged(replacements[i].file)
+    }
+    for unchanged in move checks {
+        unchanged?
+    }
+    // New texts are written and flushed side by side, but take effect in order.
+    let settled = [std.sync.Latch.new(1) for _ in replacements]
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let failures: Vec<Option<CommandError>> = std.tasks.for_n_bounded(replacements.len(), file_worker_count()) { i =>
+        defer settled[i].count_down()
+        if stopped.load(.Relaxed) {
+            return .None
+        }
+        try {
+            replace_file(replacements[i]) {
+                if i > 0 {
+                    settled[i - 1].wait()
+                }
+                !stopped.load(.Relaxed)
+            }?
+            .None
+        } catch {
+            CommandError { message } => {
+                stopped.store(true, .Relaxed)
+                .Some(CommandError { message })
+            },
         }
     }
     let replaced: Vec<str> = []
-    for change in replacements {
-        if !changes_text(change) {
-            continue
+    for failure in move failures {
+        if failure is .Some(CommandError { message }) {
+            if !replaced.is_empty() {
+                message.push("\nluau-lsp: already replaced: ${std.text.join(replaced, ", ")}")
+            }
+            fail CommandError { message }
         }
-        replace_file(change) catch {
-            CommandError { message } => {
-                if !replaced.is_empty() {
-                    message.push("\nluau-lsp: already replaced: ${std.text.join(replaced, ", ")}")
-                }
-                fail CommandError { message }
-            },
-        }
-        replaced.push(change.file.path.clone())
+        replaced.push(replacements[replaced.len()].file.path.clone())
     }
 }
 
-priv fn changes_text(change: FileReplacement) -> bool {
-    !std.bytes.eq(change.bytes, change.file.text.bytes)
-}
-
-priv fn replace_file(change: FileReplacement) needs { std.sys.Fs, std.os.Libc } fails { CommandError } {
-    let staged = stage_replacement(change.file.path, change.file.stat, change.bytes)?
+/// `wait_for_turn` returns once the files before this one are settled, and whether it may be replaced.
+priv fn replace_file(change: FileReplacement, wait_for_turn: || -> bool)
+    needs { std.sys.Fs, std.os.Libc }
+    fails { CommandError }
+{
+    let staged = stage_replacement(change.file.path, change.file.stat, change.bytes) catch {
+        CommandError { message } => {
+            if !wait_for_turn() {
+                return
+            }
+            fail CommandError { message }
+        },
+    }
+    if !wait_for_turn() {
+        staged.abort()
+        return
+    }
     // Another program may have saved the file since. Only the rename is left after this.
     require_unchanged(change.file) catch {
         CommandError { message } => {
@@ -212,13 +245,13 @@ priv fn stage_replacement(path: str, stat: std.sys.Stat, bytes: [u8]) -> std.sys
         std.sys.IoError { kind, .. } => fail command_error(path, kind.message()),
     }
     try {
-        let before = owner_and_group(std.os.lstat(path)?)
-        if !keeps_access(mode, before, owner_and_group(staged.borrow_fd().fstat()?)) {
+        let made = staged.borrow_fd().fstat()?
+        if !keeps_access(mode, owner_and_group(std.os.lstat(path)?), owner_and_group(made)) {
             fail command_error(path, "its owner or group would change, so it is not replaced")
         }
         staged.write_all(bytes)?
-        if mode != 0 {
-            // The umask may have taken bits away.
+        // The umask may have taken bits away.
+        if std.sys.stat_mode(made).to_u32() & 0o777 != mode {
             std.os.fchmod(staged.borrow_fd().raw_fd(), mode)?
         }
         // Flushed here and not when it is published, as what another program saves between the last
