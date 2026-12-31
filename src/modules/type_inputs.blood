@@ -1,5 +1,9 @@
 namespace luau_lsp
 
+/// What the interfaces that one request needs may take together. Those that no request needs make
+/// room as soon as all of them pass `MAX_CACHED_BYTES`.
+priv const MAX_REQUEST_BYTES: u64 = 268_435_456
+
 /// Only the reachable syntax needed to solve a request can be here. A cached module
 /// retains its public graph and import sites, never its syntax tree.
 priv struct InputGraph {
@@ -18,6 +22,8 @@ priv struct InputNode {
     deps: Vec<Option<u32>> = [],
     stamp: Option<ModuleStamp> = .None,
     source: Option<Document> = .None,
+    /// Why the module cannot be used, once that is known.
+    fault: Option<ModuleError> = .None,
 }
 
 priv fn typed_slot(mut typed: TypedWorkspace, move path: str) -> Option<u32> {
@@ -25,9 +31,8 @@ priv fn typed_slot(mut typed: TypedWorkspace, move path: str) -> Option<u32> {
         typed.entries[index.to_u64()].touched = typed.request
         return .Some(index)
     }
-    let bytes = path.len() * 2 + std.mem.size_of<TypedModule>()
-    if !reserve_interface(mut typed, bytes, true) { return .None }
-    typed.bytes += bytes
+    if typed.free.is_empty() && typed.entries.len() == MAX_GRAPH_MODULES && !evict_interface(mut typed) { return .None }
+    typed.bytes += path.len() * 2 + std.mem.size_of<TypedModule>()
     let index = typed.free.try_pop() ?? typed.entries.len().to_u32()
     typed.modules.insert(path.clone(), index)
     let fresh = TypedModule { path, stamp: .None, public: empty_interface(), generation: 0, touched: typed.request }
@@ -35,21 +40,46 @@ priv fn typed_slot(mut typed: TypedWorkspace, move path: str) -> Option<u32> {
     .Some(index)
 }
 
-/// An entry is pinned from the first edge that reaches it until the request finishes.
-/// Sweeping only when space runs out keeps indices valid for the entire dependency walk.
-priv fn reserve_interface(mut typed: TypedWorkspace, bytes: u64, slot: bool) -> bool {
-    if bytes > MAX_CACHED_BYTES { return false }
-    let left = typed.entries.len()
-    while typed.bytes + bytes > MAX_CACHED_BYTES || slot && typed.free.is_empty() && typed.entries.len() == MAX_GRAPH_MODULES {
-        if left == 0 { return false }
-        left -= 1
+/// Makes room for `bytes` more. Must run once the whole dependency walk is done: before, an entry
+/// that the request still needs may not be pinned yet. False if the request itself needs too much.
+priv fn reserve_interface(mut typed: TypedWorkspace, bytes: u64) -> bool {
+    while typed.bytes + bytes > MAX_CACHED_BYTES && evict_interface(mut typed) {}
+    typed.bytes + bytes <= MAX_REQUEST_BYTES
+}
+
+/// Notes that the document `uri` needs the modules of this request, if it is open. They then stay
+/// until it is closed or another open document has a request.
+priv fn hold_interfaces(mut typed: TypedWorkspace, documents: std.SecureMap<str, Document>, uri: str) {
+    if documents.index_of_str_opt(uri).is_none() { return }
+    typed.holder = .Some(uri.clone())
+    typed.held = typed.request
+}
+
+/// Brings the interfaces back to `MAX_CACHED_BYTES`, as far as the open document that had the last
+/// request does not need more. To be called between requests.
+priv fn trim_interfaces(mut typed: TypedWorkspace, documents: std.SecureMap<str, Document>) {
+    let holding = typed.holder is .Some(uri) && documents.index_of_str_opt(uri).is_some()
+    for i in 0..typed.entries.len() {
+        if typed.bytes <= MAX_CACHED_BYTES { return }
+        if typed.entries[i].path.is_empty() || holding && typed.entries[i].held == typed.held { continue }
+        release_typed_slot(mut typed, i.to_u32())
+    }
+}
+
+/// Releases one entry, or returns false if the request needs all of them. An entry is pinned from
+/// the first edge that reaches it until the request finishes, which keeps indices valid.
+priv fn evict_interface(mut typed: TypedWorkspace) -> bool {
+    if typed.pinned == typed.request { return false }
+    for _ in 0..typed.entries.len() {
         let at = typed.hand
         typed.hand = (at + 1) % typed.entries.len()
         if typed.entries[at].touched != typed.request && !typed.entries[at].path.is_empty() {
             release_typed_slot(mut typed, at.to_u32())
+            return true
         }
     }
-    true
+    typed.pinned = typed.request
+    false
 }
 
 priv fn release_typed_slot(mut typed: TypedWorkspace, index: u32) {
@@ -71,6 +101,7 @@ priv fn module_arena(document: Document, typed: TypedWorkspace, maps: MapCache, 
 priv fn solve_with(document: Document, typed: TypedWorkspace, maps: MapCache, index: u32, deps: [Option<u32>]) -> ModuleInterface {
     let types = module_arena(document, typed, maps, index)
     install_inputs(mut types, document, typed, typed.entries[index.to_u64()].sites, deps)
+    place_imports(mut types, document, maps)
     module_interface(document, infer_types(document, move types, true))
 }
 
@@ -83,7 +114,7 @@ priv fn store_solution(
     move public: ModuleInterface,
     move inputs: Vec<u64>,
     cycle: u64,
-) -> bool {
+) fails { ModuleError } {
     let at = index.to_u64()
     let entry: view TypedModule = typed.entries[at]
     let cost = public.bytes + inputs.cap() * 8 + entry.sites.cap() * std.mem.size_of<ImportSite>()
@@ -92,7 +123,7 @@ priv fn store_solution(
     if stamp is .Editor { uri, .. } { cost += uri.len() }
     let previous = entry.bytes
     let changed = entry.generation == 0 || !same_interface(entry.public, public)
-    if cost > previous && !reserve_interface(mut typed, cost - previous, false) { return false }
+    if cost > previous && !reserve_interface(mut typed, cost - previous) { fail .Limit }
     if changed {
         typed.generation += 1
         typed.entries[at].generation = typed.generation
@@ -103,7 +134,6 @@ priv fn store_solution(
     typed.entries[at].cycle = cycle
     typed.entries[at].bytes = cost
     typed.bytes = typed.bytes - previous + cost
-    true
 }
 
 priv fn forget_interface(mut typed: TypedWorkspace, index: u32) {

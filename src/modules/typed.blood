@@ -11,6 +11,11 @@ priv struct TypedWorkspace {
     next_cycle: u64 = 0,
     request: u64 = 0,
     hand: u64 = 0,
+    /// The request that was last seen to need every entry.
+    pinned: u64 = 0,
+    /// The open document that had the last request, and the number of that request.
+    holder: Option<str> = .None,
+    held: u64 = 0,
     free: Vec<u32> = [],
 }
 
@@ -29,6 +34,8 @@ priv struct TypedModule {
     inputs: Vec<u64> = [],
     /// The names that the configurations above the module declare as globals.
     globals: Vec<str> = [],
+    /// As in `DiagnosticOptions`.
+    doubt: Option<str> = .None,
     /// What the source returns, as of when it was last parsed.
     value_state: ModuleValueState = .Unknown,
     explicit: bool = false,
@@ -36,6 +43,8 @@ priv struct TypedModule {
     cycle: u64 = 0,
     bytes: u64 = 0,
     touched: u64 = 0,
+    /// The last request of an open document that needed the module.
+    held: u64 = 0,
     profile: ProfileId = ProfileId {},
 }
 
@@ -114,7 +123,7 @@ priv fn type_settings(
     let mode = if !document.tree.errors.is_empty() || parse_mode(uri) == .Definition {
         CheckMode.Nocheck
     } else { options.mode }
-    profile.reliable = profile.reliable && options.reliable
+    profile.reliable = profile.reliable && options.doubt.is_none()
     TypeSettings { profile, mode, globals: options.globals }
 }
 
@@ -141,7 +150,10 @@ priv fn solved_types(
         && active.globals == settings.globals
     {
         let current = active.profile == profile && active.types.mode == mode
-        if current && active.sites.is_empty() { return active.types }
+        if current && active.sites.is_empty() {
+            hold_interfaces(mut typed, documents, uri)
+            return active.types
+        }
         dependencies = resolve_inputs(mut typed, mut maps, roots, documents, uri, active.sites, mut faults)
         inputs = input_generations(typed, dependencies)
         if current && active.inputs == inputs && active.types.faults == faults { return active.types }
@@ -161,6 +173,7 @@ priv fn solved_types(
     types.mode = mode
     types.faults = move faults
     install_inputs(mut types, document, typed, sites, dependencies)
+    place_imports(mut types, document, maps)
     cache = .Some(HoverCache {
         uri: uri.clone(),
         version: document.version,
@@ -252,10 +265,11 @@ priv fn resolve_inputs(
     sites: [ImportSite],
     mut faults: Vec<ModuleFault>,
 ) -> Vec<Option<u32>> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    hold_interfaces(mut typed, documents, uri)
     if sites.is_empty() { return [] }
     let graph = input_graph(mut typed, mut maps, roots, documents, uri, sites)
     // Modules in the same directory are below the same configurations.
-    let declared: Map<str, Vec<str>> = []
+    let declared: Map<str, DiagnosticOptions> = []
     for index in graph.nodes.keys_view() {
         let at = index.to_u64()
         let path = typed.entries[at].path.clone()
@@ -267,12 +281,14 @@ priv fn resolve_inputs(
         let directory = std.path.parent(path) ?? "/"
         if !declared.contains(directory) {
             // What a module gives does not depend on its mode, so there is none to look for.
-            let names = configured_options(documents, roots, path, .Some(.Nocheck)).globals
-            declared.insert(directory.clone(), move names)
+            let found = configured_options(documents, roots, path, .Some(.Nocheck))
+            declared.insert(directory.clone(), move found)
         }
-        let .Some(globals) = declared.get_view(directory) else { assert false }
-        if typed.entries[at].globals != globals {
-            typed.entries[at].globals = globals.to_owned()
+        let .Some(options) = declared.get_view(directory) else { assert false }
+        typed.entries[at].doubt = options.doubt.clone()
+        if typed.held == typed.request { typed.entries[at].held = typed.held }
+        if typed.entries[at].globals != options.globals {
+            typed.entries[at].globals = options.globals.clone()
             typed.entries[at].stamp = .None
         }
     }
@@ -281,7 +297,10 @@ priv fn resolve_inputs(
             if current_cycle(typed, graph, component.members) { continue }
             typed.next_cycle += 1
             let cycle = typed.next_cycle
-            if solve_cycle(mut graph, mut typed, maps, roots, documents, component.members, cycle) {
+            let solved = try solve_cycle(mut graph, mut typed, maps, roots, documents, component.members, cycle)
+            if solved is .Err(error) {
+                for index in component.members { refuse_input(mut graph, mut typed, index, error) }
+            } else {
                 for index in component.members {
                     let .Some(node) = graph.nodes.get_view(index) else { assert false }
                     // Zero also means absent. Keep the actual internal destination so a
@@ -292,12 +311,12 @@ priv fn resolve_inputs(
                         }
                     }
                 }
-            } else {
-                for index in component.members { forget_interface(mut typed, index) }
             }
         } else {
             let index = component.members[0]
-            if !solve_input(mut graph, mut typed, maps, roots, documents, index) { forget_interface(mut typed, index) }
+            solve_input(mut graph, mut typed, maps, roots, documents, index) catch {
+                error => refuse_input(mut graph, mut typed, index, error),
+            }
         }
     }
     faults = module_faults(graph, typed, sites)
@@ -316,6 +335,14 @@ priv fn resolve_inputs(
     graph.roots
 }
 
+/// The module at `index` has no interface, because of `error`.
+priv fn refuse_input(mut graph: InputGraph, mut typed: TypedWorkspace, index: u32, error: ModuleError) {
+    forget_interface(mut typed, index)
+    let .Some(at) = graph.nodes.index_of_opt(index) else { assert false }
+    let nodes = graph.nodes.values_view_mut()
+    nodes[at].fault = .Some(error)
+}
+
 priv fn solve_input(
     mut graph: InputGraph,
     mut typed: TypedWorkspace,
@@ -323,18 +350,18 @@ priv fn solve_input(
     roots: [str],
     documents: std.SecureMap<str, Document>,
     index: u32,
-) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { ModuleError } {
     let at = index.to_u64()
-    let .Some(node) = graph.nodes.get_view(index) else { return false }
-    let .Some(stamp) = node.stamp else { return false }
+    let .Some(node) = graph.nodes.get_view(index) else { assert false }
+    let .Some(stamp) = node.stamp else { fail node.fault ?? .Unavailable }
     let inputs = input_generations(typed, node.deps)
     let entry: view TypedModule = typed.entries[at]
-    if entry.cycle == 0 && unchanged_source(typed, .Some(index), stamp) && entry.inputs == inputs { return true }
+    if entry.cycle == 0 && unchanged_source(typed, .Some(index), stamp) && entry.inputs == inputs { return }
     let current = stamp.clone()
-    let .Some(document) = take_source(mut graph, index, typed, roots, documents) else { return false }
-    let .Some(known) = graph.nodes.get_view(index) else { return false }
+    let document = take_source(mut graph, index, typed, roots, documents)?
+    let .Some(known) = graph.nodes.get_view(index) else { assert false }
     let public = solve_with(document, typed, maps, index, known.deps)
-    store_solution(mut typed, index, move current, move public, move inputs, 0)
+    store_solution(mut typed, index, move current, move public, move inputs, 0)?
 }
 
 priv fn current_cycle(typed: TypedWorkspace, graph: InputGraph, members: [u32]) -> bool {

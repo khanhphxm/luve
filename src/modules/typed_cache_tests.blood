@@ -278,3 +278,79 @@ test "types that are kept stay within what the open text leaves for them" {
         assert server.hover_cache.is_none()
     }
 }
+
+/// `count` modules on disk that the cache cannot keep all together, and an open `Main` that needs them.
+priv fn crowded_server(count: u64) -> Server needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let long = std.text.repeat("x", MAX_CACHED_BYTES / (count - 1))
+    let files: Vec<(str, str)> = [("/w/Main.luau", crowded_main(count)), ("/w/Other.luau", "return 1")]
+    for i in 0..count { files.push(("/w/M$i.luau", "export type Long = '$long'\nreturn { value = $i }")) }
+    searched_server(files, ["/w/Main.luau", "/w/Other.luau"])?
+}
+
+priv fn crowded_main(count: u64) -> str {
+    let main = "--!strict\n"
+    for i in 0..count { main.push("local v$i: string = require('./M$i').value\n") }
+    main
+}
+
+/// How many wrong values `uri` has once the server has answered and is waiting for the next message.
+priv fn settled_mismatches(mut server: Server, uri: str) -> u64
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError, std.sys.IoError }
+{
+    let messages = problem_messages(mut server, uri)?
+    messages.retain { message => message == "Expected 'string', got 'number'." }
+    let header = std.bytes.Bytes.new()
+    provide { std.sys.Stdio.Capture } { finish_messages(mut server, mut header, { => false })? }
+    messages.len()
+}
+
+test "an open document that needs more interfaces than the cache keeps them while it is edited" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let count: u64 = 10
+        let server = crowded_server(count)?
+        assert settled_mismatches(mut server, TYPE_MAIN)? == count
+        let out = std.bytes.Bytes.new()
+        for version in [2u64, 3] {
+            // Storing a module that was let go gives it a new generation.
+            let solved = server.typed.generation
+            let edited = "${crowded_main(count)}local edit$version: string = $version\n"
+            let _ = handle_message(did_change(TYPE_MAIN, version, edited.replace("\n", "\\n")), mut server, mut out)
+            assert settled_mismatches(mut server, TYPE_MAIN)? == count + 1
+            assert server.typed.generation == solved && server.typed.bytes > MAX_CACHED_BYTES
+        }
+        let _ = handle_message(did_close(TYPE_MAIN), mut server, mut out)
+        let header = std.bytes.Bytes.new()
+        provide { std.sys.Stdio.Capture } { finish_messages(mut server, mut header, { => false })? }
+        assert server.typed.bytes <= MAX_CACHED_BYTES
+    }
+}
+
+test "a request of another document lets go of interfaces that it does not need" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = crowded_server(10)?
+        assert settled_mismatches(mut server, TYPE_MAIN)? == 10
+        assert server.typed.bytes > MAX_CACHED_BYTES
+        assert settled_mismatches(mut server, KEPT_OTHER)? == 0
+        assert server.typed.bytes <= MAX_CACHED_BYTES
+        assert settled_mismatches(mut server, TYPE_MAIN)? == 10
+    }
+}
+
+test "an importer is solved again when only the sharing of a prototype changes" {
+    let methods = ""
+    for i in 0..4200 { methods.push("m$i=1,") }
+    let before = "return setmetatable({}, { __index = {$methods} })"
+    let after = "local t = {}\nt.x = 1\n$before"
+    let main = "local lib = require('./Module')\nlocal function pair(a) return lib, a end\nlocal _, got = pair(1)\nreturn got"
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let warm = searched_server([("/w/Main.luau", main.clone()), ("/w/Module.luau", before)], ["/w/Main.luau"])?
+        let first = imported_hover(mut warm, TYPE_MAIN, 1, 20)?
+        put_text("/w/Module.luau", after)?
+        let cold = searched_server([("/w/Main.luau", main)], ["/w/Main.luau"])?
+        let fresh = imported_hover(mut cold, TYPE_MAIN, 1, 20)?
+        // Walking the prototype takes all the steps that there are to find the use of `a`.
+        assert first.is_none() && fresh == .Some("a: T")
+        assert imported_hover(mut warm, TYPE_MAIN, 1, 20)? == fresh
+    }
+}

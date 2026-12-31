@@ -1,0 +1,260 @@
+namespace luau_lsp
+
+/// Why one file has no complete result, though others may have one.
+priv struct UncheckedFile {
+    /// The file at fault, relative to the root of the analysis. It can be the one that was not checked.
+    source: str,
+    code: str,
+    reason: str,
+    /// Where in `source` the fault lies.
+    start: Position = Position { line: 0, character: 0 },
+}
+
+/// A file that keeps others from being checked.
+priv struct BrokenFile {
+    source: str,
+    code: str,
+    /// The place of its report.
+    at: u64,
+    faults: Vec<FileFault> = [],
+}
+
+/// One thing that is wrong with a file, and how many files it keeps from being checked.
+priv struct FileFault {
+    reason: str,
+    start: Position,
+    count: u64,
+}
+
+/// Notes that the file `name` was not checked. The first such file leaves a place for one report of
+/// its source in `reports`, which `report_unchecked` completes.
+priv fn add_unchecked(
+    mut reports: Vec<FileReport>, mut broken: Vec<BrokenFile>, name: str, cause: UncheckedFile,
+) {
+    let UncheckedFile { source, code, reason, start } = cause
+    let index = std.slice.find_index(broken.view_of(), { file => file.source == source }) ?? broken.len()
+    if index == broken.len() {
+        broken.push(BrokenFile { source: source.clone(), code: code.clone(), at: reports.len() })
+        reports.push(FileReport { path: source.clone(), errors: 0, diagnostics: std.bytes.Bytes.new(), checked: false })
+    }
+    reports[broken[index].at].unchecked.push(name.clone())
+    let known = std.slice.find_index(broken[index].faults.view_of(), { fault => fault.reason == reason && fault.start == start })
+    if known is .Some(fault) {
+        broken[index].faults[fault].count += 1
+    } else {
+        broken[index].faults.push(FileFault { reason: reason.clone(), start, count: 1 })
+    }
+}
+
+/// Completes the reports of the files in `broken`. One that was checked itself already has a report,
+/// which then gets what `broken` says of it.
+priv fn report_unchecked(mut reports: Vec<FileReport>, move broken: Vec<BrokenFile>) fails { AnalysisError } {
+    let merged: Vec<u64> = []
+    for file in broken {
+        let itself = reports[file.at].unchecked == [file.source.clone()]
+        let problems = Problems { version: .None, source: "luau-lsp", diagnostics: [], positions: [] }
+        for fault in file.faults {
+            let FileFault { reason, start, count } = fault
+            let message = if itself {
+                "This file was not checked: $reason"
+            } else {
+                "${if count == 1 { "1 file was" } else { "$count files were" }} not checked because of this file: $reason"
+            }
+            problems.diagnostics.push(incomplete_problem(file.code, .Error, move message))
+            problems.positions.push(start)
+            problems.positions.push(start)
+        }
+        let unchecked = std.mem.take(mut reports[file.at].unchecked)
+        // Its related places are the only use of the URI, and it has none.
+        let report = encoded_report(file.source, "", problems)?
+        report.unchecked = move unchecked
+        let own = for i in 0..reports.len() {
+            if i != file.at && reports[i].path == file.source { break i }
+        } else { file.at }
+        report.checked = own != file.at
+        if report.checked {
+            add_other_problems(mut report, reports[own]) catch {
+                std.json.Bad { .. } => fail AnalysisError { message: "the report of ${file.source} is damaged" },
+            }
+            merged.push(file.at)
+        }
+        reports[own] = move report
+    }
+    merged.sort()
+    while merged.try_pop() is .Some(at) { let _ = reports.try_remove(at) }
+}
+
+/// Adds the problems in `other` to `report`, except those where `report` already has one.
+priv fn add_other_problems(mut report: FileReport, other: FileReport) fails { std.json.Bad } {
+    let known = [problem.range.start for problem in std.json.decode_bytes<Vec<ReportedProblem>>(report.diagnostics)?]
+    let all = std.bytes.Bytes.with_capacity(report.diagnostics.len() + other.diagnostics.len())
+    all.push_bytes(report.diagnostics.view_range(0, report.diagnostics.len() - 1))
+    let problems = std.json.Cursor.new(other.diagnostics)
+    while problems.next_elem()? is .Some(problem) {
+        if known.contains(problem.field("range")?.field("start")?.decode<Position>()?) { continue }
+        all.push_str(",")
+        all.push_bytes(problem.raw()?)
+        if problem.field("severity")?.as_u64()? == severity_number(.Error) { report.errors += 1 }
+    }
+    all.push_str("]")
+    report.diagnostics = move all
+}
+
+priv fn unread(name: str, reason: str) -> UncheckedFile {
+    UncheckedFile { source: name.clone(), code: "unreadable-file", reason: reason.clone() }
+}
+
+/// `source` is an absolute path below `root`.
+priv fn misconfigured(root: str, source: str, reason: str) -> UncheckedFile {
+    UncheckedFile { source: path_below(root, source).to_owned(), code: "invalid-config", reason: reason.clone() }
+}
+
+/// The fault behind `error`, with which the settings of the file at `path` failed to load.
+priv fn settings_fault(documents: std.SecureMap<str, Document>, root: str, path: str, error: SettingsError) -> UncheckedFile
+    needs { std.sys.Fs, ConfigFiles }
+{
+    if error is .Invalid { message, file: .Some(name), .. } {
+        return UncheckedFile { source: name.clone(), code: "invalid-config", reason: message.clone() }
+    }
+    misconfigured(root, project_place(documents, root, path), settings_message(error))
+}
+
+/// The project configuration nearest to the file at `path`, or where one of two in a directory lies.
+priv fn project_place(documents: std.SecureMap<str, Document>, root: str, path: str) -> str
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let directory = path.clone()
+    while directory != root {
+        directory = std.path.parent(directory) ?? root.clone()
+        match try project_in(documents, root, directory) {
+            .Ok(.Some(config)) => return config,
+            .Ok(.None) => {},
+            .Err(_) => break,
+        }
+    }
+    child_path(directory, PROJECT_JSONC)
+}
+
+/// Fails if something that `project`, the settings of the file at `path`, names could not be used,
+/// once the file was analyzed. An editor then leaves out the problems that it cannot be sure of, and
+/// shows the cause elsewhere, if at all. Here nothing else would tell that the report is incomplete.
+priv fn check_inputs(mut server: Server, root: str, path: str, project: ProjectSettings)
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { UncheckedFile }
+{
+    let location = map_location(server.documents, root, path) catch {
+        _ => fail misconfigured(root, project_place(server.documents, root, path), "it cannot be used"),
+    }
+    if location is .Some(at) {
+        let _ = current_map(mut server.maps, root, at, true) catch {
+            MapError.Limit => fail misconfigured(root, at.path, "the sourcemap is too large"),
+            MapError.Invalid => fail misconfigured(root, at.path, "the sourcemap is invalid"),
+            MapError.Unavailable => fail misconfigured(root, at.path, "the sourcemap cannot be read"),
+        }
+    }
+    if configured_options(server.documents, server.roots, path, .Some(.Nocheck)).doubt is .Some(directory) {
+        fail native_fault(server.documents, root, directory)
+    }
+    let request = server.typed.request
+    let profile = profile_for(
+        mut server.typed.environments, mut server.maps, server.documents, server.roots, path, request,
+    )
+    if !is_complete(server, profile) { fail profile_fault(server, root, path, profile, project) }
+    for entry in server.typed.entries {
+        if entry.touched != request || entry.path.is_empty() { continue }
+        if entry.doubt is .Some(directory) { fail native_fault(server.documents, root, directory) }
+        if is_complete(server, entry.profile) { continue }
+        let own = load_settings(server.documents, root, entry.path) catch {
+            error => fail settings_fault(server.documents, root, entry.path, error),
+        }
+        fail profile_fault(server, root, entry.path, entry.profile, own)
+    }
+}
+
+/// What is wrong with the `.luaurc` or `.config.luau` in `directory`.
+priv fn native_fault(documents: std.SecureMap<str, Document>, root: str, directory: str) -> UncheckedFile
+    needs { std.sys.Fs }
+{
+    let luaurc = child_path(directory, ".luaurc")
+    let luau = child_path(directory, ".config.luau")
+    if !may_exist(documents, luau) { return misconfigured(root, luaurc, "it is invalid or cannot be read") }
+    if may_exist(documents, luaurc) { return misconfigured(root, luau, "there is a .luaurc in the same directory") }
+    misconfigured(root, luau, "it is invalid, or cannot be read without running it")
+}
+
+priv fn may_exist(documents: std.SecureMap<str, Document>, path: str) -> bool needs { std.sys.Fs } {
+    !(file_overlay(documents, path) is .Absent) || ((try has_entry(path)).ok() ?? true)
+}
+
+/// Whether the environment `profile` has everything that was configured.
+priv fn is_complete(server: Server, profile: ProfileId) -> bool {
+    profile.reliable && (profile.slot == 0 || !server.typed.environments.profiles[profile.slot.to_u64() - 1].broken)
+}
+
+/// Why `profile`, the environment of the module at `path` with the settings `project`, is not complete.
+priv fn profile_fault(server: Server, root: str, path: str, profile: ProfileId, project: ProjectSettings) -> UncheckedFile
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+{
+    if !profile.reliable { return environment_fault(server.documents, root, path, project) }
+    let entry: view Profile = server.typed.environments.profiles[profile.slot.to_u64() - 1]
+    let issue = profile_definitions(entry.sources.clone(), entry.engine).issue ?? "its type definitions cannot be used"
+    for source in entry.sources {
+        if is_below(source.path, root) && issue.starts_with("${source.path}:") {
+            return definition_fault(path_below(root, source.path).to_owned(), issue[source.path.len() + 1..])
+        }
+    }
+    let .Some(at) = file_settings(project, path).definitions else { return unread(path_below(root, path).to_owned(), issue) }
+    misconfigured(root, project.layers[at.layer.to_u64()].path, issue)
+}
+
+/// `issue` is what `located_message` puts after the path of `source`: a line and a column from 1 if
+/// the place is known, and the message.
+priv fn definition_fault(move source: str, issue: str) -> UncheckedFile {
+    let parts = issue.split(":")
+    let place: Option<Position> = if parts.len() > 2 {
+        (try {
+            let line = std.num.parse_u64(parts[0])?
+            let column = std.num.parse_u64(parts[1])?
+            Position { line: line.to_u32() - 1, character: column.to_u32() - 1 }
+        }).ok()
+    } else { .None }
+    let from = if place.is_some() { parts[0].len() + parts[1].len() + 2 } else { 0 }
+    let reason = issue[from..].trim().clone()
+    UncheckedFile { source, code: "invalid-config", reason, start: place ?? TEXT_START.position }
+}
+
+/// Why `profile_for` found the environment of the file at `path` unreliable.
+priv fn environment_fault(
+    documents: std.SecureMap<str, Document>, root: str, path: str, project: ProjectSettings,
+) -> UncheckedFile needs { std.sys.Fs, ConfigFiles } {
+    let settings = file_settings(project, path)
+    if settings.api_version is .Some(at) && !supported_version(project, settings) {
+        return misconfigured(
+            root, project.layers[at.layer.to_u64()].path,
+            "the configured Roblox API version is not available; the installed snapshot is $STUDIO_VERSION",
+        )
+    }
+    let _ = definition_sources(documents, root, project, settings) catch {
+        error => return settings_fault(documents, root, path, error),
+    }
+    if settings.definitions is .Some(at) && source_patch(project, at).definitions is .Some(items) {
+        for item in items {
+            if item.starts_with("https://") {
+                let _ = read_remote(root, item) catch {
+                    error => return misconfigured(root, project.layers[at.layer.to_u64()].path, "$item: ${settings_message(error)}"),
+                }
+            }
+        }
+    }
+    let inside = true
+    for candidate in candidate_projects(root, path, project, settings, mut inside) {
+        if (try rojo_paths(documents, root, candidate)).is_err() {
+            return misconfigured(root, candidate, "the Rojo project is invalid or cannot be read")
+        }
+    }
+    UncheckedFile {
+        source: path_below(root, path).to_owned(),
+        code: "invalid-config",
+        reason: "a Rojo project that may apply to it cannot be used",
+    }
+}

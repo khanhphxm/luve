@@ -25,10 +25,14 @@ priv fn analyzed_text(inputs: [str]) -> str
     reports_text(analyze_sources("/w", inputs)?)?.to_str()?
 }
 
-/// Why the analysis of `/w` fails.
-priv fn analysis_fault(inputs: [str] = []) -> str needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+/// What keeps files in `/w` from being checked: the error that ends the analysis, or else the text
+/// output if the status is 2.
+priv fn analysis_fault(inputs: [str] = []) -> str
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { AnalysisError, std.Malformed }
+{
     match try analyze_sources("/w", inputs) {
-        .Ok(_) => "",
+        .Ok(reports) => if reports_status(reports) == 2 { reports_text(reports)?.to_str()? } else { "" },
         .Err(error) => error.message,
     }
 }
@@ -156,16 +160,118 @@ test "problems that are no errors leave the status at 0" {
     }
 }
 
-test "a file that cannot be checked fails the analysis and is named, unless it is ignored" {
+test "a file that cannot be read is an error of its own, unless it is ignored" {
     provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
-        put_text("/w/Good.luau", "return 1")?
+        put_text("/w/Good.luau", "local spare = 1")?
+        let good = analyzed_text(["/w/Good.luau"])?
         std.sys.Fs.write("/w/Bytes.luau", [0xFF, 0xFE])?
-        assert analysis_fault() == "Bytes.luau was not checked: it is not valid UTF-8"
-        assert analysis_fault(["/w/Good.luau"]) == ""
+        assert analysis_fault()? == "Bytes.luau:1:1 error[unreadable-file] This file was not checked: it is not valid UTF-8\n$good"
+        assert analysis_fault(["/w/Good.luau"])? == ""
         put_text("/w/Bytes.luau", std.text.repeat(" ", MAX_MODULE_BYTES + 1))?
-        assert analysis_fault() == "Bytes.luau was not checked: it is larger than 2 MiB"
+        assert analysis_fault()? == "Bytes.luau:1:1 error[unreadable-file] This file was not checked: it is larger than 2 MiB\n$good"
         put_text("/w/luau-lsp.json", r#"{"diagnostics":{"ignore":["Bytes.luau"]}}"#)?
-        assert analysis_fault() == ""
+        assert analysis_fault()? == ""
+    }
+}
+
+test "a directory with two configurations is one error, and only its own files are unchecked" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_all([
+            ("/w/Before.luau", "--!strict\nlocal n: number = 'a'\nreturn n"),
+            ("/w/both/.luaurc", "{}"),
+            ("/w/both/.config.luau", "return {}"),
+            ("/w/both/One.luau", "local spare = 1"),
+            ("/w/both/deep/Two.luau", "return 1"),
+            ("/w/zone/After.luau", "return 1"),
+        ])?
+        let reports = analyze_sources("/w", [])?
+        assert [report.path.clone() for report in reports] == ["Before.luau", "both/.config.luau", "zone/After.luau"]
+        assert reports[1].unchecked == ["both/.config.luau", "both/One.luau", "both/deep/Two.luau"]
+        assert reports_status(reports) == 2
+        let lines = reports_text(reports)?.to_str()?.lines()
+        assert lines.len() == 2 && lines[0].contains("type-mismatch")
+        assert lines[1] == "both/.config.luau:1:1 error[invalid-config] 3 files were not checked because of this file: there is a .luaurc in the same directory"
+        assert reports_summary(reports).starts_with("Checked 2 of 5 files: 2 errors.")
+    }
+}
+
+test "a broken file that all others depend on is one error, wherever the settings name it" {
+    let files = [("/w/a.luau", "return 1"), ("/w/sub/b.luau", "return 2")]
+    for (path, text, reason) in [
+        ("/w/luau-lsp.json", "{", ""),
+        ("/w/sourcemap.json", "{", "the sourcemap is invalid"),
+        ("/w/.luaurc", "{", "it is invalid or cannot be read"),
+        ("/w/default.project.json", "{", "the Rojo project is invalid or cannot be read"),
+    ] {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            put_all(files)?
+            put_text(path, text)?
+            let reports = analyze_sources("/w", [])?
+            assert reports.len() == 1 && reports[0].unchecked == ["a.luau", "sub/b.luau"]
+            let line = "${path[3..]}:1:1 error[invalid-config] 2 files were not checked because of this file: $reason"
+            assert reports_text(reports)?.to_str()?.starts_with(line)
+            assert reports_summary(reports).starts_with("Checked 0 of 2 files: 1 error.")
+            assert reports_json(reports).to_str()?.ends_with(",\"unchecked\":[\"a.luau\",\"sub/b.luau\"]}]}\n")
+        }
+    }
+}
+
+test "a broken configuration around a module fails the files that need it, even if the module is ignored" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_all([
+            ("/w/luau-lsp.json", r#"{"diagnostics":{"ignore":["skip/**"]}}"#),
+            ("/w/skip/.luaurc", "{"),
+            ("/w/skip/deep/Lib.luau", "return { value = 1 }"),
+            ("/w/skip/Pass.luau", "return require('./deep/Lib')"),
+            ("/w/Alone.luau", "return 1"),
+            ("/w/Uses.luau", "return require('./skip/Pass')"),
+        ])?
+        let reports = analyze_sources("/w", [])?
+        assert reports[1].path == "skip/.luaurc" && reports[1].unchecked == ["Uses.luau"]
+        assert analysis_fault()?.starts_with("skip/.luaurc:1:1 error[invalid-config] 1 file was not checked because of this file: ")
+        assert analysis_fault(["/w/Alone.luau"])? == ""
+    }
+}
+
+test "a broken definition file is one error at its fault, whether or not it is analyzed itself" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_text("/w/luau-lsp.json", r#"{"types":{"definitions":["types/host.d.luau"]}}"#)?
+        put_text("/w/a.luau", "return host")?
+        put_text("/w/z.luau", "return host")?
+        for (text, place, others) in [
+            ("declare a: number\ndeclare b: ", "2:12", 0u64),
+            ("declare a: NonExistent", "1:12", 0),
+            ("declare a: )\ndeclare b: )", "1:12", 1),
+        ] {
+            put_text("/w/types/host.d.luau", text)?
+            let reports = analyze_sources("/w", [])?
+            assert reports.len() == 1 && reports[0].path == "types/host.d.luau" && reports[0].unchecked == ["a.luau", "z.luau"]
+            let lines = reports_text(reports)?.to_str()?.lines()
+            assert lines.len() == 1 + others && reports[0].errors == 1 + others
+            assert lines[0].starts_with("types/host.d.luau:$place error[invalid-config] 2 files were not checked because of this file: ")
+            assert !lines[0].contains("/w/")
+            assert reports_summary(reports).starts_with("Checked 1 of 3 files: ")
+            assert analyzed_text(["/w/a.luau"])?.starts_with("types/host.d.luau:$place error[invalid-config] 1 file was not checked")
+        }
+    }
+}
+
+test "what keeps an analysis from being complete is the same warning in an editor, and not an error" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_all([
+            ("/w/sourcemap.json", modules_map([("Main", "Main.luau"), ("Data", "Data.json")])),
+            ("/w/luau-lsp.json", r#"{"environment":"roblox"}"#),
+            ("/w/Data.json", "{"),
+            ("/w/Main.luau", "return require(script.Parent.Data)"),
+            ("/w/Many.luau", many_callbacks(70_000)),
+        ])?
+        let reports = analyze_sources("/w", [])?
+        for report in reports { assert report.diagnostics.to_str()? == editor_items("/w/${report.path}")? }
+        let lines = reports_text(reports)?.to_str()?.lines()
+        assert lines.len() == 2
+        assert lines[0].starts_with("Main.luau:1:8 warning[unusable-require] ")
+        assert lines[1].starts_with("Many.luau:1:1 warning[incomplete-analysis] ")
+        assert reports_status(reports) == 0
     }
 }
 
@@ -177,7 +283,7 @@ test "an input that cannot be used fails the analysis, though the editor only sh
         ("/w/luau-lsp.json", r#"{"types":{"definitions":["bad.d.luau"]}}"#, "NonExistent"),
         ("/w/luau-lsp.json", r#"{"types":{"definitions":["https://example.com/types.d.luau"]}}"#, "https://example.com/types.d.luau"),
         ("/w/luau-lsp.json", r#"{"environment":"roblox","roblox":{"apiVersion":"0.1.0.1"}}"#, "API version"),
-        ("/w/sourcemap.json", "{", "sourcemap.json is invalid"),
+        ("/w/sourcemap.json", "{", "sourcemap is invalid"),
         ("/w/default.project.json", "{", "Rojo project"),
         ("/w/.luaurc", "{", ".luaurc"),
         // It would have to be run.
@@ -187,7 +293,7 @@ test "an input that cannot be used fails the analysis, though the editor only sh
             put_text("/w/bad.d.luau", "declare load: NonExistent")?
             put_text("/w/Main.luau", "return mystery")?
             put_text(path, text)?
-            let fault = analysis_fault(["/w/Main.luau"])
+            let fault = analysis_fault(["/w/Main.luau"])?
             if !fault.contains(reason) {
                 missed.push("$reason: $fault")
             }
@@ -204,8 +310,8 @@ test "a module with unusable settings of its own fails the files that need it, a
             ("/w/Uses.luau", "return require('./lib/Lib')"),
             ("/w/Alone.luau", "return 1"),
         ])?
-        let fault = analysis_fault(["/w/Uses.luau"])
-        assert fault.starts_with("Uses.luau was not checked: ") && fault.contains("missing.d.luau")
-        assert analysis_fault(["/w/Alone.luau"]) == ""
+        let fault = analysis_fault(["/w/Uses.luau"])?
+        assert fault.starts_with("lib/luau-lsp.json:1:1 error[invalid-config] 1 file was not checked because of this file: ") && fault.contains("missing.d.luau")
+        assert analysis_fault(["/w/Alone.luau"])? == ""
     }
 }

@@ -229,9 +229,9 @@ priv fn named_class(source: LocalTypes, origin: Document, id: BindingId) -> Opti
 /// have the same members, so that the destination has it once.
 priv fn shared_class(mut work: TypeTransfer, source: LocalTypes, origin: Document, index: u32) -> u32 {
     if work.classes.lookup(index) is .Some(same) { return same }
+    // Two of them can differ only in the types of their members, which nothing here compares.
+    if is_class_view(source, index) { return index }
     let class: view ExternClass = source.store.classes[index.to_u64()]
-    // Signals carry event-specific callback types even though every signal has the same names.
-    if class.origin == STUDIO_BUILD && class.profile != 0 { return index }
     let key = "${class.profile}:${class.origin}:${class.name}"
     let known = work.variants.lookup(key) ?? []
     let same = for other in known {
@@ -291,7 +291,7 @@ priv fn visit_leaf(mut work: TypeTransfer, source: LocalTypes, origin: Document,
     let node = source.store.nodes[work.parts[at].raw.to_u64()]
     let copy = match node {
         .Primitive(_) | .BooleanLiteral(_) => interned_type(mut dest.store, node),
-        .Extern(i) if source.store.classes[i.to_u64()].origin == STUDIO_BUILD && source.store.classes[i.to_u64()].profile != EVENT_SIGNAL => {
+        .Extern(i) if source.store.classes[i.to_u64()].origin == STUDIO_BUILD && !is_class_view(source, i) => {
             let class: view ExternClass = source.store.classes[i.to_u64()]
             if !charge_bytes(mut work, class.name.len() + CLASS_BYTES) { return false }
             engine_leaf(mut dest.store, class.name) ?? unavailable_type(mut dest.store)
@@ -411,6 +411,10 @@ priv fn open_type(mut work: TypeTransfer, source: LocalTypes, origin: Document, 
             // Each class has its own copy of its name and path, which can be long.
             if !charge_bytes(mut work, class.name.len() + class.origin.len() + CLASS_BYTES) { return }
             if class.parent is .Some(parent) { push_type(mut work, parent) }
+            if is_mapped_class(store, index) {
+                if instance_parent(store, origin, index) is .Some(field) { push_type(mut work, field.value) }
+                return
+            }
             push_type(mut work, class.fields)
             if class.hooks is .Some(hooks) { push_type(mut work, hooks) }
         }
@@ -569,14 +573,24 @@ priv fn close_type(mut work: TypeTransfer, store: TypeStore, origin: Document, m
                 parent = .Some(type_copy(work, next))
                 next += 1
             }
+            let fields = if is_mapped_class(store, index) {
+                let own: Vec<TypeField> = []
+                if instance_parent(store, origin, index) is .Some(TypeField { key: .Name(token), access, .. }) {
+                    let key = FieldKey.Name(copy_word(mut work, store, origin, mut dest, token))
+                    own.push(TypeField { key, access, value: type_copy(work, next) })
+                }
+                dest.tables.push(own)
+                add_type(mut dest, .Table(dest.tables.len().to_u32() - 1))
+            } else { type_copy(work, next) }
             let hooks: Option<TypeId> = if class.hooks.is_some() { .Some(type_copy(work, next + 1)) } else { .None }
             let at = dest.classes.len().to_u32()
             dest.classes.push(ExternClass {
                 name: class.name.clone(),
                 origin: class.origin.clone(),
                 profile: class.profile,
+                instance: class.instance,
                 parent,
-                fields: type_copy(work, next),
+                fields,
                 hooks,
             })
             .Extern(at)
@@ -585,18 +599,25 @@ priv fn close_type(mut work: TypeTransfer, store: TypeStore, origin: Document, m
             let generics = close_generics(work, mut next)
             let deprecated = store.functions[index.to_u64()].deprecated
             if deprecated is .Some(advice) {
-                let copy = Deprecation {}
+                let copy = Deprecation { instead: .None, reason: .None }
                 if advice.instead is .Some(token) { copy.instead = .Some(copy_word(mut work, store, origin, mut dest, token)) }
                 if advice.reason is .Some(token) { copy.reason = .Some(copy_word(mut work, store, origin, mut dest, token)) }
                 deprecated = .Some(copy)
             }
             let at = dest.functions.len().to_u32()
+            let writer = store.functions[index.to_u64()].origin
+            if writer.is_none() && store.module != 0 { writer = .Some(FunctionOrigin { module: store.module, index: at }) }
             dest.functions.push(Signature {
                 checked: store.functions[index.to_u64()].checked,
                 deprecated,
                 builtin: store.functions[index.to_u64()].builtin,
                 engine_call: store.functions[index.to_u64()].engine_call,
+                has_body: store.functions[index.to_u64()].has_body,
+                origin: writer,
                 generics,
+                // The binder has declared a generic for each of these.
+                inferred: [],
+                packs: [],
                 parameters: PackId { raw: work.parts[next].raw },
                 returns: PackId { raw: work.parts[next + 1].raw },
             })
@@ -612,6 +633,17 @@ priv fn close_type(mut work: TypeTransfer, store: TypeStore, origin: Document, m
         }
         .Inferred(_) | .Pending(_) | .Unavailable | .Primitive(_) | .BooleanLiteral(_) => .Unavailable,
     }
+}
+
+/// The `Parent` of an instance in the source map, which is all that another module gets of its place.
+/// Its children, and theirs, could be most of the project.
+priv fn instance_parent(store: TypeStore, origin: Document, index: u32) -> Option<TypeField> {
+    let table = class_table(store, index)?
+    for field in store.tables[table.to_u64()] {
+        let .Name(token) = field.key else { continue }
+        if type_field_name(store, origin, token) is .Some(name) && name == b"Parent" { return .Some(field) }
+    }
+    .None
 }
 
 priv fn close_join(work: TypeTransfer, mut dest: TypeStore, first: u64) -> u32 {
@@ -678,13 +710,9 @@ priv fn add_word(mut work: TypeTransfer, mut dest: TypeStore, kind: TokenKind, m
 /// Adds a name that no scope of the destination's document has. Names do not share their words, so
 /// one that is chosen later does not move the others.
 priv fn add_symbol(mut work: TypeTransfer, mut dest: LocalTypes, kind: BindingKind, move name: Vec<u8>) -> BindingId {
-    let raw = work.binding_base + dest.store.external.len().to_u32()
-    if kind == .Generic { let _ = dest.store.generic_names.insert(raw) }
     if !name.is_empty() { let _ = work.binders.declared.insert(name.clone()) }
     let token = add_word(mut work, mut dest.store, .Name, move name)
-    dest.store.external.push(TypeSymbol { kind, token })
-    dest.bindings.push(.Unavailable)
-    BindingId { raw }
+    declare_symbol(mut dest, work.binding_base, TypeSymbol { kind, token, captures: false })
 }
 
 /// Marks an alias that uses the generics of a function around it.

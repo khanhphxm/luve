@@ -1,0 +1,280 @@
+namespace luau_lsp
+
+/// The problems that `source` has in a file that requires `modules`. It has to have the same ones in
+/// one file with their code. Each module is a name and the code that declares it as a local table.
+/// `@Name.` stands before a type that the module `Name` exports.
+priv fn split_problems(modules: [(str, str)], source: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.RpcError } {
+    let whole = std.bytes.Bytes.new()
+    whole.push_str("--!strict\n")
+    let files: Vec<(str, str)> = []
+    for (name, code) in modules {
+        whole.push_str("$code\nprint($name)\n")
+        files.push(("/w/$name.luau", "${required_modules(modules, name, code)}\nreturn $name"))
+    }
+    whole.push_str(source)
+    let joined = whole.to_str() ?? ""
+    for (name, _) in modules { joined = joined.replace("@$name.", "") }
+    let apart = named_problems(files, required_modules(modules, "", source))?
+    let together = named_problems([], joined)?
+    assert apart == together
+    apart
+}
+
+/// `code` after a `require` of each other module that it uses.
+priv fn required_modules(modules: [(str, str)], own: str, code: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("--!strict\n")
+    for (name, _) in modules {
+        if name != own && code.contains("$name.") { out.push_str("local $name = require('./$name')\n") }
+    }
+    out.push_str(code.replace("@", ""))
+    out.to_str() ?? ""
+}
+
+/// A generic class whose methods each declare their own `T`.
+priv const STACK: str = "local Stack = {}
+export type Stack<T> = typeof(setmetatable({} :: { s: T }, {} :: typeof({ __index = Stack })))
+function Stack.new<T>(_v: T): Stack<T> return nil :: any end
+function Stack.Push<T>(_self: Stack<T>, _v: T) end
+function Stack.Peek<T>(self: Stack<T>): T return self.s end
+function Stack.Drop<T>(_self: Stack<T>, _count: number): boolean return true end"
+
+test "a method of a generic class takes an argument that is not known yet" {
+    assert split_problems([("Stack", STACK)], "local function f(brio)
+    Stack.new(1):Push(brio:GetValue())
+    return Stack.new(brio):Peek()
+end
+return f")?.is_empty()
+}
+
+test "a call can give an imported function more arguments than it takes" {
+    let modules = [("Api", "local Api = {}
+function Api.take(x: number) return x end
+Api.fixed = (nil :: any) :: (number) -> number")]
+    assert split_problems(modules, "return { Api.take(1, 2, 3), Api.fixed(1, 2) }")? == ["argument-count: Api.fixed"]
+    assert split_problems(modules, "return { Api.take('x', 2) }")? == ["type-mismatch: 'x'"]
+}
+
+test "a function that a file gets through two modules is one function" {
+    let maid = "local Maid = {}
+export type Maid = typeof(setmetatable({} :: { n: number }, {} :: typeof({ __index = Maid })))
+function Maid.Add<T>(_self: Maid, task: T): T return task end
+export type Handler = (number) -> ()"
+    let base = "local Base = {}
+export type Base = { maid: @Maid.Maid, run: @Maid.Handler }"
+    let source = "type Both = { maid: @Maid.Maid, run: @Maid.Handler } & @Base.Base
+local function use(both: Both)
+    both.run(1)
+    return both.maid:Add(1)
+end
+return use"
+    assert split_problems([("Maid", maid), ("Base", base)], source)?.is_empty()
+}
+
+test "either of two names for an imported function has the type of that function" {
+    let modules = [
+        ("One", "local One = {}
+function One.f(x: number): string return '' end"),
+        ("Two", "local Two = {}
+Two.f = One.f"),
+    ]
+    let source = "return function(c: boolean)
+    local either = if c then One.f else Two.f
+    local later = One.f
+    if c then later = Two.f end
+    local a: nil = either
+    local b: nil = later
+    local n: number = either(1)
+    return a, b, n
+end"
+    assert split_problems(modules, source)? == ["type-mismatch: either", "type-mismatch: later", "type-mismatch: either(1)"]
+}
+
+test "two imported functions that are only written alike are two overloads" {
+    let modules = [
+        ("One", "local One = {}
+export type Run = { run: (number) -> () }"),
+        ("Two", "local Two = {}
+export type Same = { run: (number) -> () }"),
+    ]
+    let source = "local function use(both: @One.Run & @Two.Same) both.run(1) end
+return use"
+    assert split_problems(modules, source)? == ["ambiguous-call: both.run(1)"]
+}
+
+test "a function from the definitions is one function in every module" {
+    let files = [
+        ("/w/luau-lsp.json", r#"{"types":{"definitions":["game.d.luau"]}}"#),
+        ("/w/game.d.luau", "declare extern type Item with\n    function find(self, name: string): Item?\nend\ndeclare extern type Part extends Item with\nend"),
+        ("/w/Api.luau", "export type Holder = { item: Item }\nreturn {}"),
+    ]
+    let source = "--!strict
+local Api = require('./Api')
+return function(both: { item: Part } & Api.Holder, name: string) return both.item:find(name) end"
+    assert named_problems(files, source)?.is_empty()
+}
+
+test "a generic class checks what an importer does with it" {
+    let source = "local stack = Stack.new(1)
+stack:Drop('x')
+local dropped: string = stack:Drop(1)
+local item: string = stack.s
+return { dropped, item }"
+    assert split_problems([("Stack", STACK)], source)?
+        == ["type-mismatch: 'x'", "type-mismatch: stack:Drop(1)", "type-mismatch: stack.s"]
+}
+
+test "an imported value keeps its metamethods" {
+    let modules = [("Vec", "local Vec = {}
+Vec.__index = Vec
+export type Vec = typeof(setmetatable({} :: { x: number }, Vec))
+function Vec.__add(a: Vec, _b: Vec): Vec return a end
+function Vec.__call(_self: Vec, name: string): boolean return name == '' end
+function Vec.__tostring(_self: Vec): string return '' end
+function Vec.new(x: number): Vec return setmetatable({ x = x }, Vec) end")]
+    let source = "local v = Vec.new(1)
+local sum: string = (v + v).x
+local called: string = v('a')
+return { sum, called, v.y }"
+    assert split_problems(modules, source)?
+        == ["type-mismatch: (v + v).x", "type-mismatch: v('a')", "unknown-property: v.y"]
+}
+
+test "type packs match alike in another module" {
+    let modules = [("Signal", "local Signal = {}
+export type Signal<A...> = { fire: (A...) -> (), connect: ((A...) -> ()) -> () }
+function Signal.new<A...>(_example: (A...) -> ()): Signal<A...> return nil :: any end
+function Signal.pass<T, A...>(f: (A...) -> T, ...: A...): T return f(...) end")]
+    let source = "local signal = Signal.new(function(_a: number, _b: string) end)
+signal.fire(1, 's')
+signal.fire(1)
+signal.fire('s', 's')
+local length: string = Signal.pass(function(a: number) return a end, 1)
+return length"
+    assert split_problems(modules, source)? == [
+        "argument-count: signal.fire", "type-mismatch: 's'", "type-mismatch: Signal.pass(function(a: number) return a end, 1)",
+    ]
+}
+
+test "types that hold themselves and each other keep all of their fields" {
+    let modules = [("Tree", "local Tree = {}
+export type Leaf = { value: number, owner: Node? }
+export type Node = { next: Node?, leaves: { Leaf }, visit: (Node, (Node) -> boolean) -> () }
+function Tree.root(): Node return nil :: any end")]
+    let source = "local root = Tree.root()
+local owner = root.leaves[1].owner
+root:visit(function(node) return node.leaves[1].value end)
+local leaf: @Tree.Leaf = root.leaves[1]
+return { owner.next, leaf.nothing }"
+    assert split_problems(modules, source)?
+        == ["type-mismatch: node.leaves[1].value", "optional-value: owner.next", "unknown-property: leaf.nothing"]
+}
+
+test "overloads select alike in another module" {
+    let modules = [("Pick", "local Pick = {}
+Pick.one = (nil :: any) :: ((number) -> string) & ((string) -> number)")]
+    let source = "local a: number = Pick.one(1)
+local b: string = Pick.one('s')
+return { a, b, Pick.one(true) }"
+    assert split_problems(modules, source)?
+        == ["type-mismatch: Pick.one(1)", "type-mismatch: Pick.one('s')", "no-matching-overload: Pick.one(true)"]
+}
+
+/// A place where Gui holds Frame, which holds Label.
+priv const PLACE_MAP: str = r#"{"name":"Game","className":"DataModel","children":[
+    {"name":"Gui","className":"Folder","children":[
+        {"name":"Frame","className":"Frame","children":[{"name":"Label","className":"TextLabel"}]},
+        {"name":"Twin","className":"Folder"},{"name":"Twin","className":"Folder"}]},
+    {"name":"Api","className":"ModuleScript","filePaths":["Api.luau"]},
+    {"name":"Mid","className":"ModuleScript","filePaths":["Mid.luau"]},
+    {"name":"Main","className":"ModuleScript","filePaths":["Main.luau"]}]}"#
+
+/// The problems of `source` in the place, where `Api` holds `fields`: from a module, from one that
+/// passes it on, and from a table in the same file. All have to be the same.
+priv fn place_problems(settings: str, fields: str, source: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.RpcError } {
+    let files = [
+        ("/w/luau-lsp.json", settings.clone()),
+        ("/w/sourcemap.json", PLACE_MAP),
+        ("/w/Api.luau", "--!strict\nreturn $fields"),
+        ("/w/Mid.luau", "--!strict\nreturn require('./Api')"),
+    ]
+    let together = named_problems(files, "--!strict\nlocal Api = $fields\n$source")?
+    for name in ["Api", "Mid"] {
+        assert named_problems(files, "--!strict\nlocal Api = require('./$name')\n$source")? == together
+    }
+    together
+}
+
+priv const STRICT_PLACE: str = r#"{"environment":"roblox","roblox":{"strictDataModelTypes":true}}"#
+
+test "an instance from another module has the children that the map gives it" {
+    let source = "local wrong: number = Api.gui.Frame
+local size: number = Api.gui.Frame.Size
+local label: number = Api.gui.Frame.Label
+Api.gui.Frame:Destroyy()
+return { Api.gui.Fram, Api.gui.Parent.Gui.Frame, Api.gui.Twin, wrong, size, label }"
+    assert place_problems(STRICT_PLACE, "{ gui = script.Parent.Gui }", source)? == [
+        "type-mismatch: Api.gui.Frame", "type-mismatch: Api.gui.Frame.Size", "type-mismatch: Api.gui.Frame.Label",
+        "unknown-property: Api.gui.Frame:Destroyy", "unknown-property: Api.gui.Fram",
+    ]
+}
+
+test "an imported instance and the same one of this file are one instance" {
+    let source = "local gui = script.Parent.Gui
+local function same(value: typeof(gui)) return value.Frame end
+return same(Api.gui)"
+    assert place_problems(STRICT_PLACE, "{ gui = script.Parent.Gui }", source)?.is_empty()
+}
+
+test "a child that the map may lack is no problem without strict types" {
+    let settings = r#"{"environment":"roblox"}"#
+    let source = "local wrong: number = Api.gui.Frame\nreturn { Api.gui.Fram, wrong }"
+    assert place_problems(settings, "{ gui = script.Parent.Gui }", source)? == ["type-mismatch: Api.gui.Frame"]
+}
+
+test "an instance from the map of another project lacks no children" {
+    let library = r#"{"environment":"roblox","roblox":{"strictDataModelTypes":true,"sourcemap":{"output":"library.json"}}}"#
+    // A require in a script that is itself in this map would not find the library.
+    let own = r#"{"name":"Game","className":"DataModel","children":[{"name":"Other","className":"Camera"}]}"#
+    let files = [
+        ("/w/library/luau-lsp.json", library),
+        ("/w/library/library.json", PLACE_MAP.replace("\"Api.luau", "\"library/Api.luau")),
+        ("/w/library/Api.luau", "--!strict\nreturn { gui = script.Parent.Gui }"),
+        ("/w/luau-lsp.json", STRICT_PLACE),
+        ("/w/sourcemap.json", own),
+    ]
+    let source = "--!strict
+local Api = require('./library/Api')
+local wrong: number = Api.gui
+return { Api.gui.Frame, Api.gui.Parent.Name, wrong }"
+    assert named_problems(files, source)? == ["type-mismatch: Api.gui"]
+}
+
+test "an instance from another module lacks no children where the place is too crowded to list" {
+    let crowd = std.bytes.Bytes.new()
+    for i in 0..MAX_SCENE_INSTANCES { crowd.push_str("{\"name\":\"Zone$i\",\"className\":\"Folder\"},") }
+    let start = "\"className\":\"DataModel\",\"children\":["
+    let files = [
+        ("/w/luau-lsp.json", STRICT_PLACE),
+        ("/w/sourcemap.json", PLACE_MAP.replace(start, "$start${crowd.to_str() ?? ""}")),
+        ("/w/Api.luau", "--!strict\nreturn { gui = script.Parent.Gui }"),
+    ]
+    let source = "--!strict
+local Api = require('./Api')
+return { Api.gui.Frame, script.Parent.Zone1 }"
+    assert named_problems(files, source)?.is_empty()
+}
+
+test "a module can return an instance with a property that it has checked" {
+    let files = [
+        ("/w/luau-lsp.json", r#"{"environment":"roblox"}"#),
+        ("/w/Api.luau", "--!strict
+local part = Instance.new('Part')
+assert(part.Parent)
+return { part = part }"),
+    ]
+    let source = "--!strict
+local Api = require('./Api')
+return Api.part.Parent.Name"
+    assert named_problems(files, source)?.is_empty()
+}
