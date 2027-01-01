@@ -1,9 +1,10 @@
 namespace lint
 
-pub const DEPRECATED_LIBRARY: [str; 18] = [
-    "table.getn", "table.foreach", "table.foreachi", "wait", "delay", "spawn", "ypcall", "Wait", "Delay",
-    "elapsedTime", "ElapsedTime", "version", "Version", "printidentity", "stats", "Stats", "Game", "Workspace",
-]
+priv const OLD_TABLE_FUNCTIONS: [str; 3] = ["table.getn", "table.foreach", "table.foreachi"]
+
+pub fn is_deprecated_global(types: analysis.LocalTypes, path: str) -> bool {
+    OLD_TABLE_FUNCTIONS.any({ old => old == path }) || types.store.host is .Some(host) && project.engine_row(host.deprecated, path).is_some()
+}
 
 pub fn function_key(document: project.Document, node: syntax.Node) -> Option<str> {
     let file = project.parsed_file(document)
@@ -54,63 +55,80 @@ pub fn deprecation_note(document: project.Document, list: syntax.Node) -> Option
 }
 
 pub fn deprecated_member(types: analysis.LocalTypes, class: u32, name: str) -> Option<(str, str)> {
+    let .Some(host) = types.store.host else { return .None }
     let at = class
     // An instance of the project has a class of its own, below the one of the engine.
     loop {
         let entry: view analysis.ExternClass = types.store.classes[at.to_u64()]
         if !(entry.source is .Host(_)) { return .None }
-        if entry.name == "RBXScriptSignal" || entry.name == "RBXScriptConnection" {
-            let instead = match name {
-                "connect" => "Connect",
-                "wait" => "Wait",
-                "disconnect" => "Disconnect",
-                _ => return .None,
-            }
-            if (name == "disconnect") != (entry.name == "RBXScriptConnection") { return .None }
-            return .Some(("${entry.name}.$name", instead))
-        }
-        let .Some(host) = types.store.host else { return .None }
         if entry.name.ends_with(".Items") {
             let owner = entry.name[..entry.name.len() - 6]
-            return .Some(("$owner.$name", analysis.renamed_item(host, owner["Enum.".len()..], name)?))
+            return .Some(("$owner.$name", "$owner.${analysis.renamed_item(host, owner["Enum.".len()..], name)?}"))
         }
-        if project.engine_row(host.classes, entry.name).is_some() { return deprecated_api(host, entry.name, name) }
+        if project.engine_row(host.classes, entry.name).is_some() || project.engine_row(host.datatypes, entry.name).is_some() {
+            return deprecated_api(host, entry.name, name)
+        }
         at = analysis.class_ancestor(types, at)?
     }
 }
 
 priv fn deprecated_api(host: project.Host, class: str, name: str) -> Option<(str, str)> {
-    let fact = analysis.member_fact(host, class, name)?
-    if !fact.deprecated { return .None }
-    let renamed = std.bytes.of_str(name)
-    let instead = ""
-    if renamed[0] >= 'a' && renamed[0] <= 'z' {
-        renamed[0] -= 'a' - 'A'
-        let other = std.text.from_utf8(renamed) ?? ""
-        if analysis.member_fact(host, fact.class, other).is_some() { instead = move other }
+    let fact = analysis.member_fact(host, class, name)
+    if fact.is_none() { fact = analysis.datatype_fact(host, class, name) }
+    if !(fact is .Some(marked) && marked.deprecated) {
+        let instead = replacement(host, "$class.$name")?
+        return if instead.starts_with("~") { .Some(("$class:$name", instead)) } else { .None }
     }
-    if instead.is_empty() && roblox.roblox_replacement(fact.class, name) is .Some(other) && is_current(host, fact.class, other) { instead = move other }
-    .Some(("${fact.class}.$name", instead))
+    let known = fact?
+    let separator = if known.kind == 'F' { ":" } else { "." }
+    .Some(("${known.class}$separator$name", replacement(host, "${known.class}.$name") ?? ""))
 }
 
-priv fn is_current(host: project.Host, class: str, path: str) -> bool {
-    if project.class_flags(host, path) is .Some(flags) { return flags & 4 == 0 }
-    let parts = path.replace(":", ".").split(".")
-    let fact = if parts.len() == 1 { analysis.member_fact(host, class, path) } else { analysis.member_fact(host, parts[0], parts[1]) }
-    fact is .Some(found) && !found.deprecated
+priv fn replacement(host: project.Host, path: str) -> Option<str> {
+    let row = project.engine_row(host.deprecated, path)?
+    .Some(row[path.len() + 1..].clone())
 }
 
-priv fn lint_renamed_globals(mut state: LintState, document: project.Document, context: LintContext, skipped: SkippedCode) {
+// "~" stands before the replacement of a name that works, but that Roblox neither documents nor calls deprecated.
+priv fn old_name_text(path: str, instead: str) -> str {
+    if instead.starts_with("~") { return "`$path` is an old name that Roblox doesn't document. Use `${instead[1..]}` instead" }
+    "`$path` is deprecated${if instead.is_empty() { "" } else { ". Use `$instead` instead" }}"
+}
+
+priv fn lint_old_globals(mut state: LintState, document: project.Document, context: LintContext, skipped: SkippedCode) {
+    let .Some(host) = context.globals.host else { return }
     let file = project.parsed_file(document)
     for reference in document.resolution.references {
-        if reference.target != .Global { continue }
-        let text = syntax.name_text(file, reference.token)
-        let name = if text == b"Game" { "game" } else if text == b"Workspace" { "workspace" } else { continue }
-        let old = syntax.token_str(file, file.tokens[reference.token.to_u64()])
-        if is_exempt(state.allowed, old) || !is_current_global(context, old) { continue }
+        if reference.access != .Read || reference.target != .Global { continue }
+        let name = syntax.token_str(file, file.tokens[reference.token.to_u64()])
+        let .Some(instead) = replacement(host, name) else { continue }
+        // The attribute of a declared function reports the others.
+        if !instead.starts_with("~") && project.engine_row(host.globals, name).is_none() { continue }
+        if !is_host_global(context, name) || is_exempt(state.allowed, name) { continue }
         if context.sites.prefixes.contains(reference.token) || is_skipped(skipped, reference.token) { continue }
-        emit_lint(mut state, .DeprecatedApi, analysis.token_span(file, reference.token), "`$old` is deprecated. Use `$name` instead")
+        emit_lint(mut state, .DeprecatedApi, analysis.token_span(file, reference.token), old_name_text(name, instead))
     }
+}
+
+priv fn is_host_global(context: LintContext, name: str) -> bool {
+    context.globals.names.lookup(name) is .Some(.Standard | .Host) && !context.written.contains(name)
+}
+
+priv fn lint_old_library_member(mut state: LintState, document: project.Document, context: LintContext, node: syntax.Node) {
+    let .Some(host) = context.globals.host else { return }
+    let owner = syntax.first_child(document.tree, node)
+    if owner.kind != .Name || project.target_at(document, owner.first) != .Some(.Global) { return }
+    let path = member_path(document, node)
+    let .Some(instead) = replacement(host, path) else { return }
+    let file = project.parsed_file(document)
+    let library = syntax.token_str(file, file.tokens[owner.first.to_u64()])
+    if !is_host_global(context, library) || is_exempt(state.allowed, path) { return }
+    emit_lint(mut state, .DeprecatedApi, name_span(document, node), old_name_text(path, instead))
+}
+
+// Editors strike the span through, and what stands before the name is not deprecated.
+priv fn name_span(document: project.Document, node: syntax.Node) -> syntax.ByteSpan {
+    analysis.node_span(document, if node.kind == .Name { node } else { syntax.last_child(document.tree, node) })
 }
 
 priv fn is_current_global(context: LintContext, name: str) -> bool {
@@ -119,8 +137,8 @@ priv fn is_current_global(context: LintContext, name: str) -> bool {
 
 priv fn is_exempt(allow: [str], path: str) -> bool {
     if allow.is_empty() { return false }
-    let names = path.split(".")
-    allow.any({ pattern => allows_path(pattern.split("."), names) })
+    let names = path.replace(":", ".").split(".")
+    allow.any({ pattern => allows_path(pattern.replace(":", ".").split("."), names) })
 }
 
 priv fn allows_path(pattern: [str], names: [str]) -> bool {
