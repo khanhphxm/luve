@@ -10,6 +10,7 @@ stopped, and counted as 'same-so-far' if both wrote the same until then. The ent
   --cases         Small programs written by hand, one for each rule that a bundle could break
   --graphs N      N random sets of modules that require each other, also in cycles, late, and under pcall
   --lune LUNE     Programs for Lune, and N random sets for it, run by this program instead of luau
+  --lute LUTE     With --lune, programs for Lute, Lune and luau at once, run by all three
   --conformance   The files of Luau's tests/conformance, each cut into modules at its top-level statements
   --corpus        Every file below DIR with a 'require'. What only runs in Roblox must still compile
 
@@ -330,6 +331,9 @@ ROBLOX_CASES = {
     'a module that fails runs once': (
         {'main.luau': 'for _ = 1, 2 do print(pcall(require, "./a")) end', 'a.luau': 'print("a") task.wait() error("no")'},
         'a\nuncaught\tCHUNK: no\nfalse\tRequested module experienced an error while loading\nfalse\tRequested module experienced an error while loading\n'),
+    'a program that is also for Lune': (
+        {'main.luau': 'local wait = (if task then task else require("@lune/task")).wait print(pcall(require, "./a")) print(pcall(require, "./two"))', 'a.luau': 'task.wait() return 1', 'two.luau': 'return 1, 2'},
+        'true\t1\nfalse\tModule code did not return exactly one value\n'),
     'a module that needs itself': (
         {'main.luau': 'print(pcall(require, "./a"))', 'a.luau': 'local _ = task print(pcall(require, "./a")) return 1'},
         'false\tRequested module was required recursively\ntrue\t1\n'),
@@ -394,6 +398,45 @@ def check_lune_case(luve, lune, name):
     with tempfile.TemporaryDirectory() as directory:
         write(directory, {**LUNE_MODULES, 'main.luau': LUNE_HEAD + LUNE_CASES[name]})
         return compare(luve, [lune, 'run'], directory, 'main.luau', seconds=2)
+
+
+ANY_MODULES = {
+    'by_version.luau': 'if string.find(_VERSION, "Lune") then return require("@lune/task") elseif task then return task end local ok, lute = pcall(require, "@lute/task") return if ok then lute else "none"',
+    'for_lune.luau': 'print("for Lune") local task = require("@lune/task") task.wait(0.01) return "waited"',
+    'types.luau': 'print("types") export type T = number', 'plain.luau': 'return { name = "plain" }', 'fails.luau': 'print("fails") error("no")',
+    'counts.luau': 'print(count) count = (count or 0) + 1 return count', 'reads.luau': 'return tostring(count)',
+    'finds.luau': 'return function(...) for _, name in { ... } do local ok, found = pcall(require, name) if ok then return name, type(found) end end return "none" end',
+}
+
+# What a program does that looks which runtime it is in. Each runtime must get what the files alone give it.
+ANY_CASES = {
+    'chosen by pcall': 'local ok, task = pcall(require, "@lune/task") if not ok then ok, task = pcall(require, "@lute/task") end print(ok, type(task)) print(require("./plain").name)',
+    'chosen by _VERSION': 'print(type(require("./by_version")), require("./by_version") == require("./by_version"))',
+    'a module for one of them': 'print(1) if string.find(_VERSION, "Lune") then print(require("./for_lune")) else print("other", require("./plain").name) end print(2)',
+    'names in a list': 'local find = require("./finds") print(find("@lune/fs", "@lute/fs")) print(find("@std/path")) print(find("@LUNE/task", "@Lute/task")) print(find("@gone/a", "@lune/gone"))',
+    'names that are put together': 'local load = require for _, name in { "task", "fs" } do print((pcall(load, "@lune/" .. name)), (pcall(load, `@lute/{name}`))) end',
+    'the error is where the require is': 'print(1, require("./plain").name) local function f() return require("@lune/gone") end print((string.split(select(2, pcall(f)) :: any, "[C]")[1])) print(2) f() print(3)',
+    'an entry for Lune alone': 'print(1, require("./plain").name) local task = require("@lune/task") print(2) task.wait(0.01) print(3)',
+    'a require that happens twice': 'local function f() return require("@lune/fs") end local a, b = pcall(f) local c, d = pcall(f) print(a, c, a and b == d) print(require("./plain") == require("./plain"))',
+    'a module that only exports types': 'if string.find("", "x") then require("@lune/fs") end print(type(require("./types")), type(require("./types")))',
+    'a module that fails': 'if string.find("", "x") then require("@lune/fs") end print((pcall(require, "./fails"))) print((pcall(require, "./fails")))',
+    'globals of their own': 'if string.find("", "x") then require("@lune/fs") end count = 5 print(require("./counts"), count, require("./reads"))',
+    'environments where there are any': 'if string.find("", "x") then require("@lune/fs") end print(if getfenv then type(getfenv().print) else "none", require("./plain").name)',
+}
+# In Lute a module must return something, and modules in a bundle share their globals, which luve says at bundling.
+NOT_IN_LUTE = ('a module that only exports types', 'globals of their own')
+
+
+def check_any_case(luve, runtimes, name):
+    for runtime in runtimes:
+        if 'lute' in os.path.basename(runtime[0]) and name in NOT_IN_LUTE:
+            continue
+        with tempfile.TemporaryDirectory() as directory:
+            write(directory, {**ANY_MODULES, 'main.luau': ANY_CASES[name]})
+            result = compare(luve, runtime, directory, 'main.luau')
+        if result != 'same':
+            return f'{result}\nin {os.path.basename(runtime[0])}'
+    return 'same'
 
 
 class Graph:
@@ -623,6 +666,7 @@ def main():
     parser.add_argument('--graphs', type=int, default=0)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--lune')
+    parser.add_argument('--lute')
     parser.add_argument('--conformance')
     parser.add_argument('--corpus', action='append', default=[])
     parser.add_argument('--corpus-modes', type=int, default=len(MODES), help='how many of the combinations of options to try there')
@@ -643,6 +687,9 @@ def main():
             lune = os.path.abspath(given.lune)
             groups.append(('Lune cases', list(LUNE_CASES), lambda name: check_lune_case(luve, lune, name)))
             groups.append(('Lune graphs', seeds, lambda seed: check_graph(luve, [lune, 'run'], seed, True)))
+            if given.lute:
+                runtimes = [[lune, 'run'], [os.path.abspath(given.lute), 'run'], [luau]]
+                groups.append(('cases for any runtime', list(ANY_CASES), lambda name: check_any_case(luve, runtimes, name)))
         if given.conformance:
             tests = sorted(os.path.join(given.conformance, name) for name in os.listdir(given.conformance)
                            if name.endswith(('.lua', '.luau')) and name.split('.')[0] not in UNSTABLE)
