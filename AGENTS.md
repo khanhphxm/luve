@@ -108,6 +108,10 @@ Do not edit them by hand.
 For help, settings, messages, docs and comments:
 
 - First ask who needs this. If nobody does, leave it out.
+- Ask of every sentence: what would go wrong without it? If nothing, delete it.
+- Always keep: what can lose data, what gives wrong results silently,
+  and what a command skips when you'd expect it not to.
+- Say what you cut, so someone can object.
 - Say what it does for the user, then stop.
 - Use words you'd say out loud.
 - Show an example instead of explaining.
