@@ -154,7 +154,7 @@ only_messages_print() {
         { echo 'Print through src/cli/report/messages.blood, as AGENTS.md asks under "Command line output".'; return 1; }
 }
 
-run_lint() { blood lint && python3 tools/comments.py && only_messages_print; }
+run_lint() { blood lint && python3 tools/comments.py && python3 tools/messages.py && only_messages_print; }
 
 run_tools() {
     local tool

@@ -135,6 +135,9 @@ Every line goes through `src/cli/report/messages.blood`. `tools/check.sh` fails 
 
 ## Writing
 
+A problem in someone's code is told in whole sentences: what is wrong, then what to do. Code goes in backticks, and a
+name through `syntax.quoted_word`. `tools/messages.py` checks the rest: `` `x` never gets a value. If that's on purpose, set it to `nil`. ``
+
 For help, settings, messages and docs:
 
 - First ask who needs this. If nobody does, leave it out.
