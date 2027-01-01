@@ -1,0 +1,107 @@
+namespace luve
+
+/// The most locals that Luau lets a function have at once.
+priv const MAX_CHUNK_LOCALS: u64 = 200
+
+/// The most locals outside a function that Luau lets it use, with those that the functions inside it use.
+priv const MAX_CAPTURED_LOCALS: u64 = 200
+
+/// The most locals that the main function of a file has at once. Luau keeps the values that a file
+/// exports in one more.
+priv fn most_chunk_locals(resolution: Resolution) -> u64 {
+    let counts = Vec.filled<u64>(resolution.scopes.len(), 0)
+    let most: u64 = 0
+    for binding in resolution.bindings {
+        if !(binding.kind is .Local | .Function | .Loop) {
+            continue
+        }
+        counts[binding.scope.raw.to_u64()] += 1
+        let total: u64 = 0
+        let around: Option<ScopeId> = .Some(binding.scope)
+        while around is .Some(id) {
+            let scope = resolution.scopes[id.raw.to_u64()]
+            if scope.kind is .Function | .TypeFunction {
+                total = 0
+                break
+            }
+            total += counts[id.raw.to_u64()]
+            around = scope.parent
+        }
+        most = std.num.max(most, total)
+    }
+    if resolution.bindings.any({ binding => binding.exported && binding.space == .Value }) { most + 1 } else { most }
+}
+
+/// Refuses a `require` in a function that has no room for the bundle's own locals, which every function
+/// around the call has to capture. Counts the locals that Luau would replace with constants too, since
+/// that depends on its optimization level.
+priv fn check_captures(edits: [BundleEdit], document: Document, uses: [TokenUse]) fails { BundleIssue } {
+    let loads: Vec<u32> = []
+    let others: Vec<u32> = []
+    for edit in edits {
+        if edit.change is .Loader { loads.push(edit.start) }
+        if edit.change is .Outside { others.push(edit.start) }
+    }
+    if loads.is_empty() && others.is_empty() {
+        return
+    }
+    loads.sort()
+    others.sort()
+    let tokens = document.tokens.view_of()
+    let scopes = document.resolution.scopes.view_of()
+    let bindings = document.resolution.bindings.view_of()
+    let references = document.resolution.references.view_of()
+    // The last function that each local was counted for. The whole file, which is 0, captures nothing.
+    let counted = Vec.filled<u32>(bindings.len(), 0)
+    for i in 1..scopes.len() {
+        let scope = scopes[i]
+        if scope.kind != .Function {
+            continue
+        }
+        let (load, other) = (first_inside(loads, scope), first_inside(others, scope))
+        let offset: u32 = if load is .Some(at) { at } else if other is .Some(at) { at } else { continue }
+        let added: u64 = if load.is_some() && other.is_some() { 2 } else { 1 }
+        let function = i.to_u32()
+        let captured: u64 = 0
+        let uses_exports = false
+        let first = std.slice.partition_point(references, { reference =>
+            tokens[reference.token.to_u64()].start < scope.start
+        })
+        for at in first..references.len() {
+            let reference = references[at]
+            if tokens[reference.token.to_u64()].start >= scope.end {
+                break
+            }
+            if !reference.captured || uses[reference.token.to_u64()] != .Runs {
+                continue
+            }
+            let .Some(id) = bound_target(reference.target) else { continue }
+            let binding = bindings[id.raw.to_u64()]
+            if binding.scope.raw >= function || counted[id.raw.to_u64()] == function {
+                continue
+            }
+            counted[id.raw.to_u64()] = function
+            // Luau captures one table for all the exported values that are not functions.
+            if binding.exported && binding.kind != .Function {
+                uses_exports = true
+            } else {
+                captured += 1
+            }
+        }
+        if uses_exports {
+            captured += 1
+        }
+        if captured + added > MAX_CAPTURED_LOCALS {
+            fail BundleIssue {
+                offset: offset,
+                reason: "a function around this 'require' uses $captured locals from outside it, and Luau's limit of $MAX_CAPTURED_LOCALS leaves none for the bundle. Move some of them into a table",
+            }
+        }
+    }
+}
+
+/// The first of `offsets`, which are in order, inside `scope`.
+priv fn first_inside(offsets: [u32], scope: Scope) -> Option<u32> {
+    let first = std.slice.partition_point(offsets, { offset => offset < scope.start })
+    if first < offsets.len() && offsets[first] < scope.end { .Some(offsets[first]) } else { .None }
+}

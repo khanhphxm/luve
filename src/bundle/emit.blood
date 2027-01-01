@@ -1,111 +1,242 @@
 namespace luve
 
-/// Follows the name of the loader, which does what `require` does in the `luau` program, down to its
-/// errors. Each module runs in a coroutine of its own, so it cannot yield to the code that requires it.
-/// Only a value is kept: a module that failed or returned `nil` runs again when it is next required.
-/// The modules are outside this function, so they see none of its names.
-priv const BUNDLE_RUNTIME: str = """
- = (function(modules)
-	local create, resume, status = coroutine.create, coroutine.resume, coroutine.status
-	local error, select, type = error, select, type
-	local loaded = {}
-	local function finish(thread, ok, ...)
-		if not ok then
-			local reason = ...
-			if type(reason) == "string" or type(reason) == "number" then
-				return nil, "error while running module: " .. reason
-			end
-			return nil, "unknown error while running module"
-		elseif status(thread) ~= "dead" then
-			return nil, "module can not yield"
-		elseif select("#", ...) ~= 1 then
-			return nil, "module must return a single value"
-		end
-		return (...)
-	end
-	return function(id)
-		local value = loaded[id]
-		if value == nil then
-			local thread, failure = create(modules[id]), nil
-			value, failure = finish(thread, resume(thread))
-			if failure then
-				error(failure, 2)
-			end
-			loaded[id] = value
-		end
-		return value
-	end
-end)({
-"""
+/// What the names that a bundle adds end with, so that no module uses them.
+priv struct BundleNames {
+    suffix: str,
+}
 
-/// `modules` starts with the entry, which stays the main function: its arguments, results and exports
-/// are those of the bundle. The others follow in the order that their first `require` appears in.
-priv fn write_bundle(modules: [BundledModule], loader_names: [str]) -> std.bytes.Bytes {
-    let size: u64 = BUNDLE_RUNTIME.len()
+/// How the entry, which is the first module, runs.
+@derive(Copy, Eq)
+priv enum EntryUse {
+    /// As the main function of the bundle: its arguments, results and exports are those of the bundle.
+    Main,
+    /// Also as a module of its own, since another one requires it. Luau does not know that it runs already.
+    MainAndModule,
+    /// Only as a module, which the bundle hands on, so whoever requires the bundle and whoever requires the
+    /// entry share it.
+    Module,
+}
+
+/// The whole bundle. The modules follow in the order that their first `require` appears in.
+priv fn write_bundle(modules: [BundledModule], entry: EntryUse, runtime: BundleRuntime) -> std.bytes.Bytes {
+    let size = LUAU_LOADER.len() + LUAU_EXPORTS_LOADER_END.len()
     for module in modules {
         size += module.text.len() + 64
     }
     let out = std.bytes.Bytes.with_capacity(size)
     out.push_bytes(modules[0].shebang)
-    if modules.len() == 1 {
-        write_module(mut out, modules[0], 0, "")
+    let names = free_names(modules)
+    let outside = uses_outside(modules)
+    let first: u64 = if entry == .Main { 1 } else { 0 }
+    let has_loader = modules.len() > first
+    if !has_loader && !outside && !modules[0].is_isolated {
+        write_module(mut out, modules[0], modules.len(), 0, names, false)
         return out
     }
-    let loader = free_loader_name(loader_names)
     // Luau only reads directives before the first statement.
-    let directives_end = modules[0].directives_end.to_u64()
+    let directives_end = modules[0].scan.directives_end.to_u64()
     out.push_bytes(modules[0].text.view_of()[..directives_end])
     if out.len() > 0 {
         out.push_byte('\n')
     }
-    out.push_str("local $loader\n$loader")
-    out.push_str(BUNDLE_RUNTIME)
-    for i in 1..modules.len() {
-        // Quoted, a line break in the path cannot end the comment.
-        out.push_str("\tfunction(...) -- ")
-        push_quoted(mut out, modules[i].label)
-        out.push_byte('\n')
-        write_module(mut out, modules[i], 0, loader)
-        out.push_str("\nend,\n")
+    if outside {
+        out.push_str("local __bundle_outside${names.suffix}")
+        out.push_str(OUTSIDE_REQUIRE)
     }
-    // Without the semicolon, an entry that starts with a parenthesis would call the loader.
-    out.push_str("});\n")
-    write_module(mut out, modules[0], directives_end, loader)
+    if has_loader {
+        write_loader(mut out, modules, first, names, runtime)
+        let lines = LineCount {}
+        for i in 1..modules.len() {
+            write_function(mut out, mut lines, modules[i], modules.len(), names)
+        }
+        if first == 0 {
+            write_function(mut out, mut lines, modules[0], modules.len(), names)
+        }
+        // Without the semicolon, an entry that starts with a parenthesis would call the loader.
+        out.push_str("});")
+        if first == 1 {
+            write_origin(mut out, mut lines, modules[0], directives_end)
+        }
+        out.push_byte('\n')
+    }
+    if entry == .Module {
+        out.push_str("return ")
+        out.push_str(LOADER_NAME)
+        out.push_str("${names.suffix}(${modules.len()})\n")
+        return out
+    }
+    if modules[0].is_isolated {
+        out.push_str(ISOLATED_ENTRY)
+    }
+    write_module(mut out, modules[0], modules.len(), directives_end, names, false)
     out
 }
 
-priv fn free_loader_name(taken: [str]) -> str {
-    let name = BUNDLE_LOADER.clone()
-    let suffix: u64 = 2
-    while taken.any({ other => other == name }) {
-        name = "$BUNDLE_LOADER$suffix"
-        suffix += 1
-    }
-    name
+/// Whether any code needs what stands for `require` where the module is not known.
+priv fn uses_outside(modules: [BundledModule]) -> bool {
+    modules.any({ module => module.scan.edits.any({ edit => edit.change is .Outside }) })
 }
 
-/// Writes the text of `module` from the offset `from`, which no edit comes before.
-priv fn write_module(mut out: std.bytes.Bytes, module: BundledModule, from: u64, loader: str) {
+priv const LOADER_NAME: str = "__bundle_require"
+
+/// Writes the loader up to the list of the modules.
+priv fn write_loader(mut out: std.bytes.Bytes, modules: [BundledModule], first: u64, names: BundleNames, runtime: BundleRuntime) {
+    out.push_str("local $LOADER_NAME${names.suffix}\n$LOADER_NAME${names.suffix} = (")
+    if runtime == .Host {
+        out.push_str("if task then ")
+        write_loader_function(mut out, modules, first, runtime)
+        out.push_str(" else ")
+        write_loader_function(mut out, modules, first, .Luau)
+    } else {
+        write_loader_function(mut out, modules, first, runtime)
+    }
+    out.push_str(")({\n")
+}
+
+priv fn write_loader_function(mut out: std.bytes.Bytes, modules: [BundledModule], first: u64, runtime: BundleRuntime) {
+    // The modules run from the entry, and would start with its globals.
+    let isolates = modules.any({ module => module.is_isolated })
+    let exports = false
+    for i in first..modules.len() {
+        exports = exports || modules[i].scan.result is .Exports | .Types
+    }
+    let yields = runtime != .Luau
+    out.push_str(if yields { YIELDING_LOADER } else { LUAU_LOADER })
+    if yields {
+        out.push_str(if runtime == .Lune { LUNE_REPORT } else { HOST_REPORT })
+    }
+    if isolates {
+        write_set(mut out, modules, first, "isolated", { module => module.is_isolated })
+        out.push_str(if yields { YIELDING_ISOLATION } else { LUAU_ISOLATED_RUN })
+    } else if !yields {
+        out.push_str(LUAU_RUN)
+    }
+    if exports || yields {
+        write_set(mut out, modules, first, "exporting", { module => module.scan.result is .Exports | .Types })
+    }
+    out.push_str(if yields { YIELDING_LOADER_END } else if exports { LUAU_EXPORTS_LOADER_END } else { LUAU_LOADER_END })
+}
+
+/// Writes a local table with the indices of the modules that `belongs` accepts as keys.
+priv fn write_set(
+    mut out: std.bytes.Bytes,
+    modules: [BundledModule],
+    first: u64,
+    name: str,
+    belongs: (BundledModule) -> bool,
+) {
+    out.push_str("\tlocal $name = {")
+    for i in first..modules.len() {
+        if belongs(modules[i]) {
+            out.push_str(" [${module_number(i, modules.len())}] = true,")
+        }
+    }
+    out.push_str(" }\n")
+}
+
+/// What the loader knows the module `index` by. The entry comes after the others.
+priv fn module_number(index: u64, count: u64) -> u64 {
+    if index == 0 { count } else { index }
+}
+
+priv fn write_function(mut out: std.bytes.Bytes, mut lines: LineCount, module: BundledModule, count: u64, names: BundleNames) {
+    out.push_str("\tfunction(...)")
+    if !module.scan.exports.is_empty() {
+        // In this order, so that going through them has the same order as in Luau.
+        out.push_str(" local __bundle_exports${names.suffix} = {")
+        for name in module.scan.exports {
+            out.push_str(" $name = nil,")
+        }
+        out.push_str(" }")
+    }
+    write_origin(mut out, mut lines, module, 0)
+    out.push_byte('\n')
+    write_module(mut out, module, count, 0, names, true)
+    // A comment can end the file.
+    if !out.view_of().ends_with(b"\n") {
+        out.push_byte('\n')
+    }
+    match module.scan.result {
+        .Exports => out.push_str("return __bundle_exports${names.suffix} "),
+        .Types => out.push_str("return {} "),
+        .Returned | .Nothing => {},
+    }
+    out.push_str("end,\n")
+}
+
+/// How many line breaks the first `end` bytes of the bundle have.
+@derive(Copy)
+priv struct LineCount {
+    breaks: u64 = 0,
+    end: u64 = 0,
+}
+
+/// Ends the line before the code of `module` from the offset `from` with a comment that says where it was. What
+/// is in line 40 of the bundle was in line 3 of the module that says "after line 37".
+priv fn write_origin(mut out: std.bytes.Bytes, mut lines: LineCount, module: BundledModule, from: u64) {
+    lines.breaks += std.bytes.count_byte(out.view_of()[lines.end..], '\n')
+    lines.end = out.len()
+    // Quoted, a line break in the path cannot end the comment.
+    out.push_str(" -- ")
+    push_quoted(mut out, module.label)
+    out.push_str(" after line ${lines.breaks + 1 - std.bytes.count_byte(module.text.view_of()[..from], '\n')}")
+}
+
+priv fn free_names(modules: [BundledModule]) -> BundleNames {
+    let names = BundleNames { suffix: "" }
+    let next: u64 = 2
+    while modules.any({ module => module.scan.taken_names.any({ taken => taken.ends_with(names.suffix) && is_bundle_name(taken, names.suffix) }) }) {
+        names.suffix = "$next"
+        next += 1
+    }
+    names
+}
+
+priv fn is_bundle_name(name: str, suffix: str) -> bool {
+    let stem = name[..name.len() - suffix.len()]
+    stem == LOADER_NAME || stem == "__bundle_outside" || stem == "__bundle_exports"
+}
+
+/// Writes the text of `module` from the offset `from`, which no edit comes before. Every line of it gets a
+/// line of its own.
+priv fn write_module(mut out: std.bytes.Bytes, module: BundledModule, count: u64, from: u64, names: BundleNames, in_function: bool) {
     let text = module.text.view_of()
+    let (edits, exports) = (module.scan.edits.view_of(), if in_function { module.scan.export_edits.view_of() } else { [] })
+    let (i, j): (u64, u64) = (0, 0)
     let at = from
-    for edit in module.edits {
-        out.push_bytes(text[at..edit.start.to_u64()])
-        at = edit.end.to_u64()
+    while i < edits.len() || j < exports.len() {
+        // At the same place, what only adds text belongs to the code before.
+        let takes_edit = j == exports.len() || i < edits.len()
+            && (edits[i].start < exports[j].start || edits[i].end == exports[j].start)
+        let edit: view BundleEdit = if takes_edit { edits[i] } else { exports[j] }
+        if takes_edit { i += 1 } else { j += 1 }
+        let (start, end) = (edit.start.to_u64(), edit.end.to_u64())
+        out.push_bytes(text[at..start])
+        at = end
         match edit.change {
-            .Load(index) => {
-                out.push_str(loader)
-                out.push_byte('(')
-                out.push_u64(index)
-                out.push_byte(')')
-            },
-            .Nil => {
-                out.push_str("nil")
-                // What it replaces can end with a bracket, which needs no space after it.
-                if is_name_continue(byte_at(text, at)) {
-                    out.push_byte(' ')
+            .Loader => out.push_str("$LOADER_NAME${names.suffix}"),
+            .Module(index, is_bare) => {
+                let number = module_number(index, count)
+                out.push_str(if is_bare { "($number)" } else { "$number" })
+            }
+            .Outside => out.push_str("__bundle_outside${names.suffix}"),
+            .Exports => out.push_str("__bundle_exports${names.suffix}."),
+            .Exported(names_set) => {
+                out.push_str("; ")
+                for k in 0..names_set.len() {
+                    out.push_str(if k == 0 { "" } else { ", " })
+                    out.push_str("__bundle_exports${names.suffix}.${names_set[k]}")
                 }
-            },
-            .Remove => {},
+                out.push_str(" = ${std.text.join(names_set, ", ")};")
+            }
+            .Text(new) => out.push_str(new),
+        }
+        for _ in 0..std.bytes.count_byte(text[start..end], '\n') {
+            out.push_byte('\n')
+        }
+        // What was replaced can end with a bracket, which needs no space after it.
+        if end > start && is_name_continue(byte_at(text, end)) && out.len() > 0 && is_name_continue(out.view_of()[out.len() - 1]) {
+            out.push_byte(' ')
         }
     }
     out.push_bytes(text[at..])

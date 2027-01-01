@@ -1,13 +1,7 @@
 namespace luve
 
-/// The most locals that Luau lets a function have at once.
-priv const MAX_CHUNK_LOCALS: u64 = 200
-
-/// The most locals outside a function that Luau lets it use, with those that the functions inside it use.
-priv const MAX_CAPTURED_LOCALS: u64 = 200
-
-/// The name of the bundle's only local, unless a module already uses it.
-priv const BUNDLE_LOADER: str = "__bundle_require"
+/// The start of every name that the bundle adds.
+priv const BUNDLE_PREFIX: str = "__bundle_"
 
 /// Why a module cannot be bundled, and the byte offset of what prevents it.
 priv struct BundleIssue {
@@ -15,44 +9,76 @@ priv struct BundleIssue {
     reason: str,
 }
 
-@derive(Copy)
 priv enum BundleChange {
-    /// Loads the module with this index instead.
-    Load(u64),
-    Nil,
-    Remove,
+    /// The function that loads the module with a given index.
+    Loader,
+    /// The index of this module. Whether it needs parentheses comes second.
+    Module(u64, bool),
+    /// The function that stands for `require` where the module is not known.
+    Outside,
+    /// What these names were just set to becomes what the module exports under them.
+    Exported(Vec<str>),
+    /// Goes before the name of an exported value.
+    Exports,
+    Text(str),
 }
 
 /// What to put in place of the bytes `start..end`.
-@derive(Copy)
 priv struct BundleEdit {
     start: u32,
     end: u32,
     change: BundleChange,
 }
 
-/// A call to the global `require`, over the bytes `start..end`.
-priv struct BundleSite {
-    start: u32,
-    end: u32,
-    import: Import,
+/// Where the code of a module runs.
+@derive(Copy)
+priv enum BundlePlace {
+    /// The bundle stands for the entry, and is where that was.
+    Entry,
+    Module(Option<MappedPlace>),
 }
 
-/// A global that a module uses. `written` is the offset of its first assignment.
-priv struct BundleGlobal {
-    name: str,
-    written: Option<u32>,
+/// Where the module of a site comes from.
+@derive(Copy, Eq)
+priv enum SiteTarget {
+    Bundled(u64),
+    Runtime,
 }
 
-/// What bundling a module takes. `sites` is in source order. `edits` has all but those of the sites.
-/// `directives_end` is where the last `--!` comment before the code ends, or 0. `loader_names` are
-/// the names in the module that the bundle's own local could collide with.
+/// What bundling a module takes. `edits` is in source order.
 priv struct BundleScan {
-    sites: Vec<BundleSite> = [],
     edits: Vec<BundleEdit> = [],
-    globals: Vec<BundleGlobal> = [],
-    loader_names: Vec<str> = [],
+    /// What only applies where the module is inside a function: the entry is not.
+    export_edits: Vec<BundleEdit> = [],
+    /// The names of the values that the module exports.
+    exports: Vec<str> = [],
+    result: ModuleResult = .Nothing,
+    globals: BundleGlobals,
+    /// The byte offsets where a `require` is left that only the running code can answer.
+    outside: Vec<u32> = [],
+    /// The names in the module that those of the bundle could collide with.
+    taken_names: Vec<str> = [],
+    /// Where the last `--!` comment before the code ends, or 0.
     directives_end: u32 = 0,
+    /// Whether the code outside all functions uses `...`.
+    uses_arguments: bool = false,
+    /// The most locals that the code outside all functions has at once.
+    locals: u64 = 0,
+}
+
+/// How a module uses globals.
+priv struct BundleGlobals {
+    used: Vec<str> = [],
+    /// Those of `used` that the module assigns.
+    written: Vec<str> = [],
+    /// Whether it can reach the globals of any function.
+    takes_environments: bool = false,
+    /// Whether it runs code that can use any global.
+    loads_strings: bool = false,
+    /// Whether it uses what only the host has.
+    uses_host: bool = false,
+    /// Where it first uses `script` for more than finding modules.
+    script: Option<u32> = .None,
 }
 
 /// What becomes of a token in the bundle.
@@ -61,26 +87,30 @@ priv enum TokenUse {
     Runs,
     /// Part of a type, which never runs.
     Type,
-    /// Only says which module to load, and is replaced.
+    /// Replaced, or only says which module to load.
     Taken,
 }
 
-/// The document must be parsed, and resolved if it has no syntax errors.
-priv fn scan_bundled(document: Document, is_entry: bool) -> BundleScan fails { BundleIssue } {
+/// Replaces what `found` has with what `targets` says of each site. The document must be resolved.
+priv fn scan_bundled(
+    document: Document,
+    move found: RequireUses,
+    targets: [SiteTarget],
+    move uses: Vec<TokenUse>,
+    place: BundlePlace,
+) -> BundleScan fails { BundleIssue } {
     let file = parsed_file(document)
-    check_syntax(file, document.resolution)?
-    let scan = BundleScan {}
-    let uses = token_uses(file)
-    take_imports(mut scan, mut uses, document)?
-    drop_instances(mut scan, mut uses, document)
-    if !is_entry {
-        unwrap_exports(mut scan, file)?
-    } else if !scan.sites.is_empty() && most_chunk_locals(document.resolution) >= MAX_CHUNK_LOCALS {
-        fail BundleIssue { offset: 0, reason: "the entry has $MAX_CHUNK_LOCALS locals, which leaves none for the bundle" }
+    let scan = BundleScan { globals: BundleGlobals {}, locals: most_chunk_locals(document.resolution) }
+    replace_requires(mut scan, mut uses, document, found, targets)
+    drop_instances(mut scan, mut uses, document, place)
+    if place is .Module(.Some(mapped)) {
+        replace_scripts(mut scan, mut uses, document, mapped)
     }
-    check_captures(scan.sites, document, uses)?
-    check_hidden_globals(document, uses)?
-    collect_globals(mut scan, document, uses)?
+    replace_exports(mut scan, document, uses)
+    check_captures(scan.edits, document, uses)?
+    check_hidden_globals(mut scan.globals, document, uses)?
+    collect_globals(mut scan.globals, document, uses)
+    scan.uses_arguments = uses_arguments(document)
     for token in file.tokens {
         if !(token.kind is .Comment | .BlockComment) {
             break
@@ -90,10 +120,11 @@ priv fn scan_bundled(document: Document, is_entry: bool) -> BundleScan fails { B
         }
     }
     for token in file.tokens {
-        if token.kind == .Name && file.source[token.start.to_u64()..token.end.to_u64()].starts_with(BUNDLE_LOADER) {
-            scan.loader_names.push(token_str(file, token))
+        if token.kind == .Name && file.source[token.start.to_u64()..token.end.to_u64()].starts_with(BUNDLE_PREFIX) {
+            scan.taken_names.push(token_str(file, token))
         }
     }
+    scan.edits.sort_by({ a, b => a.start.cmp(b.start) })
     scan
 }
 
@@ -129,64 +160,105 @@ priv fn mark_tokens(mut uses: Vec<TokenUse>, node: Node, use: TokenUse) {
     }
 }
 
-priv fn take_imports(mut scan: BundleScan, mut uses: Vec<TokenUse>, document: Document) fails { BundleIssue } {
+priv fn replace_requires(
+    mut scan: BundleScan,
+    mut uses: Vec<TokenUse>,
+    document: Document,
+    found: RequireUses,
+    targets: [SiteTarget],
+) {
     let file = parsed_file(document)
-    for node in file.tree.nodes {
-        if node.kind != .Call || uses[node.first.to_u64()] != .Runs
-            || !is_global_require(document, first_child(file.tree, node))
-        {
-            continue
-        }
-        let start = node_start(file, node)
-        let arguments = last_child(file.tree, node)
-        if arguments.child_count != 1 {
-            fail BundleIssue { offset: start, reason: "'require' must be given exactly one argument" }
-        }
-        let argument = bare_value(file.tree, first_child(file.tree, arguments))
-        let .Some(site) = import_site(document, node.first, argument) else {
-            fail BundleIssue {
-                offset: start,
-                reason: "this 'require' is dynamic: only a string or an instance path that is known without running the code can be bundled",
+    let called = Vec.filled<bool>(found.aliases.len(), false)
+    for i in 0..targets.len() {
+        let site: view RequireSite = found.sites[i]
+        let (argument, alias, is_bare) = (site.argument, site.alias, site.is_bare)
+        let callee = file.tokens[site.callee.to_u64()]
+        let (start, end) = (node_start(file, argument), node_end(file, argument))
+        if targets[i] is .Bundled(module) {
+            scan.edits.push(BundleEdit { start: callee.start, end: callee.end, change: .Loader })
+            scan.edits.push(BundleEdit { start, end, change: .Module(module, is_bare) })
+            mark_tokens(mut uses, argument, .Taken)
+        } else if alias is .Some(index) {
+            called[index] = true
+            if is_bare {
+                scan.edits.push(BundleEdit { start, end: start, change: .Text("(") })
             }
+            scan.edits.push(BundleEdit { start: end, end, change: .Text(if is_bare { ", true)" } else { ", true" }) })
         }
-        let ImportSite { import, .. } = move site
-        scan.sites.push(BundleSite { start, end: node_end(file, node), import: move import })
-        mark_tokens(mut uses, node, .Taken)
     }
-    scan.sites.sort_by({ a, b => a.start.cmp(b.start) })
+    for i in 0..found.aliases.len() {
+        let alias = found.aliases[i]
+        let token = file.tokens[alias.value.to_u64()]
+        let change: BundleChange = if alias.is_value || called[i] { .Outside } else { .Text("nil") }
+        scan.edits.push(BundleEdit { start: token.start, end: token.end, change: move change })
+        if alias.is_value {
+            scan.outside.push(token.start)
+        }
+    }
+    for at in found.outside {
+        let token = file.tokens[at.to_u64()]
+        scan.edits.push(BundleEdit { start: token.start, end: token.end, change: .Outside })
+        scan.outside.push(token.start)
+    }
+    if found.loader is .Some(id) && initializer(document, id) is .Some(value) {
+        let change: BundleChange = if found.is_loader_value { .Outside } else { .Text("nil") }
+        scan.edits.push(BundleEdit { start: node_start(file, value), end: node_end(file, value), change: move change })
+        if found.is_loader_value {
+            scan.outside.push(node_start(file, value))
+        }
+    }
+    if found.loader_source is .Some(value) {
+        scan.edits.push(BundleEdit { start: node_start(file, value), end: node_end(file, value), change: .Text("nil") })
+    }
 }
 
-/// Sets the locals that only lead to modules to `nil`. The instances they name need not exist where
-/// the bundle runs.
-priv fn drop_instances(mut scan: BundleScan, mut uses: Vec<TokenUse>, document: Document) {
-    if scan.sites.is_empty() {
-        return
+priv fn uses_arguments(document: Document) -> bool {
+    let functions = document.resolution.scopes.filter { scope => scope.kind == .Function }
+    for node in document.tree.nodes {
+        if node.kind != .Vararg { continue }
+        let at = document.tokens[node.first.to_u64()].start
+        if !functions.any({ scope => scope.start <= at && at < scope.end }) { return true }
     }
+    false
+}
+
+/// Sets the locals that only lead to modules to `nil`. The instances they name need not exist where the
+/// bundle runs.
+priv fn drop_instances(mut scan: BundleScan, mut uses: Vec<TokenUse>, document: Document, place: BundlePlace) {
     let file = parsed_file(document)
     let bindings = document.resolution.bindings.view_of()
     let references = document.resolution.references.view_of()
     let running = Vec.filled<u32>(bindings.len(), 0)
     let taken = Vec.filled<bool>(bindings.len(), false)
+    let leads = false
     for reference in references {
+        let use = uses[reference.token.to_u64()]
+        if reference.target == .Global && use == .Runs && names_instance(name_text(file, reference.token)) {
+            leads = true
+        }
         if bound_target(reference.target) is .Some(id) {
-            match uses[reference.token.to_u64()] {
+            match use {
                 .Runs => running[id.raw.to_u64()] += 1,
                 .Taken => taken[id.raw.to_u64()] = true,
                 .Type => {},
             }
         }
     }
+    if !leads {
+        return
+    }
     // An initializer only names earlier locals, so going backwards settles every use before its local.
     for back in 1..=bindings.len() {
         let i = bindings.len() - back
-        if !taken[i] || running[i] > 0 || bindings[i].exported {
+        if running[i] > 0 || bindings[i].exported || bindings[i].kind != .Local || place is .Entry && !taken[i] {
             continue
         }
         let .Some(value) = initializer(document, BindingId { raw: i.to_u32() }) else { continue }
-        if instance_steps(document, value).is_none() {
+        let .Some(steps) = instance_steps(document, value) else { continue }
+        if !taken[i] && steps[0] != .Script {
             continue
         }
-        scan.edits.push(BundleEdit { start: node_start(file, value), end: node_end(file, value), change: .Nil })
+        scan.edits.push(BundleEdit { start: node_start(file, value), end: node_end(file, value), change: .Text("nil") })
         mark_tokens(mut uses, value, .Taken)
         let first = std.slice.partition_point(references, { reference => reference.token < value.first })
         for at in first..references.len() {
@@ -201,159 +273,79 @@ priv fn drop_instances(mut scan: BundleScan, mut uses: Vec<TokenUse>, document: 
     }
 }
 
-/// `export` is only allowed at the top level of a file, and a bundled module is inside a function.
-/// There an exported type is an ordinary one.
-priv fn unwrap_exports(mut scan: BundleScan, file: ParsedFile) fails { BundleIssue } {
-    for id in children_of(file.tree, file.tree.nodes[file.tree.root.to_u64()]) {
-        let statement = file.tree.nodes[id.to_u64()]
-        if statement.kind != .Export {
+/// Replaces what the code of a module makes of its own `script`, which does not run in a bundle, where the
+/// result stays the same: the bundle is where the entry was, so the instances around that are still there.
+priv fn replace_scripts(mut scan: BundleScan, mut uses: Vec<TokenUse>, document: Document, place: MappedPlace) {
+    let file = parsed_file(document)
+    // The `script`s that lead to what may be gone once its code is in the bundle, by token.
+    let lost: Set<u32> = []
+    // What contains a node comes after it.
+    for back in 1..=file.tree.nodes.len() {
+        let node = file.tree.nodes[file.tree.nodes.len() - back]
+        if !(node.kind is .Name | .Member | .Index | .Call) || uses[node.first.to_u64()] != .Runs
+            || lost.contains(node.first) || !starts_from_script(document, node)
+        {
             continue
         }
-        let keyword = file.tokens[statement.first.to_u64()]
-        if !(last_child(file.tree, statement).kind is .TypeAlias | .TypeFunction) {
-            fail BundleIssue {
-                offset: keyword.start,
-                reason: "a required module that exports values with 'export' is not supported: return a table instead",
-            }
+        if is_lost_instance(document, place, node) {
+            lost.insert(node.first)
+            continue
         }
-        scan.edits.push(BundleEdit { start: keyword.start, end: keyword.end, change: .Remove })
+        let .Some(text) = entry_expression(document, place, node) else { continue }
+        scan.edits.push(BundleEdit { start: node_start(file, node), end: node_end(file, node), change: .Text(text) })
+        mark_tokens(mut uses, node, .Taken)
     }
 }
 
-/// The most locals that the main function of a file has at once. Luau keeps the values that a file
-/// exports in one more.
-priv fn most_chunk_locals(resolution: Resolution) -> u64 {
-    let counts = Vec.filled<u64>(resolution.scopes.len(), 0)
-    let most: u64 = 0
-    for binding in resolution.bindings {
-        if !(binding.kind is .Local | .Function | .Loop) {
-            continue
-        }
-        counts[binding.scope.raw.to_u64()] += 1
-        let total: u64 = 0
-        let around: Option<ScopeId> = .Some(binding.scope)
-        while around is .Some(id) {
-            let scope = resolution.scopes[id.raw.to_u64()]
-            if scope.kind is .Function | .TypeFunction {
-                total = 0
-                break
-            }
-            total += counts[id.raw.to_u64()]
-            around = scope.parent
-        }
-        most = std.num.max(most, total)
-    }
-    if resolution.bindings.any({ binding => binding.exported && binding.space == .Value }) { most + 1 } else { most }
-}
-
-/// Refuses a `require` in a function that has no room for the bundle's own local, which every function
-/// around the call has to capture. Counts the locals that Luau would replace with constants too, since
-/// that depends on its optimization level.
-priv fn check_captures(sites: [BundleSite], document: Document, uses: [TokenUse]) fails { BundleIssue } {
-    let tokens = document.tokens.view_of()
-    let scopes = document.resolution.scopes.view_of()
-    let bindings = document.resolution.bindings.view_of()
-    let references = document.resolution.references.view_of()
-    // The last function that each local was counted for. The whole file, which is 0, captures nothing.
-    let counted = Vec.filled<u32>(bindings.len(), 0)
-    for i in 1..scopes.len() {
-        let scope = scopes[i]
-        if scope.kind != .Function {
-            continue
-        }
-        let inside = std.slice.partition_point(sites, { site => site.start < scope.start })
-        if inside == sites.len() || sites[inside].start >= scope.end {
-            continue
-        }
-        let function = i.to_u32()
-        let captured: u64 = 0
-        let uses_exports = false
-        let first = std.slice.partition_point(references, { reference =>
-            tokens[reference.token.to_u64()].start < scope.start
-        })
-        for at in first..references.len() {
-            let reference = references[at]
-            if tokens[reference.token.to_u64()].start >= scope.end {
-                break
-            }
-            if !reference.captured || uses[reference.token.to_u64()] != .Runs {
-                continue
-            }
-            let .Some(id) = bound_target(reference.target) else { continue }
-            let binding = bindings[id.raw.to_u64()]
-            if binding.scope.raw >= function || counted[id.raw.to_u64()] == function {
-                continue
-            }
-            counted[id.raw.to_u64()] = function
-            // Luau captures one table for all the exported values that are not functions.
-            if binding.exported && binding.kind != .Function {
-                uses_exports = true
-            } else {
-                captured += 1
-            }
-        }
-        if uses_exports {
-            captured += 1
-        }
-        if captured >= MAX_CAPTURED_LOCALS {
-            fail BundleIssue {
-                offset: sites[inside].start,
-                reason: "a function around this 'require' uses $captured locals from outside it, and Luau's limit of $MAX_CAPTURED_LOCALS leaves none for the bundle",
-            }
-        }
-    }
-}
-
-/// Refuses `_G.require` and the like, which `collect_globals` cannot see.
-priv fn check_hidden_globals(document: Document, uses: [TokenUse]) fails { BundleIssue } {
+/// Finds what `collect_globals` cannot see: globals that are members of `_G` or of an environment.
+priv fn check_hidden_globals(mut globals: BundleGlobals, document: Document, uses: [TokenUse]) fails { BundleIssue } {
     let file = parsed_file(document)
     for node in file.tree.nodes {
         if !(node.kind is .Member | .Index) || uses[node.first.to_u64()] != .Runs {
             continue
         }
         let owner = bare_value(file.tree, first_child(file.tree, node))
-        if owner.kind != .Name || name_text(file, owner.first) != b"_G" || target_at(document, owner.first) != .Some(.Global) {
+        let holds_globals = names_global(document, owner, b"_G")
+            || owner.kind == .Call && names_global(document, first_child(file.tree, owner), b"getfenv")
+        if !holds_globals {
             continue
         }
-        if static_key(file, last_child(file.tree, node), node.kind == .Member) is .Some(name)
-            && unbundled_global(name) is .Some(reason)
-        {
-            fail BundleIssue { offset: node_start(file, node), reason }
+        let .Some(name) = static_key(file, last_child(file.tree, node), node.kind == .Member) else { continue }
+        match name {
+            "require" => fail BundleIssue {
+                offset: node_start(file, node),
+                reason: "'require' can only be used by its own name here, because the bundle replaces it. Write 'require' without the table",
+            },
+            "getfenv" | "setfenv" => globals.takes_environments = true,
+            "loadstring" => globals.loads_strings = true,
+            _ => {},
         }
     }
 }
 
-priv fn collect_globals(mut scan: BundleScan, document: Document, uses: [TokenUse]) fails { BundleIssue } {
+priv fn collect_globals(mut globals: BundleGlobals, document: Document, uses: [TokenUse]) {
     let file = parsed_file(document)
-    let seen: Map<str, u64> = []
+    let seen: Set<str> = []
+    let written: Set<str> = []
     for reference in document.resolution.references {
         if reference.target != .Global || uses[reference.token.to_u64()] != .Runs {
             continue
         }
         let token = file.tokens[reference.token.to_u64()]
         let name = token_str(file, token)
-        if unbundled_global(name) is .Some(reason) {
-            fail BundleIssue { offset: token.start, reason }
+        if reference.access != .Read && written.insert(name.clone()) {
+            globals.written.push(name.clone())
         }
-        let index = seen.lookup(name) ?? scan.globals.len()
-        if index == scan.globals.len() {
-            seen.insert(name.clone(), index)
-            scan.globals.push(BundleGlobal { name: move name, written: .None })
+        if !seen.insert(name.clone()) {
+            continue
         }
-        if reference.access != .Read && scan.globals[index].written.is_none() {
-            scan.globals[index].written = .Some(token.start)
+        if name == SCRIPT_GLOBAL { globals.script = .Some(token.start) }
+        if is_host_global(name) { globals.uses_host = true }
+        match name {
+            "getfenv" | "setfenv" => globals.takes_environments = true,
+            "loadstring" => globals.loads_strings = true,
+            _ => {},
         }
-    }
-}
-
-/// Why no bundled code may use the global `name`, once the calls to `require` are replaced.
-priv fn unbundled_global(name: str) -> Option<str> {
-    if name == SCRIPT_GLOBAL {
-        return .Some("it uses '$name' for more than finding modules, and a bundle does not run where the script was")
-    }
-    match name {
-        "require" => .Some("'require' can only be called directly: a module loaded through an alias or a replaced 'require' cannot be known"),
-        "getfenv" | "setfenv" | "loadstring" => .Some("it uses '$name', which can reach 'require' and the globals that a bundle shares"),
-        _ => .None,
+        globals.used.push(move name)
     }
 }

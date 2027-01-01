@@ -1,0 +1,163 @@
+namespace luve
+
+/// Where a module and the entry are in the sourcemap that has both.
+@derive(Copy)
+priv struct MappedPlace {
+    map: view SourceMap,
+    module: u32,
+    entry: u32,
+}
+
+/// Whether `node` starts from the global that stands for the running script.
+priv fn starts_from_script(document: Document, node: Node) -> bool {
+    names_global(document, innermost_owner(parsed_file(document).tree, node), b"script")
+}
+
+/// Whether `node` is an instance that may be gone once the code of the module is in a bundle.
+priv fn is_lost_instance(document: Document, place: MappedPlace, node: Node) -> bool {
+    instance_steps(document, node) is .Some(steps)
+        && instance_target(place.map, place.module, steps) is .Some(target)
+        && path_from_entry(place, target).is_none()
+        && place.map.nodes[target.to_u64()].class_name is "ModuleScript" | "Folder" | "Script" | "LocalScript"
+}
+
+/// What the members, calls and indices of `node` start from.
+priv fn innermost_owner(tree: Tree, node: Node) -> Node {
+    let owner = node
+    while owner.kind is .Member | .Index | .Call | .Method {
+        owner = first_child(tree, owner)
+    }
+    owner
+}
+
+/// What `node` is when the entry says it, or `.None` if it may be something else or not be there.
+priv fn entry_expression(document: Document, place: MappedPlace, node: Node) -> Option<str> {
+    let file = parsed_file(document)
+    if instance_steps(document, node) is .Some(steps) {
+        if instance_target(place.map, place.module, steps) is .Some(target) {
+            return path_from_entry(place, target)
+        }
+    }
+    if node.kind == .Member && name_text(file, last_child(file.tree, node).first) == b"Name"
+        && instance_steps(document, first_child(file.tree, node)) is .Some(steps)
+    {
+        let target = instance_target(place.map, place.module, steps)?
+        // Rojo names the DataModel after the project, which is not its name in Roblox.
+        if target == 0 { return .None }
+        return .Some(quoted_text(place.map.nodes[target.to_u64()].name))
+    }
+    ancestor_search(document, place, node)
+}
+
+/// The entry, or an instance around it, by its path from the entry.
+priv fn path_from_entry(place: MappedPlace, target: u32) -> Option<str> {
+    let path = "script"
+    let at = place.entry
+    while at != target {
+        at = place.map.nodes[at.to_u64()].parent?
+        path.push(".Parent")
+    }
+    .Some(path)
+}
+
+/// A search through the instances around a module goes on around the entry once it has passed all that the
+/// sourcemap has around only the module.
+priv fn ancestor_search(document: Document, place: MappedPlace, node: Node) -> Option<str> {
+    let file = parsed_file(document)
+    if node.kind != .Call { return .None }
+    let callee = first_child(file.tree, node)
+    let arguments = last_child(file.tree, node)
+    if callee.kind != .Method || arguments.child_count != 1 { return .None }
+    let wanted = static_string(file, first_child(file.tree, arguments))?
+    let method = token_str(file, file.tokens[last_child(file.tree, callee).first.to_u64()])
+    let at = instance_target(place.map, place.module, instance_steps(document, first_child(file.tree, callee))?)?
+    loop {
+        at = place.map.nodes[at.to_u64()].parent?
+        if at != place.entry && path_from_entry(place, at).is_some() {
+            return .Some("${path_below_ancestor(place, at)?}:$method(${quoted_text(wanted)})")
+        }
+        if search_may_stop(place.map.nodes[at.to_u64()], method, wanted)? { return .None }
+        if at == place.entry { return .Some("script:$method(${quoted_text(wanted)})") }
+    }
+}
+
+priv fn quoted_text(text: str) -> str { "\"${escaped_text(text, '"')}\"" }
+
+/// The path from the entry to the instance right below `ancestor`.
+priv fn path_below_ancestor(place: MappedPlace, ancestor: u32) -> Option<str> {
+    let path = "script"
+    let at = place.entry
+    loop {
+        let parent = place.map.nodes[at.to_u64()].parent?
+        if parent == ancestor { return .Some(path) }
+        at = parent
+        path.push(".Parent")
+    }
+}
+
+/// Whether `method`, a search for an ancestor, could stop at `instance`. `.None` if it is no such search.
+priv fn search_may_stop(instance: Instance, method: str, wanted: str) -> Option<bool> {
+    match method {
+        "FindFirstAncestor" => .Some(instance.name == wanted),
+        "FindFirstAncestorOfClass" => .Some(instance.class_name == wanted),
+        "FindFirstAncestorWhichIsA" => {
+            let bases: [str] = match instance.class_name {
+                "Folder" => ["Folder", "Instance", "Object"],
+                "ModuleScript" => ["ModuleScript", "LuaSourceContainer", "Instance", "Object"],
+                "Script" | "LocalScript" => ["Script", "LocalScript", "BaseScript", "LuaSourceContainer", "Instance", "Object"],
+                _ => return .Some(true),
+            }
+            .Some(bases.any({ base => base == wanted }))
+        }
+        _ => .None,
+    }
+}
+
+/// Whether an instance path can start with the global `name`.
+priv fn names_instance(name: [u8]) -> bool {
+    name == b"script" || name == b"game" || name == b"workspace"
+}
+
+/// Whether only code for Roblox uses the global `name`.
+priv fn is_host_global(name: str) -> bool {
+    name is "script" | "game" | "workspace" | "task"
+}
+
+priv fn instance_text(steps: [InstanceStep]) -> str {
+    let text = ""
+    for step in steps {
+        match step {
+            .Script => text.push("script"),
+            .Game => text.push("game"),
+            .Parent => text.push(".Parent"),
+            .Child(name) | .Service(name) => text.push(".$name"),
+            .Ancestor(name) => text.push(":FindFirstAncestor(\"$name\")"),
+        }
+    }
+    text
+}
+
+/// `steps`, which start at `game`, as Luau spells them in the path of a module. `.None` if it cannot.
+priv fn host_path(steps: [InstanceStep]) -> Option<str> {
+    let name = "@game"
+    for i in 1..steps.len() {
+        match steps[i] {
+            .Child(part) | .Service(part) => {
+                name.push("/")
+                name.push(part)
+            }
+            _ => return .None,
+        }
+    }
+    .Some(name)
+}
+
+/// How the loader of a bundle reports a module that fails, and what whoever requires it gets.
+priv const HOST_REPORT: str = """
+	local spawn, defer = task.spawn, task.defer
+	local function report(reason)
+		spawn(error, if type(reason) == "string" then `{reason}\\n{traceback(nil, 2)}` else reason, 0)
+		return "Requested module experienced an error while loading"
+	end
+
+"""

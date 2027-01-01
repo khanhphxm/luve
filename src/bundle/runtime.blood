@@ -1,0 +1,209 @@
+namespace luve
+
+/// Where a bundle runs, which decides what its modules may do while they load.
+@derive(Copy, Eq)
+priv enum BundleRuntime {
+    Luau,
+    /// A program with Luau inside. Its modules can also run in `luau`, in tests for example, so the bundle looks
+    /// which of them it is in.
+    Host,
+    Lune,
+}
+
+/// Starts the function that makes the loader, which does what `require` does in the `luau` program, down to
+/// its errors. Each module runs in a coroutine of its own, so it cannot yield to the code that requires it.
+/// Only a value is kept: a module that failed or returned `nil` runs again when it is next required, and
+/// so does one that is required while it runs, until Luau has no room for another coroutine.
+/// The modules are outside this function, so they see none of its names.
+priv const LUAU_LOADER: str = """
+function(modules)
+	local create, resume, status = coroutine.create, coroutine.resume, coroutine.status
+	local error, select, sub, type = error, select, string.sub, type
+	local loaded = {}
+	local function finish(thread, ok, ...)
+		if not ok then
+			local reason = ...
+			if type(reason) == "string" or type(reason) == "number" then
+				-- Luau has room for this much.
+				return nil, sub("error while running module: " .. reason, 1, 511)
+			end
+			return nil, "unknown error while running module"
+		elseif status(thread) ~= "dead" then
+			return nil, "module can not yield"
+		elseif select("#", ...) ~= 1 then
+			return nil, "module must return a single value"
+		end
+		return (...)
+	end
+
+"""
+
+priv const LUAU_RUN: str = """
+	local function run(id)
+		local thread = create(modules[id])
+		return finish(thread, resume(thread))
+	end
+
+"""
+
+/// `LUAU_RUN` when some modules get an environment of their own, as all have outside a bundle.
+/// `isolated`, which comes before it, says which. A coroutine starts with that of the one creating it.
+priv const LUAU_ISOLATED_RUN: str = """
+	local getfenv, setfenv, setmetatable = getfenv, setfenv, setmetatable
+	local outer = getfenv(1)
+	local function run(id)
+		local current, own = getfenv(0), outer
+		if isolated[id] then
+			own = setmetatable({}, { __index = outer })
+			setfenv(modules[id], own)
+		end
+		setfenv(0, own)
+		local thread = create(modules[id])
+		setfenv(0, current)
+		return finish(thread, resume(thread))
+	end
+
+"""
+
+priv const LUAU_LOADER_END: str = """
+	return function(id)
+		local value = loaded[id]
+		if value == nil then
+			local failure
+			value, failure = run(id)
+			if failure then
+				error(failure, 2)
+			end
+			loaded[id] = value
+		end
+		return value
+	end
+end
+"""
+
+/// What `LUAU_LOADER_END` is when modules export values. `exporting`, which comes before it, says which do.
+/// While one of them runs, whoever requires it gets a stub that only has its exports once it has
+/// finished. Luau freezes that table from the start. Here `rawset` could still change it.
+priv const LUAU_EXPORTS_LOADER_END: str = """
+	local freeze, next, setmetatable = table.freeze, next, setmetatable
+	local stubs, locks, given = {}, {}, {}
+	local function refuse(verb)
+		return function(_, key)
+			local name = if type(key) == "string" or type(key) == "number" then key else "unknown"
+			error(`Cannot {verb} the exported field '{name}' because it has a cyclic dependency on its requiring module`, 2)
+		end
+	end
+	return function(id)
+		local value = loaded[id]
+		if value ~= nil then
+			if stubs[id] then
+				given[id] = true
+			end
+			return value
+		end
+		local lock = { __index = refuse("access"), __newindex = refuse("set"), __metatable = "The metatable is locked" }
+		if exporting[id] then
+			stubs[id] = setmetatable({}, lock)
+			loaded[id] = stubs[id]
+		end
+		local failure
+		value, failure = run(id)
+		if failure then
+			error(failure, 2)
+		end
+		if exporting[id] then
+			freeze(value)
+			if given[id] then
+				local stub = stubs[id]
+				lock.__metatable = nil
+				setmetatable(stub, nil)
+				for key, item in next, value do
+					stub[key] = item
+				end
+				value = freeze(stub)
+			end
+			stubs[id] = nil
+		end
+		loaded[id] = value
+		return value
+	end
+end
+"""
+
+/// The loader for runtimes where a module may yield. It runs at most once even if it fails, and is waited
+/// for by every other thread that requires it in the meantime. `defer`, and `report`, which gives the
+/// reason that whoever requires a failed module gets, follow: `HOST_REPORT` or `LUNE_REPORT`.
+priv const YIELDING_LOADER: str = """
+function(modules)
+	local error, insert, running, select, type = error, table.insert, coroutine.running, select, type
+	local freeze, traceback, xpcall, yield = table.freeze, debug.traceback, xpcall, coroutine.yield
+	local records = {}
+
+"""
+
+priv const LUNE_REPORT: str = """
+	local defer = require("@lune/task").defer
+	local function report(reason)
+		return reason
+	end
+
+"""
+
+/// `isolated`, which comes before it, says which modules get an environment of their own.
+priv const YIELDING_ISOLATION: str = """
+	local outer = getfenv(1)
+	for id in isolated do
+		setfenv(modules[id], setmetatable({}, { __index = outer }))
+	end
+
+"""
+
+/// `exporting`, which comes before it, says which modules export values.
+priv const YIELDING_LOADER_END: str = """
+	local function finish(id, record, ok, ...)
+		record.owner = nil
+		if not ok then
+			record.failed, record.failure = true, (...)
+		elseif select("#", ...) ~= 1 then
+			record.failed, record.failure = true, "Module code did not return exactly one value"
+		else
+			record.value = if exporting[id] then freeze((...)) else (...)
+		end
+		for _, thread in ipairs(record) do
+			defer(thread)
+		end
+	end
+	return function(id)
+		local record = records[id]
+		if not record then
+			record = { owner = running() }
+			records[id] = record
+			finish(id, record, xpcall(modules[id], report))
+		elseif record.owner == running() then
+			error("Requested module was required recursively", 2)
+		elseif record.owner then
+			insert(record, running())
+			yield()
+		end
+		if record.failed then
+			error(record.failure, 2)
+		end
+		return record.value
+	end
+end
+"""
+
+/// Follows the name of the function that stands for `require` where the module is not known before the
+/// code runs. No path may reach the real one, which would look for it from where the bundle is.
+priv const OUTSIDE_REQUIRE: str = """
+ = function(module, known)
+	if type(module) == "string" and not known then
+		error(`cannot require '{module}': a bundle has only the modules that were named when it was made`, 2)
+	end
+	return require(module)
+end
+
+"""
+
+/// Gives the entry an environment of its own. Its first line follows.
+priv const ISOLATED_ENTRY: str = "setfenv(0, setmetatable({}, { __index = getfenv(1) })) setfenv(1, getfenv(0)) "

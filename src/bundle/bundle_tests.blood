@@ -19,7 +19,39 @@ priv fn bundle_on_disk(root: str) -> str needs { std.sys.Fs, ConfigFiles } fails
     let code: [u8] = if made.view_of().starts_with(b"#!") { made.view_of()[std.bytes.find_byte(made, 0, made.len(), '\n')..] } else { made }
     let tokens = lex(code)
     assert parse(code, tokens, .Source).errors.is_empty()
-    made.to_str()?
+    without_lines(made.to_str()?)
+}
+
+/// `bundle` without the lines that its comments name.
+priv fn without_lines(bundle: str) -> str {
+    let kept: Vec<str> = []
+    for line in bundle.split("\n") {
+        let named = line.starts_with("\tfunction(...)") || line.starts_with("});")
+        let end = if named && std.bytes.rfind_byte(line, '"') is .Some(quote) { quote + 1 } else { line.len() }
+        kept.push(line[..end].clone())
+    }
+    std.text.join(kept, "\n")
+}
+
+test "comments say which line of the bundle has which line of a module" {
+    provide { std.sys.MemFs, ConfigFiles.Memory, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/main.luau", "-- about\n--!strict\nprint(require('./a'), 'three')")?
+        std.sys.write_text("/w/a.luau", "-- one\nreturn require('./b'), 'two'\n")?
+        std.sys.write_text("/w/b.luau", "return\n'two'")?
+        let lines = bundle_source("/w", "/w/main.luau")?.code.to_str()?.split("\n")
+        let wanted: [(str, u64, str)] = [("main.luau", 3, "'three'"), ("a.luau", 2, "'two'"), ("b.luau", 2, "'two'")]
+        for (label, line, text) in wanted {
+            let found = false
+            for comment in lines {
+                let .Some(at) = (try comment.find("\"$label\" after line ")).ok() else { continue }
+                let after = std.num.parse_u64(comment[at + label.len() + 14..])?
+                assert lines[after + line - 1].contains(text)
+                found = true
+            }
+            assert found
+        }
+    }
 }
 
 /// The bundle of files in a new directory.
@@ -46,9 +78,9 @@ test "a module that several others require is included once" {
         ("/w/shared.luau", "return 'shared' -- end"),
     ])?
     assert times(out, "return 'shared' -- end\nend,") == 1
-    assert out.contains("function(...) -- \"a.luau\"\nreturn { __bundle_require(2) }\nend,")
-    assert out.contains("function(...) -- \"b/init.luau\"\nreturn { __bundle_require(2), __bundle_require(4) }\nend,")
-    assert out.ends_with("});\nlocal a = __bundle_require(1)\nlocal b = __bundle_require(3)\nreturn a, b")
+    assert out.contains("function(...) -- \"a.luau\"\nreturn { __bundle_require(3) }\nend,")
+    assert out.contains("function(...) -- \"b/init.luau\"\nreturn { __bundle_require(3), __bundle_require(4) }\nend,")
+    assert out.ends_with("}); -- \"main.luau\"\nlocal a = __bundle_require(1)\nlocal b = __bundle_require (2)\nreturn a, b")
 }
 
 test "a call stays where it was so conditional modules load late" {
@@ -83,7 +115,7 @@ test "directives of the entry stay ahead of all code" {
     ])?
     assert out.starts_with("#!/bin/luau\n-- about\n--!strict\nlocal __bundle_require\n")
     assert out.contains("\n--!native\nreturn print\nend,")
-    assert out.ends_with("});\n\n-- first\n(__bundle_require(1))()")
+    assert out.ends_with("}); -- \"main.luau\"\n\n-- first\n(__bundle_require(1))()")
 }
 
 test "types stay and only modules lose the export keyword" {
@@ -93,8 +125,9 @@ test "types stay and only modules lose the export keyword" {
     ])?
     assert out.contains("\n type T = number\nlocal x: T = 1\nreturn x\nend,")
     assert out.ends_with("export type T = A.T\ntype U = typeof(require('./gone'))\nreturn A")
-    let refused = bundled_alone([("/w/main.luau", "require('./a')"), ("/w/a.luau", "\nexport local x = 1")])?
-    assert refused.starts_with("Cannot bundle a.luau:2: a required module that exports values")
+    // Without a `return` such a module is an empty table.
+    let only = bundled_alone([("/w/main.luau", "require('./a')"), ("/w/a.luau", "export type T = number")])?
+    assert only.contains("\n type T = number\nreturn {} end,\n")
 }
 
 test "aliases are followed and nothing outside the root is" {
@@ -107,7 +140,7 @@ test "aliases are followed and nothing outside the root is" {
         ])?
         assert out.contains("function(...) -- \"packages/lib/a.luau\"\n")
         let escaped = bundled([("/w/main.luau", "return require('../outside')")])?
-        assert escaped == "Cannot bundle main.luau:1: '../outside' does not lead to exactly one module inside the root"
+        assert escaped.starts_with("Cannot bundle main.luau:1: '../outside' leads out of /w.")
         std.sys.Fs.symlink("/outside.luau", "/w/link.luau")?
         assert bundled([("/w/main.luau", "return require('./link')")])?.starts_with("Cannot bundle main.luau:1:")
     }
@@ -115,16 +148,16 @@ test "aliases are followed and nothing outside the root is" {
 
 test "a require that cannot be known is refused" {
     for (source, reason) in [
-        ("local name = './a'\nreturn require(name)", "main.luau:2: this 'require' is dynamic"),
-        ("local load = require\nreturn load('./a')", "main.luau:1: 'require' can only be called directly"),
-        ("return pcall(require, './a')", "main.luau:1: 'require' can only be called directly"),
-        ("function require() end", "main.luau:1: 'require' can only be called directly"),
-        ("return _G.require('./a')", "main.luau:1: 'require' can only be called directly"),
-        ("return _G['require']('./a')", "main.luau:1: 'require' can only be called directly"),
-        ("return require('./a', 1)", "main.luau:1: 'require' must be given exactly one argument"),
-        ("return getfenv()", "main.luau:1: it uses 'getfenv'"),
-        ("return script.Name", "main.luau:1: it uses 'script'"),
-        ("if false then\nrequire('./gone')\nend", "main.luau:2: './gone' does not lead"),
+        ("local name = 'a'\nreturn require('./' .. name)", "main.luau:2: the path that this 'require' gets is put together"),
+        ("return pcall(require, `./{x}`)", "main.luau:1: the path that this 'require' gets is put together"),
+        ("function require() end", "main.luau:1: it replaces the global 'require'"),
+        ("return _G.require('./a')", "main.luau:1: 'require' can only be used by its own name"),
+        ("return _G['require']('./a')", "main.luau:1: 'require' can only be used by its own name"),
+        ("if false then\nrequire('./gone')\nend", "main.luau:2: './gone' leads to no module. Correct the path, or leave it to the runtime with --external './gone'"),
+        ("require('./a.luau')", "main.luau:1: './a.luau' ends with the suffix of a file"),
+        ("require('@pkg/a')", "main.luau:1: '@pkg/a' leads to no module. Check that it is installed"),
+        ("require('a')", "main.luau:1: 'a' is only a name."),
+        ("require('./a')\nrequire('./x')\nrequire('./y')", "main.luau:2: './x' leads to no module"),
         ("return require('./a') +", "main.luau:1: syntax error"),
         ("const x = 1\nx = 2", "main.luau:2: it assigns a constant"),
     ] {
@@ -146,7 +179,8 @@ test "what a module returns or throws is left for when it runs" {
         "error({ code = 1 })",
     ] {
         let out = bundled_alone([("/w/main.luau", "return pcall(function() return require('./a') end)"), ("/w/a.luau", source.clone())])?
-        assert out.contains("function(...) -- \"a.luau\"\n$source\nend,\n});\n")
+        let body = if source == "" { "" } else { "$source\n" }
+        assert out.contains("function(...) -- \"a.luau\"\n${body}end,\n}); -- \"main.luau\"\n")
         assert out.ends_with("return pcall(function() return __bundle_require(1) end)")
     }
 }
@@ -155,43 +189,82 @@ test "a module that only throws does not stop a bundle that never loads it" {
     let entry = "if false then\n\trequire('./never')\nend\nlocal function unused()\n\treturn require('./never')\nend\nreturn unused"
     let out = bundled_alone([("/w/main.luau", entry.clone()), ("/w/never.luau", "print('ran')\nerror('ran')")])?
     // The module is only a function in the loader's list, and the only calls are where the entry had them.
-    assert out.contains("function(...) -- \"never.luau\"\nprint('ran')\nerror('ran')\nend,\n});\n")
+    assert out.contains("function(...) -- \"never.luau\"\nprint('ran')\nerror('ran')\nend,\n}); -- \"main.luau\"\n")
     assert times(out, "__bundle_require(1)") == 2
     assert out.ends_with(entry.replace("require('./never')", "__bundle_require(1)"))
 }
 
-test "a module that leads back to one still loading is refused" {
-    let message = bundled_alone([
-        ("/w/main.luau", "return require('./a')"),
+test "modules can require each other, and the entry" {
+    let out = bundled_alone([
+        ("/w/main.luau", "print(require('./a'))"),
         ("/w/a.luau", "return require('./b')"),
-        ("/w/b.luau", "local x = 1\nreturn function() return require('./a') end"),
+        ("/w/b.luau", "return function() return require('./a'), require('./main') end"),
     ])?
-    assert message == "Cannot bundle b.luau:2: cyclic 'require': a.luau is still loading here"
-    let own = bundled_alone([("/w/main.luau", "return require('./main')")])?
-    assert own == "Cannot bundle main.luau:1: cyclic 'require': main.luau is still loading here"
+    assert out.contains("\nreturn function() return __bundle_require(1), __bundle_require(3) end\nend,")
+    assert times(out, "print(__bundle_require(1))") == 2
+    // What the entry returns is the same for the code that requires the bundle and for its modules.
+    let own = bundled_alone([("/w/main.luau", "--!strict\nreturn { again = function() return require('./main') end }")])?
+    assert times(own, "return { again = function() return __bundle_require(1) end }") == 1
+    assert own.starts_with("--!strict\n") && own.ends_with("});\nreturn __bundle_require(1)\n")
 }
 
-test "a global that a module assigns cannot reach another" {
+test "only a module that assigns a global of another gets globals of its own" {
     let shared = bundled_alone([
-        ("/w/main.luau", "require('./a')\nreturn count"),
+        ("/w/main.luau", "require('./b')\nrequire('./a')\nreturn count"),
         ("/w/a.luau", "local x = 1\ncount = x\nreturn x"),
+        ("/w/b.luau", "other = 1\nreturn other"),
     ])?
-    assert shared.starts_with("Cannot bundle a.luau:2: it assigns the global 'count'")
+    assert shared.contains("local isolated = { [2] = true, }")
+    assert !shared.contains(ISOLATED_ENTRY)
+    let entry = bundled_alone([("/w/main.luau", "count = 1\nrequire('./a')"), ("/w/a.luau", "return count")])?
+    assert entry.contains("}); -- \"main.luau\"\n${ISOLATED_ENTRY}count = 1\n")
     let own = bundled_alone([
         ("/w/main.luau", "require('./a')\nreturn print"),
         ("/w/a.luau", "count = 1\nreturn function() count += 1 end"),
     ])?
-    assert own.contains("count = 1\nreturn function() count += 1 end\nend,")
+    assert !own.contains("setfenv")
 }
 
-test "one file under two names is refused" {
-    provide { std.sys.MemFs, ConfigFiles.Memory } {
-        std.sys.Fs.make_dir_all("/w")?
-        std.sys.write_text("/w/a.luau", "return {}")?
-        hard_link("/w/a.luau", "/w/b.luau")?
-        let message = bundled([("/w/main.luau", "return require('./a'), require('./b')")])?
-        assert message == "Cannot bundle b.luau: it is the same file as a.luau, so whether they are one module is unclear"
-        assert bundled([("/w/main.luau", "return require('./a')")])?.contains("-- \"a.luau\"\n")
+test "exported values live in a table that the module ends with" {
+    let out = bundled_alone([
+        ("/w/main.luau", "return require('./a')"),
+        ("/w/a.luau", "export local x, y: number = 1, 2;\nexport const z = x\n@native export function f() y += z return f end -- f\n(f)()"),
+    ])?
+    assert out.contains("function(...) local __bundle_exports = { x = nil, y = nil, z = nil, f = nil, } -- \"a.luau\"\n")
+    assert out.contains("\n local x, y: number = 1, 2; __bundle_exports.x, __bundle_exports.y = x, y;\n")
+    assert out.contains("\n const z = __bundle_exports.x; __bundle_exports.z = z;\n")
+    assert out.contains("\n@native local function f() __bundle_exports.y += __bundle_exports.z return f end; __bundle_exports.f = f; -- f\n(f)()\nreturn __bundle_exports end,\n")
+    assert out.contains("local exporting = { [1] = true, }")
+    let close = bundled_alone([("/w/main.luau", "return require('./a')"), ("/w/a.luau", "export const t = {}t.x = 1")])?
+    assert close.contains("const t = {}; __bundle_exports.t = t;__bundle_exports.t.x = 1\n")
+}
+
+test "modules that only the runtime has keep their require" {
+    provide { std.sys.MemFs, ConfigFiles.Memory, std.sys.Random.Fixed } {
+        for (path, text) in [
+            ("/w/main.luau", "local fs, a = require('@lute/fs'), require('./a')\nreturn require('@std/path'), require(123), require('@pkg/x')"),
+            ("/w/a.luau", "local load = require\nreturn load'@lune/fs', load './b', pcall(require, './b')"),
+            ("/w/b.luau", "return pcall(require, ...)"),
+        ] {
+            std.sys.Fs.make_dir_all("/w")?
+            std.sys.write_text(path, text)?
+        }
+        let made = bundle_source("/w", "/w/main.luau", [], ["@pkg/*"])?
+        let out = made.code.to_str()?
+        assert out.ends_with("local fs, a = require('@lute/fs'), __bundle_require(1)\nreturn require('@std/path'), require(123), require('@pkg/x')")
+        assert out.contains("local load = __bundle_outside\nreturn load('@lune/fs', true), __bundle_require (2), pcall(__bundle_require, 2)\n")
+        assert out.contains("return pcall(__bundle_outside, ...)")
+        assert made.left == ["@lute/fs", "@std/path", "@lune/fs"]
+        assert made.computed == ["b.luau:1"]
+    }
+}
+
+test "a star in an external name stands for any text" {
+    for (pattern, name, fits) in [
+        ("@std/*", "@std/a/b", true), ("@std/*", "@std/", true), ("@std/*", "@std", false), ("*", "", true),
+        ("a", "ab", false), ("a*a", "a", false), ("a*b*c", "a-b-b-c", true), ("a*b*c", "a-c-c", false),
+    ] {
+        assert matches_external(pattern, name) == fits
     }
 }
 
@@ -228,8 +301,24 @@ return Util, Data, storage
         assert out.contains("local storage = game:GetService(\"ReplicatedStorage\")\nlocal Folder: Folder = nil\n")
         assert out.contains("local here, kept = nil local Util = __bundle_require(1)\nlocal Data = __bundle_require(2)\n")
 
+        // The bundle is where the entry was, but not where its modules were.
         let used = bundled([("/w/main.luau", "local f = script.Parent.Folder\nprint(f)\nreturn require(f.Util)")])?
-        assert used.starts_with("Cannot bundle main.luau:1: it uses 'script'")
+        assert used.ends_with("local f = script.Parent.Folder\nprint(f)\nreturn __bundle_require(1)")
+        // Of what is around both, the code of a module finds the same from the entry.
+        let moved = bundled([("/w/src/util.luau", """
+local up = script.Parent
+local folder = script.Parent.Parent
+local found = script:FindFirstAncestorWhichIsA("DataModel"), script:FindFirstAncestor("ReplicatedStorage"), script.Name
+return folder
+""")])?
+        assert moved.contains("local up = nil\nlocal folder = script.Parent\n")
+        assert moved.contains("local found = script:FindFirstAncestorWhichIsA(\"DataModel\"), script.Parent, \"Util\"\n")
+        for expression in ["script.Parent.Data", "script:FindFirstAncestor('Folder')", "script.Parent", "script.Parent.Parent.Folder"] {
+            let gone = bundled([("/w/src/util.luau", "print($expression)\nreturn 1")])?
+            assert gone.starts_with("Cannot bundle src/util.luau:1: it uses 'script'")
+        }
+        let lost = bundled([("/w/src/util.luau", "return script")])?
+        assert lost.starts_with("Cannot bundle src/util.luau:1: it uses 'script'")
         let twice = bundled([("/w/main.luau", "return require(script.Parent.Folder.One)")])?
         assert twice == "Cannot bundle src/twice.luau: $SOURCEMAP_REASON"
         let broken = bundled([("/w/src/data.json", "{"), ("/w/main.luau", "return require(script.Parent.Folder.Data)")])?
@@ -339,27 +428,16 @@ test "a function of the entry counts its exported values as one" {
     assert !bundled_alone([("/w/main.luau", exporting), ("/w/a.luau", "return 1")])?.starts_with("Cannot bundle")
 }
 
-test "chains and local counts that Luau could not run are refused" {
-    provide { std.sys.MemFs, ConfigFiles.Memory } {
-        let _ = bundled([("/w/main.luau", "return require('./m1')")])?
-        for i in 1..=MAX_BUNDLE_DEPTH {
-            let text = if i == MAX_BUNDLE_DEPTH { "return 1" } else { "return require('./m${i + 1}')" }
-            std.sys.write_text("/w/m$i.luau", text)?
-        }
-        assert bundle_on_disk("/w")?.contains("deep")
-        assert bundled([("/w/main.luau", "return require('./m2')")])?.contains("});\n")
-        // The second path to `m2` is one longer, although all the modules are known by then.
-        assert bundled([("/w/main.luau", "require('./m2')\nreturn require('./m1')")])?.starts_with("Cannot bundle main.luau:2:")
-    }
+test "an entry with more locals than Luau could compile with the loader is refused" {
     let locals = "local x\n".repeat(MAX_CHUNK_LOCALS - 1)
     let module = ("/w/a.luau", "return 1")
-    assert bundled_alone([("/w/main.luau", "${locals}require('./a')"), module.clone()])?.contains("});\n")
+    assert bundled_alone([("/w/main.luau", "${locals}require('./a')"), module.clone()])?.contains("}); -- \"main.luau\"\n")
     let full = bundled_alone([("/w/main.luau", "${locals}do local y end\nrequire('./a')"), module.clone()])?
-    assert full.contains("which leaves none for the bundle")
+    assert full.contains("leaves none for the bundle")
     let exported = "export ${locals}require('./a')"
-    assert bundled_alone([("/w/main.luau", exported), module.clone()])?.contains("which leaves none for the bundle")
+    assert bundled_alone([("/w/main.luau", exported), module.clone()])?.contains("leaves none for the bundle")
     let nested = "${locals}local _ = nil"
-    assert bundled_alone([("/w/main.luau", "local function f()\n$nested\nend\nrequire('./a')"), module])?.contains("});\n")
+    assert bundled_alone([("/w/main.luau", "local function f()\n$nested\nend\nrequire('./a')"), module])?.contains("}); -- \"main.luau\"\n")
 }
 
 test "a module that definitions leave no use for is not in the bundle" {
@@ -369,7 +447,7 @@ test "a module that definitions leave no use for is not in the bundle" {
         ("/w/tools.luau", "return 'tools'"),
     ]
     provide { std.sys.MemFs, ConfigFiles.Memory } {
-        assert bundled(files)?.contains("'./gone' does not lead to exactly one module")
+        assert bundled(files)?.contains("'./gone' leads to no module")
         let code = provide { std.sys.Random.Fixed } { bundle_source("/w", "/w/main.luau", move [parse_definition("DEV=false")?])?.code }
         let text = code.to_str()?
         assert !text.contains("tools")
@@ -389,5 +467,22 @@ test "what definitions cannot be applied to is refused with its line" {
             _ => ?,
         }
         assert message == "Cannot bundle a.luau:2: it assigns 'DEV', which --define says is always false"
+    }
+}
+
+test "names that a module loader knows are found as the settings say" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        let out = bundled([
+            ("/w/luve.json", r#"{"environment":"roblox","moduleResolution":{"resolvers":[{"type":"name","include":["lib/**"]}]}}"#),
+            ("/w/main.luau", "return require(\"Maid\")"),
+            ("/w/lib/Maid.luau", "local require = require(script.Parent.loader).load(script)\nlocal Signal = require('Signal')\nreturn Signal"),
+            ("/w/lib/Signal.luau", "local require = require(script.Parent.loader).load(script)\nreturn function(x) return (require :: any)(x) end"),
+        ])?
+        assert out.contains("local require = nil\nlocal Signal = __bundle_require(2)\n")
+        assert out.contains("local require = __bundle_outside\nreturn function(x) return (require :: any)(x) end\n")
+        let apart = bundled([("/w/lib/Signal.luau", "local loader = require(script.Parent.loader)\nlocal require = loader.load(script)\nreturn 1")])?
+        assert apart.contains("local loader = nil\nlocal require = nil\nreturn 1\n")
+        let member = bundled([("/w/lib/Signal.luau", "local require = require(script.Parent.loader).load(script)\nreturn require.lazy")])?
+        assert member.starts_with("Cannot bundle lib/Signal.luau:2: the 'require' of a module loader can only be called")
     }
 }

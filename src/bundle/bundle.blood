@@ -5,9 +5,8 @@ priv const MAX_BUNDLE_MODULES: u64 = 4096
 /// The most bytes of source that a bundle can hold.
 priv const MAX_BUNDLE_BYTES: u64 = 33_554_432
 
-/// The most modules that can wait for each other to load. Luau refuses 200 nested coroutines, and the
-/// code that runs the bundle may be in some already.
-priv const MAX_BUNDLE_DEPTH: u64 = 100
+/// The most reasons that one refusal lists.
+priv const MAX_BUNDLE_REFUSALS: u64 = 20
 
 priv struct BundleInput {
     path: str,
@@ -20,49 +19,59 @@ priv struct BundleInput {
 priv struct Bundle {
     code: std.bytes.Bytes,
     inputs: Vec<BundleInput>,
+    /// What the runtime has to find although no one said so, each once.
+    left: Vec<str>,
+    /// The files and lines of the `require`s whose module only the running code knows.
+    computed: Vec<str>,
 }
 
 /// `label` is the path relative to the root. `text` lacks a byte order mark and the `shebang`, but keeps
-/// the line break after it, so lines stay the same. `edits` is in source order.
+/// the line break after it, so lines stay the same.
 priv struct BundledModule {
+    path: str,
     label: str,
-    shebang: std.bytes.Bytes,
-    text: std.bytes.Bytes,
-    edits: Vec<BundleEdit>,
-    directives_end: u32,
-    /// The most modules that wait for each other when this one loads, or 0 until that is known.
-    height: u64 = 0,
+    shebang: std.bytes.Bytes = std.bytes.Bytes.new(),
+    text: std.bytes.Bytes = std.bytes.Bytes.new(),
+    scan: BundleScan = BundleScan { globals: BundleGlobals {} },
+    /// Whether it gets an environment of its own.
+    is_isolated: bool = false,
 }
 
-/// How the modules use one global. In a bundle they share it, but on their own each has its own.
+/// Which modules use one global.
 @derive(Copy)
 priv struct SharedGlobal {
+    first: u64,
     is_shared: bool,
-    /// The module that first assigns it, and where.
-    writer: Option<(u64, u32)>,
 }
 
-/// `definitions` apply to every module before anything else. `modules` is by path. Nothing is removed from it, so the index of a module stays the same.
+/// `definitions` apply to every module before anything else. Nothing is removed from `modules`, so the
+/// index of a module stays the same. The first is the entry.
 priv struct Bundler {
     definitions: Vec<DefinedName>,
+    external: Vec<str>,
     roots: Vec<str>,
     maps: MapCache,
     /// Always empty: only what is on disk is bundled.
     documents: std.SecureMap<str, Document>,
-    modules: std.SecureMap<str, BundledModule>,
-    files: Map<std.sys.FileId, u64>,
+    modules: Vec<BundledModule>,
+    /// Where each path is in `modules`.
+    indices: std.SecureMap<str, u64>,
     /// The paths looked at for `Bundle.inputs`. Directories and missing files have no identity.
     noted: std.SecureMap<str, Option<std.sys.FileId>>,
-    globals: std.SecureMap<str, SharedGlobal>,
-    loader_names: Vec<str>,
+    left: Vec<str>,
+    computed: Vec<str>,
+    uses_lune: bool = false,
     size: u64,
 }
 
 /// One Luau file that does what the file `entry` does without reading any other. Both paths are
 /// absolute and normalized, and `entry` is below `root`. Every module that `entry` can reach through
-/// `require` is included, and runs only when it is required. Fails if any of them cannot be known, or
-/// could do something else in a bundle than on its own.
-priv fn bundle_source(root: str, entry: str, move definitions: Vec<DefinedName> = []) -> Bundle
+/// `require` is included, and runs only when it is required. What `external` names, where `*` stands for
+/// any text, is left for the runtime to find, and so is what no file can be. Fails if any other module
+/// cannot be known, or could do something else in a bundle than on its own.
+priv fn bundle_source(
+    root: str, entry: str, move definitions: Vec<DefinedName> = [], move external: Vec<str> = [],
+) -> Bundle
     needs { std.sys.Random, std.sys.Fs, ConfigFiles }
     fails { jsonrpc.RpcError }
 {
@@ -76,28 +85,60 @@ priv fn bundle_source(root: str, entry: str, move definitions: Vec<DefinedName> 
     let b = try {
         Bundler {
             definitions: move definitions,
+            external: move external,
             roots: move roots,
             maps: empty_maps(),
             documents: std.SecureMap.new()?,
-            modules: std.SecureMap.new()?,
-            files: [],
+            modules: [],
+            indices: std.SecureMap.new()?,
             noted: std.SecureMap.new()?,
-            globals: std.SecureMap.new()?,
-            loader_names: [],
+            left: [],
+            computed: [],
             size: 0,
         }
     } catch {
         std.sys.IoError { .. } => fail bundle_error(entry, "the system random source failed"),
     }
-    let _ = add_module(mut b, path, 1)?
-    check_shared_globals(b)?
+    let _ = module_index(mut b, path)?
+    let refusals: Vec<str> = []
+    let next: u64 = 0
+    while next < b.modules.len() {
+        load_module(mut b, next) catch {
+            jsonrpc.RpcError { message, .. } => {
+                refusals.push(message)
+                if refusals.len() == MAX_BUNDLE_REFUSALS { break }
+            }
+        }
+        next += 1
+    }
+    if !refusals.is_empty() {
+        fail jsonrpc.RpcError.new(REQUEST_FAILED, std.text.join(refusals, "\n"))
+    }
+    let entry_use = use_of_entry(b)?
+    isolate_globals(mut b.modules)
+    let runtime = bundle_runtime(mut b, path)
     let inputs: Vec<BundleInput> = []
     for i in 0..b.noted.len() {
         if b.noted.values_view()[i] is .Some(file) {
             inputs.push(BundleInput { path: b.noted.keys_view()[i].clone(), file })
         }
     }
-    Bundle { code: write_bundle(b.modules.values_view(), b.loader_names), inputs }
+    Bundle { code: write_bundle(b.modules, entry_use, runtime), inputs, left: std.mem.take(mut b.left), computed: std.mem.take(mut b.computed) }
+}
+
+/// The index of the module at `path`, which is read later.
+priv fn module_index(mut b: Bundler, path: str) -> u64 fails { jsonrpc.RpcError } {
+    if b.indices.index_of_str_opt(path) is .Some(at) {
+        return b.indices.values_view()[at]
+    }
+    let label = std.path.relative(b.roots[0], path)
+    let index = b.modules.len()
+    if index == MAX_BUNDLE_MODULES {
+        fail bundle_error(label, "there are more than $MAX_BUNDLE_MODULES modules")
+    }
+    b.indices.insert(path.clone(), index)
+    b.modules.push(BundledModule { path: path.clone(), label: move label })
+    index
 }
 
 /// Adds what is at `path`, if it is a file, to the inputs.
@@ -153,93 +194,24 @@ priv fn bundle_error_at(label: str, text: [u8], offset: u32, reason: str) -> jso
     bundle_error("$label:$line", reason)
 }
 
-priv fn module_error_at(module: BundledModule, offset: u32, reason: str) -> jsonrpc.RpcError {
-    bundle_error_at(module.label, module.text, offset, reason)
-}
-
-/// Adds the module at `path` and all it leads to. `depth` counts the modules on the way from the entry
-/// to it, with both.
-priv fn add_module(mut b: Bundler, path: str, depth: u64) -> u64
+/// Reads the module `index` and replaces what its `require`s load with modules, which it adds if they are new.
+priv fn load_module(mut b: Bundler, index: u64)
     needs { std.sys.Random, std.sys.Fs, ConfigFiles }
     fails { jsonrpc.RpcError }
 {
-    let index = b.modules.len()
-    let sites = load_module(mut b, path)?
-    let importer = file_uri(path)
-    let height: u64 = 1
-    for site in sites {
-        let target_path = bundled_import(mut b, index, importer, site)?
-        let known = b.modules.index_of_str_opt(target_path)
-        if known is .Some(seen) && b.modules.values_view()[seen].height == 0 {
-            let target = b.modules.values_view()[seen].label.clone()
-            fail module_error_at(b.modules.values_view()[index], site.start, "cyclic 'require': $target is still loading here")
-        }
-        if known.is_none() && depth == MAX_BUNDLE_DEPTH {
-            fail module_error_at(b.modules.values_view()[index], site.start, "modules require each other more than $MAX_BUNDLE_DEPTH deep")
-        }
-        let target = known ?? add_module(mut b, target_path, depth + 1)?
-        height = std.num.max(height, 1 + b.modules.values_view()[target].height)
-        if height > MAX_BUNDLE_DEPTH {
-            fail module_error_at(b.modules.values_view()[index], site.start, "modules require each other more than $MAX_BUNDLE_DEPTH deep")
-        }
-        let modules = b.modules.values_view_mut()
-        modules[index].edits.push(BundleEdit { start: site.start, end: site.end, change: .Load(target) })
-    }
-    let modules = b.modules.values_view_mut()
-    modules[index].edits.sort_by({ a, b => a.start.cmp(b.start) })
-    modules[index].height = height
-    index
-}
-
-/// The path of the module that `site` in the module `index` loads.
-priv fn bundled_import(mut b: Bundler, index: u64, importer: str, site: BundleSite) -> str
-    needs { std.sys.Fs, ConfigFiles }
-    fails { jsonrpc.RpcError }
-{
-    let resolved = resolve_import(mut b.maps, b.roots, b.documents, importer, site.import, true) catch {
-        MapError.Limit | MapError.Invalid | MapError.Unavailable =>
-            fail module_error_at(b.modules.values_view()[index], site.start, SOURCEMAP_REASON),
-        error => fail module_error_at(b.modules.values_view()[index], site.start, config_error_message(error)),
-    }
-    if resolved is .Some(uri) && file_path(uri) is .Some(path) {
-        return path
-    }
-    let reason = match site.import {
-        .Path(specifier) | .Named(specifier) => "'$specifier' does not lead to exactly one module inside the root",
-        .InstancePath(_) => NO_MODULE_INSTANCE,
-    }
-    fail module_error_at(b.modules.values_view()[index], site.start, reason)
-}
-
-priv const SOURCEMAP_REASON: str = "the Rojo sourcemap is invalid, cannot be read, or gives a file to several instances"
-
-/// Reads the module at `path` and adds it without its imports, which are returned.
-priv fn load_module(mut b: Bundler, path: str) -> Vec<BundleSite>
-    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
-    fails { jsonrpc.RpcError }
-{
-    let label = std.path.relative(b.roots[0], path)
-    let index = b.modules.len()
-    if index == MAX_BUNDLE_MODULES {
-        fail bundle_error(label, "there are more than $MAX_BUNDLE_MODULES modules")
-    }
+    let (path, label) = (b.modules[index].path.clone(), b.modules[index].label.clone())
     if parse_mode(path) == .Definition {
         fail bundle_error(label, "a definition file has no code to run")
     }
-    check_instance(mut b, path, label)?
+    let is_mapped = has_instance(mut b, path, label)?
     note_configs(mut b, path)?
-    let (file, read) = read_bundled(b.roots[0], path) catch {
+    let (file, text) = read_bundled(b.roots[0], path) catch {
         ModuleError.Unavailable => fail bundle_error(label, "it is missing, is a link, changed while it was read, or cannot be read"),
-        ModuleError.Limit => fail bundle_error(label, "it is larger than $MAX_MODULE_BYTES bytes"),
+        ModuleError.Limit => fail bundle_error(label, "the modules have more than $MAX_BUNDLE_BYTES bytes in total"),
         ModuleError.InvalidText => fail bundle_error(label, "it is not valid UTF-8"),
     }
-    if b.files.lookup(file) is .Some(same) {
-        let other = b.modules.values_view()[same].label.clone()
-        fail bundle_error(label, "it is the same file as $other, so whether they are one module is unclear")
-    }
-    let text = move read
     if data_module_path(path) {
-        let .Some(converted) = mapped_data_source(path, text) else {
+        let .Some(converted) = mapped_data_source(path, text, MAX_BUNDLE_BYTES) else {
             fail bundle_error(label, "its data is malformed or too large")
         }
         text = move converted
@@ -254,7 +226,7 @@ priv fn load_module(mut b: Bundler, path: str) -> Vec<BundleSite>
     } else {
         mark
     }
-    let shebang = copied_bytes(text.view_of()[mark..start])
+    b.modules[index].shebang = copied_bytes(text.view_of()[mark..start])
     let document = closed_document(if start == 0 { move text } else { copied_bytes(text.view_of()[start..]) })
     try {
         let _ = cached_resolution(mut document, .Source, false)?
@@ -272,44 +244,74 @@ priv fn load_module(mut b: Bundler, path: str) -> Vec<BundleSite>
         DefinedWrite { offset, reason } => fail bundle_error_at(label, document.text, offset, reason),
         _ => ?,
     }
-    let scan = scan_bundled(document, index == 0) catch {
+    b.noted.insert(path.clone(), .Some(file))
+    let scan = scan_module(mut b, index, document, is_mapped) catch {
         BundleIssue { offset, reason } => fail bundle_error_at(label, document.text, offset, reason),
     }
-    let BundleScan { sites, edits, globals, loader_names, directives_end } = move scan
-    record_globals(mut b, index, globals)
-    for name in move loader_names {
-        b.loader_names.push(move name)
+    b.modules[index].scan = move scan
+    b.modules[index].text = std.mem.replace(mut document.text, std.bytes.Bytes.new())
+}
+
+priv fn scan_module(mut b: Bundler, index: u64, document: Document, is_mapped: bool) -> BundleScan
+    needs { std.sys.Fs, ConfigFiles }
+    fails { BundleIssue }
+{
+    let path = b.modules[index].path.clone()
+    check_syntax(parsed_file(document), document.resolution)?
+    let uses = token_uses(parsed_file(document))
+    let found = find_requires(document, mut uses)?
+    let importer = file_uri(path)
+    let targets: Vec<SiteTarget> = Vec.with_capacity(found.sites.len())
+    for site in found.sites {
+        let offset = document.tokens[site.callee.to_u64()].start
+        targets.push(site_target(mut b, index, importer, offset, site.import, is_mapped)?)
     }
-    b.files.insert(file, index)
-    b.noted.insert(path.clone(), .Some(file))
-    b.modules.insert(path.clone(), BundledModule {
-        label: move label,
-        shebang: move shebang,
-        text: std.mem.replace(mut document.text, std.bytes.Bytes.new()),
-        edits: move edits,
-        directives_end,
-    })
-    sites
+    let scan = if index == 0 {
+        scan_bundled(document, move found, targets, move uses, .Entry)?
+    } else {
+        let (root, entry, label) = (b.roots[0].clone(), b.modules[0].label.clone(), b.modules[index].label.clone())
+        let place: Option<MappedPlace> = if is_mapped { mapped_place(b.documents, mut b.maps, root, entry, label) } else { .None }
+        scan_bundled(document, move found, targets, move uses, .Module(place))?
+    }
+    if index > 0 && scan.globals.script is .Some(offset) && (is_mapped || runs_in_host(mut b, path) != .Some(false)) {
+        fail BundleIssue {
+            offset,
+            reason: "it uses 'script' for more than finding modules, and in a bundle that is the script of the entry. Do this in the entry and pass the result on",
+        }
+    }
+    for offset in scan.outside {
+        let line = std.bytes.count_byte(document.text.view_of()[..offset.to_u64()], '\n') + 1
+        b.computed.push("${b.modules[index].label}:$line")
+    }
+    scan
 }
 
-priv fn copied_bytes(text: [u8]) -> std.bytes.Bytes {
-    let copy = std.bytes.Bytes.with_capacity(text.len())
-    copy.push_bytes(text)
-    copy
+/// Where the module and the entry with these labels are, if one sourcemap has both.
+priv fn mapped_place(
+    documents: std.SecureMap<str, Document>, mut maps: MapCache, root: str, entry: str, module: str,
+) -> Option<MappedPlace> from { maps } needs { std.sys.Fs, ConfigFiles } {
+    let .Ok(.Some(location)) = try map_location(documents, root, std.path.join(root, module)) else { return .None }
+    let .Ok(.Some(other)) = try map_location(documents, root, std.path.join(root, entry)) else { return .None }
+    if location.path != other.path { return .None }
+    let .Ok(.Some(map)) = try current_map(mut maps, root, location, true) else { return .None }
+    let .Ok(.Some(at)) = try mapped_script(map, module) else { return .None }
+    let .Ok(.Some(start)) = try mapped_script(map, entry) else { return .None }
+    .Some(MappedPlace { map, module: at, entry: start })
 }
 
-/// Refuses a file that several instances share. Each of them is a module of its own, but they have
-/// the same path.
-priv fn check_instance(mut b: Bundler, path: str, label: str)
+/// Whether a sourcemap has the module at `path`. Refuses a file that several instances share: each of them is
+/// a module of its own, but they have the same path.
+priv fn has_instance(mut b: Bundler, path: str, label: str) -> bool
     needs { std.sys.Fs, ConfigFiles }
     fails { jsonrpc.RpcError }
 {
+    let is_mapped = false
     let used: Option<str> = .None
     try {
         if map_location(b.documents, b.roots[0], path)? is .Some(location)
             && current_map(mut b.maps, b.roots[0], location, true)? is .Some(map)
         {
-            let _ = mapped_script(map, label)?
+            is_mapped = mapped_script(map, label)?.is_some()
             used = .Some(location.path.clone())
         }
     } catch {
@@ -319,6 +321,80 @@ priv fn check_instance(mut b: Bundler, path: str, label: str)
     if used is .Some(map_path) {
         note_input(mut b, map_path)?
     }
+    is_mapped
+}
+
+/// Whether the file at `path` belongs to a project of the host. `.None` if that is not certain.
+priv fn runs_in_host(mut b: Bundler, path: str) -> Option<bool> needs { std.sys.Fs, ConfigFiles } {
+    let .Ok(project) = try load_settings(b.documents, b.roots[0], path) else { return .None }
+    let settings = file_settings(project, path)
+    host_project(mut b.maps, b.roots, b.documents, b.roots[0], path, project, settings)
+}
+
+/// Where the entry at `path` runs. A script can be for the host without being in a project.
+priv fn bundle_runtime(mut b: Bundler, path: str) -> BundleRuntime needs { std.sys.Fs, ConfigFiles } {
+    if b.uses_lune {
+        return .Lune
+    }
+    let uses_host = b.modules.any({ module => module.scan.globals.uses_host })
+    match runs_in_host(mut b, path) {
+        .Some(false) if !uses_host => .Luau,
+        _ => .Host,
+    }
+}
+
+/// How the entry runs, which depends on whether a module requires it.
+priv fn use_of_entry(b: Bundler) -> EntryUse fails { jsonrpc.RpcError } {
+    let entry: view BundledModule = b.modules[0]
+    let is_required = b.modules.any({ module => module.scan.edits.any({ edit => edit.change is .Module(0, _) }) })
+    if is_required && entry.scan.result != .Nothing && !entry.scan.uses_arguments {
+        return .Module
+    }
+    let outside = uses_outside(b.modules)
+    let added: u64 = if outside { 2 } else { 1 }
+    if (b.modules.len() > 1 || outside) && entry.scan.locals + added > MAX_CHUNK_LOCALS {
+        fail bundle_error(entry.label, "it has ${entry.scan.locals} locals outside all functions, and Luau's limit of $MAX_CHUNK_LOCALS leaves none for the bundle. Move some of them into a 'do' block or a function")
+    }
+    if is_required { .MainAndModule } else { .Main }
+}
+
+/// Gives an environment of its own to each module that could change what a global is for another. Outside a
+/// bundle all have one. It makes their globals slower, so the others do without.
+priv fn isolate_globals(mut modules: Vec<BundledModule>) {
+    let takes_environments = modules.any({ module => module.scan.globals.takes_environments })
+    let writers = modules.any({ module => !module.scan.globals.written.is_empty() })
+    if modules.len() == 1 || !takes_environments && !writers {
+        return
+    }
+    let shared: Map<str, SharedGlobal> = []
+    for i in 0..modules.len() {
+        for name in modules[i].scan.globals.used {
+            let known = shared.lookup(name) ?? SharedGlobal { first: i, is_shared: false }
+            shared.insert(name.clone(), SharedGlobal { first: known.first, is_shared: known.is_shared || known.first != i })
+        }
+    }
+    for i in 0..modules.len() {
+        let mine: view BundleGlobals = modules[i].scan.globals
+        let isolated = takes_environments
+            || mine.written.any({ name => shared.lookup(name) is .Some(use) && use.is_shared })
+            || !mine.written.is_empty() && any_other(modules, i, { other => other.scan.globals.loads_strings })
+        modules[i].is_isolated = isolated
+    }
+}
+
+priv fn any_other(modules: [BundledModule], index: u64, accepts: (BundledModule) -> bool) -> bool {
+    for i in 0..modules.len() {
+        if i != index && accepts(modules[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn copied_bytes(text: [u8]) -> std.bytes.Bytes {
+    let copy = std.bytes.Bytes.with_capacity(text.len())
+    copy.push_bytes(text)
+    copy
 }
 
 priv fn read_bundled(root: str, path: str) -> (std.sys.FileId, std.bytes.Bytes)
@@ -332,39 +408,10 @@ priv fn read_bundled(root: str, path: str) -> (std.sys.FileId, std.bytes.Bytes)
     if stat.kind != .File {
         fail .Unavailable
     }
-    if stat.len > MAX_MODULE_BYTES {
+    if stat.len > MAX_BUNDLE_BYTES {
         fail .Limit
     }
     let .Some(file) = stat.file_id() else { fail .Unavailable }
-    (file, read_module(fd, stat)?)
+    (file, read_module(fd, stat, MAX_BUNDLE_BYTES)?)
 }
 
-priv fn record_globals(mut b: Bundler, index: u64, globals: [BundleGlobal]) {
-    for global in globals {
-        let writer: Option<(u64, u32)> = if global.written is .Some(offset) { .Some((index, offset)) } else { .None }
-        if b.globals.index_of_str_opt(global.name) is .Some(at) {
-            let shared = b.globals.values_view_mut()
-            shared[at].is_shared = true
-            if shared[at].writer.is_none() {
-                shared[at].writer = writer
-            }
-        } else {
-            b.globals.insert(global.name.clone(), SharedGlobal { is_shared: false, writer })
-        }
-    }
-}
-
-/// On its own, a module that assigns a global changes it for no other module.
-priv fn check_shared_globals(b: Bundler) fails { jsonrpc.RpcError } {
-    let globals = b.globals.values_view()
-    for i in 0..globals.len() {
-        if globals[i].is_shared && globals[i].writer is .Some((module, offset)) {
-            let name = b.globals.keys_view()[i].clone()
-            fail module_error_at(
-                b.modules.values_view()[module],
-                offset,
-                "it assigns the global '$name', which another module in the bundle also uses: make it a local",
-            )
-        }
-    }
-}
