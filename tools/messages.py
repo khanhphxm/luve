@@ -3,13 +3,14 @@
 
   tools/messages.py
 
-Looks at the strings in src/lint, src/analysis and src/syntax that read like a sentence. AGENTS.md says more under "Writing".
+Looks at the strings in src/lint, src/analysis, src/syntax and src/project that read like a sentence. AGENTS.md says more under "Writing".
 """
 import glob
 import re
 import sys
 
-STRING = re.compile(r'"((?:[^"\\]|\\.|\$\{(?:[^{}"]|"(?:[^"\\]|\\.)*"|\{[^{}]*\})*\})*)"')
+CODE = r'''\$\{(?:[^{}"]|"(?:[^"\\]|\\.)*"|\{(?:[^{}"]|"(?:[^"\\]|\\.)*")*\})*\}'''
+STRING = re.compile(r'"((?:\\.|' + CODE + r'|[^"\\])*)"')
 SENTENCE = re.compile(r"[a-z'`}$] [a-z'`$&|!]")
 # What people would not say, and what they would.
 STYLE = [
@@ -24,13 +25,15 @@ OTHER = ('src/analysis/types/', 'src/analysis/modules/orders.blood', 'src/analys
 
 def main():
     found = 0
-    for path in sorted(p for folder in ('lint', 'analysis', 'syntax') for p in glob.glob(f'src/{folder}/**/*.blood', recursive=True)):
+    for path in sorted(p for folder in ('lint', 'analysis', 'syntax', 'project') for p in glob.glob(f'src/{folder}/**/*.blood', recursive=True)):
         if path.endswith(('_tests.blood', '_data.blood')) or path.startswith(OTHER):
             continue
         for number, line in enumerate(open(path, encoding='utf-8'), 1):
             if line.lstrip().startswith('//'):
                 continue
             for text in STRING.findall(line):
+                # Of code such as `${if at == "" { "here" } else { directory }}`, only its strings are text.
+                text = re.sub(CODE, lambda code: '$' + ' | '.join(STRING.findall(code[0])), text)
                 if len(text) < 12 or not SENTENCE.search(text):
                     continue
                 for pattern, advice in STYLE:
