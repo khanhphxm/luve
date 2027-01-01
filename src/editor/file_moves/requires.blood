@@ -9,6 +9,14 @@ priv enum MoveFault {
     Unmapped,
     /// Nothing that can be written there leads to the new place for certain.
     Unreachable,
+    /// The Rojo project of the file does not have the module.
+    LeftOut,
+    /// It names an instance, and the file is in no Rojo project any more.
+    Homeless,
+    /// It names an instance that the Rojo project does not have, which the file is in from now on.
+    Astray,
+    /// Neither the file nor the module moves, but the path no longer leads from one to the other.
+    Cut,
 }
 
 /// A call to `require` that may have to change.
@@ -18,7 +26,7 @@ priv struct MovedCall {
     argument: syntax.Node,
     /// `.None` if the path is computed.
     import: Option<project.Import>,
-    /// Where the module will be that it loads now. That of a computed path is the folder that holds every module it can load.
+    /// Where the module will be that it loads now, or empty if that is not known. That of a computed path is the folder that holds every module it can load.
     wanted: str,
     /// Whether a relative path goes further up than it has to, as its author wants it.
     climbs: bool = false,
@@ -26,6 +34,8 @@ priv struct MovedCall {
     names_holder: bool = false,
     /// Whether luve itself does not follow such a path, and `import` is what another runtime may take it for.
     assumed: bool = false,
+    /// Whether it leads to an instance now. `.None` if the file is in no Rojo project.
+    by_instance: Option<bool> = .None,
 }
 
 /// What a file needs for its calls to lead where they did.
@@ -47,27 +57,100 @@ priv fn repair_calls(
             if there != .Some(call.wanted.clone()) || !keeps_modules(before, moves, project_settings, uri, call.wanted) { found.faults.push((call.token, .Computed)) }
             continue
         }
+        if call.wanted.is_empty() {
+            // This reads the map of the place where the file arrives, so it comes first.
+            let arrives = loaded_file(mut project_settings.maps, project_settings.roots, project_settings.documents, uri, import).is_some()
+            let placed = place_on_map(project_settings.maps, project_settings.roots, project_settings.documents, project.file_path(uri) ?? "").is_some()
+            if placed && !arrives { found.faults.push((call.token, .Astray)) }
+            if !placed && call.assumed { found.faults.push((call.token, .Unmapped)) }
+            continue
+        }
         let leads = leads_to(mut project_settings, uri, import, call.wanted)
         // A path that only grew longer on an earlier move gets short again.
-        if leads && import is .Path(_) | .Named(_) && (call.climbs || !climbs_too_far(project_settings.maps, project_settings.roots, project_settings.documents, import, project.file_path(uri) ?? "", call.wanted)) { continue }
+        if leads && import is .Path(_) | .Named(_) && (call.climbs || !climbs_too_far(project_settings.maps, project_settings.roots, project_settings.documents, import, project.file_path(uri) ?? "", call.wanted)) {
+            if misses_host(project_settings, call, uri, import) { found.faults.push((call.token, .LeftOut)) }
+            continue
+        }
         if call.assumed {
             found.faults.push((call.token, .Unreachable))
             continue
         }
+        let written: Option<project.Import> = .None
         let edits = match import {
             .InstancePath(_) => repaired_instance(document, call, mut project_settings, before, moves, uri),
-            .Path(text) | .Named(text) => repaired_text(document, call, import, text, mut project_settings, uri),
+            .Path(text) | .Named(text) => repaired_text(document, call, import, text, mut project_settings, uri, mut written),
         }
         let .Some(changes) = move edits else {
-            if leads { continue }
-            found.faults.push((call.token, .Unreachable))
+            if leads || import is .InstancePath(_) && !misses_host(project_settings, call, uri, import) { continue }
+            found.faults.push((call.token, unfollowed(project_settings, call, uri, import)))
             continue
         }
+        if written is .Some(path) && misses_host(project_settings, call, uri, path) { found.faults.push((call.token, .LeftOut)) }
         // Two calls can go through one local.
         for change in move changes { if !found.edits.contains(change) { found.edits.push(change) } }
     }
     found.edits.sort_by({ a, b => std.Ord.cmp(a.start, b.start) })
     found
+}
+
+/// Why no path can be written for `call`.
+priv fn unfollowed(project_settings: Project, call: MovedCall, uri: str, import: project.Import) -> MoveFault needs { std.sys.Fs, project.ConfigFiles } {
+    let path = project.file_path(uri) ?? return .Unreachable
+    let .Some((index, _)) = place_on_map(project_settings.maps, project_settings.roots, project_settings.documents, path) else {
+        if !(import is .InstancePath(_)) { return .Unreachable }
+        let importer = project.workspace_path(project_settings.roots, path) ?? path
+        return if project_settings.maps.snapshots.any({ it => script_in(it, importer).is_some() }) { .LeftOut } else { .Homeless }
+    }
+    let .Some(map) = snapshot_map(project_settings.maps, index) else { return .Unreachable }
+    let root: view str = project_settings.maps.snapshots[index].root
+    if !project.is_below(call.wanted, root) || !is_placed(map, project.path_below(root, call.wanted)) { .LeftOut } else { .Unreachable }
+}
+
+/// Whether the file `relative` has an instance that the top of `map` leads to.
+priv fn is_placed(map: project.SourceMap, relative: str) -> bool {
+    let .Some(node) = sourced_node(map, relative) else { return false }
+    below_instance(map, 0, node).is_some()
+}
+
+/// The script in the map of `snapshot` that comes from the file `path`.
+priv fn script_in(snapshot: project.MapSnapshot, path: str) -> Option<u32> {
+    if !project.is_below(path, snapshot.root) { return .None }
+    match snapshot.state {
+        .Current(map) | .Stale(map) => sourced_node(map, project.path_below(snapshot.root, path)),
+        .Failed(_) => .None,
+    }
+}
+
+/// Whether the file at `uri` is in a Rojo project, now or as soon as it has moved, in which `import` does not lead to the
+/// module that `call` wants. What only other programs could load before is left to them.
+priv fn misses_host(
+    project_settings: Project, call: MovedCall, uri: str, import: project.Import,
+) -> bool needs { std.sys.Fs, project.ConfigFiles } {
+    if call.by_instance == .Some(false) { return false }
+    let path = project.file_path(uri) ?? return false
+    let importer = project.workspace_path(project_settings.roots, path) ?? path
+    let placed = false
+    // A project follows what it names, even to where no analysis would look for the project.
+    for i in 0..project_settings.maps.snapshots.len() {
+        let snapshot: view project.MapSnapshot = project_settings.maps.snapshots[i]
+        let .Some(map) = snapshot_map(project_settings.maps, i) else { continue }
+        let .Some(script) = script_in(snapshot, importer) else { continue }
+        placed = true
+        if !leads_by_instance(map, snapshot.root, project_settings.documents, script, import, call.wanted) { return true }
+    }
+    !placed && import is .InstancePath(_)
+}
+
+/// Whether `import` leads the script of `map` to the file `wanted` by way of instances.
+priv fn leads_by_instance(
+    map: project.SourceMap, root: str, documents: std.SecureMap<str, project.Document>, script: u32, import: project.Import, wanted: str,
+) -> bool needs { std.sys.Fs, project.ConfigFiles } {
+    let found: Option<u32> = match import {
+        .Path(specifier) => if (try project.instance_path_target(map, script, specifier, root, documents)) is .Ok(known) { known } else { .None },
+        .InstancePath(steps) => project.instance_target(map, script, steps),
+        .Named(_) => return true,
+    }
+    found is .Some(node) && project.is_below(wanted, root) && sourced_node(map, project.path_below(root, wanted)) == .Some(node)
 }
 
 priv fn leads_to(mut project_settings: Project, uri: str, import: project.Import, wanted: str) -> bool needs { std.sys.Fs, project.ConfigFiles } {
@@ -86,11 +169,13 @@ priv fn loaded_file(
 
 priv fn repaired_text(
     document: project.Document, call: MovedCall, import: project.Import, text: str, mut project_settings: Project, uri: str,
+    mut written: Option<project.Import>,
 ) -> Option<Vec<SourceEdit>> needs { std.sys.Fs, project.ConfigFiles } {
     let token = document.tokens[call.argument.first.to_u64()]
     for candidate in module_texts(mut project_settings, uri, import, text, call)? {
         let same_kind: project.Import = if import is .Named(_) { .Named(candidate.clone()) } else { .Path(candidate.clone()) }
         if leads_to(mut project_settings, uri, same_kind, call.wanted) {
+            written = .Some(move same_kind)
             return .Some([SourceEdit { start: token.start, end: token.end, text: string_like(document.text, token, candidate) }])
         }
     }

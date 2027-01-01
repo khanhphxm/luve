@@ -45,6 +45,15 @@ priv struct MoveJob {
     /// Whether a symbolic link moves. Then what loads a module by way of it cannot be told from the module.
     has_links: bool = false,
     notes: Vec<MoveNote> = [],
+    /// Those that stay, and load only what stays. Another file can still come between them.
+    steady: Vec<SteadyFile> = [],
+}
+
+priv struct SteadyFile {
+    uri: str,
+    path: str,
+    /// Each import, and the file that it leads to.
+    loads: Vec<(project.Import, str)>,
 }
 
 /// What a client has to ask about before it moves it. A configuration that moves on its own is not among these: that
@@ -185,7 +194,7 @@ priv fn advance_moves(mut job: MoveJob, mut project_settings: Project) -> bool n
         let ready: Option<bool> = try { project.resolved_document(mut project_settings.documents, uri, syntax.parse_mode(uri))?.is_some() }
         if ready != .Some(true) { return false }
     } else {
-        if place == path && is_unmoved(job, mut project_settings, uri, path) { return false }
+        if place == path && is_unmoved(mut job, mut project_settings, uri, path) { return false }
         let read: Option<Option<project.Document>> = try listed_document(project_settings.roots, path)
         let .Some(.Some(document)) = move read else {
             job.notes.push(MoveNote { path: place, reason: "it cannot be read, so its requires are not checked" })
@@ -198,28 +207,36 @@ priv fn advance_moves(mut job: MoveJob, mut project_settings: Project) -> bool n
         closed = .Some(move document)
     }
     let calls: Vec<MovedCall> = []
+    let steady: Vec<(project.Import, str)> = []
     {
         let document: view project.Document = if closed is .Some(own) { own } else { project_settings.documents.get_view_str(uri) ?? return false }
-        find_moved_calls(mut job, document, project_settings.documents, project_settings.roots, mut project_settings.maps, uri, path, mut calls)
+        find_moved_calls(mut job, document, project_settings.documents, project_settings.roots, mut project_settings.maps, uri, path, mut calls, mut steady)
     }
+    if !steady.is_empty() { job.steady.push(SteadyFile { uri: uri.clone(), path: path.clone(), loads: steady }) }
     if !calls.is_empty() { job.files.push(MovedFile { uri, path, closed: move closed, calls }) }
     false
 }
 
 /// Whether the closed file at `path` is known to load only what stays where it is, so that it need not be read.
-priv fn is_unmoved(job: MoveJob, mut project_settings: Project, uri: str, path: str) -> bool needs { std.sys.Fs, project.ConfigFiles } {
+priv fn is_unmoved(mut job: MoveJob, mut project_settings: Project, uri: str, path: str) -> bool needs { std.sys.Fs, project.ConfigFiles } {
     if !project.may_have_names(path, ["require"]) { return true }
     if job.has_links { return false }
     let .Some(imports) = file_imports(project_settings.uses, path) else { return false }
-    imports.is_whole && imports.sites.all() { site =>
-        loaded_file(mut project_settings.maps, project_settings.roots, project_settings.documents, uri, site.import) is .Some(now) && new_place(job.moves, now) == now
+    if !imports.is_whole { return false }
+    let loads: Vec<(project.Import, str)> = Vec.with_capacity(imports.sites.len())
+    for site in imports.sites {
+        let .Some(now) = loaded_file(mut project_settings.maps, project_settings.roots, project_settings.documents, uri, site.import) else { return false }
+        if new_place(job.moves, now) != now { return false }
+        loads.push((site.import.clone(), now))
     }
+    if !loads.is_empty() { job.steady.push(SteadyFile { uri: uri.clone(), path: path.clone(), loads }) }
+    true
 }
 
 /// Adds the calls in `document` that load something that moves, and if it moves itself all whose path can be followed.
 priv fn find_moved_calls(
     mut job: MoveJob, document: project.Document, documents: std.SecureMap<str, project.Document>, roots: [str], mut maps: project.SourcemapCache,
-    uri: str, path: str, mut calls: Vec<MovedCall>,
+    uri: str, path: str, mut calls: Vec<MovedCall>, mut steady: Vec<(project.Import, str)>,
 ) needs { std.sys.Fs, project.ConfigFiles } {
     let moves_itself = new_place(job.moves, path) != path
     let mapped: Option<bool> = .None
@@ -235,9 +252,12 @@ priv fn find_moved_calls(
             continue
         }
         let .Some(now) = loaded_file(mut maps, roots, documents, uri, site.import) else {
-            if site.import is .InstancePath(steps) && may_lead_to_moved(job.moves, path, steps) {
+            if site.import is .InstancePath(steps) {
                 if mapped.is_none() { mapped = .Some(note_map(mut job, mut maps, documents, roots, path)) }
-                if mapped == .Some(false) { note_call(mut job, document, path, token, .Unmapped) }
+                // What is broken already is not the fault of the move.
+                if mapped == .Some(true) { continue }
+                let doubtful = may_lead_to_moved(job.moves, path, steps)
+                if moves_itself || doubtful { calls.push(MovedCall { token, argument, import: .Some(site.import.clone()), wanted: "", assumed: doubtful }) }
             }
             if site.import is .Path(name) && project.module_name_in(site.import).is_some() {
                 let import = project.Import.Path("./$name")
@@ -248,9 +268,16 @@ priv fn find_moved_calls(
             continue
         }
         let wanted = new_place(job.moves, now)
-        if !moves_itself && wanted == now && !job.has_links { continue }
+        if !moves_itself && wanted == now && !job.has_links {
+            steady.push((site.import.clone(), now))
+            continue
+        }
         if mapped.is_none() { mapped = .Some(note_map(mut job, mut maps, documents, roots, path)) }
-        calls.push(MovedCall { token, argument, import: .Some(site.import.clone()), wanted, climbs: climbs_too_far(maps, roots, documents, site.import, path, now), names_holder: names_holding_folder(site.import, path, now) })
+        calls.push(MovedCall { token, argument, import: .Some(site.import.clone()), wanted, climbs: climbs_too_far(maps, roots, documents, site.import, path, now), names_holder: names_holding_folder(site.import, path, now),
+            by_instance: if place_on_map(maps, roots, documents, path) is .Some((index, script)) && snapshot_map(maps, index) is .Some(map) {
+                .Some(leads_by_instance(map, maps.snapshots[index].root, documents, script, site.import, now))
+            } else { .None },
+        })
     }
 }
 
@@ -271,7 +298,7 @@ priv fn note_map(mut job: MoveJob, mut maps: project.SourcemapCache, documents: 
 priv fn may_lead_to_moved(moves: [PathMove], path: str, steps: [project.InstanceStep]) -> bool {
     moves.any() { item =>
         let name = if stands_for_folder(item.from) { (std.path.file_name_view(std.path.parent(item.from) ?? "/") ?? "").to_owned() } else { script_at(item.from).0 }
-        item.from == path || steps.any({ step => step is .Child(child) && child == name })
+        item.from == path && ((std.path.parent(item.to) ?? "/") != (std.path.parent(path) ?? "/") || stands_for_folder(path) || stands_for_folder(item.to)) || steps.any({ step => step is .Child(child) && child == name })
     }
 }
 
@@ -282,6 +309,10 @@ priv fn note_call(mut job: MoveJob, document: project.Document, path: str, token
         .Computed => "the path is computed",
         .Unmapped => "no sourcemap or Rojo project says where this instance is",
         .Unreachable => "no path is certain to lead to the new place",
+        .LeftOut => "the Rojo project that this file is in does not have the module there",
+        .Homeless => "no Rojo project has this file there, so the path leads nowhere",
+        .Astray => "the path leads to no module from the new place",
+        .Cut => "the path no longer leads to its module, as something else gets in the way",
     } })
 }
 
@@ -303,6 +334,9 @@ priv fn finish_moves(mut job: MoveJob, mut project_settings: Project) -> Vec<Mov
     }
     for path in job.configs { if path.ends_with("/.luaurc") || path.ends_with("/.config.luau") { move_config(mut after, mut found, project_settings, job, path) } }
     for known in job.projects { move_config(mut after, mut found, project_settings, job, known.file) }
+    for snapshot in project_settings.maps.snapshots {
+        if !job.maps.any({ known => known.0 == snapshot.root && same_location(known.1, snapshot.location) }) { job.maps.push((snapshot.root.clone(), snapshot.location.clone())) }
+    }
     for (root, location) in job.maps { move_map(mut after, project_settings, job, root, location) }
     let moves = job.moves.clone()
     let physical = physical_moves(moves)
@@ -326,10 +360,36 @@ priv fn finish_moves(mut job: MoveJob, mut project_settings: Project) -> Vec<Mov
                         found.push(MovedEdits { uri: file.uri.clone(), version, edits: placed })
                     }
                 }
+                check_steady(mut job, mut after, project_settings.documents)
             }
         }
     }
     found
+}
+
+/// Notes each call that no longer leads to its module though neither moved. To be called with the file system as it will be.
+priv fn check_steady(mut job: MoveJob, mut after: Project, documents: std.SecureMap<str, project.Document>)
+    needs { std.sys.Random, std.sys.Fs, project.ConfigFiles }
+{
+    let files = std.mem.take(mut job.steady)
+    for file in files {
+        let whole = true
+        for (import, now) in file.loads { whole = whole && leads_to(mut after, file.uri, import, now) }
+        if whole { continue }
+        let opened = MovedFile { uri: file.uri.clone(), path: file.path.clone(), closed: .None, calls: [] }
+        if documents.get_view_str(file.uri).is_none() {
+            let read: Option<Option<project.Document>> = try listed_document(after.roots, file.path)
+            let .Some(.Some(own)) = move read else { continue }
+            if (try project.cached_resolution(mut own, syntax.parse_mode(file.uri), true)).is_err() { continue }
+            opened.closed = .Some(move own)
+        }
+        let .Some(document) = moved_document(opened, documents) else { continue }
+        for (token, argument) in import_calls(document) {
+            let .Some(site) = project.import_site(document, token, argument) else { continue }
+            let .Some(at) = file.loads.find_index({ load => load.0 == site.import }) else { continue }
+            if !leads_to(mut after, file.uri, site.import, file.loads[at].1) { note_call(mut job, document, file.path, token, .Cut) }
+        }
+    }
 }
 
 priv fn moved_document(file: MovedFile, documents: std.SecureMap<str, project.Document>) -> Option<view project.Document> from { file, documents } {
@@ -465,7 +525,7 @@ priv fn write_moves(mut w: std.json.Writer, files: [MovedEdits], document_change
 /// Tells the user in one message what was left alone.
 priv fn write_move_notes(roots: [str], notes: [MoveNote], mut out: std.bytes.Bytes) {
     if notes.is_empty() { return }
-    let text = "Not every require could be updated for the move. Look at these yourself:"
+    let text = if notes.len() == 1 { "1 place needs a look after this move, as luve cannot correct it:" } else { "${notes.len()} places need a look after this move, as luve cannot correct them:" }
     for i in 0..std.num.min(notes.len(), MAX_MOVE_NOTES) {
         let note: view MoveNote = notes[i]
         let shown = if project.enclosing_root(roots, note.path) is .Some(at) && roots[at] != note.path { project.path_below(roots[at], note.path).to_owned() } else { note.path.clone() }

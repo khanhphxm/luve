@@ -64,6 +64,7 @@ Checks beyond the tests. Each takes a `luve` you built, and explains itself with
   random in the projects that `tools/corpora.py` builds:
   ```sh
   python3 tools/moves.py path/to/luve path/to/project
+  python3 tools/border_moves.py path/to/luve path/to/project --rojo path/to/rojo --inside FOLDER FOLDER
   ```
 - After changing what the language server remembers between requests, edit real projects and compare
   every answer with a new server and with `luve analyze`. `--latency` measures completion after a keystroke:
