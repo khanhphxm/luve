@@ -1,0 +1,210 @@
+namespace roblox_api
+
+priv struct Dump {
+    classes: Vec<Class>,
+    places: Map<str, u64>,
+    enums: Vec<str>,
+    opaque: Set<str>,
+}
+
+priv struct Class {
+    name: str,
+    parent: str,
+    /// 1 for a service, 2 for one that scripts cannot create, 4 for a deprecated one.
+    bits: u64,
+    members: Vec<Member>,
+}
+
+priv struct Member {
+    label: str,
+    /// The level to read it, eight times the level to write it, then 64 if it is deprecated, 128 if
+    /// Studio hides it, 256 if an ancestor declares the name too, and 512 if completion should not offer it.
+    flags: u64,
+    name: str,
+    results: Vec<Type> = [],
+    params: Vec<Field> = [],
+}
+
+@derive(std.Json)
+priv struct ApiType {
+    @std.Json(rename: "Name")
+    name: str,
+    @std.Json(rename: "Category")
+    category: str,
+}
+
+priv fn read_dump(bytes: [u8]) -> Dump fails { std.json.Bad, Refused } {
+    let root = std.json.Cursor.new(bytes)
+    // Reads to the end, which finds a dump that was cut off.
+    let _ = root.raw()?
+    if root.field("Version")?.as_u64()? != 1 { fail Refused { why: "the dump has another format" } }
+    let dump = Dump { classes: [], places: [], enums: [], opaque: [] }
+    let classes = root.field("Classes")?
+    while classes.next_elem()? is .Some(class) {
+        let name = column(class, "Name")?
+        let base = column(class, "Superclass")?
+        let tags = tag_list(class)?
+        let bits: u64 = 0
+        if tags.contains("Service") { bits += 1 }
+        if tags.contains("NotCreatable") { bits += 2 }
+        if tags.contains("Deprecated") { bits += 4 }
+        let parent = if base == "<<<ROOT>>>" { "" } else { base }
+        let list = class.field("Members")?
+        let members: Vec<Member> = []
+        while list.next_elem()? is .Some(member) {
+            if read_member(member, mut dump.opaque)? is .Some(found) { members.push(move found) }
+        }
+        if dump.places.contains(name) { fail Refused { why: "$name occurs twice" } }
+        dump.places.insert(name.clone(), dump.classes.len())
+        dump.classes.push(Class { name, parent, bits, members })
+    }
+    check_parents(dump)?
+    let enums = root.field("Enums")?
+    while enums.next_elem()? is .Some(entry) {
+        let row = column(entry, "Name")?
+        let list = entry.field("Items")?
+        row.push("|")
+        let more = false
+        while list.next_elem()? is .Some(item) {
+            if more { row.push("|") }
+            more = true
+            row.push(column(item, "Name")?)
+            if item.opt_field("LegacyNames")? is .Some(former) {
+                for name in former.decode<Vec<str>>()? {
+                    safe_column(name)?
+                    row.push("|~$name")
+                }
+            }
+        }
+        dump.enums.push(move row)
+    }
+    dump
+}
+
+/// Everything that looks a member up follows the parents, so each has to exist and none may repeat.
+priv fn check_parents(dump: Dump) fails { Refused } {
+    for class in dump.classes {
+        let above: view str = class.parent
+        let steps: u64 = 0
+        while !above.is_empty() {
+            let .Some(place) = dump.places.lookup(above) else { fail Refused { why: "$above, a parent of ${class.name}, is missing" } }
+            steps += 1
+            if steps > dump.classes.len() { fail Refused { why: "${class.name} is among its own parents" } }
+            above = dump.classes[place].parent
+        }
+    }
+}
+
+priv fn declaring(dump: Dump, class: str, name: str) -> Option<(str, Member)> {
+    let above: view str = class
+    while dump.places.lookup(above) is .Some(place) {
+        for member in dump.classes[place].members { if member.name == name { return .Some((dump.classes[place].name.clone(), member.clone())) } }
+        above = dump.classes[place].parent
+    }
+    .None
+}
+
+priv fn column(obj: std.json.Cursor, key: str) -> str fails { std.json.Bad, Refused } {
+    let text = obj.field(key)?.as_str()?
+    safe_column(text)?
+    text
+}
+
+priv fn safe_column(text: str) fails { Refused } {
+    let plain = !text.is_empty() && !text.contains("|") && !text.contains(";") && !text.contains("\"##") && !text.starts_with("~")
+    if !plain || std.bytes.of_str(text).any({ c => c < 32 }) { fail Refused { why: "'$text' cannot be a cell" } }
+}
+
+priv fn tag_list(obj: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    if obj.opt_field("Tags")? is .Some(tags) { tags.decode<Vec<str>>()? } else { [] }
+}
+
+priv fn level(value: str) -> u64 fails { Refused } {
+    match value {
+        "None" => 0,
+        "LocalUserSecurity" => 1,
+        "PluginSecurity" => 2,
+        "RobloxScriptSecurity" => 3,
+        "RobloxSecurity" => 4,
+        "NotAccessibleSecurity" => 5,
+        _ => fail Refused { why: "unknown security level '$value'" },
+    }
+}
+
+priv fn read_member(member: std.json.Cursor, mut opaque: Set<str>) -> Option<Member> fails { std.json.Bad, Refused } {
+    let security = member.field("Security")?
+    let tags = tag_list(member)?
+    if tags.contains("NotScriptable") { return .None }
+    let (read, write) = if security.kind()? is .Object {
+        (level(security.field("Read")?.as_str()?)?, level(security.field("Write")?.as_str()?)?)
+    } else {
+        let required = level(security.as_str()?)?
+        (required, required)
+    }
+    if read >= 4 && write >= 4 { return .None }
+    let flags = read + (if tags.contains("ReadOnly") { 7 } else { write }) * 8
+    if tags.contains("Deprecated") { flags += 64 }
+    if tags.contains("Hidden") { flags += 128 }
+    let kind = member.field("MemberType")?.as_str()?
+    let label = match kind {
+        "Property" => "P",
+        "Event" => "E",
+        "Function" => "F",
+        "Callback" => "C",
+        _ => fail Refused { why: "unknown kind of member '$kind'" },
+    }
+    let found = Member { label, flags, name: column(member, "Name")? }
+    if found.label == "P" {
+        found.results.push(dump_type(member.field("ValueType")?, mut opaque)?)
+        return .Some(found)
+    }
+    if member.opt_field("ReturnType")? is .Some(result) {
+        if result.kind()? is .Array {
+            let list = result
+            while list.next_elem()? is .Some(item) { found.results.push(dump_type(item, mut opaque)?) }
+        } else {
+            let ty = dump_type(result, mut opaque)?
+            if ty.kind != .Pack { found.results.push(move ty) }
+        }
+    }
+    let params = member.field("Parameters")?
+    while params.next_elem()? is .Some(param) {
+        let ty = dump_type(param.field("Type")?, mut opaque)?
+        // A method that takes a user also takes the number that identifies one.
+        if found.label == "F" {
+            if ty == named("User") { ty = Type { kind: .Union, parts: [named("User"), named("number")] } }
+            if ty == nilable(named("User")) { ty = nilable(Type { kind: .Union, parts: [named("User"), named("number")] }) }
+        }
+        if param.opt_field("Default")?.is_some() { ty = nilable(move ty) }
+        found.params.push(Field { name: column(param, "Name")?, ty })
+    }
+    .Some(found)
+}
+
+priv fn dump_type(cursor: std.json.Cursor, mut opaque: Set<str>) -> Type fails { std.json.Bad, Refused } {
+    let ty = cursor.decode<ApiType>()?
+    safe_column(ty.name)?
+    let optional = ty.name.ends_with("?")
+    let name = if optional { ty.name[..ty.name.len() - 1].clone() } else { ty.name.clone() }
+    let found = if ty.category == "Enum" { named("Enum.$name") } else { word(name) }
+    if ty.category == "DataType" && found == named(name) { let _ = opaque.insert(move name) }
+    if optional { nilable(move found) } else { found }
+}
+
+priv fn read_preferred(bytes: [u8]) -> Map<str, str> fails { std.json.Bad, Refused } {
+    let found: Map<str, str> = []
+    let classes = std.json.Cursor.new(bytes).field("Classes")?
+    while classes.next_elem()? is .Some(class) {
+        let name = column(class, "Name")?
+        let members = class.field("Members")?
+        while members.next_elem()? is .Some(member) {
+            let tags = member.opt_field("Tags")? ?? continue
+            while tags.next_elem()? is .Some(tag) {
+                if !(tag.kind()? is .Object) { continue }
+                if tag.opt_field("PreferredDescriptorName")? is .Some(other) { found.insert("$name.${column(member, "Name")?}", other.as_str()?) }
+            }
+        }
+    }
+    if found.is_empty() { fail Refused { why: "the full dump names no replacement" } }
+    found
+}

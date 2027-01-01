@@ -2,116 +2,248 @@ namespace roblox_api
 
 priv struct Refused { why: str }
 
-priv struct Snapshot {
-    build: str,
-    version: str,
-    classes: Vec<str>,
-    services: Vec<str>,
-    enums: Vec<str>,
+priv struct Sources {
+    dump: Dump,
+    preferred: Map<str, str>,
+    pages: Vec<Page>,
+    studio: Studio,
+    standard: str,
 }
 
-@derive(std.Json)
-priv struct ApiType {
-    @std.Json(rename: "Name")
-    name: str,
-    @std.Json(rename: "Category")
-    category: str,
+priv struct Api {
+    classes: Vec<str> = [],
+    services: Vec<str> = [],
+    enums: Vec<str> = [],
+    datatypes: Vec<str> = [],
+    shapes: Vec<str> = [],
+    operators: Vec<str> = [],
+    globals: Vec<str> = [],
+    deprecated: Vec<str> = [],
+    old: Map<str, str> = [],
+    declarations: str = "",
 }
 
-/// A dump does not tell which build it describes.
-priv fn snapshot(move build: str, move version: str, bytes: [u8]) -> Snapshot fails { std.json.Bad, Refused } {
-    check_build(build)?
-    let _ = version_numbers(version)?
-    let root = std.json.Cursor.new(bytes)
-    // Reads to the end, which finds a dump that was cut off.
-    let _ = root.raw()?
-    if root.field("Version")?.as_u64()? != 1 { fail Refused { why: "the dump has another format" } }
-    let classes = root.field("Classes")?
-    let known: Vec<ApiClass> = []
-    let places: Map<str, u64> = Map.new()
-    while classes.next_elem()? is .Some(class) {
-        let name = column(class, "Name")?
-        let base = column(class, "Superclass")?
-        let tags = tag_list(class)?
-        let bits: u64 = 0
-        if tags.contains("Service") { bits += 1 }
-        if tags.contains("NotCreatable") { bits += 2 }
-        if tags.contains("Deprecated") { bits += 4 }
-        let parent = if base == "<<<ROOT>>>" { "" } else { base }
-        let list = class.field("Members")?
-        let members: Vec<ApiMember> = []
-        while list.next_elem()? is .Some(member) {
-            if api_member(member)? is .Some(found) { members.push(move found) }
-        }
-        if places.contains(name) { fail Refused { why: "$name occurs twice" } }
-        places.insert(name.clone(), known.len())
-        known.push(ApiClass { name, parent, bits, members })
+/// These describe themselves with types that no source spells, such as the enum of an item. See `project.HostEnums`.
+priv const SELF_TYPED: [str; 4] = ["Enum", "EnumItem", "Enums", "RBXScriptSignal"]
+
+priv struct Builder {
+    sources: Sources,
+    names: Names,
+    told: Map<str, (u64, u64)>,
+    corrections: Corrections,
+    used: Set<str> = [],
+}
+
+priv fn build(move sources: Sources, move corrections: Corrections) -> Api fails { Refused } {
+    let builder = Builder { names: known_names(sources), told: told_places(sources.pages), sources: move sources, corrections: move corrections }
+    for (key, ty) in builder.corrections.types.entries() {
+        if settled(builder.names, ty.clone()).is_none() { fail Refused { why: "the correction of $key names a type that does not exist" } }
     }
-    check_parents(known, places)?
-    let rows: Vec<str> = []
-    let services: Vec<str> = []
-    for class in known {
-        let row = "${class.name}|${class.parent}|${class.bits}"
-        for member in class.members {
-            let flags = member.flags
-            if declares(known, places, class.parent, member.name) { flags += 256 }
-            row.push(";${member.label}$flags|${member.name}|${member.types}")
-        }
-        rows.push(move row)
-        // A service is also a field of the data model, unless a member there has its name.
-        if class.bits & 1 != 0 && !declares(known, places, "DataModel", class.name) {
-            services.push("${class.name}|${class.parent}")
+    let api = Api {}
+    for class in builder.sources.dump.classes.clone() {
+        api.classes.push(class_row(mut builder, class)?)
+        if class.bits & 1 != 0 && declaring(builder.sources.dump, "DataModel", class.name).is_none() {
+            api.services.push("${class.name}|${class.parent}")
         }
     }
-    let enums = root.field("Enums")?
-    let items: Vec<str> = []
-    while enums.next_elem()? is .Some(entry) {
-        let row = column(entry, "Name")?
-        let list = entry.field("Items")?
-        row.push("|")
-        let more = false
-        while list.next_elem()? is .Some(item) {
-            if more { row.push("|") }
-            more = true
-            row.push(column(item, "Name")?)
-            if item.opt_field("LegacyNames")? is .Some(former) {
-                for name in former.decode<Vec<str>>()? {
-                    safe_column(name)?
-                    row.push("|~$name")
-                }
+    api.enums = builder.sources.dump.enums.clone()
+    for page in builder.sources.pages.clone() {
+        if page.folder != "datatypes" || builder.names.classes.contains(page.about.name) { continue }
+        api.datatypes.push(datatype_row(mut builder, page)?)
+        if operator_row(builder.names, page) is .Some(row) { api.operators.push(move row) }
+    }
+    api.operators.push(NUMBER_OPERATORS.clone())
+    add_shapes(mut builder, mut api)?
+    for name in builder.names.opaque.items_view() {
+        if builder.used.contains(name) { api.datatypes.push("$name||0") }
+    }
+    add_globals(mut builder, mut api)?
+    add_replacements(mut builder, mut api)?
+    check_corrections(builder.corrections)?
+    Api {
+        classes: sorted(move api.classes),
+        services: sorted(move api.services),
+        enums: sorted(move api.enums),
+        datatypes: sorted(move api.datatypes),
+        shapes: sorted(move api.shapes),
+        operators: sorted(move api.operators),
+        globals: move api.globals,
+        deprecated: sorted(move api.deprecated),
+        old: move api.old,
+        declarations: move api.declarations,
+    }
+}
+
+priv fn known_names(sources: Sources) -> Names {
+    let names = Names {}
+    for class in sources.dump.classes { names.classes.insert(class.name.clone(), class.parent.clone()) }
+    for page in sources.pages {
+        if page.folder == "datatypes" && !names.classes.contains(page.about.name) { let _ = names.datatypes.insert(page.about.name.clone()) }
+    }
+    for row in sources.dump.enums { let _ = names.enums.insert(row[..row.find("|") ?? row.len()].clone()) }
+    for shape in sources.studio.shapes { let _ = names.shapes.insert(shape.name.clone()) }
+    for name in sources.dump.opaque.items_view() {
+        let known = names.classes.contains(name) || names.datatypes.contains(name) || names.shapes.contains(name) || is_luau_name(name)
+        if !known { let _ = names.opaque.insert(name.clone()) }
+    }
+    names
+}
+
+priv fn told_places(pages: [Page]) -> Map<str, (u64, u64)> {
+    let places: Map<str, (u64, u64)> = []
+    for i in 0..pages.len() {
+        let page: view Page = pages[i]
+        for j in 0..page.entries.len() {
+            let name = short_name(page.entries[j].name)
+            let key = if page.folder == "globals" { name.to_owned() } else { "${page.about.name}.$name" }
+            if !places.contains(key) { places.insert(move key, (i, j)) }
+        }
+    }
+    places
+}
+
+priv fn told_entry(builder: Builder, key: str) -> Option<view Entry> from { builder } {
+    let (page, entry) = builder.told.lookup(key)?
+    .Some(builder.sources.pages[page].entries[entry])
+}
+
+priv fn note_names(mut used: Set<str>, ty: Type) {
+    if ty.kind == .Name { let _ = used.insert(ty.text.clone()) }
+    for part in ty.parts { note_names(mut used, part) }
+    for field in ty.fields { note_names(mut used, field.ty) }
+}
+
+priv fn class_row(mut builder: Builder, class: Class) -> str fails { Refused } {
+    let row = "${class.name}|${class.parent}|${class.bits}"
+    for member in class.members {
+        let found = class_member(mut builder, class.name, member)?
+        if declaring(builder.sources.dump, class.parent, member.name).is_some() { found.flags += 256 }
+        row.push(member_record(mut builder, found))
+    }
+    row
+}
+
+priv fn class_member(mut builder: Builder, class: str, member: Member) -> Member fails { Refused } {
+    let key = "$class.${member.name}"
+    let found = member.clone()
+    if told_entry(builder, key) is .Some(entry) {
+        if member.label == "P" {
+            found.results = [refined(builder.names, member.results[0], told_type(builder.names, entry.ty))]
+        } else if member.label != "E" {
+            found.results = refined_results(builder.names, member.results, told_results(builder.names, entry))
+        }
+        for i in 0..member.params.len() {
+            for param in entry.params {
+                if param.name != member.params[i].name { continue }
+                found.params[i].ty = refined(builder.names, member.params[i].ty, told_type(builder.names, param.ty))
             }
         }
-        items.push(move row)
     }
-    Snapshot { build, version, classes: sorted(rows), services: sorted(services), enums: sorted(items) }
-}
-
-priv fn check_build(build: str) fails { Refused } {
-    let digits = if build.starts_with("version-") { build["version-".len()..] } else { "" }
-    if digits.len() != 16 || !std.enc.is_lower_hex(digits) { fail Refused { why: "'$build' does not name a build" } }
-}
-
-priv fn version_numbers(version: str) -> Vec<u64> fails { Refused } {
-    let numbers: Vec<u64> = []
-    for part in version.split(".") {
-        numbers.push(std.num.parse_u64(part) catch { _ => fail Refused { why: "'$version' is not a version" } })
+    if member.label == "P" && member.flags >> 3 & 7 != 7 && found.results[0].kind == .Name
+        && !(builder.names.classes.lookup(found.results[0].text) ?? "").is_empty()
+    {
+        // Assigning nil clears any reference to an instance.
+        found.results = [nilable(found.results[0].clone())]
     }
-    if numbers.len() != 4 { fail Refused { why: "'$version' is not a version" } }
-    numbers
+    correct(mut builder.corrections, class, mut found)?
+    if member.label == "F" { for i in 0..found.params.len() { found.params[i].ty = called_back(found.params[i].ty.clone()) } }
+    found
 }
 
-/// Everything that looks a member up follows the parents, so each has to exist and none may repeat.
-priv fn check_parents(known: Vec<ApiClass>, places: Map<str, u64>) fails { Refused } {
-    for class in known {
-        let above: view str = class.parent
-        let steps: u64 = 0
-        while !above.is_empty() {
-            let .Some(place) = places.lookup(above) else { fail Refused { why: "$above, a parent of ${class.name}, is missing" } }
-            steps += 1
-            if steps > known.len() { fail Refused { why: "${class.name} is among its own parents" } }
-            above = known[place].parent
+priv fn member_record(mut builder: Builder, member: Member) -> str {
+    let record = ";${member.label}${member.flags}|${member.name}|${spelled_results(member.results)}"
+    for ty in member.results { note_names(mut builder.used, ty) }
+    for param in member.params {
+        record.push("|${if param.name.is_empty() { "..." } else { param.name }}|${spelled(param.ty)}")
+        note_names(mut builder.used, param.ty)
+    }
+    record
+}
+
+priv fn explained(names: Names, move ty: Type) -> Type {
+    if ty.kind == .Name { return settled(names, move ty) ?? named("any") }
+    for i in 0..ty.parts.len() { ty.parts[i] = explained(names, ty.parts[i].clone()) }
+    for i in 0..ty.fields.len() { ty.fields[i].ty = explained(names, ty.fields[i].ty.clone()) }
+    ty
+}
+
+priv fn datatype_row(mut builder: Builder, page: Page) -> str fails { Refused } {
+    let name = page.about.name.clone()
+    let row = "$name||0"
+    if SELF_TYPED.any({ other => other == name }) { return row }
+    for entry in page.entries {
+        let property = entry.group == "properties"
+        if !property && entry.group != "methods" { continue }
+        let member = Member {
+            label: if property { "P" } else { "F" },
+            // A value never changes, unless it is made to be filled in. The documentation says neither.
+            flags: (if property && !is_writable(mut builder.corrections, name, short_name(entry.name)) { 56 } else { 0 }) + (if entry.deprecated { 64 } else { 0 }),
+            name: short_name(entry.name).to_owned(),
+            results: if property { [told_type(builder.names, entry.ty) ?? named("any")] } else { told_results(builder.names, entry) },
+            params: told_params(builder.names, entry),
         }
+        correct(mut builder.corrections, name, mut member)?
+        row.push(member_record(mut builder, member))
     }
+    for member in added_members(mut builder.corrections, name) {
+        if told_entry(builder, "$name.${member.name}").is_some() { fail Refused { why: "$name.${member.name} is in the documentation now: delete it from ADDED" } }
+        row.push(member_record(mut builder, member))
+    }
+    row
+}
+
+priv fn operator_row(names: Names, page: Page) -> Option<str> {
+    let row = page.about.name.clone()
+    for entry in page.entries {
+        if entry.group != "math_operations" { continue }
+        let left = told_type(names, entry.ty) ?? continue
+        let right = told_type(names, entry.right) ?? continue
+        let result = told_type(names, entry.results[0]) ?? continue
+        if spelled(left) != page.about.name { continue }
+        row.push("|${entry.name}|${spelled(right)}|${spelled(result)}")
+        // What can be subtracted from itself can be negated, which the documentation leaves out.
+        if entry.name == "-" && left == right { row.push("|-||${spelled(result)}") }
+    }
+    if row == page.about.name { .None } else { .Some(row) }
+}
+
+priv fn add_shapes(mut builder: Builder, mut api: Api) fails { Refused } {
+    let shapes: Map<str, Type> = []
+    for shape in builder.sources.studio.shapes.clone() {
+        let ty = called_back(explained(builder.names, shape.ty.clone()))
+        correct_fields(mut builder.corrections, shape.name, mut ty)?
+        for member in added_members(mut builder.corrections, shape.name) {
+            if ty.fields.any({ field => field.name == member.name }) { fail Refused { why: "Studio declares ${shape.name}.${member.name} now: delete it from ADDED" } }
+            ty.fields.push(Field { name: member.name.clone(), ty: member.results[0].clone() })
+        }
+        shapes.insert(shape.name.clone(), move ty)
+    }
+    let left = shapes.keys_view().to_vec()
+    loop {
+        let more: Vec<str> = []
+        for name in left {
+            if !builder.used.contains(name) {
+                more.push(name.clone())
+                continue
+            }
+            let ty = shapes.get(name) catch { NotFound { .. } => continue }
+            if leads_to(shapes, ty, name, 0) { fail Refused { why: "$name holds itself, which the rows cannot say" } }
+            note_names(mut builder.used, ty)
+            api.shapes.push("$name|${spelled(ty)}")
+        }
+        if more.len() == left.len() { break }
+        left = move more
+    }
+}
+
+priv fn leads_to(shapes: Map<str, Type>, ty: Type, name: str, depth: u64) -> bool {
+    let inner: Set<str> = []
+    note_names(mut inner, ty)
+    if inner.contains(name) || depth == 16 { return true }
+    for other in inner.items_view() {
+        if shapes.get_view(other) is .Some(next) && leads_to(shapes, next, name, depth + 1) { return true }
+    }
+    false
 }
 
 priv fn sorted(move rows: Vec<str>) -> Vec<str> {
@@ -121,148 +253,4 @@ priv fn sorted(move rows: Vec<str>) -> Vec<str> {
         std.text.cmp(a[..x], b[..y])
     })
     rows
-}
-
-priv fn api_source(move api: Snapshot) -> str {
-    let text = "namespace roblox\n\n// Generated by tools/api from https://setup.rbxcdn.com/${api.build}-API-Dump.json\n\n"
-    text.push("priv const STUDIO_BUILD: str = \"${api.build}\"\npriv const STUDIO_VERSION: str = \"${api.version}\"\n")
-    for (group, rows) in [("CLASS", api.classes), ("SERVICE", api.services), ("ENUM", api.enums)] {
-        text.push("\npriv const ${group}_ROWS: project.ApiRows = project.ApiRows {\n    text: r##\"")
-        text.push(std.text.join(rows, "\n"))
-        text.push("\"##,\n}\n")
-    }
-    text
-}
-
-priv struct ApiClass {
-    name: str,
-    parent: str,
-    bits: u64,
-    members: Vec<ApiMember>,
-}
-
-priv struct ApiMember {
-    label: str,
-    flags: u64,
-    name: str,
-    types: str,
-}
-
-priv fn declares(known: Vec<ApiClass>, places: Map<str, u64>, class: str, name: str) -> bool {
-    let above: view str = class
-    while places.lookup(above) is .Some(place) {
-        for member in known[place].members { if member.name == name { return true } }
-        above = known[place].parent
-    }
-    false
-}
-
-priv fn column(obj: std.json.Cursor, key: str) -> str fails { std.json.Bad, Refused } {
-    let text = obj.field(key)?.as_str()?
-    safe_column(text)?
-    text
-}
-
-priv fn safe_column(text: str) fails { Refused } {
-    let plain = !text.is_empty() && !text.contains("|") && !text.contains(";") && !text.contains("\"##") && !text.starts_with("~")
-    if !plain || std.bytes.of_str(text).any({ c => c < 32 }) { fail Refused { why: "'$text' cannot be a cell" } }
-}
-
-priv fn tag_list(obj: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
-    if obj.opt_field("Tags")? is .Some(tags) { tags.decode<Vec<str>>()? } else { [] }
-}
-
-priv fn level(value: str) -> u64 fails { Refused } {
-    match value {
-        "None" => 0,
-        "LocalUserSecurity" => 1,
-        "PluginSecurity" => 2,
-        "RobloxScriptSecurity" => 3,
-        "RobloxSecurity" => 4,
-        "NotAccessibleSecurity" => 5,
-        _ => fail Refused { why: "unknown security level '$value'" },
-    }
-}
-
-priv fn api_member(member: std.json.Cursor) -> Option<ApiMember> fails { std.json.Bad, Refused } {
-    let security = member.field("Security")?
-    let tags = tag_list(member)?
-    if tags.contains("NotScriptable") { return .None }
-    let (read, write) = if security.kind()? is .Object {
-        (level(security.field("Read")?.as_str()?)?, level(security.field("Write")?.as_str()?)?)
-    } else {
-        let required = level(security.as_str()?)?
-        (required, required)
-    }
-    if read >= 4 && write >= 4 { return .None }
-    let flags = read + (if tags.contains("ReadOnly") { 7 } else { write }) * 8
-    if tags.contains("Deprecated") { flags += 64 }
-    if tags.contains("Hidden") { flags += 128 }
-    let kind = member.field("MemberType")?.as_str()?
-    let label = match kind {
-        "Property" => "P",
-        "Event" => "E",
-        "Function" => "F",
-        "Callback" => "C",
-        _ => fail Refused { why: "unknown kind of member '$kind'" },
-    }
-    let name = column(member, "Name")?
-    if label == "P" {
-        let types = type_name(member.field("ValueType")?.decode<ApiType>()?)?
-        return .Some(ApiMember { label, flags, name, types })
-    }
-    let types = ""
-    if member.opt_field("ReturnType")? is .Some(result) {
-        if result.kind()? is .Array {
-            types.push("(")
-            let list = result
-            let comma = false
-            while list.next_elem()? is .Some(item) {
-                if comma { types.push(",") }
-                types.push(type_name(item.decode<ApiType>()?)?)
-                comma = true
-            }
-            types.push(")")
-        } else { types.push(type_name(result.decode<ApiType>()?)?) }
-    } else { types.push("()") }
-    let params = member.field("Parameters")?
-    while params.next_elem()? is .Some(param) {
-        let key = column(param, "Name")?
-        let ty = type_name(param.field("Type")?.decode<ApiType>()?)?
-        if param.opt_field("Default")?.is_some() { ty = nilable(ty) }
-        // A method that takes a user also takes the number that identifies one.
-        if label == "F" && ty is "User" | "User?" { ty.push("/number") }
-        types.push("|$key|$ty")
-    }
-    .Some(ApiMember { label, flags, name, types })
-}
-
-priv fn type_name(ty: ApiType) -> str fails { Refused } {
-    safe_column(ty.name)?
-    let optional = ty.name.ends_with("?")
-    let name = if optional { ty.name[..ty.name.len() - 1].clone() } else { ty.name.clone() }
-    let text = if ty.category == "Enum" { "Enum.$name" } else {
-        match name {
-            "int" | "int64" | "float" | "double" => "number",
-            "bool" => "boolean",
-            "null" => "()",
-            "ContentId" | "BinaryString" | "ProtectedString" => "string",
-            "CoordinateFrame" => "CFrame",
-            "OptionalCoordinateFrame" => "CFrame?",
-            "Instances" => "{Instance}",
-            "Function" => "(...any) -> ...any",
-            "Array" => "{any}",
-            "Map" => "{[any]:any}",
-            "Dictionary" => "{[string]:any}",
-            "Variant" => "any",
-            "Tuple" => "...any",
-            _ => name,
-        }
-    }
-    if optional { nilable(text) } else { text }
-}
-
-priv fn nilable(text: str) -> str {
-    if text.ends_with("?") || text.starts_with("...") || text == "any" { return text.clone() }
-    if text.starts_with("(") { "($text)?" } else { "$text?" }
 }

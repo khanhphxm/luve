@@ -87,6 +87,7 @@ The second and third line turn off what luve doesn't need: Rojo writing a `sourc
 ## Credits
 
 - Tests and standard library types: [Luau](https://github.com/luau-lang/luau)
-- API descriptions: adapted from the [Roblox docs](https://create.roblox.com/docs/reference/engine) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))
+- API descriptions and examples: adapted from the [Roblox docs](https://create.roblox.com/docs/reference/engine) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), examples [MIT](NOTICE))
+- Some API types: [luau-lsp](https://github.com/JohnnyMorganz/luau-lsp) ([MIT](NOTICE))
 
 [MIT](LICENSE)

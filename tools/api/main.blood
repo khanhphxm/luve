@@ -10,12 +10,16 @@ priv const USAGE: str = """
 
 priv const API_DATA: str = "../../src/roblox/api_data.blood"
 priv const DOC_DATA: str = "../../src/roblox/doc_data.blood"
+priv const STANDARD: str = "../../src/analysis/environment/standard.blood"
 
 /// The build for macOS has no dump, and `versionQTStudio` still answers with a build of 2023.
 priv const NEWEST: str = "https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64"
-priv const DOCS_REPOSITORY: str = "https://github.com/JohnnyMorganz/luau-lsp"
+priv const DOCS_REPOSITORY: str = "https://github.com/Roblox/creator-docs"
+priv const DOCS_FOLDER: str = "content/en-us/reference/engine"
+priv const PAGE_FOLDERS: [str; 5] = ["classes", "datatypes", "enums", "globals", "libraries"]
+priv const DUMPS: str = "https://setup.rbxcdn.com"
+priv const TRACKER: str = "MaximumADHD/Roblox-Client-Tracker"
 
-/// The dump and the documentation have about 8 MB each.
 priv const MAX_DOWNLOAD: u64 = 67_108_864
 priv const COMMAND_BUDGET_NS: u64 = 300_000_000_000
 
@@ -51,7 +55,6 @@ pub fn main() -> u8 {
     }
 }
 
-/// Writes only once every input has passed. Returns what changed.
 priv fn update(accept_loss: bool) -> str
     needs { std.sys.Fs, std.sys.Process } fails { Refused, std.json.Bad, std.Malformed, std.sys.IoError }
 {
@@ -61,30 +64,111 @@ priv fn update(accept_loss: bool) -> str
 
     let newest = output_of("curl", download_arguments(NEWEST))?
     let release = std.json.Cursor.new(newest)
-    let build = release.field("clientVersionUpload")?.as_str()?
-    let version = release.field("version")?.as_str()?
-    check_build(build)?
-    check_newer(had, version)?
-    let dump = output_of("curl", download_arguments("https://setup.rbxcdn.com/$build-API-Dump.json"))?
-    let api = snapshot(build, version.clone(), dump)?
+    let pins = Pins { build: release.field("clientVersionUpload")?.as_str()?, version: release.field("version")?.as_str()? }
+    check_build(pins.build)?
+    check_newer(had, pins.version)?
+    let dump = output_of("curl", download_arguments("$DUMPS/${pins.build}-API-Dump.json"))?
+    let full = output_of("curl", download_arguments("$DUMPS/${pins.build}-Full-API-Dump.json"))?
 
-    let heads = std.text.from_utf8(output_of("git", ["ls-remote", DOCS_REPOSITORY, "refs/heads/main"])?)?
-    let commit = heads.split("\t")[0]
-    let docs = output_of("curl", download_arguments("https://raw.githubusercontent.com/JohnnyMorganz/luau-lsp/$commit/scripts/api-docs/en-us.json"))?
-    let rows = catalog(docs)?
+    let heads = std.text.from_utf8(output_of("git", ["ls-remote", "https://github.com/$TRACKER", "refs/heads/roblox"])?)?
+    pins.studio = heads.split("\t")[0].clone()
+    let studio = std.text.from_utf8(output_of("curl", download_arguments(tracked(pins, "LuauTypes.d.luau")))?)?
 
-    let changes = api_changes(old_api, api, accept_loss)?
+    let examples = output_of("curl", download_arguments(tracked(pins, "api-docs/en-us.json")))?
+
+    let folder = std.text.from_utf8(output_of("mktemp", ["-d"])?)?.trim()
+    defer { let _ = try output_of("rm", ["-rf", folder.clone()]) }
+    let pages = downloaded_pages(folder, mut pins)?
+
+    let sources = Sources {
+        dump: read_dump(dump)?,
+        preferred: read_preferred(full)?,
+        pages: pages.clone(),
+        studio: read_studio(studio)?,
+        standard: std.sys.Fs.read_text(STANDARD)?,
+    }
+    let api = build(move sources, bundled_corrections()?)?
+    let rows = catalog(pages, api.old, read_examples(examples)?)?
+    let new_api = api_source(pins, move api)?
+
+    let changes = api_changes(old_api, new_api, accept_loss)?
     let same_docs = doc_rows(old_docs)? == rows
-    let text = "${update_title(version, changes.title, same_docs)}\n\nFrom $had to $version.\n\n${changes.text}"
+    let text = "${update_title(pins.version, changes.title, same_docs)}\n\nFrom $had to ${pins.version}.\n\n${changes.text}"
     text.push(doc_changes(old_docs, rows, accept_loss)?)
-    // A later commit with the same texts is no reason to touch the file.
-    let new_docs = if same_docs { old_docs } else { doc_source(commit, std.enc.hex_32(std.crypto.sha256(docs)), rows)? }
-    std.sys.write_text(API_DATA, api_source(api))?
-    std.sys.write_text(DOC_DATA, new_docs)?
+    // A later commit that says the same is no reason to touch a file.
+    if without_comments(old_api) != without_comments(new_api) { std.sys.write_text(API_DATA, new_api)? }
+    if !same_docs { std.sys.write_text(DOC_DATA, doc_source(pins.docs, tracked(pins, "api-docs/en-us.json"), rows)?)? }
     text
 }
 
-/// The first line, which the scheduled update also gives to its commit and pull request.
+priv struct Pins {
+    build: str,
+    version: str,
+    studio: str = "",
+    docs: str = "",
+}
+
+priv fn tracked(pins: Pins, path: str) -> str { "https://raw.githubusercontent.com/$TRACKER/${pins.studio}/$path" }
+
+priv fn downloaded_pages(folder: str, mut pins: Pins) -> Vec<Page>
+    needs { std.sys.Fs, std.sys.Process } fails { Refused, std.Malformed, std.sys.IoError }
+{
+    let _ = output_of("git", ["clone", "--quiet", "--depth", "1", "--filter=blob:none", "--sparse", DOCS_REPOSITORY.clone(), folder.clone()])?
+    let _ = output_of("git", ["-C", folder.clone(), "sparse-checkout", "set", "--no-cone", "/$DOCS_FOLDER/**/*.yaml"])?
+    pins.docs = std.text.from_utf8(output_of("git", ["-C", folder.clone(), "rev-parse", "HEAD"])?)?.trim()
+    let pages: Vec<Page> = []
+    for group in PAGE_FOLDERS {
+        let path = "$folder/$DOCS_FOLDER/$group"
+        let names = [entry.name.clone() for entry in std.sys.Fs.list(path)?]
+        names.sort()
+        for name in names {
+            if name.ends_with(".yaml") { pages.push(read_page(group, "$group/$name", std.sys.Fs.read_text("$path/$name")?)?) }
+        }
+    }
+    pages
+}
+
+priv fn without_comments(text: str) -> str { std.text.join(text.split("\n").filter { line => !line.starts_with("//") }, "\n") }
+
+priv fn api_source(pins: Pins, move api: Api) -> str fails { Refused } {
+    for commit in [pins.studio.clone(), pins.docs.clone()] { if commit.len() != 40 || !std.enc.is_lower_hex(commit) { fail Refused { why: "'$commit' is not a commit" } } }
+    let text = """
+namespace roblox
+
+// Generated by tools/api, which says in refine.blood which source counts for what, from
+// $DUMPS/${pins.build}-API-Dump.json
+// $DUMPS/${pins.build}-Full-API-Dump.json
+// ${tracked(pins, "LuauTypes.d.luau")}
+// $DOCS_REPOSITORY/tree/${pins.docs}/$DOCS_FOLDER
+
+"""
+    text.push("priv const STUDIO_BUILD: str = \"${pins.build}\"\npriv const STUDIO_VERSION: str = \"${pins.version}\"\n")
+    for (group, rows) in [
+        ("CLASS", api.classes), ("SERVICE", api.services), ("ENUM", api.enums), ("DATATYPE", api.datatypes), ("SHAPE", api.shapes),
+        ("OPERATOR", api.operators), ("GLOBAL", api.globals), ("DEPRECATED", api.deprecated),
+    ] {
+        text.push("\npriv const ${group}_ROWS: project.ApiRows = project.ApiRows {\n    text: r##\"")
+        text.push(std.text.join(rows, "\n"))
+        text.push("\"##,\n}\n")
+    }
+    text.push("\n/// A global replaces the one of Luau with its name, so a library is complete.\npriv const ROBLOX_DECLARATIONS: str = r##\"${api.declarations}\"##\n")
+    text
+}
+
+priv fn check_build(build: str) fails { Refused } {
+    let digits = if build.starts_with("version-") { build["version-".len()..] } else { "" }
+    if digits.len() != 16 || !std.enc.is_lower_hex(digits) { fail Refused { why: "'$build' does not name a build" } }
+}
+
+priv fn version_numbers(version: str) -> Vec<u64> fails { Refused } {
+    let numbers: Vec<u64> = []
+    for part in version.split(".") {
+        numbers.push(std.num.parse_u64(part) catch { _ => fail Refused { why: "'$version' is not a version" } })
+    }
+    if numbers.len() != 4 { fail Refused { why: "'$version' is not a version" } }
+    numbers
+}
+
 priv fn update_title(version: str, changes: str, same_docs: bool) -> str {
     if !changes.is_empty() { "Roblox API $version: $changes" }
     else if same_docs { "Roblox API $version" }
