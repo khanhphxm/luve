@@ -1,0 +1,506 @@
+namespace luve
+
+/// In an interface, an id from here on is an index into its `far`.
+priv const FAR_ID: u32 = 2_147_483_648
+
+/// A document with more types than this from all modules that its imports lead to gets none of them.
+priv const MAX_LINKED_TYPES: u64 = 1_048_576
+
+/// A type or name that an interface uses but does not own.
+@derive(Copy, Eq, Hash)
+priv enum FarPart {
+    Unavailable,
+    Primitive(Primitive),
+    Boolean(bool),
+    /// A class of the host, as an index into `hosts` of the interface.
+    Host(u32),
+    /// An id in the interface of another module.
+    Type { module: u32, raw: u32 },
+    Alias { module: u32, raw: u32 },
+    /// An id in the environment of the module that has the interface. An alias counts from the first
+    /// name that the environment has.
+    EnvironmentType(u32),
+    EnvironmentAlias(u32),
+}
+
+@derive(Eq)
+priv struct HostName {
+    name: str,
+    /// The class that it extends, by index into the same list.
+    parent: Option<u32>,
+}
+
+/// Another module that an interface refers to, as of one generation of its own interface.
+@derive(Copy, Eq)
+priv struct ModuleRef {
+    module: u32,
+    generation: u64,
+}
+
+/// Which profile an environment comes from.
+@derive(Copy, Eq)
+priv struct EnvironmentRef {
+    slot: u32,
+    revision: u64,
+}
+
+/// What an interface refers to instead of repeating it.
+@derive(Eq)
+priv struct FarParts {
+    parts: Vec<FarPart> = [],
+    hosts: Vec<HostName> = [],
+    modules: Vec<ModuleRef> = [],
+    environment: Option<EnvironmentRef> = .None,
+}
+
+/// The part of a document's store that a module or the environment fills. Inference changes none of it,
+/// except that an instance gets the type that the document's own map gives it.
+@derive(Copy)
+priv struct LinkedPart {
+    nodes: LinkedRange,
+    bindings: LinkedRange,
+    tables: LinkedRange,
+    functions: LinkedRange,
+    metatables: LinkedRange,
+    classes: LinkedRange,
+}
+
+@derive(Copy)
+priv struct LinkedRange {
+    first: u32 = 0,
+    end: u32 = 0,
+}
+
+pub fn LinkedRange.has(range: LinkedRange, raw: u32) -> bool { raw >= range.first && raw < range.end }
+
+@derive(Copy)
+priv struct LinkedModule {
+    source: ModuleRef,
+    part: LinkedPart,
+}
+
+@derive(Copy)
+priv struct LinkedEnvironment {
+    source: EnvironmentRef,
+    part: LinkedPart,
+}
+
+/// Where the types that a document shares with others are in its store. The modules are in the order of
+/// their ranges.
+priv struct Links {
+    environment: Option<LinkedEnvironment> = .None,
+    modules: Vec<LinkedModule> = [],
+    /// By module, its index in `modules`.
+    places: Map<u32, u32> = [],
+}
+
+/// Everything in `types` that was not there when it had only `before`.
+priv fn part_since(types: LocalTypes, before: LinkedPart) -> LinkedPart {
+    let store: view TypeStore = types.store
+    LinkedPart {
+        nodes: LinkedRange { first: before.nodes.end, end: store.nodes.len().to_u32() },
+        bindings: LinkedRange { first: before.bindings.end, end: types.bindings.len().to_u32() },
+        tables: LinkedRange { first: before.tables.end, end: store.tables.len().to_u32() },
+        functions: LinkedRange { first: before.functions.end, end: store.functions.len().to_u32() },
+        metatables: LinkedRange { first: before.metatables.end, end: store.metatables.len().to_u32() },
+        classes: LinkedRange { first: before.classes.end, end: store.classes.len().to_u32() },
+    }
+}
+
+priv fn empty_part() -> LinkedPart {
+    let none = LinkedRange {}
+    LinkedPart { nodes: none, bindings: none, tables: none, functions: none, metatables: none, classes: none }
+}
+
+/// Whether `part` has what the type `node` stands for, which can be shared by several types.
+priv fn holds_payload(part: LinkedPart, node: TypeNode) -> bool {
+    match node {
+        .Table(i) => part.tables.has(i),
+        .Function(i) => part.functions.has(i),
+        .Metatable(i) => part.metatables.has(i),
+        .Extern(i) => part.classes.has(i),
+        _ => false,
+    }
+}
+
+/// The module whose range has the type `raw`.
+priv fn module_of_type(links: Links, raw: u32) -> Option<view LinkedModule> from { links } {
+    let next = std.slice.partition_point(links.modules.view_of(), { linked => linked.part.nodes.first <= raw })
+    if next == 0 || !links.modules[next - 1].part.nodes.has(raw) { return .None }
+    .Some(links.modules[next - 1])
+}
+
+priv fn module_of_alias(links: Links, raw: u32) -> Option<view LinkedModule> from { links } {
+    let next = std.slice.partition_point(links.modules.view_of(), { linked => linked.part.bindings.first <= raw })
+    if next == 0 || !links.modules[next - 1].part.bindings.has(raw) { return .None }
+    .Some(links.modules[next - 1])
+}
+
+/// What another module can use for `part` of `source` without having a copy of it. `.None` if the
+/// document of `source` made it, or if it is an alias that uses a generic of a function around it.
+priv fn far_part(mut work: TypeTransfer, source: LocalTypes, origin: Document, part: TypePart) -> Option<FarPart> {
+    let links: view Links = source.links
+    if part.kind == .Alias {
+        if module_of_alias(links, part.raw) is .Some(linked) {
+            let own = origin.resolution.bindings.len()
+            if source.store.external[part.raw.to_u64() - own].captures { return .None }
+            return .Some(.Alias { module: linked.source.module, raw: part.raw - linked.part.bindings.first })
+        }
+        let environment = links.environment?
+        if !environment.part.bindings.has(part.raw) { return .None }
+        let class = named_class(source, origin, BindingId { raw: part.raw })?
+        if !is_declared_class(source, environment.part, class) { return .None }
+        return .Some(.EnvironmentAlias(part.raw - environment.part.bindings.first))
+    }
+    if part.kind != .Type { return .None }
+    let node = source.store.nodes[part.raw.to_u64()]
+    let raw = part.raw
+    if module_of_type(links, raw).is_none() && !(links.environment is .Some(known) && known.part.nodes.has(raw)) {
+        raw = shared_home(mut work, source, node)?
+    }
+    if module_of_type(links, raw) is .Some(linked) {
+        return .Some(.Type { module: linked.source.module, raw: raw - linked.part.nodes.first })
+    }
+    let environment = links.environment?
+    let .Extern(class) = node else { return .None }
+    if !is_declared_class(source, environment.part, class) { return .None }
+    .Some(.EnvironmentType(raw))
+}
+
+/// Whether `class` is a class that a definition file declares, as every module with it has it.
+priv fn is_declared_class(source: LocalTypes, environment: LinkedPart, class: u32) -> bool {
+    environment.classes.has(class) && source.store.classes[class.to_u64()].source is .File && !is_class_view(source, class)
+}
+
+/// The type in a linked range that has the same table, function or class as `node`. A solved call has a
+/// copy of the type that it gives.
+priv fn shared_home(mut work: TypeTransfer, source: LocalTypes, node: TypeNode) -> Option<u32> {
+    let links: view Links = source.links
+    let linked = links.environment is .Some(known) && holds_payload(known.part, node)
+        || links.modules.any({ module => holds_payload(module.part, node) })
+    if !linked { return .None }
+    if work.homes.is_empty() {
+        if links.environment is .Some(known) { add_homes(mut work, source, known.part) }
+        for module in links.modules { add_homes(mut work, source, module.part) }
+    }
+    work.homes.lookup(payload_key(node)?)
+}
+
+priv fn add_homes(mut work: TypeTransfer, source: LocalTypes, part: LinkedPart) {
+    for raw in part.nodes.first..part.nodes.end {
+        let node = source.store.nodes[raw.to_u64()]
+        if !holds_payload(part, node) { continue }
+        if payload_key(node) is .Some(key) && !work.homes.contains(key) { work.homes.insert(key, raw) }
+    }
+}
+
+priv fn payload_key(node: TypeNode) -> Option<TransferKey> {
+    match node {
+        .Table(i) => .Some(.Table(i)),
+        .Function(i) => .Some(.Function(i)),
+        .Metatable(i) => .Some(.Metatable(i)),
+        .Extern(i) => .Some(.Class(i)),
+        _ => .None,
+    }
+}
+
+/// The id by which the interface refers to `far`, which is `part` in the store that it is made from.
+priv fn far_id(mut work: TypeTransfer, far: FarPart, part: TypePart) -> u32 {
+    if work.far_ids.lookup(far) is .Some(id) { return id }
+    let id = FAR_ID + work.far.parts.len().to_u32()
+    work.far.parts.push(far)
+    work.far_sources.push(part)
+    work.far_ids.insert(far, id)
+    let _ = charge_items(mut work, 1)
+    id
+}
+
+/// `unavailable_type`, or a type that every document has once.
+priv fn plain_copy(mut work: TypeTransfer, mut dest: LocalTypes, node: TypeNode) -> TypeId {
+    if !work.refers { return interned_type(mut dest.store, node) }
+    let far: FarPart = match node {
+        .Primitive(kind) => .Primitive(kind),
+        .BooleanLiteral(value) => .Boolean(value),
+        _ => .Unavailable,
+    }
+    TypeId { raw: far_id(mut work, far, TypePart { kind: .Pack, raw: 0 }) }
+}
+
+/// The class `index` of the host, which every document can add for itself.
+priv fn host_copy(mut work: TypeTransfer, source: LocalTypes, mut dest: LocalTypes, index: u32) -> TypeId {
+    if !work.refers { return engine_leaf(mut dest.store, source, index) }
+    let at = host_name(mut work, source, index)
+    TypeId { raw: far_id(mut work, .Host(at), TypePart { kind: .Pack, raw: 0 }) }
+}
+
+/// The index in `hosts` of the class `index`, which comes after those that it extends.
+priv fn host_name(mut work: TypeTransfer, source: LocalTypes, index: u32) -> u32 {
+    let name = source.store.classes[index.to_u64()].name.clone()
+    if work.host_ids.lookup(name) is .Some(known) { return known }
+    let parent: Option<u32> = if class_ancestor(source, index) is .Some(above) { .Some(host_name(mut work, source, above)) } else { .None }
+    let at = work.far.hosts.len().to_u32()
+    work.far.hosts.push(HostName { name: name.clone(), parent })
+    work.host_ids.insert(move name, at)
+    at
+}
+
+/// Completes `out`, which `work` made from `source`.
+priv fn finish_far(mut work: TypeTransfer, source: LocalTypes, mut out: ModuleInterface) {
+    let far = std.mem.replace(mut work.far, FarParts {})
+    let seen: Set<u32> = []
+    for part in far.parts {
+        match part {
+            .Type { module, .. } | .Alias { module, .. } => {
+                if !seen.insert(module) { continue }
+                let .Some(at) = source.links.places.lookup(module) else { assert false }
+                far.modules.push(source.links.modules[at.to_u64()].source)
+            }
+            .EnvironmentType(_) | .EnvironmentAlias(_) => {
+                if source.links.environment is .Some(known) { far.environment = .Some(known.source) }
+            }
+            _ => {},
+        }
+    }
+    out.far = .Some(move far)
+}
+
+/// The declared names in the text of `root`, which is not under any function of its own module, as
+/// tokens of `source`. The text of an alias or a class is only its name.
+priv fn far_names(source: LocalTypes, root: TypePart) -> Vec<u32> {
+    let store: view TypeStore = source.store
+    let own = source.bindings.len() - store.external.len()
+    let found: Set<u32> = []
+    let types: Set<u32> = []
+    let packs: Set<u32> = []
+    let rest: Vec<TypePart> = [root]
+    while rest.try_pop() is .Some(part) {
+        if found.len() > MAX_LISTED_NAMES { break }
+        match part.kind {
+            .Alias => {
+                let _ = found.insert(store.external[part.raw.to_u64() - own].token)
+            }
+            .Pack => {
+                if !packs.insert(part.raw) { continue }
+                let pack = store.packs.at(part.raw.to_u64())
+                for item in pack.head { rest.push(TypePart { kind: .Type, raw: item.ty.raw }) }
+                match pack.tail {
+                    .Variadic(ty) | .HiddenAny(ty) => rest.push(TypePart { kind: .Type, raw: ty.raw }),
+                    .Generic(id) => rest.push(TypePart { kind: .Alias, raw: id.raw }),
+                    _ => {},
+                }
+            }
+            .Type => {
+                if !types.insert(part.raw) { continue }
+                match store.nodes[part.raw.to_u64()] {
+                    .Optional(inner) | .Negation(inner) | .Suppressed(inner) => rest.push(TypePart { kind: .Type, raw: inner.raw }),
+                    .Union(i) | .Intersection(i) => {
+                        for member in store.joins.at(i.to_u64()) { rest.push(TypePart { kind: .Type, raw: member.raw }) }
+                    }
+                    .Operation(i) => {
+                        let operation = store.operations[i.to_u64()]
+                        rest.push(TypePart { kind: .Type, raw: operation.left.raw })
+                        if operation.right is .Some(right) { rest.push(TypePart { kind: .Type, raw: right.raw }) }
+                    }
+                    .Table(i) => {
+                        for field in store.tables.at(i.to_u64()) {
+                            if field.key is .Index(key) { rest.push(TypePart { kind: .Type, raw: key.raw }) }
+                            rest.push(TypePart { kind: .Type, raw: field.value.raw })
+                        }
+                    }
+                    .Metatable(i) => {
+                        rest.push(TypePart { kind: .Type, raw: store.metatables[i.to_u64()].base.raw })
+                        rest.push(TypePart { kind: .Type, raw: store.metatables[i.to_u64()].meta.raw })
+                    }
+                    .Function(i) => {
+                        let signature: view Signature = store.functions[i.to_u64()]
+                        for parameter in signature.generics {
+                            rest.push(TypePart { kind: .Alias, raw: parameter.binding.raw })
+                            if parameter.default is .Some(default) { rest.push(argument_part(default)) }
+                        }
+                        rest.push(TypePart { kind: .Pack, raw: signature.parameters.raw })
+                        rest.push(TypePart { kind: .Pack, raw: signature.returns.raw })
+                    }
+                    .Named(id) => rest.push(TypePart { kind: .Alias, raw: id.raw }),
+                    .Applied(i) => {
+                        rest.push(TypePart { kind: .Alias, raw: store.applications[i.to_u64()].alias.raw })
+                        for argument in store.applications[i.to_u64()].arguments { rest.push(argument_part(argument)) }
+                    }
+                    _ => {},
+                }
+            }
+        }
+    }
+    found.items_view().to_vec()
+}
+
+priv fn argument_part(argument: TypeArgument) -> TypePart {
+    match argument {
+        .Type(ty) => TypePart { kind: .Type, raw: ty.raw },
+        .Pack(id) => TypePart { kind: .Pack, raw: id.raw },
+    }
+}
+
+/// Copies from environments that are not that of the document, by profile.
+priv struct EnvironmentCopies {
+    slots: Vec<u32> = [],
+    work: Vec<TypeTransfer> = [],
+}
+
+/// Where the parts of one interface go in the document's store.
+priv struct LinkBases {
+    nodes: u32,
+    packs: u32,
+    joins: u32,
+    tables: u32,
+    metatables: u32,
+    functions: u32,
+    operations: u32,
+    applications: u32,
+    aliases: u32,
+    classes: u32,
+    words: u32,
+    bindings: u32,
+    far: Vec<u32>,
+}
+
+priv fn linked_id(base: u32, far: [u32], raw: u32) -> u32 {
+    if raw < FAR_ID { base + raw } else { far[(raw - FAR_ID).to_u64()] }
+}
+
+pub fn LinkBases.ty(bases: LinkBases, ty: TypeId) -> TypeId { TypeId { raw: linked_id(bases.nodes, bases.far, ty.raw) } }
+
+pub fn LinkBases.name(bases: LinkBases, id: BindingId) -> BindingId {
+    BindingId { raw: linked_id(bases.bindings, bases.far, id.raw) }
+}
+
+pub fn LinkBases.argument(bases: LinkBases, argument: TypeArgument) -> TypeArgument {
+    match argument {
+        .Type(ty) => .Type(bases.ty(ty)),
+        .Pack(id) => .Pack(PackId { raw: bases.packs + id.raw }),
+    }
+}
+
+pub fn LinkBases.parameters(bases: LinkBases, generics: [TypeParameter]) -> Vec<TypeParameter> {
+    [
+        TypeParameter {
+            binding: bases.name(parameter.binding),
+            default: if parameter.default is .Some(default) { .Some(bases.argument(default)) } else { .None },
+        } for parameter in generics
+    ]
+}
+
+/// Adds what `interface` owns to `types`, which belongs to `document`. `bases` already leads to what it
+/// refers to.
+priv fn append_interface(mut types: LocalTypes, interface: ModuleInterface, bases: LinkBases) {
+    let from: view TypeStore = interface.types.store
+    for i in 0..from.words.len() { types.store.words.push(from.words.kinds[i], from.words.text.at(i)) }
+    for node in from.nodes {
+        types.store.nodes.push(match node {
+            .Optional(inner) => .Optional(bases.ty(inner)),
+            .Negation(inner) => .Negation(bases.ty(inner)),
+            .Suppressed(inner) => .Suppressed(bases.ty(inner)),
+            .StringLiteral(token) => .StringLiteral(bases.words + token),
+            .Named(id) => .Named(bases.name(id)),
+            .Applied(i) => .Applied(bases.applications + i),
+            .Operation(i) => .Operation(bases.operations + i),
+            .Union(i) => .Union(bases.joins + i),
+            .Intersection(i) => .Intersection(bases.joins + i),
+            .Table(i) => .Table(bases.tables + i),
+            .Metatable(i) => .Metatable(bases.metatables + i),
+            .Extern(i) => .Extern(bases.classes + i),
+            .Function(i) => .Function(bases.functions + i),
+            .Inferred(_) | .Pending(_) | .Unavailable | .Primitive(_) | .BooleanLiteral(_) => node,
+        })
+    }
+    for i in 0..from.packs.len() {
+        let pack = from.packs.at(i)
+        let head = [
+            PackItem { label: if item.label is .Some(token) { .Some(bases.words + token) } else { .None }, ty: bases.ty(item.ty) }
+            for item in pack.head
+        ]
+        let tail: PackTail = match pack.tail {
+            .HiddenAny(ty) => .HiddenAny(bases.ty(ty)),
+            .Variadic(ty) => .Variadic(bases.ty(ty)),
+            .Generic(id) => .Generic(bases.name(id)),
+            .Closed | .Unavailable | .Pending(_) | .Inferred(_) => pack.tail,
+        }
+        types.store.packs.push(TypePack { head, tail })
+    }
+    for i in 0..from.joins.len() { types.store.joins.push([bases.ty(member) for member in from.joins.at(i)]) }
+    for i in 0..from.tables.len() {
+        types.store.tables.push([
+            TypeField {
+                key: match field.key {
+                    .Name(token) => .Name(bases.words + token),
+                    .Index(key) => .Index(bases.ty(key)),
+                    .Array => .Array,
+                },
+                access: field.access,
+                value: bases.ty(field.value),
+            } for field in from.tables.at(i)
+        ])
+    }
+    for pair in from.metatables {
+        types.store.metatables.push(Metatable { base: bases.ty(pair.base), meta: bases.ty(pair.meta) })
+    }
+    for raw in from.shared_prototypes.items_view() {
+        let _ = types.store.shared_prototypes.insert(linked_id(bases.nodes, bases.far, raw))
+    }
+    for signature in from.functions {
+        let deprecated: Option<Deprecation> = if signature.deprecated is .Some(advice) {
+            .Some(Deprecation {
+                instead: if advice.instead is .Some(token) { .Some(bases.words + token) } else { .None },
+                reason: if advice.reason is .Some(token) { .Some(bases.words + token) } else { .None },
+            })
+        } else { .None }
+        types.store.functions.push(Signature {
+            checked: signature.checked,
+            deprecated,
+            builtin: signature.builtin,
+            call_rule: signature.call_rule,
+            has_body: signature.has_body,
+            origin: signature.origin,
+            generics: bases.parameters(signature.generics),
+            inferred: [],
+            packs: [],
+            parameters: PackId { raw: bases.packs + signature.parameters.raw },
+            returns: PackId { raw: bases.packs + signature.returns.raw },
+        })
+    }
+    for operation in from.operations {
+        types.store.operations.push(TypeOperation {
+            op: operation.op,
+            left: bases.ty(operation.left),
+            right: if operation.right is .Some(right) { .Some(bases.ty(right)) } else { .None },
+        })
+    }
+    for applied in from.applications {
+        types.store.applications.push(AppliedType {
+            alias: bases.name(applied.alias),
+            arguments: [bases.argument(argument) for argument in applied.arguments],
+        })
+    }
+    for alias in from.aliases {
+        types.store.aliases.push(AliasType { generics: bases.parameters(alias.generics), body: bases.ty(alias.body) })
+    }
+    for class in from.classes {
+        let source = class.source
+        if class.source is .File(file) {
+            let origin: view ClassFile = from.class_files[file.to_u64()]
+            source = .File(class_file(mut types.store, origin.path, origin.profile))
+        }
+        types.store.classes.push(ExternClass {
+            name: class.name.clone(),
+            source,
+            parent: if class.parent is .Some(parent) { .Some(bases.ty(parent)) } else { .None },
+            fields: bases.ty(class.fields),
+            hooks: if class.hooks is .Some(hooks) { .Some(bases.ty(hooks)) } else { .None },
+        })
+    }
+    for i in 0..from.external.len() {
+        let symbol = from.external[i]
+        if symbol.kind == .Generic { let _ = types.store.generic_names.insert(bases.bindings + i.to_u32()) }
+        types.store.external.push(TypeSymbol { kind: symbol.kind, token: bases.words + symbol.token, captures: symbol.captures })
+        types.bindings.push(if interface.types.bindings[i] is .Alias(at) { .Alias(bases.aliases + at) } else { interface.types.bindings[i] })
+    }
+}

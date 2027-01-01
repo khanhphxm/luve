@@ -1,27 +1,5 @@
 namespace luve
 
-/// What a function gives back in one place, to compare once every call has settled.
-priv struct ReturnCheck {
-    /// The index of the `FunctionBody`.
-    body: u32,
-    /// What the function returns: its annotation, its context or its first `return`.
-    expected: PackId,
-    /// A `Return`, or the `FunctionBody` itself where control might reach its end.
-    site: Node,
-    given: TypePack,
-    /// How many of `Inference.accesses` came before those in the returned values.
-    accesses: u64,
-}
-
-priv fn checks_returns(facts: Inference, document: Document) -> bool {
-    facts.types.mode == .Strict && facts.returns.expected.is_some() && document.tree.errors.is_empty()
-}
-
-priv fn record_return_check(mut facts: Inference, site: Node, move given: TypePack, accesses: u64) {
-    let .Some(expected) = facts.returns.expected else { return }
-    facts.return_checks.push(ReturnCheck { body: facts.returns.body, expected, site, given, accesses })
-}
-
 /// Call this after `solve_calls`.
 priv fn check_returns(mut facts: Inference, document: Document) {
     if facts.return_checks.is_empty() { return }
@@ -29,7 +7,7 @@ priv fn check_returns(mut facts: Inference, document: Document) {
     let items = facts.solver.remaining_items
     let work = std.mem.take(mut facts.return_checks)
     for check in move work {
-        let ReturnCheck { body, expected, site, given, accesses } = move check
+        let ReturnCheck { body, expected, site, given } = move check
         if site.kind != .Return {
             check_body_end(mut facts, document, body, expected)
             continue
@@ -38,7 +16,7 @@ priv fn check_returns(mut facts: Inference, document: Document) {
             let source = produced_pack(facts.solver, task)
             extend_list(mut facts, mut given, source)
         }
-        check_return(mut facts, document, body, expected, site, given, accesses)
+        check_return(mut facts, document, body, expected, site, given)
     }
     note_exhaustion(mut facts)
     facts.solver.remaining_items = items
@@ -47,7 +25,7 @@ priv fn check_returns(mut facts: Inference, document: Document) {
 /// As in Luau, each value is compared at its own place first. Only if all of them fit do their
 /// number and the results of a last call count, and those belong to the whole statement.
 priv fn check_return(
-    mut facts: Inference, document: Document, body: u32, expected: PackId, node: Node, given: TypePack, accesses: u64,
+    mut facts: Inference, document: Document, body: u32, expected: PackId, node: Node, given: TypePack,
 ) {
     let related = return_annotation(document, body)
     let before = facts.types.issues.len()
@@ -68,17 +46,15 @@ priv fn check_return(
             let value = child_node(document.tree, values, i.to_u32())
             if declared_generic(facts.types, ty) is .Some(generic) && (related.is_some() || context_binds(facts, body, generic)) {
                 generic_mismatch(mut facts, document, body, value, given.head[i].ty, ty, generic, related)
-            } else if related.is_some() || facts.expected_returns.contains(body)
-                || !reads_undeclared(mut facts, document, value, given.head[i].ty, accesses)
-            {
+            } else {
                 value_mismatch(mut facts, document, value, given.head[i].ty, ty, related)
             }
         }
     }
     if before < facts.types.issues.len() { return }
     let at = expected.raw.to_u64()
-    let count = facts.types.store.packs[at].head.len()
-    let tail = facts.types.store.packs[at].tail
+    let count = facts.types.store.packs.heads.at(at).len()
+    let tail = facts.types.store.packs.tails[at]
     if tail is .Generic(_) {
         // Only the function's own annotation can name a pack that its body has to pass on. A call
         // can leave the pack of its callee behind, which says nothing about how many values it has.
@@ -91,7 +67,7 @@ priv fn check_return(
         _ => if undecided { found <= count || tail != .Closed } else { found >= count && tail is .Variadic(_) },
     }
     if fits && found == own && !(given.tail is .Variadic(_)) { return }
-    if open_return(facts, document, given) || open_return(facts, document, facts.types.store.packs[at]) { return }
+    if open_return(facts, document, pack_view(given)) || open_return(facts, document, facts.types.store.packs.at(at)) { return }
     if !fits {
         let got = pack_size(found, given.tail)
         let message = if tail is .Generic(id) {
@@ -101,11 +77,12 @@ priv fn check_return(
         } else {
             "Expected ${value_count(count, tail)}, got $got."
         }
-        type_problem(mut facts, document, node_span(document, node), "return-count", message, related)
+        type_problem(mut facts, document, node_span(document, node), .ReturnCount, message, related)
         return
     }
     for i in own..found {
         let .Some(ty) = expected_item(facts.types.store, expected, i) else { return }
+        if i == own && forwards && echoes_fit(mut facts, document, last_child(document.tree, first_child(document.tree, node)), ty) { continue }
         value_mismatch(mut facts, document, node, given.head[i].ty, ty, related)
         if before < facts.types.issues.len() {
             if found > 1 {
@@ -118,23 +95,6 @@ priv fn check_return(
     if !undecided && given.tail is .Variadic(rest) && tail is .Variadic(ty) {
         value_mismatch(mut facts, document, node, rest, ty, related)
     }
-}
-
-/// Whether `expression` is `unknown` only because it reads a computed key of a table that nothing
-/// gives an indexer. That is no evidence against another `return`.
-priv fn reads_undeclared(mut facts: Inference, document: Document, expression: Node, actual: TypeId, accesses: u64) -> bool {
-    let value = ungrouped(document.tree, expression)
-    if value.kind != .Index || last_child(document.tree, value).kind == .String { return false }
-    let open = opened_context(mut facts, document, actual)
-    if facts.types.store.nodes[open.raw.to_u64()] != TypeNode.Primitive(.Unknown) { return false }
-    for i in accesses..facts.accesses.len() {
-        let access = facts.accesses[i]
-        if access.node.first != value.first || access.node.end != value.end { continue }
-        let owner = unaliased(facts.types, meta_base(facts.types, access.owner))
-        return facts.types.store.nodes[owner.raw.to_u64()] is .Table(table)
-            && facts.shapes.lookup(table) is .Some(shape) && shape.demanded
-    }
-    false
 }
 
 priv fn declared_generic(types: LocalTypes, ty: TypeId) -> Option<BindingId> {
@@ -164,7 +124,7 @@ priv fn generic_mismatch(
     if !negated && fits_generic(mut facts, document, actual, generic, stated, 0) != .No { return }
     let .Some(want) = type_description(facts.types, document, expected) else { return }
     let .Some(got) = type_description(facts.types, document, actual) else { return }
-    type_problem(mut facts, document, node_span(document, value), "type-mismatch", "Expected '$want', got '$got'.", related)
+    type_problem(mut facts, document, node_span(document, value), .TypeMismatch, "Expected '$want', got '$got'.", related)
 }
 
 /// Whether `ty` is the `not` of a generic, which is a boolean whatever the generic stands for.
@@ -190,8 +150,8 @@ priv fn fits_generic(mut facts: Inference, document: Document, ty: TypeId, gener
         .Union(index) => {
             let at = index.to_u64()
             let all: Relation = .Yes
-            for i in 0..facts.types.store.joins[at].len() {
-                let member = facts.types.store.joins[at][i]
+            for i in 0..facts.types.store.joins.at(at).len() {
+                let member = facts.types.store.joins.at(at)[i]
                 match fits_generic(mut facts, document, member, generic, stated, depth + 1) {
                     .Undetermined => return .Undetermined,
                     .No => all = .No,
@@ -203,8 +163,8 @@ priv fn fits_generic(mut facts: Inference, document: Document, ty: TypeId, gener
         .Intersection(index) => {
             let at = index.to_u64()
             let any: Relation = .No
-            for i in 0..facts.types.store.joins[at].len() {
-                let member = facts.types.store.joins[at][i]
+            for i in 0..facts.types.store.joins.at(at).len() {
+                let member = facts.types.store.joins.at(at)[i]
                 match fits_generic(mut facts, document, member, generic, stated, depth + 1) {
                     .Yes => return .Yes,
                     .Undetermined => any = .Undetermined,
@@ -223,10 +183,10 @@ priv fn check_body_end(mut facts: Inference, document: Document, body: u32, expe
     let related = return_annotation(document, body)
     let declared = related.is_some() || facts.expected_returns.contains(body)
     let at = expected.raw.to_u64()
-    let count = facts.types.store.packs[at].head.len()
+    let count = facts.types.store.packs.heads.at(at).len()
     let known = false
     for i in 0..count {
-        let ty = facts.types.store.packs[at].head[i].ty
+        let ty = facts.types.store.packs.heads.at(at)[i].ty
         if available_type(facts.types.store, ty).is_none() { continue }
         // The generics in a context are those of its callee, which the body itself can decide.
         if related.is_none() && declared && symbolic(facts.types.store, ty) { return }
@@ -236,11 +196,11 @@ priv fn check_body_end(mut facts: Inference, document: Document, body: u32, expe
     let node = document.tree.nodes[body.to_u64()]
     let .Some(block) = find_child(document.tree, node, .Block) else { return }
     if never_ends(facts.types, document, block) { return }
-    let tail = facts.types.store.packs[at].tail
+    let tail = facts.types.store.packs.tails[at]
     let size = pack_size(count, tail)
     let wanted = if count == 1 { "$size value" } else { "$size values" }
     if count == 1 && tail == .Closed
-        && type_description(facts.types, document, facts.types.store.packs[at].head[0].ty) is .Some(text)
+        && type_description(facts.types, document, facts.types.store.packs.heads.at(at)[0].ty) is .Some(text)
     {
         wanted = "'$text'"
     }
@@ -249,7 +209,7 @@ priv fn check_body_end(mut facts: Inference, document: Document, body: u32, expe
     if std.bytes.find_any2(document.text.view_of()[span.start.to_u64()..span.end.to_u64()], '\r', '\n').is_some() {
         span = token_span(parsed_file(document), node.end - 1)
     }
-    type_problem(mut facts, document, span, "missing-return", "Not every path returns $wanted.", related)
+    type_problem(mut facts, document, span, .MissingReturn, "Not every path returns $wanted.", related)
 }
 
 /// The first token of the annotation that says what a function returns, without its colon.
@@ -260,7 +220,7 @@ priv fn return_annotation(document: Document, body: u32) -> Option<u32> {
 
 /// Whether some part of `pack` could stand for any values, or for none because control never comes
 /// back. Then neither a count nor a type is certain to be wrong.
-priv fn open_return(facts: Inference, document: Document, pack: TypePack) -> bool {
+priv fn open_return(facts: Inference, document: Document, pack: StoredPack) -> bool {
     match pack.tail {
         .Pending(_) | .Unavailable | .Inferred(_) | .HiddenAny(_) => return true,
         .Variadic(ty) if open_value(facts, document, ty) => return true,

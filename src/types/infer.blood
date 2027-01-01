@@ -7,13 +7,16 @@ priv struct Inference {
     call_checks: Vec<CallEvidence> = [],
     operators: Vec<OperatorCheck> = [],
     casts: Vec<CastCheck> = [],
+    loops: Vec<LoopCheck> = [],
+    global_functions: Map<str, TypeId> = [],
     accesses: Vec<CheckedAccess> = [],
     escaped_tables: Set<u32> = [],
     slots: Vec<SlotCheck> = [],
     branches: Map<(u32, u32), TypeId> = [],
     typed_fields: Map<u32, TypeId> = [],
-    problem_counts: Map<str, u64> = [],
+    problem_counts: Map<ProblemCode, u64> = [],
     check_budget: ScalarBudget = ScalarBudget {},
+    answers: Answers = Answers {},
     types: LocalTypes,
     /// In increasing order of `body`.
     signatures: Vec<BodySignature>,
@@ -29,6 +32,8 @@ priv struct Inference {
     callables: Map<u32, TypeId> = [],
     /// Applied aliases of unions, opened once for all callbacks that expect them.
     openings: Map<u32, TypeId> = [],
+    /// By the alias and the arguments of an application.
+    first_applications: Map<Vec<u64>, TypeId> = [],
     method_owners: Map<u32, TypeId> = [],
     prepared: Set<u32> = [],
     engine_ready: Set<u32> = [],
@@ -44,7 +49,8 @@ priv struct Inference {
     shapes: Map<u32, OpenShape> = [],
     shape_targets: ShapeTargets = ShapeTargets {},
     writes: Vec<ShapeWrite> = [],
-    index_reads: Map<u32, IndexDemand> = [],
+    /// By table, the key of the first computed read.
+    index_reads: Map<u32, TypeId> = [],
     shape_left: u64 = 131_072,
     overload_left: u64 = 65_536,
     literal_arguments: Map<u32, u32> = [],
@@ -80,17 +86,17 @@ priv fn local_arena(document: Document) -> LocalTypes {
     LocalTypes { store: type_store(document), bindings: Vec.filled(document.resolution.bindings.len(), BindingType.Unavailable) }
 }
 
-priv fn infer_local_types(document: Document) -> LocalTypes {
-    infer_types(document, local_arena(document), false)
-}
-
-priv fn infer_producer(document: Document) -> LocalTypes {
-    infer_types(document, local_arena(document), true)
+/// The types of a document that nothing checks, such as a definition file or an imported module.
+priv fn infer_types(document: Document, move types: LocalTypes) -> LocalTypes {
+    let facts = solve_types(document, move types, true)
+    generalize_functions(mut facts)
+    seal_types(move facts, document, true)
 }
 
 /// Declarations and literal demands can depend on later source. Settle them first, then walk
 /// statements in execution order. The syntax tree is in child-before-parent order, not flow order.
-priv fn infer_types(document: Document, move types: LocalTypes, producer: bool) -> LocalTypes {
+/// The result still has the evidence for `infer_checked`.
+priv fn solve_types(document: Document, move types: LocalTypes, producer: bool) -> Inference {
     let count = document.resolution.bindings.len()
     let written = Vec.filled(count, false)
     let used = Vec.filled(count, false)
@@ -120,8 +126,10 @@ priv fn infer_types(document: Document, move types: LocalTypes, producer: bool) 
     for i in 0..nodes.len() {
         record_types(mut facts, document, nodes[i], i.to_u32())
     }
+    find_global_functions(mut facts, document)
     collect_demands(mut facts, document)
     open_typeofs(mut facts)
+    open_reductions(mut facts, document, 0)
     facts.flow = new_flow(facts.types.bindings.view_of()[..count])
     for i in 0..count {
         if document.resolution.bindings[i].kind is .Parameter | .Function {
@@ -144,13 +152,11 @@ priv fn infer_types(document: Document, move types: LocalTypes, producer: bool) 
     settle_records(mut facts)
     settle_shape_unions(mut facts, document)
     publish_writes(mut facts, document)
-    check_writes(mut facts, document)
-    // The checks consume the uses that these errors point to.
-    report_conflicts(mut facts, document)
-    let needs_fields = find_field_checks(mut facts, document)
-    check_obligations(mut facts, document)
-    generalize_functions(mut facts)
-    check_fields(mut facts, document, needs_fields)
+    facts
+}
+
+/// Keeps what readers need of a solved and generalized document.
+priv fn seal_types(move facts: Inference, document: Document, producer: bool) -> LocalTypes {
     if producer { export_result(mut facts, document) }
     note_exhaustion(mut facts)
     std.slice.sort_by_key(mut facts.types.reads, { read => read.token })
@@ -166,6 +172,7 @@ priv fn infer_types(document: Document, move types: LocalTypes, producer: bool) 
     facts.types.signatures = std.mem.take(mut facts.signatures)
     facts.types.store.declarations = []
     facts.types.store.typeofs = []
+    facts.types.store.reductions = []
     facts.types.store.generic_names = []
     facts.types.store.primitives = []
     facts.types
@@ -297,7 +304,7 @@ priv fn plain_signature(store: TypeStore, ty: TypeId) -> Option<u64> {
 
 /// A type that `pack` always has at `i`, which leaves out its tail.
 priv fn pack_type(store: TypeStore, pack: PackId, i: u64) -> Option<TypeId> {
-    let head = store.packs[pack.raw.to_u64()].head.view_of()
+    let head = store.packs.heads.at(pack.raw.to_u64())
     if i < head.len() { .Some(head[i].ty) } else { .None }
 }
 
@@ -305,7 +312,7 @@ priv fn pack_type(store: TypeStore, pack: PackId, i: u64) -> Option<TypeId> {
 /// instantiates it, so Luau pads fixed projections inside its body as for a closed pack.
 priv fn returned_type(mut store: TypeStore, pack: PackId, i: u64) -> Option<TypeId> {
     if expected_item(store, pack, i) is .Some(ty) { return available_type(store, ty) }
-    if store.packs[pack.raw.to_u64()].tail is .Closed | .Generic(_) { .Some(primitive_type(mut store, .Nil)) } else { .None }
+    if store.packs.tails[pack.raw.to_u64()] is .Closed | .Generic(_) { .Some(primitive_type(mut store, .Nil)) } else { .None }
 }
 
 /// Takes any node, and records the type of an annotated `Binding`.
@@ -368,7 +375,7 @@ priv fn unary_type(mut facts: Inference, document: Document, op: TokenKind, ty: 
 }
 
 priv fn unary_primitive(mut facts: Inference, document: Document, op: TokenKind, ty: TypeId) -> Option<TypeId> {
-    if facts.types.store.roblox.is_some() && datatype_operator(mut facts, document, op, ty, .None) is .Some(value) { return .Some(value) }
+    if facts.types.store.host.is_some() && datatype_operator(mut facts, document, op, ty, .None) is .Some(value) { return .Some(value) }
     let expected = match op {
         .ReservedNot => return .Some(primitive_type(mut facts.types.store, .Boolean)),
         .Minus => primitive_type(mut facts.types.store, .Number),
@@ -456,7 +463,7 @@ priv fn uses_meta_operator(types: LocalTypes, op: TokenKind, left: TypeId, right
 }
 
 priv fn binary_primitive(mut facts: Inference, document: Document, op: TokenKind, left: TypeId, right: TypeId) -> Option<TypeId> {
-    if facts.types.store.roblox.is_some() && datatype_operator(mut facts, document, op, left, .Some(right)) is .Some(value) {
+    if facts.types.store.host.is_some() && datatype_operator(mut facts, document, op, left, .Some(right)) is .Some(value) {
         return .Some(value)
     }
     let .Some(a) = operand_kind(mut facts, document, left) else { return vector_result(mut facts, document, op, left, .Some(right)) }

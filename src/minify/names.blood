@@ -4,14 +4,33 @@ namespace luve
 priv const NAME_BYTES: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 priv const NAME_STARTS: u64 = 52
 
-/// No file has room for enough variables to need a longer name.
-priv const MAX_SHORT_NAME_BYTES: u64 = 6
+/// The longest short names. Every word that means something to Luau where a name can be, such as `type`, is
+/// longer.
+priv const MAX_SHORT_NAME_BYTES: u64 = 3
+
+/// How many names are not longer: 52, 52 * 63 and 52 * 63 * 63.
+priv const SHORT_NAMES: u64 = 209_716
+
+/// For a variable that keeps its name.
+priv const NO_SLOT: u32 = 4_294_967_295
 
 /// How often the variables that share a slot are named.
 @derive(Copy)
 priv struct SlotUse {
     slot: u64,
     count: u64,
+}
+
+/// What the references of a file say about its names, without those that are dropped.
+priv struct NameTally {
+    /// How many times each binding is named, its declaration included.
+    counts: Vec<u64>,
+    /// The short names that mean something other than a variable, property or label of the file.
+    taken: Vec<u64>,
+    /// Every use of a binding, as its token and the index of the binding.
+    bound: Vec<(u32, u32)>,
+    /// Whether the file may use the `debug` library, which can tell the names of functions.
+    debug: bool,
 }
 
 /// Gives the variables that only this file can name shorter names, unless that would not make the
@@ -25,81 +44,80 @@ priv fn shorten_names(file: ParsedFile, resolution: Resolution, mut edits: Vec<T
     if !resolution.errors.is_empty() {
         return
     }
-    let counts = name_counts(resolution)
-    let fixed_functions = uses_debug(file, resolution)
-    let slots: Vec<Option<u64>> = Vec.with_capacity(resolution.bindings.len())
+    let found = tally_names(file, resolution, edits)
+    let slots: Vec<u32> = Vec.with_capacity(resolution.bindings.len())
     let uses: Vec<SlotUse> = []
-    let taken: Vec<u64> = []
     let next: Vec<u64> = Vec.filled(resolution.scopes.len(), 0)
     let old_bytes: u64 = 0
     for i in 0..resolution.bindings.len() {
         let binding = resolution.bindings[i]
+        if edits[binding.token.to_u64()].dropped {
+            slots.push(NO_SLOT)
+            continue
+        }
         let name = binding_name(file, binding)
         // An underscore marks a variable as unused on purpose.
-        let unused = counts[i] == 1 && name[0] == '_'
-        if !is_private(binding) || unused || fixed_functions && binding.kind == .Function {
-            take_name(mut taken, name)
-            slots.push(.None)
+        let unused = found.counts[i] == 1 && name[0] == '_'
+        if !is_private(binding) || unused || found.debug && binding.kind == .Function {
+            take_name(mut found.taken, name)
+            slots.push(NO_SLOT)
             continue
         }
         let slot = free_slot(resolution.scopes, next, binding.scope)
         next[binding.scope.raw.to_u64()] = slot + 1
-        slots.push(.Some(slot))
+        slots.push(slot.to_u32())
         if slot == uses.len() {
             uses.push(SlotUse { slot, count: 0 })
         }
-        uses[slot].count += counts[i]
-        old_bytes += name.len() * counts[i]
+        uses[slot].count += found.counts[i]
+        old_bytes += name.len() * found.counts[i]
     }
-    for reference in resolution.references {
-        if reference.target != .Member && target_slot(slots, reference.target).is_none() {
-            take_name(mut taken, name_text(file, reference.token))
-        }
-    }
-    taken.sort()
-    let names: Vec<u64> = Vec.filled(uses.len(), 0)
-    if assign_names(mut uses, taken, mut names) >= old_bytes {
+    found.taken.sort()
+    let names: Vec<ShortName> = Vec.filled(uses.len(), NO_NAME)
+    if !assign_names(mut uses, found.taken, mut names, old_bytes) {
         return
     }
+    let chosen: Vec<ShortName> = Vec.with_capacity(slots.len())
     for i in 0..slots.len() {
-        if slots[i] is .Some(slot) {
-            edits[resolution.bindings[i].token.to_u64()] = .Shorten(names[slot])
+        let name = if slots[i] == NO_SLOT { NO_NAME } else { names[slots[i].to_u64()] }
+        chosen.push(name)
+        // That of a `Receiver` is no name.
+        if name != NO_NAME {
+            edits[resolution.bindings[i].token.to_u64()].name = name
         }
     }
-    for reference in resolution.references {
-        if target_slot(slots, reference.target) is .Some(slot) {
-            edits[reference.token.to_u64()] = .Shorten(names[slot])
-        }
+    for (token, binding) in found.bound {
+        edits[token.to_u64()].name = chosen[binding.to_u64()]
     }
 }
 
-/// How many times each binding is named, its declaration included.
-priv fn name_counts(resolution: Resolution) -> Vec<u64> {
+priv fn tally_names(file: ParsedFile, resolution: Resolution, edits: [TokenEdit]) -> NameTally {
     let counts: Vec<u64> = Vec.filled(resolution.bindings.len(), 1)
+    let taken: Vec<u64> = []
+    let bound: Vec<(u32, u32)> = Vec.with_capacity(resolution.references.len())
+    let debug = false
     for reference in resolution.references {
-        if bound_target(reference.target) is .Some(id) {
+        if edits[reference.token.to_u64()].dropped {
+            continue
+        }
+        if reference.target is .Bound(id) {
             counts[id.raw.to_u64()] += 1
+            bound.push((reference.token, id.raw))
+            continue
+        }
+        let token = file.tokens[reference.token.to_u64()]
+        let len = token.end - token.start
+        if len.to_u64() <= MAX_SHORT_NAME_BYTES && !(reference.target is .Member) {
+            take_name(mut taken, name_text(file, reference.token))
+        } else if len == 5 && reference.target is .Global | .Member {
+            debug = debug || name_text(file, reference.token) == b"debug"
         }
     }
-    counts
-}
-
-/// Whether the file may use the `debug` library, which can tell the names of functions.
-priv fn uses_debug(file: ParsedFile, resolution: Resolution) -> bool {
-    for reference in resolution.references {
-        if reference.target is .Global | .Member && name_text(file, reference.token) == b"debug" {
-            return true
-        }
-    }
-    false
+    NameTally { counts, taken, bound, debug }
 }
 
 priv fn is_private(binding: Binding) -> bool {
     binding.kind is .Local | .Function | .Parameter | .Loop && !binding.exported
-}
-
-priv fn target_slot(slots: [Option<u64>], target: Target) -> Option<u64> {
-    if target is .Bound(id) { slots[id.raw.to_u64()] } else { .None }
 }
 
 /// The first slot after those in use where `scope` is now. `next` has that for each scope alone,
@@ -114,35 +132,37 @@ priv fn free_slot(scopes: [Scope], next: [u64], scope: ScopeId) -> u64 {
     slot
 }
 
-/// Sets the name of each slot to one that is not in `taken`, which is sorted. Returns how many bytes
-/// all their uses take.
-priv fn assign_names(mut uses: Vec<SlotUse>, taken: [u64], mut names: Vec<u64>) -> u64 {
+/// Sets the name of each slot to one that is not in `taken`, which is sorted. Returns false if all their uses
+/// would take `old_bytes` or more, or if there are not enough names.
+priv fn assign_names(mut uses: Vec<SlotUse>, taken: [u64], mut names: Vec<ShortName>, old_bytes: u64) -> bool {
     std.slice.sort_by_key(mut uses, { entry => (std.u64.MAX - entry.count, entry.slot) })
     let bytes: u64 = 0
     let index: u64 = 0
     let passed: u64 = 0
-    let spelling = std.bytes.Bytes.with_capacity(MAX_SHORT_NAME_BYTES)
     for entry in uses {
+        let name = short_name(index)
         loop {
             while passed < taken.len() && taken[passed] < index {
                 passed += 1
             }
-            spelling.clear()
-            push_short_name(mut spelling, index)
             let free = passed == taken.len() || taken[passed] != index
-            if free && name_kind(spelling) == .Name {
+            if free && !is_reserved(name) {
                 break
             }
             index += 1
+            name = short_name(index)
         }
-        names[entry.slot] = index
-        bytes += spelling.len() * entry.count
+        if index >= SHORT_NAMES {
+            return false
+        }
+        names[entry.slot] = name
+        bytes += short_name_len(name) * entry.count
         index += 1
     }
-    bytes
+    bytes < old_bytes
 }
 
-/// Adds the index of `name` to `taken`, if it is one that `push_short_name` can spell.
+/// Adds the index of `name` to `taken`, if it is a short one.
 priv fn take_name(mut taken: Vec<u64>, name: [u8]) {
     if name.len() > MAX_SHORT_NAME_BYTES {
         return
@@ -165,18 +185,26 @@ priv fn name_digit(byte: u8) -> u64 {
     std.bytes.find_byte(NAME_BYTES, 0, NAME_BYTES.len(), byte)
 }
 
-/// Spells the name at `index` in the list of all names, which has the shorter ones first.
-priv fn push_short_name(mut out: std.bytes.Bytes, index: u64) {
+/// The name at `index` in the list of all names, which has the shorter ones first.
+priv fn short_name(index: u64) -> ShortName {
     let rest = index
     let place: u64 = 1
     while rest >= NAME_STARTS * place {
         rest -= NAME_STARTS * place
         place *= NAME_BYTES.len()
     }
-    out.push_byte(NAME_BYTES.byte(rest / place))
+    let bytes = NAME_BYTES.byte(rest / place).to_u32()
+    let len: u32 = 1
     while place > 1 {
         rest %= place
         place /= NAME_BYTES.len()
-        out.push_byte(NAME_BYTES.byte(rest / place))
+        bytes |= NAME_BYTES.byte(rest / place).to_u32() << (8 * len)
+        len += 1
     }
+    ShortName { bytes: len << 24 | bytes }
+}
+
+priv fn is_reserved(name: ShortName) -> bool {
+    let key = token_key((name.bytes & 0xff_ffff).to_u64(), short_name_len(name) - 1)
+    KEYWORD_KEYS[token_slot(key)] == key
 }

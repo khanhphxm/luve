@@ -1,0 +1,139 @@
+namespace luve
+
+/// `source` with `definitions` applied, once it is known to be valid and to stay as it is.
+priv fn with_values(source: str, definitions: [str]) -> str
+    fails { std.sys.IoError, std.Malformed, DefinitionError, DefinedWrite }
+{
+    let given: Vec<DefinedName> = []
+    for definition in definitions {
+        given.push(parse_definition(definition)?)
+    }
+    let before = minify_input(source, .Source)?
+    let made = apply_definitions(parsed_file(before), before.resolution, given)?
+    let .Some(text) = made else { return source.clone() }
+    let after = minify_input(text.to_str()?, .Source)?
+    assert apply_definitions(parsed_file(after), after.resolution, given)?.is_none()
+    text.to_str()?
+}
+
+test "a definition stands for the global and the field of _G" {
+    let cases = [
+        ("return DEV, _G.DEV, _G['DEV'], (DEV :: any), { DEV, DEV = 1, [DEV] = 2 }", "return true, true, true, (true :: any), { true, DEV = 1, [true] = 2 }"),
+        // Another variable or a property by that name is not meant.
+        ("local DEV = f() return DEV, a.DEV, a:DEV()", "local DEV = f() return DEV, a.DEV, a:DEV()"),
+        ("return function(DEV) return DEV end", "return function(DEV) return DEV end"),
+        ("local _G = {} return _G.DEV", "local _G = {} return _G.DEV"),
+        ("a() DEV.x = 1", "a() ;(true).x = 1"),
+        ("a.b, DEV[1], _G.DEV.x = DEV, 2, 3", "a.b, (true)[1], (true).x = true, 2, 3"),
+        ("DEV.x[DEV] += 1", "(true).x[true] += 1"),
+        ("t[DEV], t.x = DEV, 1", "t[true], t.x = true, 1"),
+        ("type T = typeof(DEV) type U = DEV return 1", "type T = typeof(DEV) type U = DEV return 1"),
+    ]
+    for (source, expected) in cases {
+        assert with_values(source, ["DEV=true"])? == expected
+    }
+}
+
+test "a value is written so that it stays one" {
+    let source = "return V^2, V..V, V.x, V:rep(2), -V"
+    assert with_values(source, ["V=2"])? == "return 2^2, 2 ..2, (2).x, (2):rep(2), -2"
+    assert with_values(source, ["V=-2"])? == "return (-2)^2, (-2)..(-2), (-2).x, (-2):rep(2), -(-2)"
+    assert with_values(source, ["V='a=b'"])? == "return 'a=b'^2, 'a=b'..'a=b', ('a=b').x, ('a=b'):rep(2), -'a=b'"
+    assert with_values("local a = b\nV:rep(2)", ["V='x'"])? == "local a = b\n;('x'):rep(2)"
+}
+
+test "branches that never run go" {
+    let cases = [
+        ("a() if DEV then b() end c()", "a()  c()"),
+        ("a() if not DEV then b() end c()", "a() do b() end c()"),
+        ("if DEV then a() else b() end", "do b() end"),
+        ("if DEV then a() elseif x then b() else c() end", "if x then b() else c() end"),
+        ("if x then a() elseif DEV then b() elseif y then c() end", "if x then a() elseif y then c() end"),
+        ("if x then a() elseif DEV then b() else c() end", "if x then a() else c() end"),
+        ("if x then a() elseif DEV then b() end", "if x then a()  end"),
+        ("if x then a() elseif not DEV then b() elseif y then c() else d() end", "if x then a() else b()  end"),
+        ("if not DEV then a() elseif y then c() else d() end", "do a() end"),
+        ("while DEV do a() end while not DEV do b() end", " while not false do b() end"),
+        ("return if DEV then f() else g()", "return (g())"),
+        ("return 1 + if x then f() elseif not DEV then a else b", "return 1 + if x then f() else a  "),
+        ("return if DEV then a elseif x then b else c", "return if x then b else c"),
+        ("return if DEV then a else b", "return  b "),
+    ]
+    for (source, expected) in cases {
+        assert with_values(source, ["DEV=false"])? == expected
+    }
+}
+
+test "a condition is decided only when all that runs of it is known" {
+    let gone = [
+        "DEV and f()", "DEV == true", "DEV ~= false", "not not DEV", "(DEV :: any)", "MODE == 'dev'", "DEV or DEV",
+        "LEVEL == 0x1", "MODE == \"te\\x73t\" and DEV", "not MODE", "_G.DEV", "NONE", "NONE ~= nil", "nil",
+    ]
+    for condition in gone {
+        assert with_values("if $condition then a() end", ["DEV=false", "MODE='test'", "LEVEL=2", "NONE=nil"])? == ""
+    }
+    // `f` may do something, and `x < y` may call anything.
+    assert with_values("if f() and DEV then a() end", ["DEV=false"])? == "if f() and false then a() end"
+    assert with_values("if DEV or x then a() end", ["DEV=false"])? == "if false or x then a() end"
+    assert with_values("if LEVEL < 3 then a() end", ["LEVEL=2"])? == "if 2 < 3 then a() end"
+}
+
+test "a local that never changes has the value it starts with" {
+    let source = "local DEV, x = _G.DEV == true, f()\nif DEV then a() end\nreturn DEV"
+    assert with_values(source, ["DEV=1"])? == "local DEV, x = 1 == true, f()\n\nreturn DEV"
+    let changed = "local DEV = _G.DEV\nDEV = f()\nif DEV then a() end"
+    assert with_values(changed, ["DEV=false"])? == "local DEV = false\nDEV = f()\nif DEV then a() end"
+    let shadowed = "local DEV = _G.DEV\nlocal function g(DEV) if DEV then a() end end"
+    assert with_values(shadowed, ["DEV=false"])? == "local DEV = false\nlocal function g(DEV) if DEV then a() end end"
+}
+
+test "what follows a dropped statement is not called" {
+    let cases = [
+        ("local a = b if DEV then c() end (f)()", "local a = b  ;(f)()"),
+        ("local a = b; if DEV then c() end; (f)()", "local a = b;  (f)()"),
+        ("if DEV then c() end; (f)()", " (f)()"),
+        ("do if DEV then c() end (f)() end", "do  (f)() end"),
+    ]
+    for (source, expected) in cases {
+        assert with_values(source, ["DEV=false"])? == expected
+    }
+}
+
+test "the other lines keep their numbers" {
+    let source = "a()\nif DEV then\n\tb()\nelse\n\tc()\nend\nif DEV then\n\td()\nend\ne()"
+    assert with_values(source, ["DEV=false"])? == "a()\n\n\ndo\n\tc()\nend\n\n\n\ne()"
+}
+
+test "a definition is a name and a literal" {
+    for text in ["DEV=true", "_x1=nil", "A=1_000", "A=-.5", "A=\"b c\"", "A='='"] {
+        let _ = parse_definition(text)?
+    }
+    for text in ["DEV", "=1", "a.b=1", "end=1", " A=1", "A =1", "A=", "A=b", "A={}", "A=1 2", "A=--1", "A=1..2", "A='a", "A=f()", "A=true--"] {
+        assert (try parse_definition(text)).is_err()
+    }
+}
+
+test "what is defined cannot be assigned" {
+    for source in ["DEV = 1", "a, _G.DEV = 1", "DEV += 1", "_G['DEV'] = 3", "function DEV() end"] {
+        let reason = try { with_values(source, ["DEV=true"])? } catch {
+            DefinedWrite { reason, .. } => reason,
+            _ => ?,
+        }
+        assert reason == "it assigns 'DEV', which --define says is always true"
+    }
+    assert with_values("local DEV DEV = 1 t.DEV = 2", ["DEV=true"])? == "local DEV DEV = 1 t.DEV = 2"
+}
+
+test "the legal notices in what is dropped stay" {
+    let cases = [
+        ("if DEV then -- Copyright A\n\t-- and B\n\ta() -- note\nend\nb()", "-- Copyright A\n-- and B\n\n\nb()"),
+        ("if DEV then a() else --[[ Copyright ]] b() end", "do --[[ Copyright ]] b() end"),
+        ("if DEV --[[ Copyright ]] then a() else b() end", "--[[ Copyright ]]do b() end"),
+        ("if x then a() elseif DEV then -- Copyright\n\tb() end", "if x then a() -- Copyright\n end"),
+        ("return if DEV then a -- Copyright\nelse b", "return -- Copyright\n b "),
+        ("return f(_G -- Copyright\n.DEV)", "return f(-- Copyright\nfalse)"),
+    ]
+    for (source, expected) in cases {
+        assert with_values(source, ["DEV=false"])? == expected
+    }
+}

@@ -17,7 +17,23 @@ priv struct TypedWorkspace {
     holder: Option<str> = .None,
     held: u64 = 0,
     free: Vec<u32> = [],
+    /// Whether no file, setting or open document changes between requests, as in one run of `analyze`.
+    steady: bool = false,
+    /// How many entries were released. An index into `entries` means the same until the next one.
+    released: u64 = 0,
+    /// Requests from this one on still need their modules and profiles. The latest one always does.
+    kept_from: u64 = std.u64.MAX,
+    /// Set if there was no room for what a request needs. It could be enough without the others.
+    starved: bool = false,
+    kept: Option<KeptImports> = .None,
+    /// How many times a document was inferred. Only for measuring.
+    inferences: u64 = 0,
+    /// Whether `resolve_until` stopped before it was done.
+    unfinished: bool = false,
 }
+
+/// The first request whose modules must stay.
+priv fn oldest_request(typed: TypedWorkspace) -> u64 { std.num.min(typed.request, typed.kept_from) }
 
 @derive(Eq)
 priv enum ModuleStamp {
@@ -46,9 +62,61 @@ priv struct TypedModule {
     /// The last request of an open document that needed the module.
     held: u64 = 0,
     profile: ProfileId = ProfileId {},
+    /// In a steady workspace, the modules that its imports load, as of when `released` was this.
+    links: Option<ModuleLinks> = .None,
+}
+
+priv struct ModuleLinks {
+    deps: Vec<Option<u32>>,
+    released: u64,
+    /// What was looked at to learn this, if `begin_watch` had to know. Settings are not in it: when one
+    /// changes, a cache drops all its reports.
+    seen: Vec<u32>,
+}
+
+/// Keeps what `graph` found about each module that could be used.
+priv fn settle_links(mut typed: TypedWorkspace, graph: InputGraph) {
+    for index in graph.nodes.keys_view() {
+        if links_settled(typed, index) { continue }
+        let .Some(node) = graph.nodes.get_view(index) else { assert false }
+        if node.fault.is_some() { continue }
+        typed.entries[index.to_u64()].links = .Some(ModuleLinks { deps: node.deps.clone(), released: typed.released, seen: node.seen.clone() })
+    }
+}
+
+/// Whether what the module at `index` imports, and all else about it, is known for good.
+priv fn links_settled(typed: TypedWorkspace, index: u32) -> bool {
+    let entry: view TypedModule = typed.entries[index.to_u64()]
+    entry.stamp.is_some() && entry.links is .Some(links) && links.released == typed.released
+}
+
+/// All that the importers of a module take from it.
+@derive(Eq)
+priv struct ModuleFace {
+    generation: u64,
+    value_state: ModuleValueState,
+    explicit: bool,
+    /// What it imports, which its importers depend on as well.
+    imports: Vec<(Import, bool)>,
+}
+
+/// `.None` if the module at `path` has no interface, or one that others in its cycle of imports shape.
+priv fn module_face(typed: TypedWorkspace, path: str) -> Option<ModuleFace> {
+    let index = typed.modules.get_cloned(path)?
+    let entry: view TypedModule = typed.entries[index.to_u64()]
+    if entry.generation == 0 || entry.cycle != 0 && entry.joint { return .None }
+    let imports = [(site.import.clone(), site.cast) for site in entry.sites]
+    .Some(ModuleFace { generation: entry.generation, value_state: entry.value_state, explicit: entry.explicit, imports })
+}
+
+/// Whether the module at `path` was solved since its text changed.
+priv fn is_solved(typed: TypedWorkspace, path: str) -> bool {
+    let .Some(index) = typed.modules.get_cloned(path) else { return true }
+    typed.entries[index.to_u64()].stamp.is_some()
 }
 
 priv fn changed_input(mut typed: TypedWorkspace, path: str) {
+    doubt_kept(mut typed, path)
     if typed.modules.get_cloned(path) is .Some(index) {
         typed.entries[index.to_u64()].stamp = .None
     }
@@ -113,12 +181,8 @@ priv fn type_settings(
     uri: str,
 ) -> TypeSettings needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
     typed.request += 1
-    let profile = if document.path is .Some(path) {
-        profile_for(mut typed.environments, mut maps, documents, roots, path, typed.request)
-    } else {
-        prepare_standard(mut typed.environments)
-        ProfileId {}
-    }
+    // A document without a path is in no project, and gets the standard environment.
+    let profile = profile_for(mut typed.environments, mut maps, documents, roots, document.path ?? "", typed.request)
     let options = diagnostic_options(documents, roots, document)
     let mode = if !document.tree.errors.is_empty() || parse_mode(uri) == .Definition {
         CheckMode.Nocheck
@@ -168,23 +232,55 @@ priv fn solved_types(
         dependencies = resolve_inputs(mut typed, mut maps, roots, documents, uri, sites, mut faults)
         inputs = input_generations(typed, dependencies)
     }
+    let found = DocumentInputs { settings, sites, dependencies, inputs, faults }
+    typed.inferences += 1
+    cache = .Some(infer_document(typed, maps, document, uri, move found, move started))
+    let .Some(current) = cache else { assert false }
+    current.types
+}
+
+/// All that the types of a document depend on beside its text. The modules are in the workspace, solved.
+priv struct DocumentInputs {
+    settings: TypeSettings,
+    sites: Vec<ImportSite> = [],
+    /// The module that each of `sites` loads, and what `input_generations` gives for them.
+    dependencies: Vec<Option<u32>> = [],
+    inputs: Vec<u64> = [],
+    faults: Vec<ModuleFault> = [],
+}
+
+/// Starts a new request, and solves the modules that `document` needs.
+priv fn document_inputs(
+    mut typed: TypedWorkspace, mut maps: MapCache, roots: [str], documents: std.SecureMap<str, Document>, document: Document, uri: str,
+) -> DocumentInputs needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let found = DocumentInputs { settings: type_settings(mut typed, mut maps, roots, documents, document, uri), sites: typed_sites(document) }
+    found.dependencies = resolve_inputs(mut typed, mut maps, roots, documents, uri, found.sites, mut found.faults)
+    found.inputs = input_generations(typed, found.dependencies)
+    found
+}
+
+/// The types of `document`. Changes nothing that is shared, so several threads can do this for the
+/// documents of requests that `typed` has not let go of. `started` is what `declared_environment` gives, if it
+/// is there already.
+priv fn infer_document(
+    typed: TypedWorkspace, maps: MapCache, document: Document, uri: str, move found: DocumentInputs, move started: Option<LocalTypes>,
+) -> HoverCache {
+    let DocumentInputs { settings, sites, dependencies, inputs, faults } = move found
     let types = started ?? declared_environment(typed, maps, document, settings)
     types.receivers.clear()
-    types.mode = mode
+    types.mode = settings.mode
     types.faults = move faults
     install_inputs(mut types, document, typed, sites, dependencies)
     place_imports(mut types, document, maps)
-    cache = .Some(HoverCache {
+    HoverCache {
         uri: uri.clone(),
         version: document.version,
-        types: infer_types(document, move types, false),
+        types: infer_checked(document, move types),
         sites,
         inputs,
-        profile,
+        profile: settings.profile,
         globals: move settings.globals,
-    })
-    let .Some(current) = cache else { assert false }
-    current.types
+    }
 }
 
 priv fn declared_environment(typed: TypedWorkspace, maps: MapCache, document: Document, settings: TypeSettings) -> LocalTypes {
@@ -241,17 +337,99 @@ priv fn input_generations(typed: TypedWorkspace, dependencies: [Option<u32>]) ->
 
 priv fn install_inputs(mut types: LocalTypes, document: Document, typed: TypedWorkspace, sites: [ImportSite], inputs: [Option<u32>]) {
     let installed: Map<u32, u32> = []
+    let copies = EnvironmentCopies {}
     for i in 0..inputs.len() {
         let .Some(source) = inputs[i] else { continue }
         let at = if installed.lookup(source) is .Some(index) {
             index
         } else {
-            let index = add_interface(mut types, document, typed.entries[source.to_u64()].public)
+            let public: view ModuleInterface = typed.entries[source.to_u64()].public
+            let index = if public.far.is_some() {
+                add_linked(mut types, document, typed, mut copies, source)
+            } else {
+                add_interface(mut types, document, public)
+            }
             installed.insert(source, index)
             index
         }
         types.imports.sites.insert(sites[i].token, at)
     }
+}
+
+/// `add_interface` for the module `source`, which refers to others.
+priv fn add_linked(mut types: LocalTypes, document: Document, typed: TypedWorkspace, mut copies: EnvironmentCopies, source: u32) -> u32 {
+    let interface: view ModuleInterface = typed.entries[source.to_u64()].public
+    let far = link_module(mut types, document, typed, mut copies, source)
+    let at = types.links.places.lookup(source)
+    let imported = ImportedModule { pack: .None, result: .None, exports: [], unread: .None, complete: false }
+    if far is .Some(parts) && at is .Some(place) {
+        let part = types.links.modules[place.to_u64()].part
+        for public in interface.exports {
+            imported.exports.insert(public.name.clone(), BindingId { raw: linked_id(part.bindings.first, parts, public.binding.raw) })
+        }
+        if interface.result is .Some(ty) { imported.result = .Some(TypeId { raw: linked_id(part.nodes.first, parts, ty.raw) }) }
+        imported.unread = interface.unread.clone()
+        imported.complete = true
+    }
+    add_imported(mut types, move imported)
+}
+
+/// Adds the module `source` to the store of `types`, after all those that it refers to, unless it is
+/// there. Returns what it refers to, or `.None` if that is too much.
+priv fn link_module(
+    mut types: LocalTypes, document: Document, typed: TypedWorkspace, mut copies: EnvironmentCopies, source: u32,
+) -> Option<Vec<u32>> {
+    let entry: view TypedModule = typed.entries[source.to_u64()]
+    let .Some(far) = entry.public.far else { return .None }
+    for needed in far.modules {
+        assert typed.entries[needed.module.to_u64()].generation == needed.generation
+        if !types.links.places.contains(needed.module) {
+            link_module(mut types, document, typed, mut copies, needed.module)?
+        }
+    }
+    let ids = far_ids(mut types, document, typed, mut copies, far)
+    if types.links.places.contains(source) { return .Some(move ids) }
+    if types.store.nodes.len() + entry.public.types.store.nodes.len() > MAX_LINKED_TYPES { return .None }
+    let part = link_interface(mut types, document, entry.public, ids)
+    types.links.places.insert(source, types.links.modules.len().to_u32())
+    types.links.modules.push(LinkedModule { source: ModuleRef { module: source, generation: entry.generation }, part })
+    .Some(move ids)
+}
+
+/// What each part of `far` is in the store of `types`, which has all its modules.
+priv fn far_ids(
+    mut types: LocalTypes, document: Document, typed: TypedWorkspace, mut copies: EnvironmentCopies, far: FarParts,
+) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.with_capacity(far.parts.len())
+    for part in far.parts {
+        let id = match part {
+            .Unavailable => unavailable_type(mut types.store).raw,
+            .Primitive(kind) => primitive_type(mut types.store, kind).raw,
+            .Boolean(value) => boolean_type(mut types.store, value).raw,
+            .Host(at) => linked_host(mut types.store, far.hosts, at).raw,
+            .Type { module, raw } => {
+                let .Some(at) = types.links.places.lookup(module) else { assert false }
+                types.links.modules[at.to_u64()].part.nodes.first + raw
+            }
+            .Alias { module, raw } => {
+                let .Some(at) = types.links.places.lookup(module) else { assert false }
+                types.links.modules[at.to_u64()].part.bindings.first + raw
+            }
+            .EnvironmentType(_) | .EnvironmentAlias(_) => {
+                let .Some(source) = far.environment else { assert false }
+                environment_id(mut types, document, typed.environments, mut copies, source, part)
+            }
+        }
+        ids.push(id)
+    }
+    ids
+}
+
+priv fn linked_host(mut store: TypeStore, hosts: [HostName], at: u32) -> TypeId {
+    let host: view HostName = hosts[at.to_u64()]
+    if engine_lookup(store, host.name) is .Some(ty) { return ty }
+    let parent: Option<TypeId> = if host.parent is .Some(above) { .Some(linked_host(mut store, hosts, above)) } else { .None }
+    add_engine_type(mut store, host.name.clone(), parent)
 }
 
 /// The module behind each of `sites` in the document `uri`, solved with everything that it needs.
@@ -265,6 +443,41 @@ priv fn resolve_inputs(
     sites: [ImportSite],
     mut faults: Vec<ModuleFault>,
 ) -> Vec<Option<u32>> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    // Only an open document is asked about again and again.
+    if sites.is_empty() || documents.index_of_str_opt(uri).is_none() {
+        return resolve_until(mut typed, mut maps, roots, documents, uri, sites, mut faults, { => false })
+    }
+    hold_interfaces(mut typed, documents, uri)
+    if recall_imports(mut typed, maps, documents, uri, sites, mut faults) is .Some(known) { return known }
+    typed.kept = .None
+    let mark = mark_inputs()
+    let dependencies = resolve_until(mut typed, mut maps, roots, documents, uri, sites, mut faults, { => false })
+    let seen = seen_since(mark)
+    typed.kept = .Some(KeptImports {
+        uri: uri.clone(),
+        sites: [site.clone() for site in sites],
+        generations: input_generations(typed, dependencies),
+        reached: [i.to_u32() for i in 0..typed.entries.len() if typed.entries[i].touched == typed.request],
+        dependencies: dependencies.clone(),
+        faults: faults.clone(),
+        maps: maps.revision,
+        seen,
+    })
+    dependencies
+}
+
+/// `resolve_inputs` that gives up once it solved a module and `stop` holds. What is solved stays known,
+/// so the caller can come back for the rest.
+priv fn resolve_until(
+    mut typed: TypedWorkspace,
+    mut maps: MapCache,
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    uri: str,
+    sites: [ImportSite],
+    mut faults: Vec<ModuleFault>,
+    stop: () -> bool,
+) -> Vec<Option<u32>> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
     hold_interfaces(mut typed, documents, uri)
     if sites.is_empty() { return [] }
     let graph = input_graph(mut typed, mut maps, roots, documents, uri, sites)
@@ -272,6 +485,10 @@ priv fn resolve_inputs(
     let declared: Map<str, DiagnosticOptions> = []
     for index in graph.nodes.keys_view() {
         let at = index.to_u64()
+        if links_settled(typed, index) && use_profile(mut typed.environments, typed.entries[at].profile, typed.request) {
+            if typed.held == typed.request { typed.entries[at].held = typed.held }
+            continue
+        }
         let path = typed.entries[at].path.clone()
         let selected = profile_for(mut typed.environments, mut maps, documents, roots, path, typed.request)
         if typed.entries[at].profile != selected {
@@ -292,7 +509,12 @@ priv fn resolve_inputs(
             typed.entries[at].stamp = .None
         }
     }
+    let before = typed.inferences
     for component in input_components(graph) {
+        if typed.inferences != before && stop() {
+            typed.unfinished = true
+            return []
+        }
         if component.cyclic {
             if current_cycle(typed, graph, component.members) { continue }
             typed.next_cycle += 1
@@ -307,7 +529,7 @@ priv fn resolve_inputs(
                     // redirected alias in an otherwise unchanged cycle still invalidates it.
                     for i in 0..node.deps.len() {
                         if node.deps[i] is .Some(target) && has_member(component.members, target) {
-                            typed.entries[index.to_u64()].inputs[i] = std.u64.MAX - target.to_u64()
+                            typed.entries[index.to_u64()].inputs[i] = inner_input(target)
                         }
                     }
                 }
@@ -319,6 +541,7 @@ priv fn resolve_inputs(
             }
         }
     }
+    if typed.steady { settle_links(mut typed, graph) }
     faults = module_faults(graph, typed, sites)
     // An active document may itself belong to the cycle. Use the same visible inputs
     // here as when producing its interface, independent of which member was opened first.
@@ -360,7 +583,8 @@ priv fn solve_input(
     let current = stamp.clone()
     let document = take_source(mut graph, index, typed, roots, documents)?
     let .Some(known) = graph.nodes.get_view(index) else { assert false }
-    let public = solve_with(document, typed, maps, index, known.deps)
+    typed.inferences += 1
+    let public = solve_with(document, typed, maps, index, known.deps, true)
     store_solution(mut typed, index, move current, move public, move inputs, 0)?
 }
 
@@ -374,7 +598,7 @@ priv fn current_cycle(typed: TypedWorkspace, graph: InputGraph, members: [u32]) 
         if entry.inputs.len() != node.deps.len() { return false }
         for at in 0..node.deps.len() {
             let revision = if node.deps[at] is .Some(target) {
-                if has_member(members, target) { std.u64.MAX - target.to_u64() } else { typed.entries[target.to_u64()].generation }
+                if has_member(members, target) { inner_input(target) } else { typed.entries[target.to_u64()].generation }
             } else { 0 }
             if entry.inputs[at] != revision { return false }
         }

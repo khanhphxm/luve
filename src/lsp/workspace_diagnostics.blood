@@ -1,51 +1,80 @@
 namespace luve
 
-/// The reports that the client still holds from an earlier `workspace/diagnostic`.
-priv struct PreviousReports {
-    /// The `resultId` for each of the job's `uris`, by index.
-    ids: Vec<Option<str>>,
-    /// The URIs of files that are no longer part of the workspace, as the client wrote them.
-    gone: Vec<str>,
+/// How long a `workspace/diagnostic` with nothing new stays open. A client can wait for the answer to
+/// go on, and what no event told of is found out when the time is up.
+priv const MAX_HOLD_MS: u64 = 10_000
+
+/// How long after an edit the workspace is left alone. More edits usually follow, and each can cast
+/// doubt on every file that imports the document.
+priv const EDIT_PAUSE_MS: u64 = 1_000
+
+/// A `workspace/diagnostic` that has no answer yet. The server works on it one file at a time while no
+/// message waits. Once nothing is left to tell the client, the request stays open for a while, as a
+/// client asks again two seconds after every answer.
+priv struct WorkspacePull {
+    id: jsonrpc.Id,
+    /// What the client holds, by `report_key`: a client may escape a URI differently than the server.
+    held: Map<str, HeldReport>,
+    stage: PullStage = .Listing,
+    /// Whether this pass looks at the disk, and not only at what open documents cast doubt on.
+    disk: bool = true,
+    /// The next of `KnownReports.uris`.
+    next: u64 = 0,
+    remaining: u64 = MAX_SEARCH_BYTES,
+    /// The answer as far as it is written.
+    answer: std.json.Writer,
+    /// Whether `answer` tells the client anything it does not have.
+    news: bool = false,
+    /// How often the next file made way for a message while its modules were solved, and whether they
+    /// all are.
+    stops: u64 = 0,
+    prepared: bool = false,
+    /// When to answer whether or not there is news. Set once the first pass begins.
+    until: u64 = 0,
 }
 
-priv struct PreviousReport {
+@derive(Copy, Eq)
+priv enum PullStage {
+    Listing,
+    Checking,
+    /// Everything was told. Waits for `KnownReports.changed`.
+    Parked,
+}
+
+priv struct HeldReport {
     uri: str,
-    id: str,
+    id: Option<u64>,
+    /// Whether the pass has come to a file by this name.
+    met: bool = false,
 }
 
-/// Starts `workspace/diagnostic`.
-priv fn start_diagnostics(mut server: Server, params: [u8]) -> WorkspaceJob
-    needs { std.sys.Fs, ConfigFiles }
-    fails { jsonrpc.RpcError }
-{
-    let held = previous_reports(params) catch {
+priv fn start_pull(mut server: Server, id: jsonrpc.Id, params: [u8]) fails { jsonrpc.RpcError } {
+    let held = reports_held(params) catch {
         std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid workspace diagnostic params"),
     }
-    let uris = job_uris(server)?
-    let ids: Vec<Option<str>> = Vec.with_capacity(uris.len())
-    for uri in uris {
-        ids.push(if held.remove(report_key(uri)) is .Some(report) { .Some(report.id.clone()) } else { .None })
-    }
-    let gone: Vec<str> = []
-    while held.pop_first() is .Some((_, report)) {
-        // `textDocument/diagnostic` still answers for a document that is open.
-        if server.documents.index_of_str_opt(report.uri).is_none() {
-            gone.push(report.uri.clone())
-        }
-    }
-    WorkspaceJob { kind: .Diagnostics(PreviousReports { ids, gone }), uris }
+    let answer = begin_answer(id, std.bytes.Bytes.new())
+    server.reports.pull = .Some(WorkspacePull { id: id.clone(), held, answer })
 }
 
-/// By `report_key`, as a client may escape a URI differently than the server did.
-priv fn previous_reports(params: [u8]) -> std.BTreeMap<str, PreviousReport> fails { std.json.Bad } {
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn begin_answer(id: jsonrpc.Id, move out: std.bytes.Bytes) -> std.json.Writer {
+    let w = begin_result(id, move out)
+    w.begin_object()
+    w.key("items")
+    w.begin_array()
+    w
+}
+
+priv fn reports_held(params: [u8]) -> Map<str, HeldReport> fails { std.json.Bad } {
     let cursor = std.json.Cursor.new(params)
     let _ = cursor.opt_str_raw("identifier")?
-    let held: std.BTreeMap<str, PreviousReport> = std.BTreeMap.new()
+    let held: Map<str, HeldReport> = []
     let reports = cursor.field("previousResultIds")?
     while reports.next_elem()? is .Some(report) {
         let uri = report.field("uri")?.as_str()?
-        let id = report.field("value")?.as_str()?
-        held.insert(report_key(uri), PreviousReport { uri, id })
+        let id = known_id(report.field("value")?.as_str()?)
+        held.insert(report_key(uri), HeldReport { uri, id })
     }
     held
 }
@@ -54,60 +83,233 @@ priv fn report_key(uri: str) -> str {
     file_path(uri) ?? uri.clone()
 }
 
-/// Writes the report of one file, or in the last step those that clear the files that are gone. Then
-/// it returns true.
-priv fn advance_diagnostics(mut job: WorkspaceJob, mut server: Server, mut w: std.json.Writer) -> bool
-    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+/// How long until there is work to do for the open pull if no message comes. Zero is now, and `.None`
+/// is never.
+priv fn pull_due(server: Server) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(pull) = server.reports.pull else { return .None }
+    let is_waiting = pull.stage == .Parked && !server.reports.changed
+    let from = if is_waiting { std.num.max(pull.until, server.reports.quiet_until) } else { server.reports.quiet_until }
+    if from == 0 { return .Some(0) }
+    let now = now_ms()
+    .Some(if now < from { from - now } else { 0 })
+}
+
+/// Notes when the user will have paused, if there was an edit.
+priv fn note_edit(mut reports: KnownReports) needs { std.sys.Clock } {
+    if std.mem.replace(mut reports.edited, false) { reports.quiet_until = now_ms() + EDIT_PAUSE_MS }
+}
+
+/// Ends the open pull with an error, if `target` names it or is `.None`. Its finished reports stay
+/// known, so asking again costs little.
+priv fn end_pull(mut waiting: Option<WorkspacePull>, target: Option<jsonrpc.Id>, error: jsonrpc.RpcError, mut out: std.bytes.Bytes) {
+    let .Some(pull) = waiting else { return }
+    if target is .Some(id) && id != pull.id { return }
+    jsonrpc.encode_error_into(pull.id, error, mut out)
+    waiting = .None
+}
+
+/// Checks at most one file of the open pull. Writes the answer to `out` once there is one.
+priv fn advance_pull(mut server: Server, mut out: std.bytes.Bytes, input_ready: () -> bool)
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, ConfigFiles }
+{
+    let .Some(pull) = std.mem.take(mut server.reports.pull) else { return }
+    match try step_pull(mut pull, mut server, input_ready) {
+        .Err(error) => jsonrpc.encode_error_into(pull.id, error, mut out),
+        .Ok(false) => server.reports.pull = .Some(move pull),
+        .Ok(true) => {
+            let w = move pull.answer
+            w.end_array()
+            w.end_object()
+            w.end_object()
+            out = std.json.Writer.finish_bytes(move w)
+        },
+    }
+}
+
+/// Returns true once `pull.answer` is complete.
+priv fn step_pull(mut pull: WorkspacePull, mut server: Server, input_ready: () -> bool) -> bool
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, ConfigFiles }
     fails { jsonrpc.RpcError }
 {
-    let at = job.next
-    if at == job.uris.len() {
-        let .Diagnostics(previous) = job.kind else { assert false }
-        for uri in previous.gone {
-            write_cleared(mut w, uri)?
+    if pull.until == 0 { pull.until = now_ms() + MAX_HOLD_MS }
+    if pull.stage != .Checking {
+        // A parked pull goes on for a reason, or because its time is up. Nothing was read then, so what
+        // was seen last still counts as current.
+        let is_late = pull.stage == .Parked && !server.reports.changed
+        if is_late { start_timed_epoch() }
+        pull.disk = pull.stage == .Listing || is_late || server.reports.disk_changed
+        server.reports.changed = false
+        server.reports.disk_changed = false
+        list_reports(mut server, pull.disk)?
+        pull.stage = .Checking
+        pull.next = 0
+        pull.remaining = MAX_SEARCH_BYTES
+        let held = pull.held.values_view_mut()
+        for i in 0..held.len() { held[i].met = false }
+        return false
+    }
+    // Files without any doubt cost only a lookup, so they share a step.
+    while pull.next < server.reports.uris.len() {
+        let uri = server.reports.uris[pull.next].clone()
+        pull.next += 1
+        if advance_file(mut pull, mut server, uri, input_ready)? { return false }
+    }
+    // `textDocument/diagnostic` still answers for a document that is open.
+    for report in pull.held.values_view() {
+        if !report.met && server.project.documents.index_of_str_opt(report.uri).is_none() {
+            write_cleared(mut pull.answer, report.uri)?
+            pull.news = true
         }
-        return true
     }
-    job.next += 1
-    let uri = job.uris[at]
-    let found = if server.documents.index_of_str_opt(uri) is .Some(index) {
-        spend_job(mut job.remaining, server.documents.values_view()[index].text.len())?
-        open_problems(mut server, index, uri)?
-    } else {
-        closed_problems(mut server, uri, mut job.remaining)?
-    }
-    let .Diagnostics(previous) = job.kind else { assert false }
-    if found is .Some(problems) {
-        write_file_report(mut w, problems, uri, server.related_information, client_tags(server), previous.ids[at])?
-    } else if previous.ids[at].is_some() {
-        write_cleared(mut w, uri)?
-    }
+    if pull.news || now_ms() >= pull.until { return true }
+    pull.stage = .Parked
+    pull.answer = begin_answer(pull.id, std.bytes.Bytes.new())
     false
 }
 
-/// `document_problems` for the document at `index`.
-priv fn open_problems(mut server: Server, index: u64, uri: str) -> Option<Problems>
+/// Brings `KnownReports.uris` up to date.
+priv fn list_reports(mut server: Server, disk: bool)
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    if server.reports.listing.known {
+        if !disk { return }
+        if changed_files(server.project.documents, server.reports.listing) is .Some(changed) && changed.is_empty() { return }
+    }
+    let mark = mark_inputs()
+    let found = try job_uris(server.project, true)
+    server.reports.listing = seen_since(mark)
+    server.reports.uris = found?
+    let listed: Set<str> = Set.new()
+    for uri in server.reports.uris { listed.insert(uri.clone()) }
+    for uri in server.reports.files.keys() {
+        if !listed.contains(uri) && server.project.documents.index_of_str_opt(uri).is_none() { let _ = server.reports.files.remove(uri) }
+    }
+}
+
+/// Writes what the client needs to know about one file. Returns whether that took more than a lookup.
+priv fn advance_file(mut pull: WorkspacePull, mut server: Server, uri: str, input_ready: () -> bool) -> bool
     needs { std.sys.Random, std.sys.Fs, ConfigFiles }
     fails { jsonrpc.RpcError }
 {
-    // Clients show an open document's own report rather than this one. `imports` must go on to
-    // describe that one, or a change to a dependency would not be noticed.
-    let documents = server.documents.values_view_mut()
-    let imports = std.mem.replace(mut documents[index].imports, ReportInputs {})
+    let had: Option<u64> = .None
+    let told = false
+    if pull.held.index_of_opt(report_key(uri)) is .Some(at) {
+        let held = pull.held.values_view_mut()
+        held[at].met = true
+        had = held[at].id
+        told = true
+    }
+    let open = server.project.documents.index_of_str_opt(uri)
+    let looked = pull.disk
+    if server.reports.files.get_view_str(uri) is .Some(before) {
+        looked = looked || before.doubted
+        // Clients show an open document's own report rather than this one, so they have to ask for it.
+        if looked && !settle_report(mut server, uri, pull.disk) && open.is_some() { report_outdated(mut server, uri) }
+    }
+    if server.reports.files.get_view_str(uri) is .Some(known) && known.id is .Some(id) {
+        if had == .Some(id) {
+            write_unchanged(mut pull.answer, uri, id, open_version(server.project, open))?
+            return looked
+        }
+        if known.clean && open.is_none() {
+            write_empty(mut pull.answer, uri, .Some(id))?
+            pull.news = true
+            return looked
+        }
+    }
+    if !pull.prepared && open.is_none() {
+        // The file itself comes with the next step.
+        solve_ahead(mut pull, mut server, uri, input_ready)
+        pull.next -= 1
+        return true
+    }
+    pull.prepared = false
+    pull.stops = 0
+    let mark = mark_inputs()
+    let checked = try check_file(mut pull, mut server, uri, open)
+    let seen = seen_since(mark)
+    let .Some(problems) = move checked? else {
+        if told {
+            write_cleared(mut pull.answer, uri)?
+            pull.news = true
+        }
+        return true
+    }
+    let related = server.client.related_information
+    let tags = client_tags(server)
+    let id = report_id(problems, uri, mut related, mut tags)?
+    if had == .Some(id) {
+        write_unchanged(mut pull.answer, uri, id, problems.version)?
+    } else {
+        write_report(mut pull.answer, problems, uri, id, related, tags)?
+        pull.news = true
+    }
+    let clean = problems.diagnostics.is_empty()
+    server.reports.files.insert(uri.clone(), KnownReport {
+        id: .Some(id), clean, seen, imports: move problems.imports,
+    })
+    true
+}
+
+/// Solves the modules that the closed file at `uri` imports, unless `input_ready` stops it. What cannot
+/// be read is reported when the file itself is checked.
+priv fn solve_ahead(mut pull: WorkspacePull, mut server: Server, uri: str, input_ready: () -> bool)
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+{
+    pull.prepared = true
+    let .Some(path) = file_path(uri) else { return }
+    let found = listed_document(server.project.roots, path) catch {
+        ModuleError.Unavailable | ModuleError.Limit | ModuleError.InvalidText => return,
+    }
+    let .Some(closed) = move found else { return }
+    let checked = cached_resolution(mut closed, parse_mode(uri), false) catch { std.sys.IoError { .. } => return }
+    let .Some(document) = checked else { return }
+    if !document.tree.errors.is_empty() { return }
+    let sites = typed_sites(document)
+    if sites.is_empty() { return }
+    // Messages in between can push modules out again. Each stop comes after one was solved, so more
+    // stops than there are modules would mean that this gets nowhere.
+    let may_stop = pull.stops <= server.types.solved.entries.len()
+    let faults: Vec<ModuleFault> = []
+    server.types.solved.request += 1
+    server.types.solved.unfinished = false
+    let _ = resolve_until(
+        mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, uri, sites, mut faults,
+        { => may_stop && input_ready() },
+    )
+    if server.types.solved.unfinished {
+        pull.stops += 1
+        pull.prepared = false
+    }
+}
+
+priv fn check_file(mut pull: WorkspacePull, mut server: Server, uri: str, open: Option<u64>) -> Option<Problems>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let .Some(index) = open else { return closed_problems(mut server, uri, mut pull.remaining)? }
+    spend_job(mut pull.remaining, server.project.documents.values_view()[index].text.len())?
+    open_problems(mut server, uri)?
+}
+
+priv fn open_version(project: Project, open: Option<u64>) -> Option<i32> {
+    if open is .Some(index) { .Some(project.documents.values_view()[index].version) } else { .None }
+}
+
+/// `document_problems` for the open document `uri`.
+priv fn open_problems(mut server: Server, uri: str) -> Option<Problems>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
     let cache = lend_types(mut server, uri)
     let kept = cache.is_some()
     let found = try document_problems(
-        mut server.documents, server.roots, mut server.typed, mut server.maps, mut cache, server.encoding, uri,
+        mut server.project.documents, server.project.roots, mut server.types.solved, mut server.project.maps, mut cache, server.project.encoding, uri,
     )
     if kept && move cache is .Some(types) { return_types(mut server, move types) }
-    if !imports.generations.is_empty() {
-        let documents = server.documents.values_view_mut()
-        documents[index].imports = move imports
-    }
     let problems = found?
-    if problems.is_none() {
-        fail workspace_error("$uri is out of sync")
-    }
+    if problems.is_none() { fail workspace_error("$uri is out of sync") }
     problems
 }
 
@@ -126,30 +328,77 @@ priv fn closed_problems(mut server: Server, uri: str, mut remaining: u64) -> Opt
 }
 
 /// The problems of the file at `path`, which `uri` names and no client has open. `.None` if it was
-/// deleted since it was listed. Nothing is kept of the file but what `server.typed` holds of any
+/// deleted since it was listed. Nothing is kept of the file but what `server.types.solved` holds of any
 /// module.
 priv fn disk_problems(mut server: Server, path: str, uri: str, mut remaining: u64) -> Option<Problems>
     needs { std.sys.Random, std.sys.Fs, ConfigFiles }
     fails { jsonrpc.RpcError, ModuleError }
 {
-    let policy = report_policy(server.documents, server.roots, path) catch {
-        error => fail jsonrpc.RpcError.new(REQUEST_FAILED, settings_message(error)),
+    match prepare_problems(mut server, path, uri, mut remaining)? {
+        .Missing => .None,
+        .Found(problems) => .Some(move problems),
+        .Solved(file) => {
+            let taken: view DocumentInputs = file.inputs
+            let imports = report_inputs(server.types.solved, taken.inputs.clone(), taken.faults.clone(), [site.clone() for site in taken.sites])
+            server.types.solved.inferences += 1
+            let problems = solved_problems(server.types.solved, server.project.maps, server.project.encoding, uri, file)?
+            problems.imports = move imports
+            .Some(problems)
+        },
     }
-    if policy.file.ignored {
-        return .Some(Problems { version: .None, diagnostics: [], positions: [] })
+}
+
+/// How far `prepare_problems` got with a file.
+priv enum PreparedProblems {
+    /// It was removed.
+    Missing,
+    Found(Problems),
+    Solved(SolvedFile),
+}
+
+/// A file without syntax errors. All that it needs from other files is in the workspace.
+priv struct SolvedFile {
+    document: Document,
+    policy: ReportPolicy,
+    inputs: DocumentInputs,
+}
+
+/// The part of `disk_problems` that can change `server`.
+priv fn prepare_problems(mut server: Server, path: str, uri: str, mut remaining: u64) -> PreparedProblems
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError, ModuleError }
+{
+    let policy = report_policy(server.project.documents, server.project.roots, path) catch {
+        error => return .Found(misconfigured_problems(.None, error)),
     }
-    let .Some(closed) = listed_document(server.roots, path)? else { return .None }
+    if policy.file.ignored { return .Found(Problems { version: .None, diagnostics: [], positions: [] }) }
+    let .Some(closed) = listed_document(server.project.roots, path)? else { return .Missing }
     spend_job(mut remaining, closed.text.len())?
-    let checked = cached_resolution(mut closed, parse_mode(uri), false) catch {
+    let known = cached_resolution(mut closed, parse_mode(uri), false) catch {
         std.sys.IoError { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "system random source failed"),
     }
-    let .Some(document) = checked else { return .None }
+    if known.is_none() { return .Missing }
+    if parse_mode(uri) != .Definition && closed.tree.errors.is_empty() {
+        let inputs = document_inputs(mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, closed, uri)
+        return .Solved(SolvedFile { document: move closed, policy, inputs })
+    }
     let cache: Option<HoverCache> = .None
-    let (diagnostics, _) = source_report(
-        mut server.typed, mut server.maps, mut cache, server.roots, server.documents, document, uri, policy,
+    let (diagnostics, imports) = source_report(
+        mut server.types.solved, mut server.project.maps, mut cache, server.project.roots, server.project.documents, closed, uri, policy,
     )
-    let positions = report_positions(document.text, document.line_starts, diagnostics, server.encoding)?
-    .Some(Problems { version: .None, diagnostics, positions })
+    let positions = report_positions(closed.text, closed.line_starts, diagnostics, server.project.encoding)?
+    .Found(Problems { version: .None, diagnostics, positions, imports })
+}
+
+/// The rest of `disk_problems`, which several threads can do for different files.
+priv fn solved_problems(typed: TypedWorkspace, maps: MapCache, encoding: Encoding, uri: str, file: SolvedFile) -> Problems
+    fails { jsonrpc.RpcError }
+{
+    let document: view Document = file.document
+    let solved = infer_document(typed, maps, document, uri, file.inputs.clone(), .None)
+    let diagnostics = document_report(document, solved_findings(typed, solved, document, file.policy), file.policy)
+    let positions = report_positions(document.text, document.line_starts, diagnostics, encoding)?
+    Problems { version: .None, diagnostics, positions }
 }
 
 priv fn unread_reason(error: ModuleError) -> str {
@@ -176,44 +425,44 @@ priv fn incomplete_problem(code: str, severity: Severity, move message: str) -> 
     Diagnostic { span: ByteSpan { start: 0, end: 0 }, code: code.clone(), severity, message, related: .None }
 }
 
-/// Writes a `WorkspaceDocumentDiagnosticReport`. Its `resultId` stands for the diagnostics alone, so
-/// a client that still holds the same ones is told only that.
-priv fn write_file_report(
+/// Writes a `WorkspaceDocumentDiagnosticReport` with all of `problems`.
+priv fn write_report(
     mut w: std.json.Writer,
     problems: Problems,
     uri: str,
+    id: u64,
     related: bool,
     tags: DiagnosticTags,
-    previous: Option<str>,
 ) fails { jsonrpc.RpcError } {
-    let items = std.json.Writer.new()
-    let detailed = related
-    let tagged = tags
-    while (try write_problems(mut items, problems, uri, detailed, tagged)) is .Err(error) {
-        if !drop_detail(mut detailed, mut tagged) {
-            fail error
-        }
-        items = std.json.Writer.new()
-    }
-    let id = "${std.hash.xxh64(items.view_of(), 0)}"
-    let unchanged = previous is .Some(known) && known == id
-    begin_file_report(mut w, uri, if unchanged { "unchanged" } else { "full" }, problems.version)
-    w.field_str("resultId", id)
-    if !unchanged {
-        w.key("items")
-        write_problems(mut w, problems, uri, detailed, tagged)?
-    }
-    w.end_object()
-    // `]}}`
-    check_response_size(w, 3)?
+    begin_file_report(mut w, uri, "full", problems.version)
+    w.field_str("resultId", "$id")
+    w.key("items")
+    write_problems(mut w, problems, uri, related, tags)?
+    end_file_report(mut w)?
 }
 
-/// Without a `resultId`, so the client does not ask about the file again.
+/// Tells a client that what it holds is still right.
+priv fn write_unchanged(mut w: std.json.Writer, uri: str, id: u64, version: Option<i32>) fails { jsonrpc.RpcError } {
+    begin_file_report(mut w, uri, "unchanged", version)
+    w.field_str("resultId", "$id")
+    end_file_report(mut w)?
+}
+
+/// Without a `resultId` the client does not ask about the file again.
 priv fn write_cleared(mut w: std.json.Writer, uri: str) fails { jsonrpc.RpcError } {
+    write_empty(mut w, uri, .None)?
+}
+
+priv fn write_empty(mut w: std.json.Writer, uri: str, id: Option<u64>) fails { jsonrpc.RpcError } {
     begin_file_report(mut w, uri, "full", .None)
+    if id is .Some(known) { w.field_str("resultId", "$known") }
     w.key("items")
     w.begin_array()
     w.end_array()
+    end_file_report(mut w)?
+}
+
+priv fn end_file_report(mut w: std.json.Writer) fails { jsonrpc.RpcError } {
     w.end_object()
     // `]}}`
     check_response_size(w, 3)?

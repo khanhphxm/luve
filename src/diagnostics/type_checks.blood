@@ -1,48 +1,20 @@
 namespace luve
 
-@derive(Copy, Eq, Show)
-priv enum CheckMode { Strict, Nonstrict, Nocheck }
-
-@derive(Copy)
-priv struct CheckedAccess {
-    node: Node,
-    owner: TypeId,
-    key: FieldKey,
-    write: bool,
-}
-
-/// A body can be checked before another function has supplied the type of its call.
-/// Keep the original source position and compare the two graph ids only once both settle.
-@derive(Copy)
-priv struct TypeObligation {
-    expression: Node,
-    actual: TypeId,
-    expected: TypeId,
-    related: Option<u32>,
-}
-
 priv fn node_span(document: Document, node: Node) -> ByteSpan {
     let start = document.tokens[node.first.to_u64()].start
     let end = if node.end > node.first { document.tokens[node.end.to_u64() - 1].end } else { start }
     ByteSpan { start, end }
 }
 
-priv fn require_type(
-    mut facts: Inference, document: Document, expression: Node, actual: Option<TypeId>, expected: TypeId, related: Option<u32>,
-) {
-    if facts.types.mode != .Strict || actual.is_none() || actual == .Some(expected) || !document.tree.errors.is_empty() { return }
-    if actual is .Some(ty) { facts.obligations.push(TypeObligation { expression, actual: ty, expected, related }) }
-}
-
 priv fn type_problem(
-    mut facts: Inference, document: Document, span: ByteSpan, code: str, move message: str, related: Option<u32>,
+    mut facts: Inference, document: Document, span: ByteSpan, code: ProblemCode, move message: str, related: Option<u32>,
 ) {
     if facts.types.mode == .Nocheck || !document.tree.errors.is_empty() { return }
     let count = facts.problem_counts.lookup(code) ?? 0
     if count > MAX_DIAGNOSTICS { return }
-    facts.problem_counts.insert(code.clone(), count + 1)
+    facts.problem_counts.insert(code, count + 1)
     let origin: Option<ByteSpan> = if related is .Some(token) { declaration_elsewhere(document, span, token) } else { .None }
-    facts.types.issues.push(Diagnostic { span, code: code.clone(), message, related: origin })
+    facts.types.issues.push(Diagnostic { span, code: problem_name(code), message, related: origin })
 }
 
 priv fn type_description(types: LocalTypes, document: Document, ty: TypeId) -> Option<str> {
@@ -64,7 +36,7 @@ priv fn check_value(
 ) -> bool {
     if given == expected { return true }
     if !document.tree.errors.is_empty() || facts.types.mode == .Nocheck { return false }
-    if facts.problem_counts.lookup("type-mismatch") is .Some(n) && n > MAX_DIAGNOSTICS { return false }
+    if facts.problem_counts.lookup(.TypeMismatch) is .Some(n) && n > MAX_DIAGNOSTICS { return false }
     let value = ungrouped(document.tree, expression)
     if value.kind == .IfExpr {
         let fits = true
@@ -91,36 +63,36 @@ priv fn check_value(
     if symbolic(facts.types.store, source) || symbolic(facts.types.store, target) { return false }
     let evidence = source
     if value.kind is .Boolean | .String {
-        let work = ScalarWork {}
-        let _ = bounded_scalar(facts.types, document, target, mut facts.check_budget, mut work)
-        if value.kind == .Boolean && work.boolean_literal {
-            evidence = interned_type(mut facts.types.store, .BooleanLiteral(document.tokens[value.first.to_u64()].kind == .ReservedTrue))
-        } else if value.kind == .String && work.string_literal {
-            evidence = add_type(mut facts.types.store, .StringLiteral(value.first))
+        if names_literal(mut facts, document, value.kind, target) {
+            evidence = if value.kind == .Boolean {
+                interned_type(mut facts.types.store, .BooleanLiteral(document.tokens[value.first.to_u64()].kind == .ReservedTrue))
+            } else {
+                add_type(mut facts.types.store, .StringLiteral(value.first))
+            }
         }
     }
-    let verdict = subtype(facts.types, document, evidence, target, mut facts.check_budget)
+    let verdict = checked_subtype(mut facts, document, evidence, target)
     if verdict.relation == .Undetermined {
-        let work = ScalarWork {}
-        let limit = ScalarWork {}
-        if bounded_scalar(facts.types, document, evidence, mut facts.check_budget, mut work).is_some()
-            || bounded_scalar(facts.types, document, target, mut facts.check_budget, mut limit).is_some()
-        {
-            verdict = structural_subtype(facts.types, document, evidence, target, mut facts.check_budget)
+        if has_values(mut facts, document, evidence) || has_values(mut facts, document, target) {
+            verdict = checked_structure(mut facts, document, evidence, target)
         } else {
             if inferred_target(facts, expected, 0) || check_constructor(mut facts, document, value, source, target, related) { return false }
             verdict = settled_subtype(mut facts, document, evidence, target)
         }
     }
     if verdict.suppress || verdict.relation != .No { return !verdict.suppress && verdict.relation == .Yes }
-    if may_hold_literal(mut facts, document, value, source, target) { return true }
-    // The left side of `and` only adds `false` or `nil`.
-    if value.kind == .Binary && (operator_kind(document, value) == .ReservedOr || truthy && operator_kind(document, value) == .ReservedAnd) {
+    if may_hold_literal(mut facts, document, value, source, target) || echoes_fit(mut facts, document, value, target) { return true }
+    // If `truthy`, the left side of `and` adds nothing.
+    if value.kind == .Binary && (operator_kind(document, value) == .ReservedOr
+        || operator_kind(document, value) == .ReservedAnd && (truthy || fits_skipped(mut facts, document, source, target)))
+    {
         let count = facts.types.issues.len()
         // The union of the operands does not say that one of them is a literal, which fits more types.
         if check_operands(mut facts, document, value, expected, related, truthy) { return true }
         if count < facts.types.issues.len() || gives_constructor(document, value) { return false }
     }
+    // Without a budget the literals in the value were not looked at.
+    if is_spent(facts.check_budget) { return false }
     report_mismatch(mut facts, document, value, if source == evidence { actual } else { evidence }, expected, related)
     false
 }
@@ -133,7 +105,13 @@ priv fn check_branch(
     check_value(mut facts, document, part, ty, expected, related, truthy)
 }
 
-/// Checks the operands that can be the value of `node`, an `or` or a truthy `and`.
+/// Whether an `and` of type `ty` fits if it gives its left side.
+priv fn fits_skipped(mut facts: Inference, document: Document, ty: TypeId, expected: TypeId) -> bool {
+    let .Some(skipped) = short_circuit(mut facts, document, ty, false) else { return false }
+    checked_subtype(mut facts, document, skipped, expected).relation == .Yes
+}
+
+/// Checks the operands that can be the value of `node`, an `or` or an `and` whose left side fits.
 priv fn check_operands(
     mut facts: Inference, document: Document, node: Node, expected: TypeId, related: Option<u32>, truthy: bool,
 ) -> bool {
@@ -153,7 +131,7 @@ priv fn report_mismatch(mut facts: Inference, document: Document, value: Node, a
     let .Some(want) = type_description(facts.types, document, expected) else { return }
     let .Some(got) = type_description(facts.types, document, actual) else { return }
     if got == want { return }
-    type_problem(mut facts, document, node_span(document, value), "type-mismatch", "Expected '$want', got '$got'.", related)
+    type_problem(mut facts, document, node_span(document, value), .TypeMismatch, "Expected '$want', got '$got'.", related)
 }
 
 /// Whether the value of `expression` can be a table literal in it.
@@ -173,18 +151,30 @@ priv fn gives_constructor(document: Document, expression: Node) -> bool {
     false
 }
 
-priv fn branch_value(mut facts: Inference, document: Document, expression: Node) -> Option<TypeId> {
-    let ty = flow_expression(mut facts, document, expression)?
-    if facts.types.mode == .Strict { facts.branches.insert((expression.first, expression.end), ty) }
-    .Some(ty)
+/// `infer_types`, with the problems that `types.mode` asks for in `issues`.
+priv fn infer_checked(document: Document, move types: LocalTypes) -> LocalTypes {
+    let facts = solve_types(document, move types, false)
+    check_writes(mut facts, document)
+    // The checks consume the uses that these errors point to.
+    report_conflicts(mut facts, document)
+    let needs_fields = find_field_checks(mut facts, document)
+    check_obligations(mut facts, document)
+    generalize_functions(mut facts)
+    // An inferred parameter that nothing binds is `unknown` from here on.
+    facts.answers = Answers {}
+    check_fields(mut facts, document, needs_fields)
+    seal_types(move facts, document, false)
 }
 
 priv fn check_obligations(mut facts: Inference, document: Document) {
     if facts.types.mode == .Nocheck || !document.tree.errors.is_empty() { return }
-    check_returns(mut facts, document)
+    // The other checks need to know which calls give back a literal.
     check_calls(mut facts, document)
+    check_returns(mut facts, document)
     check_symbols(mut facts, document)
+    check_reductions(mut facts, document)
     check_casts(mut facts, document)
+    check_loops(mut facts, document)
     report_module_faults(mut facts, document)
     if facts.types.mode == .Strict { check_properties(mut facts, document) }
     let operators = std.mem.take(mut facts.operators)
@@ -195,13 +185,28 @@ priv fn check_obligations(mut facts: Inference, document: Document) {
     }
 }
 
-/// Aggregate only after applying code-specific policy. A disabled finding cannot consume
-/// the last report slot or cause a spurious truncation marker.
-priv fn checked_report(mut diagnostics: Vec<Diagnostic>, types: LocalTypes, policy: ReportPolicy, move lints: Vec<Diagnostic> = []) {
-    let incomplete = if types.exhausted && types.mode != .Nocheck {
+/// What was found in a document besides its syntax and the use of its names.
+priv struct Findings {
+    /// Type errors.
+    issues: Vec<Diagnostic> = [],
+    lints: Vec<Diagnostic> = [],
+    mode: CheckMode,
+    /// Whether type errors can be missing, as the file is too complex.
+    exhausted: bool = false,
+}
+
+priv fn type_findings(types: LocalTypes, move lints: Vec<Diagnostic> = []) -> Findings {
+    Findings { issues: types.issues.clone(), lints, mode: types.mode, exhausted: types.exhausted }
+}
+
+/// Adds `found` to `diagnostics`, in source order and up to the limit of one report. The policy for each
+/// code applies first, so that nothing that is off takes up room.
+priv fn checked_report(mut diagnostics: Vec<Diagnostic>, move found: Findings, policy: ReportPolicy) {
+    let Findings { issues, lints, mode, exhausted } = move found
+    let incomplete = if exhausted && mode != .Nocheck {
         reported_severity(policy, "incomplete-analysis", .Warning)
     } else { Severity.Off }
-    if policy.file.ignored || (types.issues.is_empty() && lints.is_empty() && incomplete == .Off) { return }
+    if policy.file.ignored || (issues.is_empty() && lints.is_empty() && incomplete == .Off) { return }
     let hidden = Severity.Off
     let cut: Option<ByteSpan> = .None
     if !diagnostics.is_empty() && diagnostics[diagnostics.len() - 1].code == "too-many-errors" {
@@ -213,18 +218,15 @@ priv fn checked_report(mut diagnostics: Vec<Diagnostic>, types: LocalTypes, poli
     if incomplete != .Off {
         diagnostics.push(Diagnostic {
             span: ByteSpan { start: 0, end: 0 },
-            code: "incomplete-analysis",
+            code: problem_name(.IncompleteAnalysis),
             severity: incomplete,
             message: "This file is too complex to be checked completely. Some errors may not be reported.",
             related: .None,
         })
     }
-    for issue in types.issues {
-        let level = reported_severity(policy, issue.code, issue.severity)
-        if level == .Off { continue }
-        let entry = issue.clone()
-        entry.severity = level
-        diagnostics.push(move entry)
+    for issue in move issues {
+        issue.severity = reported_severity(policy, issue.code, issue.severity)
+        if issue.severity != .Off { diagnostics.push(move issue) }
     }
     let compiler_count = diagnostics.len()
     for lint in move lints {
@@ -258,9 +260,25 @@ priv fn checked_report(mut diagnostics: Vec<Diagnostic>, types: LocalTypes, poli
     if !marked { return }
     let .Some(span) = cut else { return }
     let severity = reported_severity(policy, "too-many-errors", hidden)
-    diagnostics.push(Diagnostic { span, code: "too-many-errors", message: "Too many errors; the rest are not shown.", severity, related: .None })
+    diagnostics.push(Diagnostic { span, code: problem_name(.TooManyErrors), message: "Too many errors; the rest are not shown.", severity, related: .None })
 }
 
 priv fn same_problem(a: Diagnostic, b: Diagnostic) -> bool {
     a.span == b.span && a.code == b.code && a.message == b.message
+}
+
+/// Whether a type error among `issues` already says what `lint` does.
+priv fn repeats_type_error(lint: Diagnostic, issues: [Diagnostic]) -> bool {
+    for issue in issues {
+        if issue.span.start >= lint.span.end || issue.span.end <= lint.span.start { continue }
+        match lint.code {
+            "unbalanced-assignments" | "UnbalancedAssignment" if issue.code == "value-count" => return true,
+            "mismatched-arg-count" | "incorrect-standard-library-use" if issue.code == "argument-count" || issue.code == "checked-call"
+                || issue.code == "type-mismatch" || issue.code == "no-matching-overload" || issue.code == "unknown-property"
+                || issue.code == "cannot-call" || issue.code == "property-access" => return true,
+            "deprecated" | "DeprecatedApi" if issue.code == "unknown-property" && issue.span.end == lint.span.end => return true,
+            _ => {},
+        }
+    }
+    false
 }

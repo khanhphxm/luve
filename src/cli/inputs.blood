@@ -5,6 +5,9 @@ priv const MAX_COMMAND_SOURCE_BYTES: u64 = 16_777_216
 /// How large the files that one command replaces may be together, as all are held at once.
 priv const MAX_REPLACED_BYTES: u64 = 134_217_728
 
+/// How many files a thread finds at a time. They are likely to be in the same few directories.
+priv const LOCATED_TOGETHER: u64 = 64
+
 /// Why a command could not be carried out, as it is shown.
 priv struct CommandError {
     message: str,
@@ -34,14 +37,18 @@ priv struct ProjectSelection {
     root: str,
     /// Files and directories, each `root` or below it, without repetition.
     paths: Vec<str>,
+    /// Reports name files from here.
+    base: str,
 }
 
-/// What `format --check` looks at. All paths are absolute, and without links.
-priv struct CheckSelection {
-    /// The files named one by one, without repetition.
-    files: Vec<str>,
+/// What `luve format` was given, as far as it could be found.
+priv struct FormatSelection {
+    /// The files named one by one, in that order.
+    files: Vec<NamedFile>,
     /// Where to look for more. `paths` is never empty.
     searches: Vec<ProjectSelection>,
+    /// Why there is no more. An error in one of `files` comes before it.
+    refusal: Option<CommandError>,
 }
 
 priv struct LocatedPath {
@@ -53,11 +60,12 @@ priv struct LocatedPath {
 priv struct NamedFile {
     name: str,
     path: str,
+    stat: std.sys.Stat,
 }
 
 /// The files that a command is to replace, as far as they could be found.
 priv struct FilesToReplace {
-    /// Each once, in the order in which they were named.
+    /// Each once: those that were named, in that order, and then those that were found.
     files: Vec<NamedFile>,
     /// Why there are no more. An error in one of `files` comes before it.
     refusal: Option<CommandError>,
@@ -67,9 +75,9 @@ priv fn command_error(path: str, reason: str) -> CommandError {
     CommandError { message: "$path: $reason" }
 }
 
-/// Finds `paths` below `root`, or below `cwd` if it is `.None`. `cwd` is absolute, and the others are
-/// relative to it.
-priv fn select_in_project(cwd: str, root: Option<str>, paths: [str]) -> ProjectSelection
+/// Finds `paths` below `root`, or below the `project_directory` of `cwd` if it is `.None`. `cwd` is
+/// absolute, and the others are relative to it.
+priv fn select_in_project(cwd: str, root: Option<str>, paths: [str], home: str = "") -> ProjectSelection
     needs { std.sys.Fs }
     fails { CommandError }
 {
@@ -78,6 +86,8 @@ priv fn select_in_project(cwd: str, root: Option<str>, paths: [str]) -> ProjectS
     if directory.stat.kind != .Dir {
         fail command_error(named, "is not a directory")
     }
+    let base = directory.path.clone()
+    if root.is_none() { directory.path = project_directory(base, home) }
     let selected: Vec<str> = []
     for path in paths {
         let located = locate_operand(cwd, path)?
@@ -86,28 +96,8 @@ priv fn select_in_project(cwd: str, root: Option<str>, paths: [str]) -> ProjectS
         }
         add_root(mut selected, located.path)
     }
-    ProjectSelection { root: directory.path, paths: selected }
-}
-
-/// Sorts out what `format --check` was given. A directory below `cwd` is searched as part of it, so
-/// that the project's settings apply, and any other on its own.
-priv fn select_to_check(cwd: str, paths: [str]) -> CheckSelection needs { std.sys.Fs } fails { CommandError } {
-    let project = ProjectSelection { root: locate_operand(cwd, ".")?.path, paths: [] }
-    let selection = CheckSelection { files: [], searches: [] }
-    for path in paths {
-        let located = locate_operand(cwd, path)?
-        if located.stat.kind == .File {
-            add_root(mut selection.files, located.path)
-        } else if located.path == project.root || is_below(located.path, project.root) {
-            add_root(mut project.paths, located.path)
-        } else {
-            selection.searches.push(ProjectSelection { root: located.path.clone(), paths: [located.path] })
-        }
-    }
-    if !project.paths.is_empty() {
-        selection.searches.push(project)
-    }
-    selection
+    if selected.is_empty() && base != directory.path { selected.push(base.clone()) }
+    ProjectSelection { root: directory.path, paths: selected, base }
 }
 
 /// Finds the file or directory at `path`, relative to `cwd`. A link may lead to a directory, but not
@@ -132,6 +122,9 @@ priv fn locate_operand(cwd: str, path: str) -> LocatedPath needs { std.sys.Fs } 
 }
 
 priv fn read_stdin_source() -> SourceText needs { std.sys.Fs, std.sys.Stdio } fails { CommandError } {
+    if std.sys.Stdio.is_tty(0) {
+        std.sys.Stdio.eprintln("luve: reading what you type until Ctrl-D, as no file was named; --help shows more")
+    }
     let bytes = std.sys.Stdio.read_all_bytes(MAX_COMMAND_SOURCE_BYTES) catch {
         std.sys.IoError { kind, .. } => fail command_error(
             "<stdin>",
@@ -144,7 +137,7 @@ priv fn read_stdin_source() -> SourceText needs { std.sys.Fs, std.sys.Stdio } fa
 
 /// Reads the file at `path`, relative to `cwd`.
 priv fn read_source_file(cwd: str, path: str) -> SourceFile needs { std.sys.Fs } fails { CommandError } {
-    open_source_file(path, locate_file(cwd, path)?.path, .ReadNonBlockNoFollow)?
+    open_source_file(path, locate_file(cwd, path)?.path)?
 }
 
 /// How many threads work on files at once if they mostly call the system, which more would slow down.
@@ -160,64 +153,197 @@ priv fn locate_file(cwd: str, path: str) -> LocatedPath needs { std.sys.Fs } fai
     located
 }
 
-/// Finds the files at `paths`, relative to `cwd`, that are to be replaced. A file named twice counts
-/// once.
-priv fn find_files_to_replace(cwd: str, paths: [str]) -> FilesToReplace
+/// `locate_operand` for one of many files, which asks the system once about each directory above them.
+/// `directories` maps the paths of those passed so far to where they are.
+priv fn locate_near(mut directories: Map<str, str>, cwd: str, path: str) -> LocatedPath
+    needs { std.sys.Fs }
+    fails { CommandError }
+{
+    let full = if path.starts_with("/") { path.clone() } else { std.path.join(cwd, path) }
+    let found: Option<LocatedPath> = try {
+        let stat = std.sys.Fs.lstat(full)?
+        if stat.kind == .File {
+            let directory = resolve_directory(mut directories, std.path.parent(full)?)?
+            .Some(LocatedPath { path: std.path.join(directory, std.path.file_name(full)?), stat })
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } | std.NotFound { .. } => .None,
+    }
+    // Otherwise it is a directory, or this finds out what is wrong with it.
+    found ?? locate_operand(cwd, path)?
+}
+
+priv fn resolve_directory(mut directories: Map<str, str>, path: str) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.NotFound }
+{
+    if directories.lookup(path) is .Some(known) {
+        return known
+    }
+    let name = std.path.file_name(path) ?? ".."
+    let found = if name != "." && name != ".." && std.sys.Fs.lstat(path)?.kind == .Dir {
+        std.path.join(resolve_directory(mut directories, std.path.parent(path)?)?, name)
+    } else {
+        std.sys.Fs.resolve(path)?
+    }
+    directories.insert(path.clone(), found.clone())
+    found
+}
+
+/// Finds what `luve format` was given. `paths` are relative to `cwd`, which is absolute, and `base` is
+/// where that is without links. A directory below the project directory is searched as part of it, so that
+/// the project's settings apply, and any other as part of its own project.
+priv fn select_to_format(cwd: str, base: str, paths: [str], home: str = "") -> FormatSelection
     needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks }
 {
-    let located: Vec<Result<LocatedPath, CommandError>> = std.tasks.for_n_bounded(paths.len(), file_worker_count()) { i =>
-        try locate_file(cwd, paths[i])
+    let batches: Vec<Vec<Result<LocatedPath, CommandError>>> = std.tasks.for_n_bounded(
+        (paths.len() + LOCATED_TOGETHER - 1) / LOCATED_TOGETHER,
+        file_worker_count(),
+    ) { batch =>
+        let first = batch * LOCATED_TOGETHER
+        let directories: Map<str, str> = Map.new()
+        [try locate_near(mut directories, cwd, path) for path in paths[first..std.num.min(first + LOCATED_TOGETHER, paths.len())]]
     }
-    let found = FilesToReplace { files: [], refusal: .None }
-    let seen: Set<std.sys.FileId> = Set.new()
-    let total: u64 = 0
+    let located: Vec<Result<LocatedPath, CommandError>> = []
+    for batch in move batches {
+        located.append_move(move batch)
+    }
+    let project = project_directory(base, home)
+    let selection = FormatSelection { files: [], searches: [], refusal: .None }
+    let inside: Vec<str> = []
     let at: u64 = 0
     for result in move located {
         let LocatedPath { path, stat } = result? catch {
             CommandError { message } => {
-                found.refusal = .Some(CommandError { message })
+                selection.refusal = .Some(CommandError { message })
                 break
             },
         }
         let name = paths[at].clone()
         at += 1
+        if stat.kind != .Dir {
+            selection.files.push(NamedFile { name, path, stat })
+        } else if path == project || is_below(path, project) {
+            add_root(mut inside, path)
+        } else {
+            selection.searches.push(ProjectSelection { root: project_directory(path, home), paths: [path], base: base.clone() })
+        }
+    }
+    if !inside.is_empty() {
+        selection.searches.push(ProjectSelection { root: project.clone(), paths: inside, base: base.clone() })
+    }
+    selection
+}
+
+/// The Luau files in `searches`. One can be there twice.
+priv fn search_sources_to_format(searches: [ProjectSelection]) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, ConfigFiles }
+    fails { CommandError }
+{
+    let paths: Vec<str> = []
+    // Otherwise the links in a root would be followed again for each directory.
+    let memory = new_project_memory()
+    defer std.sync.Shared.release_mutex(move memory)
+    for search in searches {
+        let found = try {
+            provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+                select_sources(nothing_open()?, search.root, search.paths, file_worker_count())?
+            }
+        } catch {
+            AnalysisError { message } => fail CommandError { message },
+        }
+        if !found.unread.is_empty() { fail command_error(found.unread[0], "cannot be read") }
+        paths.append_move(std.mem.take(mut found.paths))
+    }
+    paths
+}
+
+/// The files at `paths`, which a search found, by the names that lists show in `project`.
+priv fn found_files(project: str, paths: [str]) -> Vec<NamedFile>
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks }
+    fails { CommandError }
+{
+    let stats: Vec<Result<std.sys.Stat, std.sys.IoError>> = std.tasks.for_n_bounded(paths.len(), file_worker_count()) { i =>
+        try std.sys.Fs.lstat(paths[i])
+    }
+    let files: Vec<NamedFile> = []
+    for found in move stats {
+        let path = paths[files.len()].clone()
+        let name: str = listed_path(project, path).to_owned()
+        let stat = found? catch {
+            std.sys.IoError { kind, .. } => fail command_error(name, kind.message()),
+        }
+        files.push(NamedFile { name, path, stat })
+    }
+    files
+}
+
+/// Which of `files` are to be replaced, if `refusal` does not say why none is. One that is there twice
+/// counts once.
+priv fn files_to_replace(move files: Vec<NamedFile>, move refusal: Option<CommandError>) -> FilesToReplace {
+    let chosen = FilesToReplace { files: [], refusal }
+    let seen: Set<std.sys.FileId> = Set.new()
+    let total: u64 = 0
+    for file in move files {
         // One without an id is refused when it is read.
-        if stat.file_id() is .Some(id) && !seen.insert(id) {
+        if file.stat.file_id() is .Some(id) && !seen.insert(id) {
             continue
         }
-        found.files.push(NamedFile { name, path })
-        total += stat.len
+        total += file.stat.len
+        chosen.files.push(file)
         if total > MAX_REPLACED_BYTES {
-            found.refusal = .Some(CommandError {
-                message: "the files are larger than ${MAX_REPLACED_BYTES / 1_048_576} MiB together",
+            chosen.refusal = .Some(CommandError {
+                message: "the files are larger than ${MAX_REPLACED_BYTES / 1_048_576} MiB together; format fewer at once",
             })
             break
         }
     }
-    found
+    chosen
 }
 
-/// Reads the file at `path`, which the user calls `name`. Opening with `.ReadWriteNoFollow` is for one
-/// that is to be replaced: it changes nothing, but fails if the file is read-only. It is then also
-/// refused if it has another name, which would keep the old text.
-priv fn open_source_file(name: str, path: str, how: std.sys.OpenHow) -> SourceFile
+/// Reads the file at `path`, which the user calls `name`.
+priv fn open_source_file(name: str, path: str) -> SourceFile needs { std.sys.Fs } fails { CommandError } {
+    let fd = open_operand(name, path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (stat, bytes) = read_operand(name, fd)?
+    SourceFile { path: path.clone(), stat, text: split_source_text(name, bytes, stat.file_id())? }
+}
+
+/// Reads the file at `path`, which the user calls `name`, and leaves it open for writing. Changes nothing,
+/// but fails if it is read-only, or if it has another name, which would keep the old text.
+priv fn open_to_replace(name: str, path: str) -> (SourceFile, std.os.Fd) needs { std.sys.Fs } fails { CommandError } {
+    let fd = open_operand(name, path, .ReadWriteNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let (stat, bytes) = read_operand(name, fd)?
+    if stat.nlink != 1 {
+        fail command_error(name, "has several hard links, so it is not replaced")
+    }
+    let file = SourceFile { path: path.clone(), stat, text: split_source_text(name, bytes, stat.file_id())? }
+    (file, move fd)
+}
+
+priv fn open_operand(name: str, path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { CommandError } {
+    std.sys.Fs.open(path, how) catch {
+        std.sys.IoError { kind, .. } => fail command_error(name, kind.message()),
+    }
+}
+
+priv fn read_operand(name: str, fd: std.os.Fd) -> (std.sys.Stat, std.bytes.Bytes)
     needs { std.sys.Fs }
     fails { CommandError }
 {
-    let (stat, bytes) = read_regular(path, how) catch {
+    let (stat, bytes) = read_open_file(fd) catch {
         std.sys.IoError { kind, .. } => fail command_error(name, kind.message()),
     }
     if bytes.len() > MAX_COMMAND_SOURCE_BYTES {
         fail command_error(name, too_large())
     }
-    let id = stat.file_id()
-    if id.is_none() {
+    if stat.file_id().is_none() {
         fail command_error(name, "cannot be told apart from other files")
     }
-    if how == .ReadWriteNoFollow && stat.nlink != 1 {
-        fail command_error(name, "has several hard links, so it is not replaced")
-    }
-    SourceFile { path: path.clone(), stat, text: split_source_text(name, bytes, id)? }
+    (stat, bytes)
 }
 
 /// The regular file at `path`, up to one byte more than a source may have.

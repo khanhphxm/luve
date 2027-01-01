@@ -1,25 +1,46 @@
-namespace studio_api
+namespace roblox_api
 
-/// Keep the snapshot reproducible without downloading an API or executing a project at build time.
+priv const USAGE: str = """
+    Brings the bundled Roblox API and its documentation up to date. Run it here, in tools/api:
+
+      blood run -- update                Take the newest release of Studio, check it, rewrite api_data.blood and
+                                         doc_data.blood in src/roblox, and print what changed in the API
+      blood run -- update accept-loss    The same, even if many classes or members are gone
+    """
+
+priv const API_DATA: str = "../../src/roblox/api_data.blood"
+priv const DOC_DATA: str = "../../src/roblox/doc_data.blood"
+
+/// The build for macOS has no dump, and `versionQTStudio` still answers with a build of 2023.
+priv const NEWEST: str = "https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64"
+priv const DOCS_REPOSITORY: str = "https://github.com/JohnnyMorganz/luau-lsp"
+
+/// The dump and the documentation have about 8 MB each.
+priv const MAX_DOWNLOAD: u64 = 67_108_864
+priv const COMMAND_BUDGET_NS: u64 = 300_000_000_000
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() != 3 {
-            std.sys.Stdio.eprintln("usage: studio-api version-GUID version-number API-Dump.json")
+        let accept_loss = args.len() == 2 && args[1] == "accept-loss"
+        if args.is_empty() || args[0] != "update" || args.len() > 1 && !accept_loss {
+            std.sys.Stdio.eprintln(USAGE)
             return 2
         }
         try {
-            let text = std.sys.Fs.read(args[2])?
-            let result = snapshot(args[0], args[1], text)?
-            std.sys.Stdio.write_out(result)?
+            std.sys.Stdio.write_out(update(accept_loss)?)?
             0
         } catch {
-            BadSnapshot { .. } => {
-                std.sys.Stdio.eprintln("invalid or unsupported Studio snapshot")
+            Refused { why } => {
+                std.sys.Stdio.eprintln("nothing was written: $why")
                 1
             }
             std.json.Bad { .. } => {
-                std.sys.Stdio.eprintln("invalid Studio JSON or missing field")
+                std.sys.Stdio.eprintln("nothing was written: a download is not the JSON it should be, or is cut off")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("nothing was written: a text is not UTF-8")
                 1
             }
             std.sys.IoError { path, .. } => {
@@ -30,218 +51,61 @@ pub fn main() -> u8 {
     }
 }
 
-@derive(Copy)
-priv struct BadSnapshot {}
+/// Writes only once every input has passed. Returns what changed.
+priv fn update(accept_loss: bool) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Refused, std.json.Bad, std.Malformed, std.sys.IoError }
+{
+    let old_api = std.sys.Fs.read_text(API_DATA)?
+    let old_docs = std.sys.Fs.read_text(DOC_DATA)?
+    let had = stored_text(old_api, "STUDIO_VERSION: str = \"", "\"")?
 
-@derive(std.Json)
-priv struct ApiType {
-    @std.Json(rename: "Name")
-    name: str,
-    @std.Json(rename: "Category")
-    category: str,
-}
+    let newest = output_of("curl", download_arguments(NEWEST))?
+    let release = std.json.Cursor.new(newest)
+    let build = release.field("clientVersionUpload")?.as_str()?
+    let version = release.field("version")?.as_str()?
+    check_build(build)?
+    check_newer(had, version)?
+    let dump = output_of("curl", download_arguments("https://setup.rbxcdn.com/$build-API-Dump.json"))?
+    let api = snapshot(build, version.clone(), dump)?
 
-priv fn snapshot(build: str, version: str, bytes: [u8]) -> str fails { std.json.Bad, BadSnapshot } {
-    if !build.starts_with("version-") || build.len() != 24 || version.is_empty() { fail BadSnapshot {} }
-    for i in 8..build.len() {
-        let c = build.byte(i)
-        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { fail BadSnapshot {} }
-    }
-    for i in 0..version.len() {
-        let c = version.byte(i)
-        if !(c >= '0' && c <= '9' || c == '.') { fail BadSnapshot {} }
-    }
-    let root = std.json.Cursor.new(bytes)
-    let classes = root.field("Classes")?
-    let known: Vec<ApiClass> = []
-    let places: Map<str, u64> = Map.new()
-    while classes.next_elem()? is .Some(class) {
-        let name = column(class, "Name")?
-        let base = column(class, "Superclass")?
-        let tags = tag_list(class)?
-        let bits: u64 = 0
-        if tags.contains("Service") { bits += 1 }
-        if tags.contains("NotCreatable") { bits += 2 }
-        if tags.contains("Deprecated") { bits += 4 }
-        let parent = if base == "<<<ROOT>>>" { "" } else { base }
-        let list = class.field("Members")?
-        let members: Vec<ApiMember> = []
-        while list.next_elem()? is .Some(member) {
-            if api_member(member)? is .Some(found) { members.push(move found) }
-        }
-        places.insert(name.clone(), known.len())
-        known.push(ApiClass { name, parent, bits, members })
-    }
-    let rows: Vec<str> = []
-    let services: Vec<str> = []
-    for class in known {
-        let row = "${class.name}|${class.parent}|${class.bits}"
-        for member in class.members {
-            let flags = member.flags
-            if declares(known, places, class.parent, member.name) { flags += 256 }
-            row.push(";${member.label}$flags|${member.name}|${member.types}")
-        }
-        rows.push(move row)
-        // A service is also a field of the data model, unless a member there has its name.
-        if class.bits & 1 != 0 && !declares(known, places, "DataModel", class.name) {
-            services.push("${class.name}|${class.parent}")
-        }
-    }
-    let enums = root.field("Enums")?
-    let items: Vec<str> = []
-    while enums.next_elem()? is .Some(entry) {
-        let row = column(entry, "Name")?
-        let list = entry.field("Items")?
-        row.push("|")
-        let more = false
-        while list.next_elem()? is .Some(item) {
-            if more { row.push("|") }
-            more = true
-            row.push(column(item, "Name")?)
-        }
-        items.push(move row)
-    }
-    let text = "namespace luve\n\n// Studio API facts: https://setup.rbxcdn.com/$build-API-Dump.json\n\n"
-    text.push("priv const STUDIO_BUILD: str = \"$build\"\npriv const STUDIO_VERSION: str = \"$version\"\n")
-    emit(mut text, "CLASS", move rows)?
-    emit(mut text, "SERVICE", move services)?
-    emit(mut text, "ENUM", move items)?
+    let heads = std.text.from_utf8(output_of("git", ["ls-remote", DOCS_REPOSITORY, "refs/heads/main"])?)?
+    let commit = heads.split("\t")[0]
+    let docs = output_of("curl", download_arguments("https://raw.githubusercontent.com/JohnnyMorganz/luau-lsp/$commit/scripts/api-docs/en-us.json"))?
+    let rows = catalog(docs)?
+
+    let text = "Roblox API $had -> $version\n\n"
+    text.push(api_changes(old_api, api, accept_loss)?)
+    text.push(doc_changes(old_docs, rows, accept_loss)?)
+    // A later commit with the same texts is no reason to touch the file.
+    let new_docs = if doc_rows(old_docs)? == rows { old_docs } else { doc_source(commit, std.enc.hex_32(std.crypto.sha256(docs)), rows)? }
+    std.sys.write_text(API_DATA, api_source(api))?
+    std.sys.write_text(DOC_DATA, new_docs)?
     text
 }
 
-priv fn emit(mut out: str, group: str, move rows: Vec<str>) fails { BadSnapshot } {
-    if rows.is_empty() { fail BadSnapshot {} }
-    rows.sort_by({ a, b =>
-        let x = a.find("|") ?? a.len()
-        let y = b.find("|") ?? b.len()
-        std.text.cmp(a[..x], b[..y])
-    })
-    out.push("\npriv const ${group}_ROWS: ApiRows = ApiRows {\n    text: r##\"")
-    out.push(std.text.join(rows, "\n"))
-    out.push("\"##,\n}\n")
-}
-
-priv struct ApiClass {
-    name: str,
-    parent: str,
-    bits: u64,
-    members: Vec<ApiMember>,
-}
-
-priv struct ApiMember {
-    label: str,
-    flags: u64,
-    name: str,
-    types: str,
-}
-
-/// Whether `class` or any of its ancestors has a row for the member `name`.
-priv fn declares(known: Vec<ApiClass>, places: Map<str, u64>, class: str, name: str) -> bool {
-    let above: view str = class
-    while places.lookup(above) is .Some(place) {
-        for member in known[place].members { if member.name == name { return true } }
-        above = known[place].parent
-    }
-    false
-}
-
-priv fn column(obj: std.json.Cursor, key: str) -> str fails { std.json.Bad, BadSnapshot } {
-    let text = obj.field(key)?.as_str()?
-    safe_column(text)?
-    text
-}
-
-priv fn safe_column(text: str) fails { BadSnapshot } {
-    if text.is_empty() || text.contains("|") || text.contains(";") || text.contains("\"##") { fail BadSnapshot {} }
-    for i in 0..text.len() { if text.byte(i) < 32 { fail BadSnapshot {} } }
-}
-
-priv fn tag_list(obj: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
-    if obj.opt_field("Tags")? is .Some(tags) { tags.decode<Vec<str>>()? } else { [] }
-}
-
-priv fn level(value: str) -> u64 fails { BadSnapshot } {
-    match value {
-        "None" => 0,
-        "LocalUserSecurity" => 1,
-        "PluginSecurity" => 2,
-        "RobloxScriptSecurity" => 3,
-        "RobloxSecurity" => 4,
-        "NotAccessibleSecurity" => 5,
-        _ => fail BadSnapshot {},
+priv fn check_newer(had: str, version: str) fails { Refused } {
+    let old = version_numbers(had)?
+    let new = version_numbers(version)?
+    for i in 0..old.len() {
+        if new[i] > old[i] { return }
+        if new[i] < old[i] { fail Refused { why: "$version is older than $had, which is bundled" } }
     }
 }
 
-priv fn api_member(member: std.json.Cursor) -> Option<ApiMember> fails { std.json.Bad, BadSnapshot } {
-    let security = member.field("Security")?
-    let tags = tag_list(member)?
-    if tags.contains("NotScriptable") { return .None }
-    let (read, write) = if security.kind()? is .Object {
-        (level(security.field("Read")?.as_str()?)?, level(security.field("Write")?.as_str()?)?)
-    } else {
-        let required = level(security.as_str()?)?
-        (required, required)
-    }
-    if read >= 4 && write >= 4 { return .None }
-    let flags = read + (if tags.contains("ReadOnly") { 7 } else { write }) * 8
-    if tags.contains("Deprecated") { flags += 64 }
-    if tags.contains("Hidden") { flags += 128 }
-    let label = match member.field("MemberType")?.as_str()? {
-        "Property" => "P",
-        "Event" => "E",
-        "Function" => "F",
-        "Callback" => "C",
-        _ => fail BadSnapshot {},
-    }
-    let name = column(member, "Name")?
-    if label == "P" {
-        let types = type_name(member.field("ValueType")?.decode<ApiType>()?)?
-        return .Some(ApiMember { label, flags, name, types })
-    }
-    let types = ""
-    if member.opt_field("ReturnType")? is .Some(result) {
-        if result.kind()? is .Array {
-            types.push("(")
-            let list = result
-            let comma = false
-            while list.next_elem()? is .Some(item) {
-                if comma { types.push(",") }
-                types.push(type_name(item.decode<ApiType>()?)?)
-                comma = true
-            }
-            types.push(")")
-        } else { types.push(type_name(result.decode<ApiType>()?)?) }
-    } else { types.push("()") }
-    let params = member.field("Parameters")?
-    while params.next_elem()? is .Some(param) {
-        let key = column(param, "Name")?
-        let ty = type_name(param.field("Type")?.decode<ApiType>()?)?
-        types.push("|$key|$ty")
-        if !ty.ends_with("?") && !ty.starts_with("...") && ty != "any" && param.opt_field("Default")?.is_some() { types.push("?") }
-    }
-    .Some(ApiMember { label, flags, name, types })
+priv fn download_arguments(url: str) -> Vec<str> {
+    // `-q` must come first, or curl reads the user's configuration file.
+    ["-q", "--silent", "--show-error", "--fail", "--proto", "=https", "--retry", "2", "--max-time", "120", "--url", url.clone()]
 }
 
-priv fn type_name(ty: ApiType) -> str fails { BadSnapshot } {
-    safe_column(ty.name)?
-    let optional = ty.name.ends_with("?")
-    let name = if optional { ty.name[..ty.name.len() - 1].clone() } else { ty.name.clone() }
-    let text = if ty.category == "Enum" { "Enum.$name" } else {
-        match name {
-            "int" | "int64" | "float" | "double" => "number",
-            "bool" => "boolean",
-            "null" => "()",
-            "ContentId" | "BinaryString" => "string",
-            "CoordinateFrame" => "CFrame",
-            "Function" => "(...any) -> ...any",
-            "Array" => "{any}",
-            "Map" => "{[any]:any}",
-            "Dictionary" => "{[string]:any}",
-            "Variant" => "any",
-            "Tuple" => "...any",
-            _ => name,
-        }
+/// What `program` prints. The failure has its complaint.
+priv fn output_of(program: str, move args: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { Refused } {
+    let command = std.sys.command(program)
+    command.args = args
+    std.sys.timeout(mut command, COMMAND_BUDGET_NS)
+    let output = std.sys.run_bytes(command, MAX_DOWNLOAD) catch { _ => fail Refused { why: "cannot run $program" } }
+    if output.timed_out || output.truncated || output.status != .Code(0) {
+        let said = std.text.from_utf8(output.stderr) ?? ""
+        fail Refused { why: "$program failed: ${said.trim()}" }
     }
-    if optional && text != "any" { text.push("?") }
-    text
+    output.stdout
 }

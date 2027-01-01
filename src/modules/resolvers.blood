@@ -1,0 +1,145 @@
+namespace luve
+
+/// The most files that the resolvers of one list look through.
+priv const MAX_NAMED_FILES: u64 = 65_536
+
+priv enum NamedModule {
+    /// No settings say what names lead to.
+    Unconfigured,
+    Found(str),
+    Missing,
+    /// Several files fit, so none is taken.
+    Ambiguous,
+}
+
+/// What `import` names, if it is neither a path nor an instance.
+priv fn module_name_in(import: Import) -> Option<str> {
+    match import {
+        .Named(name) => .Some(name.clone()),
+        // Luau takes `\\` in a path for `/`.
+        .Path(path) if !path.starts_with("@") && !is_relative_path(path.replace("\\", "/")) => .Some(path.clone()),
+        _ => .None,
+    }
+}
+
+/// The module that the settings of the file at `importer`, below `root`, give for `name`. The first
+/// resolver that knows a file decides.
+priv fn find_named(
+    roots: [str], documents: std.SecureMap<str, Document>, root: str, importer: str, name: str, strict: bool,
+) -> NamedModule needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let project = try { load_settings(documents, root, importer)? } catch { e => fail location_error(e) }
+    let .Some(at) = file_settings(project, importer).resolvers else { return .Unconfigured }
+    let .Some(resolvers) = source_patch(project, at).resolvers else { return .Unconfigured }
+    if resolvers.is_empty() { return .Unconfigured }
+    if name.is_empty() || name.len() > MAX_SPECIFIER_BYTES || name.contains("\0") || name.contains("\\") { return .Missing }
+    let layer: view ProjectLayer = project.layers[at.layer.to_u64()]
+    for i in 0..resolvers.len() {
+        let paths = match resolvers[i] {
+            .Pattern { pattern, paths } => pattern_paths(root, layer.directory, pattern, paths, name),
+            .Name { .. } => named_files(documents, root, "${layer.path}\n${at.patch}\n$i", name)?,
+        }
+        let found: Option<str> = .None
+        let single = true
+        for path in paths {
+            if !reachable(root, path, strict)? { continue }
+            if !add_candidate(roots, documents, path, mut found, strict)? { single = false }
+        }
+        if !single { return .Ambiguous }
+        if found is .Some(uri) { return .Found(uri) }
+    }
+    .Missing
+}
+
+/// The files that `name` leads to by way of `pattern`, whether or not they are there.
+priv fn pattern_paths(root: str, directory: str, pattern: str, paths: [str], name: str) -> Vec<str> {
+    let parts = pattern.split("*")
+    let stands_for = ""
+    if parts.len() == 1 {
+        if name != pattern { return [] }
+    } else {
+        let fixed = parts[0].len() + parts[1].len()
+        if name.len() <= fixed || !name.starts_with(parts[0]) || !name.ends_with(parts[1]) { return [] }
+        stands_for = name[parts[0].len()..name.len() - parts[1].len()].clone()
+        if stands_for.split("/").any({ part => part.is_empty() || part == "." || part == ".." }) { return [] }
+    }
+    let found: Vec<str> = []
+    for path in paths {
+        let full = project_path(directory, path.replace("*", stands_for))
+        if is_below(full, root) && source_file_name(full) && !found.contains(full) { found.push(full) }
+    }
+    found
+}
+
+/// The files called `name` among those that a resolver includes. `key` says which one: its
+/// configuration, its patch and its place in the list, with a line break between them.
+priv fn named_files(documents: std.SecureMap<str, Document>, root: str, key: str, name: str) -> Vec<str>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let .Names(found) = config_answer_for(documents, root, .Names(key.clone()), name) else { assert false }
+    (found?).lookup(name) ?? []
+}
+
+/// Every file that the resolver `key` includes, by name.
+priv fn index_names(documents: std.SecureMap<str, Document>, root: str, key: str) -> Map<str, Vec<str>>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let parts = key.split("\n")
+    let (config, patch, place) = (parts[0].clone(), parse_index(parts[1]), parse_index(parts[2]))
+    let project = try { load_project(documents, root, config)? } catch { e => fail location_error(e) }
+    let at = SettingSource { layer: (project.layers.len() - 1).to_u32(), patch: patch.to_u32() }
+    let names: Map<str, Vec<str>> = Map.new()
+    let resolvers = source_patch(project, at).resolvers ?? []
+    if place >= resolvers.len() { return names }
+    let .Name { include } = resolvers[place] else { return names }
+    let directory: view str = project.layers[at.layer.to_u64()].directory
+    let pending: Vec<str> = [directory.to_owned()]
+    let left = MAX_NAMED_FILES
+    while pending.try_pop() is .Some(current) {
+        // So that a file that comes or goes is noticed, see `ProjectMemory`.
+        let _ = (try std.sys.Fs.stat(current)).is_ok()
+        for entry in list_below(root, current)? {
+            let path = child_path(current, entry.name)
+            if entry.kind == .Dir {
+                if entry.name != ".git" { pending.push(path) }
+                continue
+            }
+            if left == 0 { fail .Limit }
+            left -= 1
+            if entry.kind == .File { index_name(mut names, directory, include, path) }
+        }
+    }
+    // Open files need not be on disk yet.
+    for document in documents.values_view() {
+        if document.path is .Some(path) && is_below(path, directory) { index_name(mut names, directory, include, path) }
+    }
+    names
+}
+
+priv fn index_name(mut names: Map<str, Vec<str>>, directory: str, include: [str], path: str) {
+    if !source_file_name(path) || definition_file_name(path) || !matches_path(include, path_below(directory, path)) { return }
+    let .Some(module) = module_path(path) else { return }
+    let name = std.path.file_name_view(module) ?? ""
+    let known = names.lookup(name) ?? []
+    if known.contains(path) { return }
+    known.push(path.clone())
+    names.insert(name.to_owned(), known)
+}
+
+priv fn parse_index(text: str) -> u64 {
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } => assert false,
+        std.Overflow { .. } => assert false,
+    }
+}
+
+/// What the settings say of `name` in the file `importer`.
+priv fn named_answer(roots: [str], documents: std.SecureMap<str, Document>, importer: str, name: str) -> Option<NamedModule>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let path = workspace_path(roots, file_path(importer)?)?
+    let root = roots[enclosing_root(roots, path)?]
+    .Some(find_named(roots, documents, root, path, name, true)?)
+}

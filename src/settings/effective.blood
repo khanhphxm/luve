@@ -15,12 +15,14 @@ priv fn source_patch(project: ProjectSettings, at: SettingSource) -> view Settin
     rule.settings
 }
 
+@derive(Eq)
 priv struct FileSettings {
     environment: Environment = .Auto,
     included: bool = true,
     excluded: bool = false,
     ignored: bool = false,
-    definitions: Option<SettingSource> = .None,
+    /// Whose lists of definitions apply, in this order. Those of an override add to what came before.
+    definitions: Vec<SettingSource> = [],
     documentation: Option<SettingSource> = .None,
     disabled_globals: Option<SettingSource> = .None,
     api_version: Option<SettingSource> = .None,
@@ -31,6 +33,9 @@ priv struct FileSettings {
     auto_generate: bool = false,
     include_non_scripts: bool = true,
     scope: IndexScope = .Auto,
+    resolvers: Option<SettingSource> = .None,
+    line_width: u32 = 100,
+    indent: FormatIndent = .Auto,
     rules: Vec<SettingSource> = [],
     lint: Vec<SettingSource> = [],
 }
@@ -58,7 +63,10 @@ priv fn file_settings(project: ProjectSettings, path: str) -> FileSettings {
             if patch.include is .Some(list) { result.included = relative is .Some(name) && matches_path(list, name) }
             if patch.exclude is .Some(list) { result.excluded = relative is .Some(name) && matches_path(list, name) }
             if patch.ignore is .Some(list) { result.ignored = relative is .Some(name) && matches_path(list, name) }
-            if patch.definitions.is_some() { result.definitions = .Some(source) }
+            if patch.definitions.is_some() {
+                if j == 0 { result.definitions.clear() }
+                result.definitions.push(source)
+            }
             if patch.documentation.is_some() { result.documentation = .Some(source) }
             if patch.disabled_globals.is_some() { result.disabled_globals = .Some(source) }
             if patch.api_version.is_some() { result.api_version = .Some(source) }
@@ -68,6 +76,9 @@ priv fn file_settings(project: ProjectSettings, path: str) -> FileSettings {
             if patch.output.is_some() { result.output = .Some(source) }
             if patch.auto_generate is .Some(value) { result.auto_generate = value }
             if patch.include_non_scripts is .Some(value) { result.include_non_scripts = value }
+            if patch.resolvers.is_some() { result.resolvers = .Some(source) }
+            if patch.line_width is .Some(value) { result.line_width = value }
+            if patch.indent is .Some(value) { result.indent = value }
             if !patch.severity.is_empty() { result.rules.push(source) }
             if patch.lint.is_some() { result.lint.push(source) }
         }
@@ -92,37 +103,76 @@ priv fn set_severity(project: ProjectSettings, settings: FileSettings, code: str
     .None
 }
 
+/// Finds the paths in `file`, the configuration in `directory`, that nothing may be read from.
 priv fn validate_project(file: ProjectFile, root: str, directory: str) fails { SettingsError } {
-    validate_patch(file.settings, root, directory)?
-    for rule in file.overrides {
-        for pattern in rule.files { validate_glob(pattern)? }
-        validate_patch(rule.settings, root, directory)?
-    }
-}
-
-priv fn validate_patch(patch: SettingsPatch, root: str, directory: str) fails { SettingsError } {
-    if patch.include is .Some(list) { for item in list { validate_glob(item)? } }
-    if patch.exclude is .Some(list) { for item in list { validate_glob(item)? } }
-    if patch.ignore is .Some(list) { for item in list { validate_glob(item)? } }
-    if patch.definitions is .Some(list) { for item in list { validate_input(root, directory, item, true)? } }
-    if patch.documentation is .Some(list) { for item in list { validate_input(root, directory, item, false)? } }
-    if patch.project is .Some(item) && settings_path(root, directory, item)? == root { fail .Outside }
-    if patch.output is .Some(item) && settings_path(root, directory, item)? == root { fail .Outside }
-}
-
-priv fn validate_input(root: str, directory: str, item: str, globs: bool) fails { SettingsError } {
-    if item.starts_with("https://") {
-        let _ = remote_host(item) catch {
-            _ => fail SettingsError.Invalid { message: "expected an HTTPS URL with a host and path, without credentials, port, query or fragment" },
+    let problems: Vec<SettingProblem> = []
+    if file.inherits is .Some(target) {
+        if path_problem(root, directory, target) is .Some(message) {
+            problems.push(SettingProblem { message, place: file.inherits_at })
+        } else if !target.ends_with(".json") && !target.ends_with(".jsonc") {
+            problems.push(SettingProblem { message: "`extends` must be a relative path to a .json or .jsonc file", place: file.inherits_at })
         }
-        return
     }
-    let full = settings_path(root, directory, item)?
+    validate_patch(mut problems, file.settings, root, directory)
+    for rule in file.overrides { validate_patch(mut problems, rule.settings, root, directory) }
+    if problems.is_empty() { return }
+    problems.sort_by() { a, b => std.Ord.cmp(a.place.span.start, b.place.span.start) }
+    fail .Invalid { problems }
+}
+
+priv fn validate_patch(mut problems: Vec<SettingProblem>, patch: SettingsPatch, root: str, directory: str) {
+    for (name, list) in [("types.definitions", patch.definitions.clone()), ("types.documentation", patch.documentation.clone())] {
+        let .Some(items) = list else { continue }
+        for item in items {
+            if input_problem(root, directory, item, name == "types.definitions") is .Some(message) {
+                problems.push(SettingProblem { message, place: item_place(patch, name, items, item) })
+            }
+        }
+    }
+    for (name, value) in [("roblox.sourcemap.project", patch.project.clone()), ("roblox.sourcemap.output", patch.output.clone())] {
+        let .Some(item) = value else { continue }
+        if path_problem(root, directory, item) is .Some(message) {
+            problems.push(SettingProblem { message, place: setting_place(patch, name) })
+        }
+    }
+}
+
+priv fn setting_place(patch: SettingsPatch, name: str) -> SettingPlace {
+    patch.places.lookup(name) ?? SettingPlace {}
+}
+
+/// The place of `item` in `items`, the list `name`.
+priv fn item_place(patch: SettingsPatch, name: str, items: [str], item: str) -> SettingPlace {
+    let index = std.slice.find_index(items, { other => other == item }) ?? return setting_place(patch, name)
+    setting_place(patch, "$name[$index]")
+}
+
+/// What is wrong with a path to one file.
+priv fn path_problem(root: str, directory: str, item: str) -> Option<str> {
+    match try settings_path(root, directory, item) {
+        .Ok(full) if full != root => .None,
+        _ => .Some(outside_message(item)),
+    }
+}
+
+priv fn outside_message(item: str) -> str {
+    "`$item` must be a relative path that stays inside the project directory"
+}
+
+priv fn input_problem(root: str, directory: str, item: str, globs: bool) -> Option<str> {
+    if item.starts_with("https://") {
+        return if (try remote_host(item)).is_ok() { .None } else {
+            .Some("`$item` must be an HTTPS URL with a host and path, without credentials, port, query or fragment")
+        }
+    }
+    if item.contains("://") { return .Some("`$item` must start with https://") }
+    let .Ok(full) = try settings_path(root, directory, item) else { return .Some(outside_message(item)) }
     if globs && (item.contains("*") || item.contains("?")) {
         let start = if root == "/" { 1 } else { root.len() + 1 }
-        if full.len() <= start { fail .Outside }
-        validate_glob(full[start..])?
+        if full.len() <= start { return .Some(outside_message(item)) }
+        let _ = validate_glob(full[start..]) catch { error => return .Some(settings_message(error)) }
     }
+    .None
 }
 
 /// Resolving a setting never grants access. A consumer must still open its target through

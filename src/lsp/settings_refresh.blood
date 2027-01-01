@@ -24,22 +24,22 @@ priv const FILE_CHANGED: u64 = 2
 /// notification is only a hint: it never authorizes a path or supplies file contents. Another
 /// spelling of a path is as good a hint, so a changed module puts every report in doubt.
 priv fn watched_files_changed(mut server: Server, params: [u8]) needs { std.sys.Fs } {
-    let sources = false
     try {
         let changes = std.json.Cursor.new(params).field("changes")?
-        while (!sources || !server.settings.changed) && changes.next_elem()? is .Some(event) {
+        while changes.next_elem()? is .Some(event) {
             let kind = event.field("type")?.as_u64()?
             if kind < 1 || kind > 3 { continue }
             let .Some(path) = file_path(event.field("uri")?.as_str()?) else { continue }
-            if possible_settings(server.roots, path) {
+            if possible_settings(server.project.roots, path) {
                 project_changed(mut server)
-            } else if !sources && (source_file_name(path) || data_module_path(path))
-                && workspace_path(server.roots, path).is_some()
+                doubt_disk(mut server.reports)
+                return
+            }
+            if (source_file_name(path) || data_module_path(path)) && workspace_path(server.project.roots, path).is_some()
                 // Saving an open document changes nothing: its own text is already in use.
-                && (kind != FILE_CHANGED || !is_open(server.documents, path))
+                && (kind != FILE_CHANGED || !is_open(server.project.documents, path))
             {
-                sources = true
-                doubt_reports(mut server.documents, .None)
+                doubt_disk(mut server.reports)
             }
         }
     } catch {
@@ -57,6 +57,7 @@ priv fn possible_settings(roots: [str], path: str) -> bool needs { std.sys.Fs } 
 }
 
 priv fn project_changed(mut server: Server) {
+    server.reports.configs_in_doubt = true
     server.settings.changed = true
     forget_all_types(mut server)
     server.offers.kept.clear()
@@ -66,9 +67,9 @@ priv fn project_changed(mut server: Server) {
 /// register. The server still validates files on demand without a watcher.
 priv fn register_settings(mut server: Server) {
     let watch = std.mem.replace(mut server.settings.register, false)
-    let configure = std.mem.replace(mut server.configuration.register, false)
+    let configure = std.mem.replace(mut server.preferences.requests.register, false)
     if !watch && !configure { return }
-    let w = begin_notification("client/registerCapability", std.mem.take(mut server.warning))
+    let w = begin_notification("client/registerCapability", std.mem.take(mut server.outbox.warning))
     w.begin_object()
     w.key("registrations")
     w.begin_array()
@@ -93,7 +94,7 @@ priv fn register_settings(mut server: Server) {
         w.begin_object()
         w.field_str("id", "luve:editor-settings")
         w.field_str("method", "workspace/didChangeConfiguration")
-        if !server.configuration.supported {
+        if !server.preferences.requests.supported {
             // Without a section the client would send no settings, expecting to be asked for them.
             w.key("registerOptions")
             w.begin_object()
@@ -106,60 +107,40 @@ priv fn register_settings(mut server: Server) {
     w.end_object()
     w.field_str("id", "luve:register-settings")
     w.end_object()
-    server.warning = std.json.Writer.finish_bytes(move w)
+    server.outbox.warning = std.json.Writer.finish_bytes(move w)
 }
 
-/// Asks the client to pull every report again, if it can be asked. None of those it holds counts as
-/// current any more, so nothing is in doubt until it pulls one.
+/// Asks the client to pull every report again, if it can be asked.
 priv fn request_refresh(mut server: Server, mut header: std.bytes.Bytes)
     needs { std.sys.Stdio }
     fails { std.sys.IoError }
 {
+    server.reports.outdated = false
     if !server.settings.refresh { return }
     server.settings.serial += 1
-    let message = begin_notification("workspace/diagnostic/refresh", std.mem.take(mut server.publication))
+    let message = begin_notification("workspace/diagnostic/refresh", std.mem.take(mut server.outbox.publication))
     message.null()
     message.field_str("id", "luve:diagnostics:${server.settings.serial}")
     message.end_object()
-    server.publication = std.json.Writer.finish_bytes(move message)
-    write_frame(mut header, mut server.publication)?
-    let opened = server.documents.values_view_mut()
-    for i in 0..opened.len() { opened[i].imports = ReportInputs {} }
+    server.outbox.publication = std.json.Writer.finish_bytes(move message)
+    write_frame(mut header, mut server.outbox.publication)?
 }
 
-/// Runs at the boundary of an edit batch. In push mode each frame is written immediately,
-/// not buffered alongside the reports for every other open file.
+/// Has every open document reported again after its settings may have changed.
 priv fn refresh_settings(mut server: Server, mut header: std.bytes.Bytes)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, ConfigFiles }
+    needs { std.sys.Stdio }
     fails { std.sys.IoError }
 {
-    if !server.settings.changed || server.pending.is_some() || server.phase != .Running { return }
-    server.settings.changed = false
-    if server.pull_diagnostics {
+    if !std.mem.replace(mut server.settings.changed, false) { return }
+    if server.client.pull_diagnostics {
         request_refresh(mut server, mut header)?
         return
     }
-    let failures: std.BTreeSet<str> = std.BTreeSet.new()
-    for i in 0..server.documents.len() {
-        let .Some(path) = server.documents.values_view()[i].path else { continue }
+    for i in 0..server.project.documents.len() {
+        let .Some(path) = server.project.documents.values_view()[i].path else { continue }
         let .Some(name) = std.path.file_name_view(path) else { continue }
         if !source_file_name(name) && !project_file_name(name) { continue }
-        let uri = server.documents.keys_view()[i].clone()
-        let cache = lend_types(mut server, uri)
-        let kept = cache.is_some()
-        let published = try publish_diagnostics(
-            mut server.documents, server.roots, mut server.typed, mut server.maps, mut cache,
-            server.encoding, server.related_information,
-            server.versioned_diagnostics, uri, true, mut server.publication, client_tags(server),
-        )
-        if kept && move cache is .Some(types) { return_types(mut server, move types) }
-        published? catch {
-            error => {
-                if failures.contains(error.message) { continue }
-                encode_log(error.message, mut server.publication)
-                let _ = failures.insert(error.message)
-            }
-        }
-        write_frame(mut header, mut server.publication)?
+        let uri = server.project.documents.keys_view()[i].clone()
+        schedule_publication(mut server, move uri, true)
     }
 }

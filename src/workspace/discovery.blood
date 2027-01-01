@@ -4,23 +4,61 @@ namespace luve
 priv const MAX_SOURCE_ENTRIES: u64 = 262_144
 /// How long the paths of the files found and the directories passed may be together.
 priv const MAX_SOURCE_PATH_BYTES: u64 = 4_194_304
-/// How far below its root a directory may lie. Each level keeps a descriptor open.
+/// How far below its root a directory may lie.
 priv const MAX_SOURCE_DEPTH: u64 = 64
+
+priv const DEFAULT_ROJO_PROJECT: str = "default.project.json"
 
 priv struct SourceSearch {
     paths: Vec<str>,
     /// The files, or links, that may say how a `require` resolves. Empty if `heeds_settings`.
     configs: Vec<str>,
+    /// The directories that were passed and have a configuration of their own. All other files are under
+    /// the same configurations as the directory above them.
+    configured: Set<str> = [],
+    /// Those with a default Rojo project.
+    rojo: Set<str> = [],
     path_bytes: u64,
     entries: u64,
     /// Which of the roots were scanned, on their own or as part of another.
     reached: Vec<bool>,
     /// Whether project configurations may leave files out.
     heeds_settings: bool,
-    /// Whether a configuration that cannot be used leaves nothing out, rather than ending the search.
-    forgives_settings: bool = false,
+    /// Whether to go on past what cannot be used, rather than end the search. A configuration then leaves
+    /// nothing out, and a directory is in `unread`.
+    is_lenient: bool = false,
+    unread: Vec<str> = [],
     /// See `open_project_directories`. Empty unless `heeds_settings`.
     open_projects: Vec<Option<std.sys.FileId>>,
+    policies: Vec<SourcePolicy> = [],
+    /// The directories to look at next.
+    pending: Vec<PendingDirectory> = [],
+}
+
+/// A directory that a search has still to look at.
+priv struct PendingDirectory {
+    path: str,
+    /// In `SourceSearch.policies`, that of the directory above.
+    policy: u64,
+    /// How many levels it lies below its root.
+    depth: u64,
+    /// Whether links inside the root may lead to it. They may only where a search starts.
+    is_start: bool,
+}
+
+/// `roots` is how many there are.
+priv fn new_search(documents: std.SecureMap<str, Document>, roots: u64, heeds_settings: bool) -> SourceSearch
+    needs { std.sys.Fs }
+{
+    SourceSearch {
+        paths: [],
+        configs: [],
+        path_bytes: 0,
+        entries: 0,
+        reached: Vec.filled(roots, false),
+        heeds_settings,
+        open_projects: if heeds_settings { open_project_directories(documents) } else { [] },
+    }
 }
 
 /// Every Luau file on disk below `roots`, which are normalized, in no particular order, except those
@@ -42,6 +80,7 @@ priv fn search_sources(
     documents: std.SecureMap<str, Document>,
     roots: [str],
     heeds_settings: bool,
+    forgives_settings: bool = false,
 ) -> SourceSearch needs { std.sys.Fs, ConfigFiles } fails { ConfigError, SettingsError } {
     let ordered: Vec<str> = []
     for root in roots {
@@ -49,27 +88,17 @@ priv fn search_sources(
     }
     // A root inside another is longer, so by its turn the other has reached it, unless by a link.
     ordered.sort_by({ a, b => std.Ord.cmp(a.len(), b.len()) })
-    let search = SourceSearch {
-        paths: [],
-        configs: [],
-        path_bytes: 0,
-        entries: 0,
-        reached: Vec.filled(ordered.len(), false),
-        heeds_settings,
-        open_projects: if heeds_settings { open_project_directories(documents) } else { [] },
-    }
+    let search = new_search(documents, ordered.len(), heeds_settings)
+    search.is_lenient = forgives_settings
     for i in 0..ordered.len() {
         if search.reached[i] {
             continue
         }
-        let directory = match move open_directory(ordered[i], ordered[i])? {
-            .Some(opened) => move opened,
-            .None => continue,
-        }
-        defer std.sys.Fs.close_quiet(move directory)
-        let policy = SourcePolicy { root: ordered[i].clone(), project: ProjectSettings {} }
-        find_sources(mut search, documents, ordered, policy, directory, ordered[i], 0)?
+        let policy = SourcePolicy { root: ordered[i].clone() }
+        start_search(mut search, move policy, ordered[i], 0)
+        find_sources(mut search, documents, ordered)?
     }
+    if !search.unread.is_empty() { fail ConfigError.Unavailable }
     search
 }
 
@@ -146,17 +175,90 @@ priv fn count_path(mut search: SourceSearch, path: str) fails { ConfigError } {
     }
 }
 
-/// Adds the files below `directory`, which is open from `path`, `depth` levels below its root. `above`
-/// is the policy of the directory that holds it.
-priv fn find_sources(
+priv fn note_configured(mut search: SourceSearch, directory: str, entries: [std.sys.DirEntry]) {
+    if entries.any({ entry => entry.kind != .Dir && config_file_name(entry.name) }) {
+        let _ = search.configured.insert(directory.clone())
+    }
+    let rojo = entries.any({ entry =>
+        std.bytes.eq_ignore_ascii_case(entry.name, 0, entry.name.len(), DEFAULT_ROJO_PROJECT)
+    })
+    if rojo { let _ = search.rojo.insert(directory.clone()) }
+}
+
+/// Puts `directory`, which lies `depth` levels below its root, up for `find_sources`. `above` is the policy
+/// of the directory that holds it.
+priv fn start_search(mut search: SourceSearch, move above: SourcePolicy, directory: str, depth: u64) {
+    search.policies.push(move above)
+    search.pending.push(PendingDirectory { path: directory.clone(), policy: search.policies.len() - 1, depth, is_start: true })
+}
+
+/// Adds the files below the directories that are pending.
+priv fn find_sources(mut search: SourceSearch, documents: std.SecureMap<str, Document>, roots: [str])
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError, SettingsError }
+{
+    while !search.pending.is_empty() {
+        let level = [try list_pending(search, i) for i in 0..search.pending.len()]
+        add_level(mut search, documents, roots, move level)?
+    }
+}
+
+priv struct ListedDirectory {
+    entries: Vec<std.sys.DirEntry>,
+    /// `.None` if nothing asks for it either.
+    id: Option<std.sys.FileId>,
+}
+
+/// What the directory at `index` of `search.pending` holds. `.None` if there is none, as when it was deleted
+/// since it was seen. Threads can list the directories of one level at the same time.
+priv fn list_pending(search: SourceSearch, index: u64) -> Option<ListedDirectory>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let pending: view PendingDirectory = search.pending[index]
+    let root: view str = search.policies[pending.policy].root
+    let opened = if pending.is_start { open_directory(root, pending.path)? } else { open_physical(root, pending.path, true)? }
+    let .Some(directory) = move opened else { return .None }
+    defer std.sys.Fs.close_quiet(move directory)
+    let entries = list_directory(directory, pending.path, MAX_SOURCE_ENTRIES - search.entries)?
+    let id: Option<std.sys.FileId> = if !search.open_projects.is_empty() && (try std.sys.Fs.stat_fd(directory)) is .Ok(stat) {
+        stat.file_id()
+    } else { .None }
+    .Some(ListedDirectory { entries, id })
+}
+
+/// Adds the files in the pending directories, for each of which `level` has the answer of `list_pending`, and
+/// makes those below them pending.
+priv fn add_level(
     mut search: SourceSearch,
     documents: std.SecureMap<str, Document>,
     roots: [str],
-    above: SourcePolicy,
-    directory: std.os.Fd,
-    path: str,
-    depth: u64,
+    move level: Vec<Result<Option<ListedDirectory>, ConfigError>>,
 ) needs { std.sys.Fs, ConfigFiles } fails { ConfigError, SettingsError } {
+    let directories = std.mem.take(mut search.pending)
+    let at: u64 = 0
+    for answer in move level {
+        let pending: view PendingDirectory = directories[at]
+        at += 1
+        match move answer {
+            .Ok(.Some(listed)) => add_listed(mut search, documents, roots, pending, listed)?,
+            .Ok(.None) => {},
+            .Err(error) => {
+                if !search.is_lenient || error != .Unavailable { fail error }
+                search.unread.push(pending.path.clone())
+            }
+        }
+    }
+}
+
+priv fn add_listed(
+    mut search: SourceSearch,
+    documents: std.SecureMap<str, Document>,
+    roots: [str],
+    pending: PendingDirectory,
+    listed: ListedDirectory,
+) needs { std.sys.Fs, ConfigFiles } fails { ConfigError, SettingsError } {
+    let path = pending.path.clone()
     let is_root = false
     for i in 0..roots.len() {
         if roots[i] == path {
@@ -164,15 +266,19 @@ priv fn find_sources(
             is_root = true
         }
     }
-    let entries = list_directory(directory, path, MAX_SOURCE_ENTRIES - search.entries)?
+    let entries = listed.entries.view_of()
+    if entries.len() > MAX_SOURCE_ENTRIES - search.entries { fail ConfigError.Limit }
     search.entries += entries.len()
-    let own: Option<SourcePolicy> = if search.heeds_settings {
-        policy_at(documents, search.open_projects, search.forgives_settings, above, is_root, directory, path, entries)?
-    } else {
-        .None
+    let at = pending.policy
+    if search.heeds_settings
+        && policy_at(documents, search.open_projects, search.is_lenient, search.policies[at], is_root, listed.id, path, entries)?
+            is .Some(started)
+    {
+        at = search.policies.len()
+        search.policies.push(started)
     }
-    let policy: view SourcePolicy = if own is .Some(started) { started } else { above }
-    let prefix = if path == "/" { "" } else { path }
+    note_configured(mut search, path, entries)
+    let prefix: view str = if path == "/" { "" } else { path }
     for entry in entries {
         if !search.heeds_settings && entry.kind != .Dir && config_file_name(entry.name) {
             let config = "$prefix/${entry.name}"
@@ -181,27 +287,21 @@ priv fn find_sources(
         }
         if entry.kind == .File && source_file_name(entry.name) {
             let source = "$prefix/${entry.name}"
-            if !discovers_file(policy.project, source) {
+            if !discovers_file(search.policies[at].project, source) {
                 continue
             }
             count_path(mut search, source)?
             search.paths.push(source)
         } else if entry.kind == .Dir && entry.name != ".git" {
             let below = "$prefix/${entry.name}"
-            if excludes_directory(policy.project, below) {
+            if excludes_directory(search.policies[at].project, below) {
                 continue
             }
-            if depth == MAX_SOURCE_DEPTH {
+            if pending.depth == MAX_SOURCE_DEPTH {
                 fail ConfigError.Limit
             }
             count_path(mut search, below)?
-            let child = match move open_below(directory, below, true)? {
-                .Some(opened) => require_directory(move opened)?,
-                // Deleted since it was listed.
-                .None => continue,
-            }
-            defer std.sys.Fs.close_quiet(move child)
-            find_sources(mut search, documents, roots, policy, child, below, depth + 1)?
+            search.pending.push(PendingDirectory { path: move below, policy: at, depth: pending.depth + 1, is_start: false })
         }
     }
 }

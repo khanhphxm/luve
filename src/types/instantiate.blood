@@ -71,13 +71,14 @@ priv fn instantiate_returns(
     let scope = ExplicitBindings { inferred: bind_arguments(mut facts, document, function, arguments) }
     if !facts.types.store.functions[function].generics.is_empty() {
         scope.named = infer_named(mut facts, document, function, arguments)
+        if site is .Some(call) && follows_application(document, call) { open_unbound(mut facts.types.store, mut scope) }
     }
     if !facts.types.store.functions[function].packs.is_empty() {
         scope.packs = bind_method_packs(mut facts, document, function, arguments)
     }
     let returns = facts.types.store.functions[function].returns
     let at = returns.raw.to_u64()
-    let count = facts.types.store.packs[at].head.len()
+    let count = facts.types.store.packs.heads.at(at).len()
     // Like `extend_list`, a call pays only for the results after its first.
     if count > 1 && !spend_items(mut facts.solver, count - 1) {
         return TypePack { head: [], tail: .Unavailable }
@@ -130,7 +131,7 @@ priv fn no_bindings(bindings: ExplicitBindings) -> bool {
 
 /// Appends the types in `pack` that have parts.
 priv fn push_roots(types: LocalTypes, document: Document, pack: PackId, mut roots: Vec<TypeId>) {
-    let source: view TypePack = types.store.packs[pack.raw.to_u64()]
+    let source = types.store.packs.at(pack.raw.to_u64())
     for item in source.head {
         if has_parts(types, document, item.ty) { roots.push(item.ty) }
     }
@@ -143,8 +144,8 @@ priv fn bind_arguments(mut facts: Inference, document: Document, function: u64, 
     std.slice.sort_by_key(mut own, { variable => variable.raw })
     let found: Vec<Option<TypeId>> = Vec.filled(own.len(), Option<TypeId>.None)
     let formals = facts.types.store.functions[function].parameters.raw.to_u64()
-    for i in 0..facts.types.store.packs[formals].head.len() {
-        let formal = facts.types.store.packs[formals].head[i].ty
+    for i in 0..facts.types.store.packs.heads.at(formals).len() {
+        let formal = facts.types.store.packs.heads.at(formals)[i].ty
         let .Inferred(variable) = facts.types.store.nodes[formal.raw.to_u64()] else { continue }
         let at = std.slice.partition_point(own.view_of(), { other => other.raw < variable.raw })
         if at == own.len() || own[at] != variable { continue }
@@ -409,7 +410,7 @@ priv fn push_parts(
     match store.nodes[ty.raw.to_u64()] {
         .Optional(inner) | .Negation(inner) | .Suppressed(inner) => parts.push(inner),
         .Union(i) | .Intersection(i) => {
-            for member in store.joins[i.to_u64()] { parts.push(member) }
+            for member in store.joins.at(i.to_u64()) { parts.push(member) }
         }
         .Operation(i) => {
             let operation = store.operations[i.to_u64()]
@@ -417,7 +418,7 @@ priv fn push_parts(
             if operation.right is .Some(right) { parts.push(right) }
         }
         .Table(i) => {
-            for field in store.tables[i.to_u64()] {
+            for field in store.tables.at(i.to_u64()) {
                 if field.key is .Index(key) { parts.push(key) }
                 parts.push(field.value)
             }
@@ -478,7 +479,7 @@ priv fn alias_parts(
 }
 
 priv fn push_pack(store: TypeStore, pack: PackId, mut parts: Vec<TypeId>, mut tails: Vec<u64>) -> bool {
-    let source: view TypePack = store.packs[pack.raw.to_u64()]
+    let source = store.packs.at(pack.raw.to_u64())
     for item in source.head { parts.push(item.ty) }
     match source.tail {
         .Variadic(ty) => parts.push(ty),
@@ -507,7 +508,9 @@ priv fn substituted_type(
     if !work.complete || depth >= MAX_TYPE_DEPTH { return unavailable_type(mut facts.types.store) }
     if !work.affected.contains(ty.raw) { return ty }
     if node is .Function(i) { return substituted_function(mut facts, document, mut work, ty, i.to_u64(), scope, depth) }
-    if work.results.lookup((scope, ty.raw)) is .Some(known) { return known }
+    // A union that is a result itself leaves out what the same union in a table has to keep.
+    let alone = depth == 0 && work.scopes[scope.to_u64()].open.is_some()
+    if !alone && work.results.lookup((scope, ty.raw)) is .Some(known) { return known }
     if node is .Table(i) { return substituted_table(mut facts, document, mut work, ty, i.to_u64(), scope, depth) }
     if node is .Metatable(i) { return substituted_metatable(mut facts, document, mut work, ty, i.to_u64(), scope, depth) }
     // An alias that is itself, without a table or function between, is not a type.
@@ -547,7 +550,7 @@ priv fn substituted_type(
         .Extern(i) => substituted_signal(mut facts, document, mut work, ty, i, scope, depth),
         _ => ty,
     }
-    work.results.insert((scope, ty.raw), result)
+    if alone { let _ = work.results.remove((scope, ty.raw)) } else { work.results.insert((scope, ty.raw), result) }
     result
 }
 
@@ -571,12 +574,15 @@ priv fn substituted_join(
 ) -> TypeId {
     let kept: Vec<TypeId> = []
     let changed: Vec<TypeId> = []
-    for i in 0..facts.types.store.joins[index].len() {
-        let member = facts.types.store.joins[index][i]
+    // Only a result itself leaves the open parameters out. In a table they must still fit both ways.
+    let open: Option<TypeId> = if op == .Union && depth == 0 { work.scopes[scope.to_u64()].open } else { .None }
+    let left_out = false
+    for i in 0..facts.types.store.joins.at(index).len() {
+        let member = facts.types.store.joins.at(index)[i]
         let part = substituted_type(mut facts, document, mut work, member, scope, depth + 1)
-        if part == member { kept.push(member) } else { changed.push(part) }
+        if part == member { kept.push(member) } else if open == .Some(part) { left_out = true } else { changed.push(part) }
     }
-    if changed.is_empty() { return ty }
+    if changed.is_empty() && !left_out { return ty }
     let result: Option<TypeId> = match kept.len() {
         0 => .None,
         1 => .Some(kept[0]),
@@ -587,7 +593,7 @@ priv fn substituted_join(
             .Some(joined_type(mut facts, document, other, part, op))
         } else { .Some(part) }
     }
-    result ?? ty
+    result ?? open ?? ty
 }
 
 /// The union or intersection of two types. Without a simpler type for it, it stays spelled out.
@@ -616,7 +622,7 @@ priv fn substituted_table(
     scope: u32,
     depth: u64,
 ) -> TypeId {
-    let fields = facts.types.store.tables[index].clone()
+    let fields = facts.types.store.tables.at(index).to_vec()
     if !spend_items(mut facts.solver, fields.len() + 1) { return unavailable_type(mut facts.types.store) }
     let at = facts.types.store.tables.len()
     facts.types.store.tables.push([])
@@ -630,7 +636,7 @@ priv fn substituted_table(
         }
         fields[i].value = substituted_type(mut facts, document, mut work, fields[i].value, scope, depth + 1)
     }
-    facts.types.store.tables[at] = move fields
+    facts.types.store.tables.set(at, fields)
     result
 }
 
@@ -778,8 +784,8 @@ priv fn copied_function(
     let parameters = facts.types.store.functions[index].parameters
     let returns = facts.types.store.functions[index].returns
     let entries = work.scopes[outer.to_u64()].clone()
-    let size = facts.types.store.packs[parameters.raw.to_u64()].head.len()
-        + facts.types.store.packs[returns.raw.to_u64()].head.len()
+    let size = facts.types.store.packs.heads.at(parameters.raw.to_u64()).len()
+        + facts.types.store.packs.heads.at(returns.raw.to_u64()).len()
         + entries.named.len() + entries.inferred.len() + entries.packs.len()
         + generics.len() + own.len() + packs.len() + 1
     if !spend_items(mut facts.solver, size) { return .None }
@@ -788,12 +794,12 @@ priv fn copied_function(
     let checked = facts.types.store.functions[index].checked
     let deprecated = facts.types.store.functions[index].deprecated
     let builtin = facts.types.store.functions[index].builtin
-    let engine_call = facts.types.store.functions[index].engine_call
+    let call_rule = facts.types.store.functions[index].call_rule
     facts.types.store.functions.push(Signature {
         checked,
         deprecated,
         builtin,
-        engine_call,
+        call_rule,
         has_body,
         origin: .None,
         generics: [],
@@ -892,14 +898,14 @@ priv fn substituted_pack(
     depth: u64,
 ) -> TypePack {
     let at = source.raw.to_u64()
-    let count = facts.types.store.packs[at].head.len()
+    let count = facts.types.store.packs.heads.at(at).len()
     let head: Vec<PackItem> = Vec.with_capacity(count)
     for i in 0..count {
-        let item = facts.types.store.packs[at].head[i]
+        let item = facts.types.store.packs.heads.at(at)[i]
         item.ty = substituted_type(mut facts, document, mut work, item.ty, scope, depth)
         head.push(item)
     }
-    let pack = TypePack { head, tail: facts.types.store.packs[at].tail }
+    let pack = TypePack { head, tail: facts.types.store.packs.tails[at] }
     match pack.tail {
         .Variadic(ty) => {
             let rest = substituted_type(mut facts, document, mut work, ty, scope, depth)
@@ -935,7 +941,7 @@ priv fn copied_pack(
     depth: u64,
 ) -> PackId {
     let pack = substituted_pack(mut facts, document, mut work, source, scope, depth)
-    let before: view TypePack = facts.types.store.packs[source.raw.to_u64()]
+    let before = facts.types.store.packs.at(source.raw.to_u64())
     if pack.tail == before.tail && pack.head == before.head { return source }
     add_pack(mut facts.types.store, move pack)
 }

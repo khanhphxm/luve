@@ -1,0 +1,309 @@
+namespace luve
+
+/// Whether a set holds the values of a class, apart from those of its subclasses that have a mark
+/// of their own. A class without a mark follows the nearest one above it, or else `GUARD_EXTERN`.
+@derive(Copy, Eq)
+priv struct ClassMark {
+    class: u32,
+    inside: bool,
+}
+
+/// The set tells engine classes apart, even if none of its marks remain.
+priv const GUARD_CLASSED: u32 = 8192
+
+/// The set comes from a class test on a value whose type was not known yet. It only counts if
+/// that turns out to be the method of the host.
+priv const GUARD_CLAIM: u32 = 16384
+
+/// More marks than this say nothing useful.
+priv const MAX_CLASS_MARKS: u64 = 256
+
+priv fn classed(values: Scalar) -> bool {
+    values.mask & GUARD_CLASSED != 0
+}
+
+priv fn every_value() -> Scalar {
+    Scalar { mask: SCALAR_OTHER - 1 | GUARD_SHAPES, excluded: true }
+}
+
+/// Whether a guard rules out nothing.
+priv fn holds_every_value(values: Scalar) -> bool {
+    let all = SCALAR_OTHER - 1 | GUARD_SHAPES
+    values.mask & all == all && values.mask & (GUARD_VAGUE | GUARD_LOST) == 0 && values.excluded
+        && values.strings.is_empty() && values.classes.is_empty()
+}
+
+priv fn class_set(class: u32) -> Scalar {
+    Scalar { mask: GUARD_CLASSED, classes: [ClassMark { class, inside: true }] }
+}
+
+/// What a call in a condition that tests for a class says about its receiver.
+priv fn instance_narrowing(mut facts: Inference, document: Document, call: Node, sense: bool) -> Vec<Narrowing> {
+    let .Some(host) = facts.types.store.host.clone() else { return [] }
+    let tree = document.tree
+    let callee = first_child(tree, call)
+    let arguments = last_child(tree, call)
+    if callee.kind != .Method || arguments.child_count != 1 { return [] }
+    let method = last_child(tree, callee)
+    if method.kind != .Name { return [] }
+    if !has_ruled_method(host, name_text(parsed_file(document), method.first), .IsClass) { return [] }
+    // Like Luau, does not look for a string inside parentheses.
+    let name = first_child(tree, arguments)
+    if name.kind != .String { return [] }
+    let receiver = first_child(tree, callee)
+    let .Some(id) = narrowed_variable(document, receiver) else { return [] }
+    let .Some(text) = guard_text(mut facts.budget, document, name.first) else { return [] }
+    let class = std.text.from_utf8_slice(text.view_of()) ?? ""
+    if engine_row(host.classes, class).is_none() { return [] }
+    let .Some(ty) = engine_type(mut facts.types.store, class) else { return [] }
+    let .Some(index) = class_index(facts.types, ty) else { return [] }
+    let values = matching(class_set(index), sense)
+    if facts.types.call_rules.lookup(arguments.first) == .Some(CallRule.IsClass) {
+        return target_narrowing(mut facts.budget, document, id, receiver, move values)
+    }
+    let found = target_narrowing(mut facts.budget, document, id, receiver, every_value())
+    values.mask |= GUARD_CLAIM
+    if !found.is_empty() { found[0].claims = .Some(values) }
+    found
+}
+
+/// Whether values of type `ty` have the method of the host that tests for a class.
+priv fn has_class_test(mut facts: Inference, document: Document, ty: TypeId) -> bool {
+    let .Some(host) = facts.types.store.host.clone() else { return false }
+    let .Some(name) = class_test_name(host) else { return false }
+    let .Found(method) = read_member(mut facts, document, ty, name, 0) else { return false }
+    let .Some(index) = signature_of(facts.types.store, unaliased(facts.types, method)) else { return false }
+    facts.types.store.functions[index].call_rule == .IsClass
+}
+
+/// The values for which `type` returns `name`, or `typeof` if `extended`. `.None` if the engine
+/// changes nothing about it.
+priv fn named_classes(mut types: LocalTypes, name: [u8], extended: bool) -> Option<Scalar> {
+    let host = types.store.host.clone()?
+    if !extended {
+        // One datatype is a vector to `type`, and all other classes are userdata.
+        let vector = name == b"vector"
+        if !vector && name != b"userdata" { return .None }
+        let class = class_index(types, engine_type(mut types.store, host.vector)?)?
+        return .Some(Scalar {
+            mask: GUARD_CLASSED | (if vector { SCALAR_VECTOR } else { GUARD_EXTERN }),
+            classes: [ClassMark { class, inside: vector }],
+        })
+    }
+    let text = std.text.from_utf8_slice(name) ?? ""
+    if text == host.base || engine_row(host.datatypes, text).is_some() {
+        return .Some(class_set(class_index(types, engine_type(mut types.store, text)?)?))
+    }
+    // `typeof` gives the name of the base class for every instance, whatever its class.
+    if engine_row(host.classes, text).is_some() { .Some(Scalar { mask: GUARD_CLASSED }) } else { .None }
+}
+
+/// The index of the mark that `class` follows without one of its own.
+priv fn mark_above(types: LocalTypes, marks: [ClassMark], class: u32) -> Option<u64> {
+    let at = class
+    for _ in 0..MAX_TYPE_DEPTH {
+        at = class_ancestor(types, at)?
+        for i in 0..marks.len() {
+            if marks[i].class == at { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn holds_class(types: LocalTypes, set: Scalar, class: u32) -> bool {
+    for mark in set.classes {
+        if mark.class == class { return mark.inside }
+    }
+    if mark_above(types, set.classes, class) is .Some(i) { set.classes[i].inside } else { set.mask & GUARD_EXTERN != 0 }
+}
+
+/// `combine_scalars` for sets with the bits and classes of a guard.
+priv fn combine_guards(types: LocalTypes, move first: Scalar, move second: Scalar, op: ScalarOp) -> Scalar {
+    let doubts = (first.mask | second.mask) & (GUARD_VAGUE | GUARD_LOST | GUARD_CLASSED | GUARD_CLAIM)
+    let marks: Vec<ClassMark> = if first.classes.is_empty() && second.classes.is_empty() {
+        []
+    } else {
+        combined_marks(types, first, second, op)
+    }
+    let values = combine_scalars(move first, move second, op)
+    values.mask |= doubts
+    if marks.len() > MAX_CLASS_MARKS { values.mask |= GUARD_LOST } else { values.classes = move marks }
+    values
+}
+
+/// Leaves out each mark that says the same as the one above it, so that equal sets have the same
+/// marks.
+priv fn combined_marks(types: LocalTypes, first: Scalar, second: Scalar, op: ScalarOp) -> Vec<ClassMark> {
+    let marks: Vec<ClassMark> = Vec.with_capacity(first.classes.len() + second.classes.len())
+    for mark in first.classes {
+        let class = mark.class
+        marks.push(ClassMark { class, inside: combines(op, mark.inside, holds_class(types, second, class)) })
+    }
+    for mark in second.classes {
+        let class = mark.class
+        if first.classes.any({ other => other.class == class }) { continue }
+        marks.push(ClassMark { class, inside: combines(op, holds_class(types, first, class), mark.inside) })
+    }
+    let others = combines(op, first.mask & GUARD_EXTERN != 0, second.mask & GUARD_EXTERN != 0)
+    let kept: Vec<ClassMark> = Vec.with_capacity(marks.len())
+    for mark in marks {
+        let above = if mark_above(types, marks, mark.class) is .Some(i) { marks[i].inside } else { others }
+        if above != mark.inside { kept.push(mark) }
+    }
+    kept
+}
+
+/// `ty` as the set of a guard, or `.None` if its tables or functions are not all or none of them.
+/// `atoms` gets the parts of an intersection that a set cannot tell apart.
+priv fn class_values(mut facts: Inference, document: Document, ty: TypeId, mut atoms: Vec<TypeId>, depth: u64) -> Option<Scalar> {
+    if depth == MAX_TYPE_DEPTH || facts.budget.nodes == 0 { return .None }
+    facts.budget.nodes -= 1
+    let open = opened_context(mut facts, document, ty)
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Extern(class) => return .Some(class_set(class)),
+        .Named(_) | .Inferred(_) | .Operation(_) => {
+            atoms.push(open)
+            return .Some(every_value())
+        }
+        .Negation(inner) => {
+            let parts: Vec<TypeId> = []
+            let set = class_values(mut facts, document, inner, mut parts, depth + 1)?
+            return if parts.is_empty() { .Some(matching(move set, false)) } else { .None }
+        }
+        .Optional(inner) => {
+            let parts: Vec<TypeId> = []
+            let set = class_values(mut facts, document, inner, mut parts, depth + 1)?
+            set.mask |= SCALAR_NIL
+            return if parts.is_empty() { .Some(set) } else { .None }
+        }
+        .Union(join) => {
+            let all = Scalar {}
+            for i in 0..facts.types.store.joins.at(join.to_u64()).len() {
+                let member = facts.types.store.joins.at(join.to_u64())[i]
+                let parts: Vec<TypeId> = []
+                let set = class_values(mut facts, document, member, mut parts, depth + 1)?
+                if !parts.is_empty() { return .None }
+                all = combine_guards(facts.types, move all, move set, .Union)
+            }
+            return .Some(all)
+        }
+        .Intersection(join) => {
+            let all = every_value()
+            for i in 0..facts.types.store.joins.at(join.to_u64()).len() {
+                let member = facts.types.store.joins.at(join.to_u64())[i]
+                if opaque_shape(facts.types, member) is GUARD_TABLE | GUARD_FUNCTION {
+                    atoms.push(member)
+                    continue
+                }
+                let set = class_values(mut facts, document, member, mut atoms, depth + 1)?
+                all = combine_guards(facts.types, move all, move set, .Intersection)
+            }
+            return .Some(all)
+        }
+        _ => {}
+    }
+    let work = ScalarWork {}
+    let set = bounded_scalar(facts.types, document, open, mut facts.budget, mut work)?
+    let other = set.mask & SCALAR_OTHER != 0
+    set.mask &= SCALAR_OTHER - 1
+    if other { set.mask |= GUARD_SHAPES }
+    .Some(set)
+}
+
+/// `narrowed_shapes` for a type that is not a union, where the check or the type itself tells
+/// classes apart. Keeps `ty` itself if all of its values remain.
+priv fn narrowed_classes(mut facts: Inference, document: Document, ty: TypeId, values: Scalar) -> Option<TypeId> {
+    if values.mask & GUARD_VAGUE != 0 { return if classed(values) { .Some(ty) } else { .None } }
+    let atoms: Vec<TypeId> = []
+    let held = class_values(mut facts, document, ty, mut atoms, 0)?
+    let any = held.suppress
+    let rest = combine_guards(facts.types, held.clone(), values.clone(), .Intersection)
+    if rest.mask & GUARD_LOST != 0 { return .None }
+    if same_guard(held, rest) || any && rest.mask & GUARD_SHAPES != 0 { return .Some(ty) }
+    class_type(mut facts.types, move rest, atoms)
+}
+
+/// Like Luau, a parameter whose fields are used can still be an instance. Its class says more than
+/// the table made of those fields.
+priv fn narrowed_contract(mut types: LocalTypes, ty: TypeId, values: Scalar) -> Option<TypeId> {
+    if values.mask & GUARD_TABLE != 0 { return .Some(ty) }
+    let mask = values.mask & (GUARD_EXTERN | GUARD_CLASSED)
+    class_type(mut types, Scalar { mask, classes: values.classes.clone() }, [])
+}
+
+/// Whether nothing of `all` is missing from its subset `part`.
+priv fn same_guard(all: Scalar, part: Scalar) -> bool {
+    let known = SCALAR_OTHER - 1 | GUARD_SHAPES
+    all.mask & known == part.mask & known && all.excluded == part.excluded && all.strings.len() == part.strings.len()
+        && all.classes.len() == part.classes.len() && all.classes.all({ mark => part.classes.contains(mark) })
+}
+
+/// The type of the values in `set` that are also in each of `atoms`, or `.None` if it cannot be
+/// written.
+priv fn class_type(mut types: LocalTypes, move set: Scalar, atoms: [TypeId]) -> Option<TypeId> {
+    let shapes = set.mask & GUARD_SHAPES
+    if shapes != 0 && shapes != GUARD_SHAPES { return .None }
+    let open = shapes != 0
+    let marks = std.mem.take(mut set.classes)
+    marks.sort_by({ a, b =>
+        std.text.cmp(types.store.classes[a.class.to_u64()].name, types.store.classes[b.class.to_u64()].name)
+    })
+    let owners: Vec<Option<u64>> = [mark_above(types, marks, mark.class) for mark in marks]
+    let names: Vec<TypeId> = Vec.with_capacity(marks.len())
+    for mark in marks { names.push(class_name_type(mut types.store, mark.class)) }
+    // Luau writes a set of vectors without the datatype that is the same for `type`.
+    let vector: Option<TypeId> = if (set.mask & SCALAR_VECTOR != 0) != open && types.store.host is .Some(host) {
+        engine_lookup(types.store, host.vector)
+    } else { .None }
+
+    set.mask &= SCALAR_OTHER - 1
+    if open { set.mask |= SCALAR_OTHER }
+    set.suppress = false
+    let members: Vec<TypeId> = []
+    for i in 0..marks.len() {
+        if !marks[i].inside || vector == .Some(names[i]) { continue }
+        let limits: Vec<TypeId> = [names[i]]
+        for j in 0..marks.len() {
+            if owners[j] == .Some(i) { limits.push(add_type(mut types.store, .Negation(names[j]))) }
+        }
+        members.push(meet_of(mut types.store, move limits))
+    }
+    let optional = !open && !members.is_empty() && set.mask & SCALAR_NIL != 0
+    if optional { set.mask ^= SCALAR_NIL }
+    let scalar = members.is_empty() || !no_values(set)
+    let base = scalar_type(mut types.store, move set)
+    if open {
+        let limits: Vec<TypeId> = []
+        for i in 0..marks.len() {
+            if owners[i].is_none() && vector != .Some(names[i]) { limits.push(add_type(mut types.store, .Negation(names[i]))) }
+        }
+        if limits.is_empty() || types.store.nodes[base.raw.to_u64()] != .Primitive(.Unknown) { limits.push(base) }
+        members.push(meet_of(mut types.store, move limits))
+    } else if scalar {
+        members.push(base)
+    }
+    let ty = union_of(mut types.store, move members)
+    if optional { ty = add_type(mut types.store, .Optional(ty)) }
+    if atoms.is_empty() || is_never(types.store, ty) { return .Some(ty) }
+    let parts: Vec<TypeId> = Vec.with_capacity(atoms.len() + 1)
+    // A generic goes before its class, and a class before the fields it is known to have.
+    for atom in atoms { if opaque_shape(types, atom) == 0 { parts.push(atom) } }
+    match types.store.nodes[ty.raw.to_u64()] {
+        .Primitive(.Unknown) => {}
+        .Intersection(join) => for part in types.store.joins.at(join.to_u64()) { parts.push(part) },
+        _ => parts.push(ty),
+    }
+    for atom in atoms { if opaque_shape(types, atom) != 0 { parts.push(atom) } }
+    .Some(meet_of(mut types.store, move parts))
+}
+
+priv fn class_name_type(mut store: TypeStore, class: u32) -> TypeId {
+    if engine_lookup(store, store.classes[class.to_u64()].name) is .Some(ty) && store.nodes[ty.raw.to_u64()] == .Extern(class) {
+        return ty
+    }
+    add_type(mut store, .Extern(class))
+}
+
+priv fn meet_of(mut store: TypeStore, move members: Vec<TypeId>) -> TypeId {
+    if members.len() == 1 { members[0] } else { add_joined(mut store, move members, .Intersection) }
+}

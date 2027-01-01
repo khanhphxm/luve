@@ -3,13 +3,15 @@ namespace luve
 /// Of each kind.
 priv const MAX_BINDING_ERRORS: u8 = 100
 
-/// Resolves a file in one walk. `names` holds what every spelling means at the current point, and
-/// `shadows` what to put back when the scopes in `frames` end.
+/// Resolves a file in one walk. `states` holds what every name means at the current point, and `shadows`
+/// what to put back when the scopes in `frames` end.
 priv struct Resolver {
     file: ParsedFile,
     result: Resolution,
     scope: ScopeId,
-    names: std.SecureMap<Vec<u8>, NameState>,
+    spellings: Spellings,
+    /// By the numbers of the names in `spellings`. The first one is for names without a number.
+    states: Vec<NameState>,
     frames: Vec<ScopeFrame>,
     shadows: Vec<Shadow>,
 }
@@ -42,7 +44,7 @@ priv struct ScopeFrame {
     barrier: ScopeId,
 }
 
-/// `name` is an index into `Resolver.names`.
+/// `name` is an index into `Resolver.states`.
 @derive(Copy)
 priv struct Shadow {
     name: u64,
@@ -56,19 +58,36 @@ priv fn resolve(
     tree: Tree,
 ) -> Resolution needs { std.sys.Random } fails { std.sys.IoError } {
     let file = ParsedFile { source, tokens, tree }
+    let r = resolve_with(file, .None)
+    if r.spellings.flooded {
+        let key = std.crypto.SipKey.random() catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+        r = resolve_with(file, .Some(key))
+    }
+    r.result
+}
+
+/// `key` is for the `Spellings`.
+priv fn resolve_with(file: ParsedFile, key: Option<std.crypto.SipKey>) -> Resolver from { file } {
     let chunk = ScopeId { raw: 0 }
     let result = empty_resolution()
-    result.scopes.push(Scope { parent: .None, kind: .Chunk, start: 0, end: source.len().to_u32() + 1 })
+    // Most files have less.
+    result.references.reserve(file.tokens.len() / 3)
+    result.bindings.reserve(file.tokens.len() / 16)
+    result.scopes.reserve(file.tokens.len() / 32)
+    result.scopes.push(Scope { parent: .None, kind: .Chunk, start: 0, end: file.source.len().to_u32() + 1 })
     let r = Resolver {
         file,
         result: move result,
         scope: chunk,
-        names: std.SecureMap.new()?,
+        spellings: empty_spellings(file.source, key),
+        states: [NO_NAME_STATE],
         frames: [ScopeFrame { shadows: 0, function: chunk, barrier: chunk }],
         shadows: [],
     }
-    bind_block(mut r, tree.nodes[tree.root.to_u64()])
-    r.result
+    bind_block(mut r, file.tree.nodes[file.tree.root.to_u64()])
+    r
 }
 
 /// Enters a scope over the bytes `start..end`, cut to fit the current one.
@@ -154,19 +173,17 @@ priv fn declare_binding(mut r: Resolver, declared: Binding) {
     let id = BindingId { raw: r.result.bindings.len().to_u32() }
     let name = intern_name(mut r, binding)
     if binding.kind == .Declared {
-        let states = r.names.values_view_mut()
-        states[name].declared = .Some(id)
+        r.states[name].declared = .Some(id)
         r.result.bindings.push(binding)
         return
     }
-    let state = r.names.values_view()[name]
+    let state = r.states[name]
     if binding.exported && binding.space == .Value {
         if state.exported is .Some(first) {
             binding.exported = false
             report_binding(mut r, binding.token, .DuplicateExport, first)
         } else {
-            let states = r.names.values_view_mut()
-            states[name].exported = .Some(binding.token)
+            r.states[name].exported = .Some(binding.token)
         }
     }
     if repeated_type(r.result, state, binding) is .Some(first) {
@@ -190,16 +207,19 @@ priv fn repeated_type(result: Resolution, state: NameState, binding: Binding) ->
     if earlier.scope == binding.scope { .Some(earlier.token) } else { .None }
 }
 
-/// The index in `r.names` of a binding's name, which is added if it is new. Names are never
-/// removed, so an index stays valid.
+/// The index in `r.states` of a binding's name, which is added if it is new.
 priv fn intern_name(mut r: Resolver, binding: Binding) -> u64 {
-    let name = binding_name(r.file, binding)
-    if r.names.index_of_slice_opt(name) is .Some(index) {
-        return index
+    let spelling = if binding.kind == .Receiver { SELF_SPELLING } else { token_spelling(r.file, binding.token) }
+    let index = number_name(mut r.spellings, spelling)
+    if index == r.states.len() {
+        r.states.push(NO_NAME_STATE)
     }
-    let index = r.names.len()
-    r.names.insert(name.to_vec(), NO_NAME_STATE)
     index
+}
+
+priv fn token_spelling(file: ParsedFile, token: u32) -> Spelling {
+    let at = file.tokens[token.to_u64()]
+    spelling_at(file.source, at.start, at.end)
 }
 
 /// Changes what a name means in one space, and returns what it meant before.
@@ -209,29 +229,30 @@ priv fn replace_visible(
     space: Space,
     id: Option<BindingId>,
 ) -> Option<BindingId> {
-    let states = r.names.values_view_mut()
     match space {
-        .Value => std.mem.replace(mut states[name].value, id),
-        .Type => std.mem.replace(mut states[name].named_type, id),
-        .Pack => std.mem.replace(mut states[name].pack, id),
+        .Value => std.mem.replace(mut r.states[name].value, id),
+        .Type => std.mem.replace(mut r.states[name].named_type, id),
+        .Pack => std.mem.replace(mut r.states[name].pack, id),
     }
 }
 
 /// Records a use of a name, resolved to what is visible now.
+@inline(always)
 priv fn use_name(mut r: Resolver, token: u32, space: Space, access: Access) {
     if !is_name(r.file, token) {
         return
     }
     let frame = r.frames[r.frames.len() - 1]
-    let state = name_state(r, token)
+    let name = known_number(mut r.spellings, token_spelling(r.file, token))
     let target: Target = match space {
         .Value => {
+            let value = first_bound(r.states[name].value, r.states[name].declared)
             // Assigning to the name of a type makes a global.
-            let named_type: Option<BindingId> = if access == .Read { state.named_type } else { .None }
-            value_target(r.result, frame.barrier, first_bound(state.value, state.declared), named_type)
+            let named_type: Option<BindingId> = if access == .Read { r.states[name].named_type } else { .None }
+            value_target(r.result, frame.barrier, value, named_type)
         }
-        .Type => if state.named_type is .Some(id) { .Bound(id) } else { .UnresolvedType },
-        .Pack => if state.pack is .Some(id) { .Bound(id) } else { .UnresolvedPack },
+        .Type => if r.states[name].named_type is .Some(id) { .Bound(id) } else { .UnresolvedType },
+        .Pack => if r.states[name].pack is .Some(id) { .Bound(id) } else { .UnresolvedPack },
     }
     let captured = false
     if target is .Bound(id) {
@@ -255,17 +276,10 @@ priv fn use_prefix(mut r: Resolver, token: u32) {
     if !is_name(r.file, token) {
         return
     }
-    let state = name_state(r, token)
-    let value = first_bound(state.value, state.declared)
+    let name = known_number(mut r.spellings, token_spelling(r.file, token))
+    let value = first_bound(r.states[name].value, r.states[name].declared)
     let target: Target = if value is .Some(id) { .Bound(id) } else { .Global }
     r.result.references.push(Reference { token, target, access: .Read, captured: false })
-}
-
-priv fn name_state(r: Resolver, token: u32) -> NameState {
-    match r.names.index_of_slice_opt(name_text(r.file, token)) {
-        .Some(index) => r.names.values_view()[index],
-        .None => NO_NAME_STATE,
-    }
 }
 
 /// Records a use of a property by its name.

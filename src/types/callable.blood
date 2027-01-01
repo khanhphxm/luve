@@ -2,6 +2,8 @@ namespace luve
 
 /// One relation must not use up the budget that the scalars of a whole document share.
 priv const RELATION_STEPS: u64 = 4096
+/// To copy this many strings of a set costs about as much as to read one type.
+priv const STRINGS_PER_NODE: u64 = 8
 
 /// A type whose aliases are open. Two spellings of one primitive or generic are equal.
 @derive(Copy, Eq)
@@ -41,6 +43,13 @@ priv enum BoundEdit {
     Pack(u64),
 }
 
+/// An answer with the `leaned` of `RelationWork` that it had.
+@derive(Copy)
+priv struct KnownAnswer {
+    answer: Verdict,
+    leaned: u64,
+}
+
 /// What one relation has learned, in the way of Luau 0.751's `SubtypingEnvironment`. Slots of
 /// `GenericMatch` before `first_type` and `first_pack` belong to a call that is not solved yet.
 priv struct RelationWork {
@@ -61,6 +70,18 @@ priv struct RelationWork {
     frames: u64 = 0,
     /// The pairs that led back to themselves. Like Luau, takes them to hold from then on.
     assumed: Set<(u32, u32, u32, u32)> = Set.new(),
+    /// The pairs that are being compared, with their position from the outside in, from 1.
+    open: Map<(u32, u32, u32, u32), u64> = [],
+    /// The answers that are the same wherever the relation asks again.
+    known: Map<(u32, u32, u32, u32), KnownAnswer> = [],
+    /// The pairs in `known` whose answer takes a pair in `open` to hold.
+    leaning: Vec<(u32, u32, u32, u32)> = [],
+    /// The outermost pair in `open` that the answer so far takes to hold, or 0 if the answer depends
+    /// on anything else around it.
+    leaned: u64 = std.u64.MAX,
+    /// What `closed_values` found for types without a scope. Each member of a union asks again for
+    /// the values of the whole other side.
+    values: Map<u32, Option<Scalar>> = [],
     budget: ScalarBudget,
     /// Whether `origins` counts. Every other relation takes a table for one that somebody wrote.
     settled: bool = false,
@@ -120,7 +141,7 @@ priv fn is_comparable(types: LocalTypes, ty: TypeId, mut fuel: u64) -> bool {
         .Function(_) | .Extern(_) => true,
         .Optional(inner) | .Suppressed(inner) => is_comparable(types, inner, mut fuel),
         .Union(i) | .Intersection(i) => {
-            for member in types.store.joins[i.to_u64()] {
+            for member in types.store.joins.at(i.to_u64()) {
                 if is_comparable(types, member, mut fuel) { return true }
             }
             false
@@ -161,7 +182,6 @@ priv fn relate_terms(
     let scopes = work.scopes.len()
     let complete = work.complete
     work.steps = steps
-    work.compared.clear()
     let state = RelationWork { first_type: work.types.len(), first_pack: work.packs.len(), budget }
     let answer = compare_types(types, document, mut work, mut state, .Type(a), .Type(b), 0)
     work.scopes.truncate(scopes)
@@ -228,7 +248,9 @@ priv fn compare_types(
     if a is .Generic(_) || b is .Generic(_) {
         // Like Luau, does not look for the generic in a union on the right.
         let known = (!(a is .Generic(x)) || state.rigid.contains(x)) && (!(b is .Generic(y)) || state.rigid.contains(y))
-        return if known { verdict(false) } else { unsure() }
+        if known { return verdict(false) }
+        state.leaned = 0
+        return unsure()
     }
     let .Type(x) = a else { return compare_shapes(types, document, mut work, mut state, a, b, depth) }
     if types.store.nodes[x.ty.raw.to_u64()] is .Suppressed(inner) {
@@ -241,14 +263,52 @@ priv fn compare_types(
     }
     // Recursive types have the relation if no part of them breaks it.
     let pair = (x.ty.raw, x.scope, y.ty.raw, y.scope)
-    if state.assumed.contains(pair) { return verdict(true) }
-    if !work.compared.insert(pair) {
-        let _ = state.assumed.insert(pair)
+    if state.known.lookup(pair) is .Some(known) && (known.answer.relation == .Yes || !state.assumed.contains(pair)) {
+        state.leaned = std.num.min(state.leaned, known.leaned)
+        return known.answer
+    }
+    if state.assumed.contains(pair) {
+        state.leaned = 0
         return verdict(true)
     }
+    if state.open.lookup(pair) is .Some(at) {
+        let _ = state.assumed.insert(pair)
+        state.leaned = std.num.min(state.leaned, at)
+        return verdict(true)
+    }
+    let own = state.open.len() + 1
+    state.open.insert(pair, own)
+    let around = std.mem.replace(mut state.leaned, std.u64.MAX)
+    let first = state.leaning.len()
     let answer = compare_shapes(types, document, mut work, mut state, a, b, depth)
-    let _ = work.compared.remove(pair)
+    let _ = state.open.remove(pair)
+    keep_answer(mut state, pair, answer, own, first)
+    state.leaned = std.num.min(state.leaned, around)
     answer
+}
+
+/// Remembers the answer on a pair that was at `own` in `open`, and settles the answers since
+/// `first`, some of which took that pair to hold.
+priv fn keep_answer(mut state: RelationWork, pair: (u32, u32, u32, u32), answer: Verdict, own: u64, first: u64) {
+    if state.leaned >= own { state.leaned = std.u64.MAX }
+    let leaned = state.leaned
+    for i in first..state.leaning.len() {
+        let inner = state.leaning[i]
+        if answer.relation != .Yes || leaned == 0 {
+            let _ = state.known.remove(inner)
+        } else if state.known.lookup(inner) is .Some(known) {
+            state.known.insert(inner, KnownAnswer { answer: known.answer, leaned: if known.leaned >= own { leaned } else { std.num.min(known.leaned, leaned) } })
+        }
+    }
+    if answer.relation != .Yes || leaned == 0 || leaned == std.u64.MAX { state.leaning.truncate(first) }
+    // A mismatch stays one if less holds than was assumed.
+    if answer.relation == .No && leaned != 0 {
+        leaned = std.u64.MAX
+        state.leaned = leaned
+    }
+    if leaned == 0 { return }
+    state.known.insert(pair, KnownAnswer { answer, leaned })
+    if leaned != std.u64.MAX { state.leaning.push(pair) }
 }
 
 /// The type behind the aliases of an operand.
@@ -306,7 +366,7 @@ priv fn compare_shapes(
     if left is .Extern(i) {
         if right is .Extern(j) {
             if a is .Type(x) && b is .Type(y) && signal_payload(types.store, j) is .Some(payload) {
-                return compare_signals(types, document, mut work, mut state, x, i, y, payload, depth)
+                return compare_signals(types, document, mut work, mut state, x, i, y, j, payload, depth)
             }
             return verdict(class_extends(types, i, j))
         }
@@ -361,7 +421,7 @@ priv fn compare_shapes(
     }
     if right is .Intersection(i) && b is .Type(y) {
         let all = verdict(true)
-        for ty in types.store.joins[i.to_u64()] {
+        for ty in types.store.joins.at(i.to_u64()) {
             let member = Operand.Type(Term { ty, scope: y.scope })
             all = both_verdicts(all, compare_types(types, document, mut work, mut state, a, member, depth + 1))
         }
@@ -398,8 +458,15 @@ priv fn closed_values(
     let node = types.store.nodes[term.ty.raw.to_u64()]
     if is_opaque(node) { return .None }
     if is_plain(types.store, term) {
+        if state.values.get_view(term.ty.raw) is .Some(known) {
+            let copied = if known is .Some(set) { set.strings.len() / STRINGS_PER_NODE } else { 0 }
+            state.budget.nodes -= std.num.min(state.budget.nodes, copied)
+            return known.to_owned()
+        }
         let scalars = ScalarWork {}
-        return bounded_scalar(types, document, term.ty, mut state.budget, mut scalars)
+        let set = bounded_scalar(types, document, term.ty, mut state.budget, mut scalars)
+        state.values.insert(term.ty.raw, set.clone())
+        return set
     }
     if !matching_step(mut work, depth) { return .None }
     match node {
@@ -420,7 +487,7 @@ priv fn closed_values(
         .Union(i) | .Intersection(i) => {
             let op: ScalarOp = if node is .Union(_) { .Union } else { .Intersection }
             let all = primitive_scalar(if op == .Union { Primitive.Never } else { Primitive.Unknown })
-            for ty in types.store.joins[i.to_u64()] {
+            for ty in types.store.joins.at(i.to_u64()) {
                 let set = closed_values(types, document, mut work, mut state, .Type(Term { ty, scope: term.scope }), depth + 1)?
                 all = combine_scalars(move all, move set, op)
             }
@@ -445,7 +512,7 @@ priv fn push_options(types: LocalTypes, document: Document, mut work: GenericMat
                 return
             }
             .Union(i) => {
-                for ty in types.store.joins[i.to_u64()] {
+                for ty in types.store.joins.at(i.to_u64()) {
                     push_options(types, document, mut work, .Type(Term { ty, scope: term.scope }), mut options, depth + 1)
                 }
                 return
@@ -524,7 +591,7 @@ priv fn compare_members(
     let result = verdict(false)
     let functions = true
     let bound = false
-    for ty in types.store.joins[join] {
+    for ty in types.store.joins.at(join) {
         let member = opened_operand(types, document, mut work, .Type(Term { ty, scope: a.scope }))
         let mark = state.edits.len()
         let frames = state.frames
@@ -543,6 +610,13 @@ priv fn compare_members(
         functions = functions && operand_node(types.store, member) is .Function(_)
     }
     if bound { state.blurred = true }
+    if result.relation == .No && !is_opaque(operand_node(types.store, b))
+        && closed_values(types, document, mut work, mut state, b, depth) is .Some(set) && set.mask & SCALAR_OTHER == 0 && !no_values(set)
+        && types.store.joins.at(join).any({ ty => is_opaque(types.store.nodes[unaliased(types, ty).raw.to_u64()]) })
+    {
+        // No scalar is also a table or a function, so nothing that the members give together is one.
+        return result
+    }
     // Luau then merges the members, which only matters to a function if all of them are functions.
     if functions && !(operand_node(types.store, b) is .Function(_)) { result } else { unsure() }
 }
@@ -566,6 +640,7 @@ priv fn compare_functions(
     let first = state.types.len()
     let mark = state.edits.len()
     let frames = state.frames
+    if frames != 0 && polymorphic(given) { state.leaned = 0 }
     let generic = polymorphic(given) && (frames == 0 || uses_generics(types, document, mut work, given))
     if generic {
         state.frames += 1
@@ -588,8 +663,8 @@ priv fn compare_functions(
     all = both_verdicts(all, compare_packs(types, document, mut work, mut state, returned, expected, depth + 1))
     if state.settled && all.relation == .No {
         // A body takes any extra arguments, and Luau does not hold a generic pack to a fixed list.
-        let ignores = passed.part.lenient && types.store.packs[wanted.parameters.raw.to_u64()].head.len()
-            < types.store.packs[given.parameters.raw.to_u64()].head.len()
+        let ignores = passed.part.lenient && types.store.packs.heads.at(wanted.parameters.raw.to_u64()).len()
+            < types.store.packs.heads.at(given.parameters.raw.to_u64()).len()
         if ignores || declared_count(types.store, document, given, .GenericPack) + declared_count(types.store, document, wanted, .GenericPack) != 0 {
             all = unsure()
         }
@@ -642,7 +717,7 @@ priv fn uses_generics(types: LocalTypes, document: Document, mut work: GenericMa
 }
 
 priv fn signature_part(store: TypeStore, signature: Signature, scope: u32) -> PackPart {
-    let lenient = signature.has_body && store.packs[signature.parameters.raw.to_u64()].tail == .Closed
+    let lenient = signature.has_body && store.packs.tails[signature.parameters.raw.to_u64()] == .Closed
     PackPart { source: .Stored(signature.parameters), scope, lenient }
 }
 

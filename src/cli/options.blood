@@ -7,12 +7,14 @@ priv const ANALYZE_ALIAS: str = "luau-analyze"
 priv enum Invocation {
     Serve,
     Init,
+    Schema,
     /// The URL to fetch.
     Fetch(str),
     Format(FormatRequest),
     Minify(MinifyRequest),
     Bundle(BundleRequest),
     Analyze(AnalyzeRequest),
+    Lint(LintRequest),
 }
 
 /// One source text. A file is as the command line spells it, and never empty.
@@ -32,14 +34,15 @@ priv enum FormatRequest {
     CheckStdin,
     /// Files and directories. Never empty.
     CheckPaths(Vec<str>),
-    /// Files only, though they may turn out not to be. Never empty.
+    /// The same.
     Write(Vec<str>),
 }
 
 priv struct MinifyRequest {
     input: SourceOperand,
     output: OutputOperand,
-    rename: bool,
+    options: MinifyOptions,
+    definitions: Vec<DefinedName>,
 }
 
 priv struct BundleRequest {
@@ -47,7 +50,8 @@ priv struct BundleRequest {
     /// `.None` is the working directory.
     root: Option<str>,
     output: OutputOperand,
-    minify: bool,
+    minify: Option<MinifyOptions>,
+    definitions: Vec<DefinedName>,
 }
 
 priv struct AnalyzeRequest {
@@ -60,22 +64,45 @@ priv struct AnalyzeRequest {
     watch: bool,
 }
 
+priv struct LintRequest {
+    /// Files and directories. Never empty.
+    paths: Vec<str>,
+    /// `.None` is the working directory.
+    root: Option<str>,
+    json: bool,
+}
+
 @derive(cli.Command)
-@cli.Command(name: "luve format", about: "Format Luau source. Prints the result unless --check or --write is given.")
-priv struct FormatArguments {
-    @cli.Command(conflicts: "write", help: "List the files that are not formatted, and exit with 1 if there are any")
-    check: bool,
-    @cli.Command(help: "Replace each FILE with its formatted text")
-    write: bool,
-    @cli.Command(positional: true, value_name: "FILE|DIR", help: "What to format. Standard input if omitted or -")
+@cli.Command(name: "luve lint", about: "Report what the lint rules find in the source alone, without inferring types.")
+priv struct LintArguments {
+    @cli.Command(help: "Print the problems as JSON")
+    json: bool,
+    @cli.Command(value_name: "DIR", help: "The project directory. The working directory if omitted")
+    root: Option<str>,
+    @cli.Command(positional: true, value_name: "FILE|DIR", help: "What to lint. The working directory if omitted")
     paths: Vec<cli.RawOperand>,
 }
 
 @derive(cli.Command)
-@cli.Command(name: "luve minify", about: "Rewrite Luau source in as few bytes as its meaning allows.")
+@cli.Command(name: "luve format", about: "Format Luau source: files in place with --write, or else one file to standard output.")
+priv struct FormatArguments {
+    @cli.Command(conflicts: "write", help: "List the files that are not formatted, and exit with 1 if there are any")
+    check: bool,
+    @cli.Command(help: "Replace the files with their formatted text")
+    write: bool,
+    @cli.Command(positional: true, value_name: "FILE|DIR", help: "What to format. If omitted, --write and --check take the working directory, and otherwise standard input is read, as with -")
+    paths: Vec<cli.RawOperand>,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "luve minify", about: "Make Luau source smaller without changing what it does.")
 priv struct MinifyArguments {
     @cli.Command(help: "Shorten the names of locals too")
     rename: bool,
+    @cli.Command(help: "Remove the types too. Native code may run slower without them")
+    strip_types: bool,
+    @cli.Command(value_name: "NAME=VALUE", help: "Replace the global NAME with VALUE, and drop the branches that then never run")
+    define: Vec<str>,
     @cli.Command(short: "o", value_name: "PATH", help: "Write the result to PATH. Standard output if omitted or -")
     output: Option<str>,
     @cli.Command(positional: true, value_name: "FILE", help: "What to minify. Standard input if omitted or -")
@@ -87,6 +114,12 @@ priv struct MinifyArguments {
 priv struct BundleArguments {
     @cli.Command(help: "Minify the result")
     minify: bool,
+    @cli.Command(help: "With --minify, shorten the names of locals too")
+    rename: bool,
+    @cli.Command(help: "With --minify, remove the types too. Native code may run slower without them")
+    strip_types: bool,
+    @cli.Command(value_name: "NAME=VALUE", help: "Replace the global NAME with VALUE, and drop the branches that then never run")
+    define: Vec<str>,
     @cli.Command(value_name: "DIR", help: "The project directory. The working directory if omitted")
     root: Option<str>,
     @cli.Command(short: "o", value_name: "PATH", help: "Write the result to PATH. Standard output if omitted or -")
@@ -130,8 +163,10 @@ priv fn parse_invocation(program: Option<std.bytes.Bytes>, arguments: [std.bytes
         "minify" => .Minify(parse_minify(rest)?),
         "bundle" => .Bundle(parse_bundle(rest)?),
         "analyze" => .Analyze(parse_analyze(rest)?),
+        "lint" => .Lint(parse_lint(rest)?),
         "-h" | "--help" => fail help_page(),
-        "lsp" | "init" | "fetch" => parse_plain(words)?,
+        "-V" | "--version" if rest.is_empty() => fail version_line(),
+        "lsp" | "init" | "schema" | "fetch" => parse_plain(words)?,
         other => fail refused("unknown command '$other'", GENERAL_PAGE),
     }
 }
@@ -144,6 +179,7 @@ priv fn parse_plain(words: [str]) -> Invocation fails { cli.Usage } {
     match words[0] {
         "lsp" if words.len() == 1 || words.len() == 2 && words[1] == "--stdio" => .Serve,
         "init" if words.len() == 1 => .Init,
+        "schema" if words.len() == 1 => .Schema,
         "fetch" if words.len() == 2 => .Fetch(words[1].clone()),
         "fetch" if words.len() == 1 => fail refused("fetch needs a URL", GENERAL_PAGE),
         "fetch" => fail refused("fetch takes one URL", GENERAL_PAGE),
@@ -154,19 +190,26 @@ priv fn parse_plain(words: [str]) -> Invocation fails { cli.Usage } {
 priv fn parse_format(words: Vec<str>) -> FormatRequest fails { cli.Usage } {
     let given = parse_options<FormatArguments>(words, FORMAT_PAGE)?
     let from_stdin = given.paths.any({ path => path.is_stdin() })
-    if given.write && (given.paths.is_empty() || from_stdin) {
-        fail refused("--write needs the files to replace, not standard input", FORMAT_PAGE)
+    if given.write && from_stdin {
+        fail refused("--write cannot replace standard input (-); leave --write out to print the result", FORMAT_PAGE)
     }
     if from_stdin && given.paths.len() > 1 {
         fail refused("standard input (-) cannot be combined with other paths", FORMAT_PAGE)
     }
     if !given.check && !given.write && given.paths.len() > 1 {
-        fail refused("only one file can be printed; use --check or --write for several", FORMAT_PAGE)
+        fail refused("only one file can be printed; use --write or --check for several", FORMAT_PAGE)
     }
-    if given.paths.is_empty() || from_stdin {
+    if from_stdin {
         return if given.check { .CheckStdin } else { .Print(.Stdin) }
     }
     let paths = operand_paths(given.paths, FORMAT_PAGE)?
+    if paths.is_empty() {
+        if !given.check && !given.write {
+            return .Print(.Stdin)
+        }
+        // Standard input would be empty in most CI jobs, and a check of it would always pass.
+        paths.push(".")
+    }
     if given.write {
         .Write(paths)
     } else if given.check {
@@ -183,7 +226,12 @@ priv fn parse_minify(words: Vec<str>) -> MinifyRequest fails { cli.Usage } {
         .Some(file) if file.is_stdin() => .Stdin,
         .Some(file) => .File(operand_path(file, MINIFY_PAGE)?),
     }
-    MinifyRequest { input, output: output_operand(given.output, MINIFY_PAGE)?, rename: given.rename }
+    MinifyRequest {
+        input,
+        output: output_operand(given.output, MINIFY_PAGE)?,
+        options: MinifyOptions { rename: given.rename, strip_types: given.strip_types },
+        definitions: definition_options(given.define, MINIFY_PAGE)?,
+    }
 }
 
 priv fn parse_bundle(words: Vec<str>) -> BundleRequest fails { cli.Usage } {
@@ -191,11 +239,16 @@ priv fn parse_bundle(words: Vec<str>) -> BundleRequest fails { cli.Usage } {
     if given.entry.is_stdin() {
         fail refused("ENTRY must be a file, not standard input", BUNDLE_PAGE)
     }
+    if !given.minify && (given.rename || given.strip_types) {
+        fail refused("${if given.rename { "--rename" } else { "--strip-types" }} needs --minify", BUNDLE_PAGE)
+    }
+    let options = MinifyOptions { rename: given.rename, strip_types: given.strip_types }
     BundleRequest {
         entry: operand_path(given.entry, BUNDLE_PAGE)?,
         root: directory_option(given.root, "--root", BUNDLE_PAGE)?,
         output: output_operand(given.output, BUNDLE_PAGE)?,
-        minify: given.minify,
+        minify: if given.minify { .Some(options) } else { .None },
+        definitions: definition_options(given.define, BUNDLE_PAGE)?,
     }
 }
 
@@ -210,6 +263,18 @@ priv fn parse_analyze(words: Vec<str>) -> AnalyzeRequest fails { cli.Usage } {
         cache_dir: directory_option(given.cache_dir, "--cache-dir", ANALYZE_PAGE)?,
         json: given.json,
         watch: given.watch,
+    }
+}
+
+priv fn parse_lint(words: Vec<str>) -> LintRequest fails { cli.Usage } {
+    let given = parse_options<LintArguments>(words, LINT_PAGE)?
+    if given.paths.any({ path => path.is_stdin() }) {
+        fail refused("standard input cannot be linted; name a file", LINT_PAGE)
+    }
+    LintRequest {
+        paths: if given.paths.is_empty() { ["."] } else { operand_paths(given.paths, LINT_PAGE)? },
+        root: directory_option(given.root, "--root", LINT_PAGE)?,
+        json: given.json,
     }
 }
 
@@ -251,6 +316,20 @@ priv fn output_operand(value: Option<str>, page: CommandPage) -> OutputOperand f
         .Some(path) if path.is_empty() => fail refused("--output cannot be empty", page),
         .Some(path) => .File(path.clone()),
     }
+}
+
+priv fn definition_options(values: [str], page: CommandPage) -> Vec<DefinedName> fails { cli.Usage } {
+    let definitions: Vec<DefinedName> = []
+    for value in values {
+        let definition = parse_definition(value) catch {
+            DefinitionError { reason } => fail refused("invalid --define '$value': $reason", page),
+        }
+        if definitions.any({ other => other.name == definition.name }) {
+            fail refused("--define gives ${definition.name} two values", page)
+        }
+        definitions.push(definition)
+    }
+    definitions
 }
 
 priv fn directory_option(value: Option<str>, name: str, page: CommandPage) -> Option<str>

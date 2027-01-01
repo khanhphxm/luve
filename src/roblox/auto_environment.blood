@@ -1,7 +1,5 @@
 namespace luve
 
-priv const DEFAULT_ROJO_PROJECT: str = "default.project.json"
-
 /// How many projects that others name with `$path` may be read to place one file.
 priv const MAX_NESTED_PROJECTS: u64 = 64
 
@@ -9,7 +7,7 @@ priv const MAX_NESTED_PROJECTS: u64 = 64
 /// decides. Otherwise the file must be in its sourcemap, or below a `$path` of its registered Rojo
 /// project or of a default one in a directory above it. `.None` if nothing that can be read places the
 /// file, but a sourcemap or project that cannot be read might.
-priv fn roblox_project(
+priv fn host_project(
     mut maps: MapCache,
     _roots: [str],
     documents: std.SecureMap<str, Document>,
@@ -26,15 +24,35 @@ priv fn roblox_project(
     if !is_below(path, root) {
         return .Some(false)
     }
-    let complete = true
-    let mapped: Option<bool> = try in_sourcemap(mut maps, documents, root, path)
-    if mapped == .Some(true) {
-        return .Some(true)
-    }
-    if mapped.is_none() {
-        complete = false
-    }
-    let projects = candidate_projects(root, path, project, settings, mut complete)
+    placed_in_roblox(roblox_places(mut maps, documents, root, path, project, settings), maps, root, path)
+}
+
+/// What decides whether a file has the Roblox environment. It is the same for all files with the same
+/// settings and the same default Rojo projects above them.
+priv struct RobloxPlaces {
+    /// Of a sourcemap that is there and was read.
+    map: Option<MapLocation>,
+    /// The files and directories that Rojo projects place, below the root.
+    targets: Vec<str>,
+    /// Those outside the root, which is never left to read one.
+    outside: Vec<str>,
+    /// False if a sourcemap or a project could not be read.
+    complete: bool,
+}
+
+/// `path` is one of the files.
+priv fn roblox_places(
+    mut maps: MapCache,
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+    project: ProjectSettings,
+    settings: FileSettings,
+) -> RobloxPlaces needs { std.sys.Fs, ConfigFiles } {
+    let places = RobloxPlaces { map: .None, targets: [], outside: [], complete: true }
+    let read: Option<Option<MapLocation>> = try read_map(mut maps, documents, root, path)
+    if move read is .Some(map) { places.map = move map } else { places.complete = false }
+    let projects = candidate_projects(root, path, project, settings, mut places.complete)
     let limit = projects.len() + MAX_NESTED_PROJECTS
     let next: u64 = 0
     while next < projects.len() {
@@ -42,47 +60,51 @@ priv fn roblox_project(
         next += 1
         let directory = std.path.parent(current) ?? "/"
         let .Ok(items) = try rojo_paths(documents, root, current) else {
-            complete = false
+            places.complete = false
             continue
         }
         for item in items {
             let .Ok(target) = try settings_path(root, directory, item) else {
-                // Nothing outside the root is read, though it can lead back into the root.
-                let outside = project_path(directory, item)
-                if is_below(path, outside) || outside.ends_with(".project.json") {
-                    complete = false
-                }
+                places.outside.push(project_path(directory, item))
                 continue
-            }
-            if path == target || is_below(path, target) {
-                return .Some(true)
             }
             if target.ends_with(".project.json") && !projects.contains(target) {
                 if projects.len() < limit {
-                    projects.push(target)
+                    projects.push(target.clone())
                 } else {
-                    complete = false
+                    places.complete = false
                 }
             }
+            places.targets.push(target)
         }
     }
-    if complete { .Some(false) } else { .None }
+    places
 }
 
-priv fn in_sourcemap(
-    mut maps: MapCache,
-    documents: std.SecureMap<str, Document>,
-    root: str,
-    path: str,
-) -> bool needs { std.sys.Fs, ConfigFiles } fails { ConfigError, MapError } {
-    let .Some(location) = map_location(documents, root, path)? else { return false }
-    let .Some(map) = current_map(mut maps, root, location, false)? else { return false }
-    let relative = path_below(root, path).to_owned()
-    // Fails only for a file that the map lists more than once, or beside others for one script.
-    match try mapped_script(map, relative) {
-        .Ok(script) => script.is_some(),
-        .Err(_) => true,
+/// Where the sourcemap for the file at `path` is, once `maps` has it.
+priv fn read_map(mut maps: MapCache, documents: std.SecureMap<str, Document>, root: str, path: str) -> Option<MapLocation>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError, MapError }
+{
+    let .Some(location) = map_location(documents, root, path)? else { return .None }
+    if current_map(mut maps, root, location, false)?.is_some() { .Some(location) } else { .None }
+}
+
+/// Whether `places` give the file at `path`, spelled below `root`, the Roblox environment. `.None` if
+/// something that is not known might. `maps` must be as `roblox_places` left it.
+priv fn placed_in_roblox(places: RobloxPlaces, maps: MapCache, root: str, path: str) -> Option<bool> {
+    if places.map is .Some(location) && known_map(maps, root, location) is .Some(map) {
+        // Fails only for a file that the map lists more than once, or beside others for one script.
+        match try mapped_script(map, path_below(root, path).to_owned()) {
+            .Ok(script) if script.is_none() => {},
+            _ => return .Some(true),
+        }
     }
+    if places.targets.any({ target => path == target || is_below(path, target) }) { return .Some(true) }
+    // Nothing outside the root is read, though it can lead back into the root.
+    let complete = places.complete
+        && !places.outside.any({ outside => is_below(path, outside) || outside.ends_with(".project.json") })
+    if complete { .Some(false) } else { .None }
 }
 
 /// The registered project, then the default ones from the directory of `path` up to `root`. Clears
@@ -122,13 +144,15 @@ priv fn rojo_paths(documents: std.SecureMap<str, Document>, root: str, path: str
     needs { std.sys.Fs, ConfigFiles }
     fails { ConfigError }
 {
-    // Most directories have no project, and this finds that out without opening them.
-    if file_overlay(documents, path) is .Absent && !has_entry(path)? {
-        return []
-    }
-    let on_disk = open_directory(root, std.path.parent(path) ?? "/")?
-    defer close_opened(move on_disk)
-    let source = find_config(documents, on_disk, path)?
+    let .Rojo(found) = config_answer(documents, root, .Rojo(path.clone())) else { assert false }
+    found?
+}
+
+priv fn read_rojo_project(documents: std.SecureMap<str, Document>, root: str, path: str) -> Vec<str>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let source = find_config(documents, root, path)?
     defer close_source(move source)
     read_rojo_paths(documents, source)?
 }

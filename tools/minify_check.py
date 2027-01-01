@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Checks that minified Luau does what its source does. Needs luau and luau-compile, 0.751 or later.
+
+usage: minify_check.py LUVE [--count N] [--seed N] [DIR]...
+
+Every Luau file below each DIR is minified on its own, and the official compiler must make the same bytecode of
+the result:
+
+  --rename                    always the same, at -O0 and -O2
+  --rename --strip-types      the same at -O0, but for what types tell the compiler: the notes on registers, the
+                              sizes of new tables, and the order of a constant and a number in + and *
+
+Then N random programs with casts, several values, constants and branches run before and after
+--rename --strip-types --define, and must print the same. A seed always gives the same programs.
+
+The exit status is 1 if anything differs. Files that luau-compile refuses are only counted.
+"""
+import argparse
+import collections
+import concurrent.futures
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+
+TYPE_NOTES = re.compile(rb'^[RU]\d+: .*\n|^REMARK .*\n', re.M)
+TABLE_SIZE = re.compile(rb'(NEWTABLE R\d+) \d+')
+CONSTANT_LAST = re.compile(rb'^((?:L\d+: )?)(ADD|MUL)K (R\d+) (R\d+) K\d+ \[(.*)\]\n', re.M)
+CONSTANT_FIRST = re.compile(
+    rb'^((?:L\d+: )?)LOAD(?:N (R\d+) (.*)|K (R\d+) K\d+ \[(.*)\])\n(ADD|MUL) (R\d+) (R\d+) (R\d+)\n', re.M)
+DEFINED = {'DEV': 'false', 'MODE': '"test"', 'LEVEL': '2', 'NONE': 'nil'}
+
+
+def run(*command):
+    try:
+        return subprocess.run(command, capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(command, -1, b'', b'took over 60 seconds')
+
+
+def bytecode(path, level):
+    made = run('luau-compile', '--text', '-g0', level, path)
+    return made.stdout if made.returncode == 0 else None
+
+
+def without_type_hints(listing):
+    """The listing, with `number + constant` and `constant + number` spelled the same and all other operands as
+    they are. Types let the compiler swap those two, which takes one register less."""
+    def constant_first(match):
+        label, small, number, large, text, operator, to, left, right = match.groups()
+        if left != (small or large):
+            return match[0]
+        return b'%s%s %s = %s and %s\n' % (label, operator, to, right, number or text)
+    listing = TABLE_SIZE.sub(rb'\1', TYPE_NOTES.sub(b'', listing))
+    return CONSTANT_FIRST.sub(constant_first, CONSTANT_LAST.sub(rb'\1\2 \3 = \4 and \5\n', listing))
+
+
+def check_file(luve, path, scratch):
+    source = {level: bytecode(path, level) for level in ('-O0', '-O2')}
+    if source['-O0'] is None:
+        return 'refused by luau-compile'
+    for options, levels in ((['--rename'], ['-O0', '-O2']), (['--rename', '--strip-types'], ['-O0'])):
+        out = os.path.join(scratch, re.sub(r'\W', '_', path) + '.luau')
+        made = run(luve, 'minify', *options, '-o', out, path)
+        if made.returncode:
+            return f'FAILED {options}: {made.stderr.decode()}'
+        for level in levels:
+            before = source[level]
+            after = bytecode(out, level)
+            if after == before:
+                continue
+            if after is None or '--strip-types' not in options or without_type_hints(before) != without_type_hints(after):
+                return f'DIFFERENT {options} {level}'
+        os.remove(out)
+    return 'same'
+
+
+class Program:
+    """`names` are the variables in scope, all numbers. Every function returns two values."""
+
+    def __init__(self, rnd):
+        self.r = rnd
+        self.names = ['n']
+        self.count = 0
+
+    def pick(self, *options):
+        return self.r.choice(options)
+
+    def fresh(self):
+        self.count += 1
+        return f'{self.pick("value", "item", "x", "T")}{self.count}'
+
+    def constant(self):
+        return self.pick('DEV', 'not DEV', 'MODE == "test"', '_G.LEVEL == 2', 'LEVEL ~= 2 or DEV', 'NONE', 'local_dev',
+                         'not local_dev and MODE == "live"', '(DEV :: any)', 'say(n) > 0 and DEV', 'LEVEL < 3')
+
+    def note(self):
+        """A comment that must stay, even inside types and branches that go."""
+        return self.pick(' ', ' ', ' ', ' -- Copyright\n', ' --[[ Copyright ]] ')
+
+    def cast(self, text):
+        return f'{text} ::{self.note()}{self.pick("number", "any", "typeof(n)", "{ [string]: (number) -> ...any }")}' if self.r.random() < .5 else text
+
+    def number(self, depth=0):
+        if depth > 2:
+            return self.pick(*self.names, '1', '2.5', 'LEVEL')
+        return self.pick(
+            lambda: self.r.choice(self.names),
+            lambda: str(self.r.randrange(9)),
+            lambda: f'({self.cast(self.number(depth + 1))})',
+            lambda: f'{self.number(3)} {self.pick("+", "-", "*")} {self.number(depth + 1)}',
+            lambda: f'({self.choice(depth + 1)})',
+            lambda: f'say({self.number(depth + 1)})',
+            lambda: f'select("#", {self.many(depth + 1)})',
+            lambda: f'#{{ {self.many(depth + 1)} }}',
+            lambda: f'LEVEL ^ 2',
+        )()
+
+    def choice(self, depth):
+        middle = f' elseif {self.constant()} then {self.number(depth)}' if self.r.random() < .4 else ''
+        return f'if {self.constant()} then {self.number(depth)}{middle} else {self.number(depth)}'
+
+    def many(self, depth=0):
+        """What can be several values, with the last maybe cut down to one."""
+        last = self.pick(f'two({self.number(depth + 1)})', '...', self.number(depth + 1), f'object:two<<number>>({self.number(3)})',
+                         f'two<<{self.note()}number>>({self.number(3)})')
+        return self.pick('', f'{self.number(depth + 1)}, ') + self.cast(last)
+
+    def block(self, depth):
+        kept = list(self.names)
+        text = ''.join(self.statement(depth + 1) for _ in range(self.r.randrange(4)))
+        self.names = kept
+        return text
+
+    def statement(self, depth=0):
+        kind = self.r.randrange(10 if depth < 3 else 5)
+        end = self.pick('\n', '\n', ';\n')
+        if kind == 0:
+            name = self.fresh()
+            text = f'local {name}: number = {self.cast(self.number())}{end}'
+            self.names.append(name)
+            return text
+        if kind == 1:
+            return f'print({self.many()}){end}'
+        if kind == 2:
+            return f'n = {self.cast(self.number())}{end}(say :: any)({self.number()}){end}' if end != '\n' else f'n = {self.number()} :: any\n(say)(n)\n'
+        if kind == 3:
+            return f'type {self.fresh()}<K> ={self.note()}{{ [K]: typeof(n) }}{end}'
+        if kind == 4:
+            a, b = self.fresh(), self.fresh()
+            return f'local {a}, {b}: any = {self.many()}{end}print({a}, {b}){end}'
+        if kind == 5:
+            text = f'if {self.constant()}{self.note()}then\n{self.block(depth)}'
+            for _ in range(self.r.randrange(3)):
+                text += f'elseif {self.constant()} then\n{self.block(depth)}'
+            return text + self.pick('', f'else\n{self.block(depth)}') + f'end{end}'
+        if kind == 6:
+            return f'while {self.pick("DEV", "NONE", "local_dev")} do\n{self.block(depth)}end{end}'
+        if kind == 7:
+            name = self.fresh()
+            kept = self.names
+            self.names = ['n', name]
+            text = f'local function f{name}<T>({name}: number, ...: T): ...any\n{self.block(depth)}return {self.many()}\nend{end}'
+            self.names = kept
+            return text + f'print(f{name}({self.number()}, 7, 8)){end}'
+        if kind == 8:
+            name = self.fresh()
+            kept = list(self.names)
+            self.names.append(name)
+            text = f'for {name}: number = 1, {self.r.randrange(3)} do\n{self.block(depth)}end{end}'
+            self.names = kept
+            return text
+        return f'do\n{self.block(depth)}end{end}'
+
+    def text(self):
+        head = ('local local_dev: boolean = _G.DEV == true\nlocal n = 3\n'
+                 'local function say(x: number): number print("say", x) return x end\n'
+                 'local function two(x: any): (any, any) return x, "second" end\n'
+                 'local object = {} function object:two<T>(x: T): (T, T) return x, x end\n')
+        return head + ''.join(self.statement() for _ in range(12)) + 'print(n, ...)\n'
+
+
+def run_defined(path):
+    """Runs a program where the globals have the values that --define gives them. It may not set them itself."""
+    with open(path) as file:
+        text = file.read()
+    setup = ''.join(f'{name} = {value}\n' for name, value in DEFINED.items()) + '_G = { DEV = DEV, LEVEL = LEVEL }\n'
+    with open(path + '.run.luau', 'w') as file:
+        file.write(setup + text)
+    return run('luau', path + '.run.luau')
+
+
+def check_program(luve, seed, scratch):
+    path = os.path.join(scratch, f'{seed}.luau')
+    text = Program(random.Random(seed)).text()
+    with open(path, 'w') as file:
+        file.write(text)
+    before = run_defined(path)
+    if before.returncode:
+        return f'BROKEN GENERATOR, seed {seed}: {before.stderr.decode()[:300]}\n{text}'
+    out = os.path.join(scratch, f'{seed}.min.luau')
+    options = [part for name, value in DEFINED.items() for part in ('--define', f'{name}={value}')]
+    made = run(luve, 'minify', '--rename', '--strip-types', *options, '-o', out, path)
+    if made.returncode:
+        return f'FAILED, seed {seed}: {made.stderr.decode()}\n{text}'
+    after = run_defined(out)
+    if (after.returncode, after.stdout) != (0, before.stdout):
+        return f'DIFFERENT, seed {seed}: {after.stderr.decode()[:300]}\n{text}'
+    with open(out) as file:
+        if file.read().count('Copyright') != text.count('Copyright'):
+            return f'LOST A NOTICE, seed {seed}\n{text}'
+    return 'same'
+
+
+def main():
+    parser = argparse.ArgumentParser(usage=__doc__)
+    parser.add_argument('luve')
+    parser.add_argument('--count', type=int, default=500)
+    parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('directories', nargs='*')
+    given = parser.parse_args()
+    luve = os.path.abspath(given.luve)
+    files = [os.path.join(path, name) for directory in given.directories for path, _, names in os.walk(directory)
+             for name in sorted(names) if name.endswith(('.lua', '.luau')) and not name.endswith('.d.luau')]
+    failed = False
+    with tempfile.TemporaryDirectory() as scratch, concurrent.futures.ThreadPoolExecutor(2) as workers:
+        for what, results in (
+            ('files', zip(files, workers.map(lambda path: check_file(luve, path, scratch), files))),
+            ('programs', ((seed, check_program(luve, seed, scratch)) for seed in range(given.seed, given.seed + given.count))),
+        ):
+            counts = collections.Counter()
+            for name, result in results:
+                counts[result.split(',')[0].split(':')[0]] += 1
+                if result != 'same' and result[0].isupper():
+                    failed = True
+                    if sum(counts.values()) - counts['same'] <= 5:
+                        print(name, result)
+            print(what, dict(counts))
+    return failed
+
+
+if __name__ == '__main__':
+    sys.exit(main())

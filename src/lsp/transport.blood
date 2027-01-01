@@ -241,26 +241,49 @@ priv fn write_frame(
     }
 }
 
-priv fn serve() -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, ConfigFiles, std.os.Libc } {
-    serve_polling({ => std.os.term_poll(0, std.os.POLLIN, 0) > 0 })
+priv fn serve() -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Clock, ConfigFiles, std.os.Libc } {
+    let memory = new_project_memory()
+    defer std.sync.Shared.release_mutex(move memory)
+    provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+        serve_polling({ => std.os.term_poll(0, std.os.POLLIN, 0) > 0 }, { ms => std.os.term_poll(0, std.os.POLLIN, ms.to_i32()) > 0 })
+    }
 }
 
-/// Does what waited for the messages so far, as the next one may be long in coming.
-priv fn finish_messages(mut server: Server, mut header: std.bytes.Bytes, input_ready: () -> bool)
-    needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, ConfigFiles }
+/// Does one piece of what waited for the messages so far, and returns whether there is more to do now.
+priv fn background_step(
+    mut server: Server, mut header: std.bytes.Bytes, mut out: std.bytes.Bytes, input_ready: () -> bool,
+) -> bool
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Clock, ConfigFiles }
     fails { std.sys.IoError }
 {
-    publish_pending(mut server)
-    write_frame(mut header, mut server.publication)?
+    if server.phase != .Running { return false }
+    note_edit(mut server.reports)
     refresh_settings(mut server, mut header)?
-    refresh_dependents(mut server, mut header, input_ready)?
-    trim_interfaces(mut server.typed, server.documents)
+    if !server.reports.unpublished.is_empty() {
+        publish_next(mut server)
+        write_frame(mut header, mut server.outbox.publication)?
+        return true
+    }
+    compare_reports(mut server, input_ready)
+    if !server.reports.unpublished.is_empty() || !server.reports.compared { return true }
+    refresh_configs(mut server, mut header)?
+    if server.reports.outdated { request_refresh(mut server, mut header)? }
+    if pull_due(server) == .Some(0) {
+        advance_pull(mut server, mut out, input_ready)
+        write_frame(mut header, mut out)?
+        return true
+    }
+    // Not between two files, as the next one may need the same modules.
+    trim_interfaces(mut server.types.solved, server.project.documents)
+    false
 }
 
-/// `input_ready` tells whether a read of standard input would return at once.
+/// `input_ready` tells whether a read of standard input would return at once. `await_input` tells it
+/// after at most so many milliseconds.
 priv fn serve_polling(
     input_ready: () -> bool,
-) -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, ConfigFiles } {
+    await_input: (u64) -> bool,
+) -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, std.sys.Clock, ConfigFiles } {
     let reader = frame_reader()
     let out = std.bytes.Bytes.new()
     let header = std.bytes.Bytes.new()
@@ -269,8 +292,7 @@ priv fn serve_polling(
         loop {
             if next_frame(mut reader)? is .Some(body) {
                 let step = start_message(reader.buf.view_range(body.from, body.to), mut server, mut out)
-                write_frame(mut header, mut server.publication)?
-                refresh_settings(mut server, mut header)?
+                write_frame(mut header, mut server.outbox.publication)?
                 match move step {
                     .Done => {},
                     .Exit(code) => return code,
@@ -278,13 +300,18 @@ priv fn serve_polling(
                         run_search(mut reader, id, move search, mut server, mut out, input_ready)?
                     },
                 }
-                write_frame(mut header, mut server.warning)?
+                write_frame(mut header, mut server.outbox.warning)?
                 write_frame(mut header, mut out)?
                 request_preferences(mut server, mut header)?
             } else {
-                finish_messages(mut server, mut header, input_ready)?
                 make_room(mut reader)
-                if std.sys.Stdio.read_in(mut reader.buf)? == 0 {
+                // One document or file at a time, so a message never waits for more than that.
+                if !input_ready() && background_step(mut server, mut header, mut out, input_ready)? { continue }
+                if pull_due(server) is .Some(left) && !await_input(left) { continue }
+                let count = std.sys.Stdio.read_in(mut reader.buf)?
+                start_timed_epoch()
+                server.reports.compared = false
+                if count == 0 {
                     if !reader.buf.is_empty() {
                         fail FrameError.Truncated
                     }

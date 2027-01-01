@@ -7,39 +7,109 @@ priv struct CacheChoice {
     program: [u8; 32],
 }
 
-/// Carries out `luve analyze` in `cwd`, which is absolute, and gives the exit status. With
+/// Carries out `luve analyze` in `cwd`, which is absolute, for the user with the directory `home`, and gives the exit status. With
 /// `watch` it goes on until standard output fails: an analysis that cannot be done later on may be
-/// possible again after the next change, so it is only reported.
-priv fn run_analyze(cwd: str, request: AnalyzeRequest) -> u8
-    needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, ConfigFiles }
+/// possible again after the next change, so it is only reported. Without `events`, it never asks the
+/// system for changes and only looks at intervals.
+priv fn run_analyze(cwd: str, request: AnalyzeRequest, home: str = "", events: bool = true) -> u8
+    needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, ConfigFiles }
     fails { CommandError }
 {
-    let project = select_in_project(cwd, request.root, request.paths)?
+    let project = select_in_project(cwd, request.root, request.paths, home)?
     let cache = choose_cache(cwd, request.cache_dir)?
     if !request.watch {
         let reports = analyze_project(project, cache)?
-        print_result(rendered(reports, request)?)?
+        let notes = take_notes(mut reports)?
+        print_result(rendered(reports, request.json)?)?
+        if !notes.is_empty() { std.sys.Stdio.eprintln(notes.trim()) }
+        note_empty(checked_files(reports))
         return reports_status(reports)
     }
     let output: Option<str> = if cache is .Some(chosen) { .Some(chosen.directory.clone()) } else { .None }
+    let hints = open_hints(project.root, events)
+    defer close_hints(move hints)
     let watch = watch_inputs(project.root, output) catch {
         ConfigError.Limit => fail command_error(project.root, "has too many files, or too much text, to be watched"),
         _ => fail command_error(project.root, "cannot be read"),
     }
+    let kept: Option<WatchedAnalysis> = .None
     loop {
+        let start = std.sys.Clock.now()
+        let notes = ""
         let result: Option<std.bytes.Bytes> = try {
             // A path may have become something else since.
-            let current = select_in_project(cwd, .Some(project.root.clone()), request.paths)?
-            .Some(rendered(analyze_project(current, cache)?, request)?)
+            let current = select_in_project(cwd, request.root, request.paths, home)?
+            follow_root(mut watch, mut hints, current.root)
+            let reports = analyze_again(mut kept, watch, current, cache)?
+            notes = take_notes(mut reports)?
+            let text = rendered(reports, request.json)?
+            // Otherwise nothing would show that the problems of the last report are gone.
+            if !request.json {
+                text.push_str(reports_summary(reports))
+                text.push_str(" in ${(std.sys.Clock.now() - start) / 1_000_000} ms. Watching for changes.\n")
+            }
+            .Some(move text)
         } catch {
             error => {
+                kept = .None
                 let _ = report_command_error(error)
                 .None
             },
         }
-        if result is .Some(text) { print_result(text)? }
-        await_change(mut watch)
+        if result is .Some(text) {
+            // The problems of the last report are gone from the screen with it.
+            if !request.json && std.sys.Stdio.is_tty(1) { print_result("\x1b[H\x1b[2J")? }
+            print_result(text)?
+            if !notes.is_empty() { std.sys.Stdio.eprintln(notes.trim()) }
+        }
+        if cache.is_some() && std.mem.take(mut kept) is .Some(done) {
+            save_analysis_cache(mut done.cache) catch {
+                CacheError { message } => {
+                    let _ = report_command_error(CommandError { message: visible(message) })
+                },
+            }
+            kept = .Some(move done)
+        }
+        if await_change(mut watch, mut hints) { kept = .None }
     }
+}
+
+/// The reports for the last look of `watch`. `kept` has what the last round left, and gets what this one
+/// leaves.
+priv fn analyze_again(
+    mut kept: Option<WatchedAnalysis>, watch: InputWatch, project: ProjectSelection, chosen: Option<CacheChoice>,
+) -> Vec<FileReport>
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, ConfigFiles }
+    fails { CommandError }
+{
+    let reports = try {
+        let inputs = if watch.seen is .Some(look) && watch.root == project.root {
+            look.clone()
+        } else { InputSnapshot { root: project.root.clone(), complete: false } }
+        let carried: Option<WatchedAnalysis> = if std.mem.take(mut kept) is .Some(last) { carry_over(move last, inputs) } else { .None }
+        let current = if move carried is .Some(last) {
+            last.cache.inputs = move inputs
+            last
+        } else {
+            WatchedAnalysis {
+                analyzer: new_analyzer(project.root)?,
+                cache: if chosen is .Some(choice) {
+                    stored_reports(choice.directory, project.root, choice.program, move inputs)
+                } else {
+                    AnalysisCache { directory: "", program: OVERSIZED, inputs }
+                },
+            }
+        }
+        let WatchedAnalysis { analyzer, cache } = move current
+        let filled = Option.Some(move cache)
+        let found = report_files(mut analyzer, mut filled, project.paths, std.os.cpu_count())?
+        if move filled is .Some(cache) { kept = .Some(WatchedAnalysis { analyzer, cache }) }
+        found
+    } catch {
+        AnalysisError { message } => fail CommandError { message: visible(message) },
+    }
+    respell_reports(mut reports, project.root, project.base)
+    reports
 }
 
 /// Makes the directory if it is missing, so that a watch that starts next does not take it for a change.
@@ -61,30 +131,19 @@ priv fn choose_cache(cwd: str, named: Option<str>) -> Option<CacheChoice>
 }
 
 priv fn analyze_project(project: ProjectSelection, cache: Option<CacheChoice>) -> Vec<FileReport>
-    needs { std.sys.Random, std.sys.Fs, std.os.Libc, ConfigFiles }
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, ConfigFiles }
     fails { CommandError }
 {
-    try {
+    let reports = try {
         if cache is .Some(chosen) {
-            analyze_with_cache(project.root, project.paths, chosen.directory, chosen.program)?
+            analyze_with_cache(project.root, project.paths, chosen.directory, chosen.program, std.os.cpu_count())?
         } else {
-            analyze_sources(project.root, project.paths)?
+            analyze_sources(project.root, project.paths, std.os.cpu_count())?
         }
     } catch {
         AnalysisError { message } => fail CommandError { message: visible(message) },
         CacheError { message } => fail CommandError { message: visible(message) },
     }
-}
-
-/// All of the output for one analysis.
-priv fn rendered(reports: [FileReport], request: AnalyzeRequest) -> std.bytes.Bytes fails { CommandError } {
-    if request.json {
-        return reports_json(reports)
-    }
-    let text = reports_text(reports) catch {
-        AnalysisError { message } => fail CommandError { message: visible(message) },
-    }
-    // Otherwise nothing would show that the problems of the last report are gone.
-    if request.watch { text.push_str(reports_summary(reports)) }
-    text
+    respell_reports(mut reports, project.root, project.base)
+    reports
 }

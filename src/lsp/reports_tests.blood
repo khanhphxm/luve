@@ -1,0 +1,520 @@
+namespace luve
+
+priv const WITH_VERSIONS: str = r#"{"textDocument":{"publishDiagnostics":{"versionSupport":true}}}"#
+priv const WITH_REFRESH: str = r#"{"workspace":{"diagnostics":{"refreshSupport":true}},"textDocument":{"diagnostic":{}}}"#
+priv const LABEL: str = "--!strict\\nlocal _label: string=require('./Api').value"
+priv const TYPE_PASS: str = "file:///w/Pass.luau"
+
+priv enum Turn {
+    Send(str),
+    Save { path: str, text: str },
+}
+
+priv struct SavedFile {
+    /// How much input is still unread when the file is saved.
+    left: u64,
+    path: str,
+    text: str,
+}
+
+/// Hands over input byte by byte, so the server has handled each message before it sees the next.
+priv layer OneAtATime(move saves: Vec<SavedFile>): std.sys.Stdio
+    needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs }
+{
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let left = std.sys.Stdio.Capture.stdin_left()
+        for file in saves {
+            if file.left == left { std.sys.write_text(file.path, file.text)? }
+        }
+        std.sys.Stdio.read_in_max(mut into, 1)?
+    }
+    ..
+}
+
+/// `exchange`, briefly.
+priv fn conversation(turns: [Turn]) -> Vec<str> fails { FrameError, std.Malformed, std.sys.IoError, std.json.Bad } {
+    [brief(body)? for body in exchange(turns)?]
+}
+
+/// Takes each turn only once the server has nothing left to do, and returns every message it sent.
+priv fn exchange(turns: [Turn]) -> Vec<str> fails { FrameError, std.Malformed, std.sys.IoError } {
+    let input = ""
+    let saves: Vec<SavedFile> = []
+    for turn in turns {
+        match turn {
+            .Send(message) => input.push(framed([message.clone()])),
+            .Save { path, text } => saves.push(SavedFile { left: input.len(), path: path.clone(), text: text.clone() }),
+        }
+    }
+    for i in 0..saves.len() { saves[i].left = input.len() - saves[i].left }
+    provide { std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Stdio.Capture.feed_text(input)
+        serve_turns(move saves)
+        let r = frame_reader()
+        feed(mut r, std.sys.Stdio.Capture.stdout_bytes())
+        bodies(mut r)?
+    }
+}
+
+priv fn serve_turns(move saves: Vec<SavedFile>)
+    needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Random, std.sys.Fs, ConfigFiles }
+{
+    let memory = new_project_memory()
+    defer std.sync.Shared.release_mutex(move memory)
+    let _ = provide { OneAtATime(move saves), std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()), std.sys.Clock.Fixed } {
+        serve_polling({ => false }, { _ => true })
+    }
+}
+
+priv fn briefly(output: [u8]) -> Vec<str> fails { FrameError, std.Malformed, std.json.Bad } {
+    let r = frame_reader()
+    feed(mut r, output)
+    [brief(body)? for body in bodies(mut r)?]
+}
+
+/// `Main v1: message` for a report, `Main v1: clean` for an empty one.
+priv fn brief(body: str) -> str fails { std.json.Bad } {
+    let message = std.json.Cursor.new(std.bytes.of_str(body))
+    if message.get_field("method")? is .Some(method) && !std.json.key_eq(method.as_str_raw()?, PUBLISH) {
+        return method.as_str()?
+    }
+    if message.get_field("id")? is .Some(id) { return "reply ${id.as_u64()?}" }
+    let report = message.field("params")?.decode<WirePublish>()?
+    let name = report.uri.replace("file:///w/", "").replace(".luau", "")
+    if report.version is .Some(version) { name.push(" v$version") }
+    let found = std.text.join([item.message.clone() for item in report.diagnostics], " | ")
+    "$name: ${if found.is_empty() { "clean" } else { found }}"
+}
+
+priv fn started(capabilities: str) -> Turn {
+    .Send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///w\",\"capabilities\":$capabilities}}")
+}
+
+priv fn watched(kind: u64, uri: str) -> Turn {
+    .Send("{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWatchedFiles\",\"params\":{\"changes\":[{\"type\":$kind,\"uri\":\"$uri\"}]}}")
+}
+
+priv fn folders_changed(added: str, removed: str) -> Turn {
+    .Send("{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{\"event\":{\"added\":[$added],\"removed\":[$removed]}}}")
+}
+
+priv fn saved(path: str, text: str) -> Turn {
+    .Save { path: path.clone(), text: text.clone() }
+}
+
+test "an edit to a module changes, clears and restores the report of the file that imports it" {
+    let sent = conversation([
+        started(WITH_VERSIONS),
+        .Send(did_open(TYPE_API, 1, "return {value=1}")),
+        .Send(did_open(TYPE_MAIN, 7, LABEL)),
+        .Send(did_change(TYPE_API, 2, "return {value=true}")),
+        .Send(did_change(TYPE_API, 3, "-- a note\\nreturn {value=true}")),
+        .Send(did_change(TYPE_API, 4, "return {value='x'}")),
+        .Send(did_change(TYPE_API, 5, "return {value='x', more=1}")),
+        .Send(did_change(TYPE_API, 6, "return {value=1}")),
+    ])?
+    assert sent == [
+        "reply 1", "Api v1: clean",
+        "Main v7: Expected 'string', got 'number'.",
+        "Api v2: clean", "Main v7: Expected 'string', got 'boolean'.",
+        "Api v3: clean",
+        "Api v4: clean", "Main v7: clean",
+        "Api v5: clean",
+        "Api v6: clean", "Main v7: Expected 'string', got 'number'.",
+    ]
+}
+
+test "a change reaches a report through a module that is not open" {
+    let sent = conversation([
+        saved("/w/Pass.luau", "return { value = require('./Api').value }"),
+        started("{}"),
+        .Send(did_open(TYPE_API, 1, "return {value='x'}")),
+        .Send(did_open(TYPE_MAIN, 1, LABEL.replace("Api", "Pass"))),
+        .Send(did_change(TYPE_API, 2, "return {value=1}")),
+    ])?
+    assert sent == ["reply 1", "Api: clean", "Main: clean", "Api: clean", "Main: Expected 'string', got 'number'."]
+}
+
+test "a module that starts to import another one passes on its changes too" {
+    let sent = conversation([
+        started("{}"),
+        .Send(did_open(TYPE_API, 1, "return {value='x'}")),
+        .Send(did_open(TYPE_PASS, 1, "return {value='x'}")),
+        .Send(did_open(TYPE_MAIN, 1, LABEL.replace("Api", "Pass"))),
+        .Send(did_change(TYPE_PASS, 2, "return { value = require('./Api').value }")),
+        .Send(did_change(TYPE_API, 2, "return {value=1}")),
+    ])?
+    assert sent == [
+        "reply 1", "Api: clean", "Pass: clean", "Main: clean", "Pass: clean",
+        "Api: clean", "Main: Expected 'string', got 'number'.",
+    ]
+}
+
+test "opening a module replaces the file on disk and closing it brings the file back" {
+    let sent = conversation([
+        saved("/w/Api.luau", "return {value=1}"),
+        started("{}"),
+        .Send(did_open(TYPE_MAIN, 1, LABEL)),
+        .Send(did_open(TYPE_API, 1, "return {value=true}")),
+        .Send(did_close(TYPE_API)),
+    ])?
+    assert sent == [
+        "reply 1", "Main: Expected 'string', got 'number'.",
+        "Api: clean", "Main: Expected 'string', got 'boolean'.",
+        "Api: clean", "Main: Expected 'string', got 'number'.",
+    ]
+}
+
+test "a module that was out of sync is found again" {
+    let lost = did_change(TYPE_API, 2, "").replace("{\"text\":\"\"}", "{\"range\":null,\"text\":\"\"}")
+    let sent = conversation([
+        saved("/w/Api.luau", "return {value=true}"),
+        started("{}"),
+        .Send(did_open(TYPE_API, 1, "return {value=1}")),
+        .Send(did_open(TYPE_MAIN, 1, LABEL)),
+        .Send(lost),
+        .Send(did_change(TYPE_API, 3, "return {value=1}")),
+    ])?
+    assert sent.len() == 7
+    assert sent[2] == "Main: Expected 'string', got 'number'."
+    assert !sent[4].contains("got")
+    assert sent[6] == "Main: Expected 'string', got 'number'."
+}
+
+test "a module opened under two URIs is not used until one of them is closed" {
+    let twin = "file://localhost/w/Api.luau"
+    let sent = conversation([
+        started("{}"),
+        .Send(did_open(TYPE_API, 1, "return {value=1}")),
+        .Send(did_open(TYPE_MAIN, 1, LABEL)),
+        .Send(did_open(twin, 1, "return {value=true}")),
+        .Send(did_close(TYPE_API)),
+        .Send(did_change(twin, 2, "return {value='x'}")),
+    ])?
+    let reports = [line.clone() for line in sent if line.starts_with("Main")]
+    assert reports.len() == 4
+    assert reports[0] == "Main: Expected 'string', got 'number'."
+    assert !reports[1].contains("got")
+    assert reports[2] == "Main: Expected 'string', got 'boolean'."
+    assert reports[3] == "Main: clean"
+}
+
+test "a workspace folder takes its modules with it and brings them back" {
+    let folder = r#"{"uri":"file:///w","name":"w"}"#
+    let sent = conversation([
+        saved("/w/Api.luau", "return {value=1}"),
+        started("{}"),
+        .Send(did_open(TYPE_MAIN, 1, LABEL)),
+        folders_changed("", folder),
+        folders_changed(folder, ""),
+    ])?
+    assert sent.len() == 4
+    assert sent[1] == "Main: Expected 'string', got 'number'."
+    assert !sent[2].contains("got")
+    assert sent[3] == "Main: Expected 'string', got 'number'."
+}
+
+test "a provider's own problems and settings never hide what its consumers get" {
+    let sent = conversation([
+        saved("/w/luve.json", r#"{"diagnostics":{"ignore":["Api.luau"]}}"#),
+        started("{}"),
+        .Send(did_open(TYPE_API, 1, "--!strict\\nlocal bad: string=2\\nreturn {value=1}")),
+        .Send(did_open(TYPE_MAIN, 1, LABEL)),
+        .Send(did_change(TYPE_API, 2, "return {value=")),
+        .Send(did_change(TYPE_API, 3, "return {value=true}")),
+    ])?
+    assert sent == [
+        "reply 1", "Api: clean", "Main: Expected 'string', got 'number'.",
+        "Api: clean", "Main: clean",
+        "Api: clean", "Main: Expected 'string', got 'boolean'.",
+    ]
+}
+
+test "a check that is turned on again reports the module as it is now" {
+    let sent = conversation([
+        started("{}"),
+        .Send(did_open(TYPE_API, 1, "return {value=1}")),
+        .Send(did_open(TYPE_MAIN, 1, LABEL)),
+        .Send(did_open(OPENED_SETTINGS, 1, r#"{\"diagnostics\":{\"severity\":{\"type-mismatch\":\"off\"}}}"#)),
+        .Send(did_change(TYPE_API, 2, "return {value=true}")),
+        .Send(did_change(OPENED_SETTINGS, 2, "{}")),
+        .Send(did_change(TYPE_API, 3, "return {value='x'}")),
+    ])?
+    assert sent == [
+        "reply 1", "Api: clean", "Main: Expected 'string', got 'number'.",
+        "luve.jsonc: clean", "Main: clean",
+        "Api: clean",
+        "luve.jsonc: clean", "Main: Expected 'string', got 'boolean'.",
+        "Api: clean", "Main: clean",
+    ]
+}
+
+test "a watched file that appears or changes updates the files that import it" {
+    let sent = conversation([
+        started("{}"),
+        .Send(did_open(TYPE_MAIN, 1, LABEL)),
+        saved("/w/Api.luau", "return {value=1}"),
+        watched(1, TYPE_API),
+        saved("/w/Api.luau", "return {value=true}"),
+        watched(2, TYPE_API),
+        saved("/w/Api.luau", "-- a note\nreturn {value=true}"),
+        watched(2, TYPE_API),
+        saved("/w/Api.luau", "return {value='x', more=1}"),
+        watched(2, "file:///elsewhere/Api.luau"),
+        watched(2, TYPE_API),
+    ])?
+    // The first report is about the missing file.
+    assert sent[2..] == [
+        "Main: Expected 'string', got 'number'.", "Main: Expected 'string', got 'boolean'.", "Main: clean",
+    ]
+}
+
+// The input comes byte by byte, so a change is noticed as soon as the next message begins.
+test "a module that changes on disk without a word is noticed with the next message" {
+    let turns: Vec<Turn> = [
+        saved("/w/Api.luau", "return {value='x'}"),
+        started("{}"),
+        .Send(did_open(TYPE_MAIN, 1, LABEL)),
+        saved("/w/Api.luau", "return {value=1}"),
+        .Send(request_for(2, "documentSymbol", TYPE_MAIN)),
+    ]
+    assert conversation(turns)? == ["reply 1", "Main: clean", "Main: Expected 'string', got 'number'.", "reply 2"]
+    turns[1] = started(WITH_REFRESH)
+    turns[2] = .Send(did_open(TYPE_MAIN, 1, LABEL))
+    turns[4] = .Send(request_for(2, "diagnostic", TYPE_MAIN))
+    turns.push(saved("/w/Api.luau", "return {value=true}"))
+    turns.push(.Send(request_for(3, "documentSymbol", TYPE_MAIN)))
+    assert conversation(turns)? == ["reply 1", "reply 2", "workspace/diagnostic/refresh", "reply 3"]
+}
+
+test "a client that pulls is asked to only when a report it holds is out of date" {
+    let pull_main = request_for(2, "diagnostic", TYPE_MAIN)
+    let turns: Vec<Turn> = [
+        started(WITH_REFRESH),
+        .Send(did_open(TYPE_API, 1, "return {value=1}")),
+        .Send(did_open(TYPE_MAIN, 1, LABEL)),
+        .Send(did_change(TYPE_API, 2, "return {value=2, more=1}")),
+        .Send(pull_main.clone()),
+        .Send(did_change(TYPE_API, 3, "-- a note\\nreturn {value=2, more=1}")),
+        .Send(did_change(TYPE_API, 4, "return {value=true}")),
+        .Send(did_change(TYPE_API, 5, "return {value='x'}")),
+        .Send(pull_main.clone()),
+        .Send(did_change(TYPE_API, 6, "return {value=1}")),
+    ]
+    assert conversation(turns)? == [
+        "reply 1", "reply 2", "workspace/diagnostic/refresh", "reply 2", "workspace/diagnostic/refresh",
+    ]
+    turns[0] = started(r#"{"textDocument":{"diagnostic":{}}}"#)
+    assert conversation(turns)? == ["reply 1", "reply 2", "reply 2"]
+}
+
+test "edits that arrive together update a consumer once" {
+    let sent = served(framed([
+        PROJECT_INIT,
+        did_open(TYPE_API, 1, "return {value=1}"),
+        did_open(TYPE_MAIN, 1, LABEL),
+        did_change(TYPE_API, 2, "return {value=true}"),
+        request_for(2, "documentSymbol", TYPE_API),
+        did_change(TYPE_API, 3, "return {value='x'}"),
+    ]))?
+    assert [brief(body)? for body in sent] == [
+        "reply 1", "reply 2", "Api: clean", "Main: clean",
+    ]
+}
+
+/// Does all that waits for the messages so far.
+priv fn finish_work(mut server: Server) -> Vec<str>
+    needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { FrameError, std.Malformed, std.sys.IoError, std.json.Bad }
+{
+    let header = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let before = std.sys.Stdio.Capture.stdout_bytes().len()
+    provide { std.sys.Clock.Fixed } { while background_step(mut server, mut header, mut out, { => false })? {} }
+    let sent = std.sys.Stdio.Capture.stdout_bytes()
+    briefly(sent[before..])?
+}
+
+test "an edit puts only the reports that lead to the module in doubt" {
+    provide { std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        server.project.roots = ["/w"]
+        let out = std.bytes.Bytes.new()
+        let files: Vec<(str, str)> = [
+            (TYPE_API.clone(), "return {value=1}"),
+            (TYPE_PASS.clone(), "return { value = require('./Api').value }"),
+            ("file:///w/Other.luau", "return { value = 2 }"),
+            (TYPE_MAIN.clone(), "local pass = require('./Pass')"),
+            ("file:///w/Apart.luau", "local other = require('./Other')"),
+        ]
+        for (uri, text) in files { let _ = handle_message(did_open(uri, 1, text), mut server, mut out) }
+        let _ = finish_work(mut server)?
+        let _ = handle_message(did_change(TYPE_API, 2, "return {value=2}"), mut server, mut out)
+        assert doubted(server) == [TYPE_PASS, TYPE_MAIN]
+        let _ = handle_message(did_close("file:///w/Other.luau"), mut server, mut out)
+        assert doubted(server) == [TYPE_PASS, "file:///w/Apart.luau", TYPE_MAIN]
+    }
+}
+
+priv fn doubted(server: Server) -> Vec<str> {
+    [uri.clone() for uri in server.project.documents.keys_view()
+        if server.reports.files.get_view_str(uri) is .Some(known) && known.doubted]
+}
+
+test "an edit that changes nothing for others is settled for all of them at once" {
+    provide { std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        server.project.roots = ["/w"]
+        let out = std.bytes.Bytes.new()
+        let memory = new_project_memory()
+        defer std.sync.Shared.release_mutex(move memory)
+        provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+            let _ = handle_message(did_open(TYPE_API, 1, "return {value='x'}"), mut server, mut out)
+            for name in ["A", "B", "C"] { let _ = handle_message(did_open("file:///w/$name.luau", 1, LABEL), mut server, mut out) }
+            let _ = finish_work(mut server)?
+            let edits: Vec<(str, u64)> = [
+                ("-- a note\\nreturn {value='x'}", 0),
+                ("return {value=1}", 2),
+                // Back to what it was at first, which is new to whoever looked in between.
+                ("return {value='x'}", 2),
+            ]
+            for i in 0..edits.len() {
+                let (text, left) = edits[i]
+                let _ = handle_message(did_change(TYPE_API, i + 2, text), mut server, mut out)
+                assert doubted(server).len() == 3
+                // One report has to follow its imports. Then a message comes.
+                let looks: u64 = 0
+                compare_reports(mut server, { =>
+                    looks += 1
+                    looks == 2
+                })
+                assert doubted(server).len() == left
+                let _ = finish_work(mut server)?
+            }
+        }
+    }
+}
+
+test "the imports of an edited document are resolved again only once something they rest on changed" {
+    provide { std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/Api.luau", "return {value='x'}")?
+        let server = server_in(.Running)?
+        server.project.roots = ["/w"]
+        let out = std.bytes.Bytes.new()
+        let memory = new_project_memory()
+        defer std.sync.Shared.release_mutex(move memory)
+        provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+            let _ = handle_message(did_open(TYPE_MAIN, 1, LABEL), mut server, mut out)
+            let _ = finish_work(mut server)?
+            // The text before the import moves it.
+            let _ = handle_message(did_change(TYPE_MAIN, 2, "-- a\\n${LABEL}"), mut server, mut out)
+            start_epoch()
+            assert keeps_imports(mut server)
+            let _ = finish_work(mut server)?
+            assert server.types.solved.kept.is_some()
+
+            std.sys.write_text("/w/Api.luau", "return {value=1}")?
+            start_epoch()
+            assert !keeps_imports(mut server)
+            server.reports.compared = false
+            assert finish_work(mut server)? == ["Main: Expected 'string', got 'number'."]
+
+            // Each of these can lead an import elsewhere.
+            std.sys.write_text("/w/.luaurc", "{}")?
+            start_epoch()
+            assert !keeps_imports(mut server)
+            server.reports.compared = false
+            let _ = finish_work(mut server)?
+            assert keeps_imports(mut server)
+            let _ = handle_message(did_open(TYPE_API, 1, "return {value='y'}"), mut server, mut out)
+            assert !keeps_imports(mut server)
+            assert finish_work(mut server)? == ["Api: clean", "Main: clean"]
+        }
+    }
+}
+
+priv fn keeps_imports(mut server: Server) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let .Some(document) = server.project.documents.get_view_str(TYPE_MAIN) else { return false }
+    let fresh = closed_document(document.text.clone())
+    let _ = cached_resolution(mut fresh, .Source, false) catch { std.sys.IoError { .. } => return false }
+    let sites = typed_sites(fresh)
+    let faults: Vec<ModuleFault> = []
+    server.types.solved.request += 1
+    recall_imports(mut server.types.solved, server.project.maps, server.project.documents, TYPE_MAIN, sites, mut faults).is_some()
+}
+
+test "waiting input goes before the reports in doubt, which are not lost" {
+    provide { std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        server.project.roots = ["/w"]
+        let out = std.bytes.Bytes.new()
+        for message in [did_open(TYPE_API, 1, "return {value='x'}"), did_open(TYPE_MAIN, 1, LABEL)] {
+            let _ = handle_message(message, mut server, mut out)
+        }
+        let _ = finish_work(mut server)?
+        let _ = handle_message(did_change(TYPE_API, 2, "return {value=1}"), mut server, mut out)
+        compare_reports(mut server, { => true })
+        assert server.reports.unpublished.len() == 1
+        assert finish_work(mut server)? == ["Api: clean", "Main: Expected 'string', got 'number'."]
+    }
+}
+
+test "a report follows a mapped data file as it is edited, closed and saved" {
+    let settings = "file:///w/Data.json"
+    let sent = conversation([
+        saved("/w/sourcemap.json", modules_map([("Main", "Main.luau"), ("Data", "Data.json"), ("Table", "Table.toml")])),
+        saved("/w/Data.json", r#"{"value":1}"#),
+        saved("/w/Table.toml", "value = 1"),
+        started("{}"),
+        .Send(did_open(TYPE_MAIN, 1, "--!strict\\nlocal _d: string = require('./Data').value\\nlocal _t: string = require('./Table').value")),
+        .Send(did_open(settings, 1, r#"{\"value\":\"x\"}"#)),
+        .Send(did_change(settings, 2, r#"{\"value\":true}"#)),
+        .Send(did_close(settings)),
+        saved("/w/Table.toml", "value = 'x'"),
+        watched(2, "file:///w/Table.toml"),
+        saved("/w/Data.json", r#"{"value":"x"}"#),
+        watched(2, settings),
+    ])?
+    let (number, boolean) = ("Expected 'string', got 'number'.", "Expected 'string', got 'boolean'.")
+    let reports = [line.clone() for line in sent if line.starts_with("Main: ")]
+    assert reports == [
+        "Main: $number | $number", "Main: $number", "Main: $boolean | $number", "Main: $number | $number",
+        "Main: $number", "Main: clean",
+    ]
+}
+
+test "an open data file is not read as Luau, mapped or not" {
+    let sent = conversation([
+        saved("/w/sourcemap.json", modules_map([("Main", "Main.luau"), ("Data", "Data.toml")])),
+        started("{}"),
+        .Send(did_open("file:///w/Data.toml", 1, "value = 1")),
+        .Send(did_open(TYPE_MAIN, 1, LABEL.replace("Api", "Data"))),
+        .Send(did_change("file:///w/Data.toml", 2, "value = ")),
+        .Send(did_open("file:///w/loose.yml", 1, "a: [")),
+        .Send(did_open("file:///w/loose.yaml", 1, "local unused = 1")),
+    ])?
+    assert sent == [
+        "reply 1", "Data.toml: clean", "Main: Expected 'string', got 'number'.",
+        "Data.toml: clean",
+        "Main: The types of this module are unknown, because its text or data is invalid. Errors that depend on them are not reported.",
+        "loose.yml: clean", "loose.yaml: clean",
+    ]
+}
+
+test "an answer sees what no event told, and an event is no proof that there was nothing else" {
+    for told in [false, true] {
+        let turns: Vec<Turn> = [
+            started(WITH_VERSIONS),
+            saved("/w/Api.luau", "return {value=1}"),
+            .Send(did_open(TYPE_MAIN, 7, LABEL)),
+            saved("/w/Api.luau", "return {value='x'}"),
+        ]
+        if told { turns.push(watched(1, "file:///w/Other.luau")) }
+        turns.push(.Send(did_change(TYPE_MAIN, 8, LABEL)))
+        let sent = conversation(turns)?
+        assert sent[sent.len() - 1] == "Main v8: clean"
+        assert sent.contains("Main v7: Expected 'string', got 'number'.")
+    }
+}

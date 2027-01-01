@@ -1,0 +1,275 @@
+namespace roblox_api
+
+/// Why an input cannot be used.
+priv struct Refused { why: str }
+
+/// The facts of one build of Studio, as the sorted rows that `src/roblox` keeps.
+priv struct Snapshot {
+    build: str,
+    version: str,
+    classes: Vec<str>,
+    services: Vec<str>,
+    enums: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct ApiType {
+    @std.Json(rename: "Name")
+    name: str,
+    @std.Json(rename: "Category")
+    category: str,
+}
+
+/// The facts in `bytes`, an API dump. A dump does not tell which build it describes.
+priv fn snapshot(move build: str, move version: str, bytes: [u8]) -> Snapshot fails { std.json.Bad, Refused } {
+    check_build(build)?
+    let _ = version_numbers(version)?
+    let root = std.json.Cursor.new(bytes)
+    // Reads to the end, which finds a dump that was cut off.
+    let _ = root.raw()?
+    if root.field("Version")?.as_u64()? != 1 { fail Refused { why: "the dump has another format" } }
+    let classes = root.field("Classes")?
+    let known: Vec<ApiClass> = []
+    let places: Map<str, u64> = Map.new()
+    while classes.next_elem()? is .Some(class) {
+        let name = column(class, "Name")?
+        let base = column(class, "Superclass")?
+        let tags = tag_list(class)?
+        let bits: u64 = 0
+        if tags.contains("Service") { bits += 1 }
+        if tags.contains("NotCreatable") { bits += 2 }
+        if tags.contains("Deprecated") { bits += 4 }
+        let parent = if base == "<<<ROOT>>>" { "" } else { base }
+        let list = class.field("Members")?
+        let members: Vec<ApiMember> = []
+        while list.next_elem()? is .Some(member) {
+            if api_member(member)? is .Some(found) { members.push(move found) }
+        }
+        if places.contains(name) { fail Refused { why: "$name occurs twice" } }
+        places.insert(name.clone(), known.len())
+        known.push(ApiClass { name, parent, bits, members })
+    }
+    check_parents(known, places)?
+    let rows: Vec<str> = []
+    let services: Vec<str> = []
+    for class in known {
+        let row = "${class.name}|${class.parent}|${class.bits}"
+        for member in class.members {
+            let flags = member.flags
+            if declares(known, places, class.parent, member.name) { flags += 256 }
+            row.push(";${member.label}$flags|${member.name}|${member.types}")
+        }
+        rows.push(move row)
+        // A service is also a field of the data model, unless a member there has its name.
+        if class.bits & 1 != 0 && !declares(known, places, "DataModel", class.name) {
+            services.push("${class.name}|${class.parent}")
+        }
+    }
+    let enums = root.field("Enums")?
+    let items: Vec<str> = []
+    while enums.next_elem()? is .Some(entry) {
+        let row = column(entry, "Name")?
+        let list = entry.field("Items")?
+        row.push("|")
+        let more = false
+        while list.next_elem()? is .Some(item) {
+            if more { row.push("|") }
+            more = true
+            row.push(column(item, "Name")?)
+            if item.opt_field("LegacyNames")? is .Some(former) {
+                for name in former.decode<Vec<str>>()? {
+                    safe_column(name)?
+                    row.push("|~$name")
+                }
+            }
+        }
+        items.push(move row)
+    }
+    Snapshot { build, version, classes: sorted(rows), services: sorted(services), enums: sorted(items) }
+}
+
+priv fn check_build(build: str) fails { Refused } {
+    let digits = if build.starts_with("version-") { build["version-".len()..] } else { "" }
+    if digits.len() != 16 || !std.enc.is_lower_hex(digits) { fail Refused { why: "'$build' does not name a build" } }
+}
+
+/// The four numbers of a version such as `0.751.0.7511608`.
+priv fn version_numbers(version: str) -> Vec<u64> fails { Refused } {
+    let numbers: Vec<u64> = []
+    for part in version.split(".") {
+        numbers.push(std.num.parse_u64(part) catch { _ => fail Refused { why: "'$version' is not a version" } })
+    }
+    if numbers.len() != 4 { fail Refused { why: "'$version' is not a version" } }
+    numbers
+}
+
+/// Everything that looks a member up follows the parents, so each has to exist and none may repeat.
+priv fn check_parents(known: Vec<ApiClass>, places: Map<str, u64>) fails { Refused } {
+    for class in known {
+        let above: view str = class.parent
+        let steps: u64 = 0
+        while !above.is_empty() {
+            let .Some(place) = places.lookup(above) else { fail Refused { why: "$above, a parent of ${class.name}, is missing" } }
+            steps += 1
+            if steps > known.len() { fail Refused { why: "${class.name} is among its own parents" } }
+            above = known[place].parent
+        }
+    }
+}
+
+/// `rows` in the order of their first cell, by which they are searched.
+priv fn sorted(move rows: Vec<str>) -> Vec<str> {
+    rows.sort_by({ a, b =>
+        let x = a.find("|") ?? a.len()
+        let y = b.find("|") ?? b.len()
+        std.text.cmp(a[..x], b[..y])
+    })
+    rows
+}
+
+/// The Blood source that holds `api`.
+priv fn api_source(move api: Snapshot) -> str {
+    let text = "namespace luve\n\n// Generated by tools/api from https://setup.rbxcdn.com/${api.build}-API-Dump.json\n\n"
+    text.push("priv const STUDIO_BUILD: str = \"${api.build}\"\npriv const STUDIO_VERSION: str = \"${api.version}\"\n")
+    for (group, rows) in [("CLASS", api.classes), ("SERVICE", api.services), ("ENUM", api.enums)] {
+        text.push("\npriv const ${group}_ROWS: ApiRows = ApiRows {\n    text: r##\"")
+        text.push(std.text.join(rows, "\n"))
+        text.push("\"##,\n}\n")
+    }
+    text
+}
+
+priv struct ApiClass {
+    name: str,
+    parent: str,
+    bits: u64,
+    members: Vec<ApiMember>,
+}
+
+priv struct ApiMember {
+    label: str,
+    flags: u64,
+    name: str,
+    types: str,
+}
+
+/// Whether `class` or any of its ancestors has a row for the member `name`.
+priv fn declares(known: Vec<ApiClass>, places: Map<str, u64>, class: str, name: str) -> bool {
+    let above: view str = class
+    while places.lookup(above) is .Some(place) {
+        for member in known[place].members { if member.name == name { return true } }
+        above = known[place].parent
+    }
+    false
+}
+
+priv fn column(obj: std.json.Cursor, key: str) -> str fails { std.json.Bad, Refused } {
+    let text = obj.field(key)?.as_str()?
+    safe_column(text)?
+    text
+}
+
+priv fn safe_column(text: str) fails { Refused } {
+    let plain = !text.is_empty() && !text.contains("|") && !text.contains(";") && !text.contains("\"##") && !text.starts_with("~")
+    if !plain || std.bytes.of_str(text).any({ c => c < 32 }) { fail Refused { why: "'$text' cannot be a cell" } }
+}
+
+priv fn tag_list(obj: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    if obj.opt_field("Tags")? is .Some(tags) { tags.decode<Vec<str>>()? } else { [] }
+}
+
+priv fn level(value: str) -> u64 fails { Refused } {
+    match value {
+        "None" => 0,
+        "LocalUserSecurity" => 1,
+        "PluginSecurity" => 2,
+        "RobloxScriptSecurity" => 3,
+        "RobloxSecurity" => 4,
+        "NotAccessibleSecurity" => 5,
+        _ => fail Refused { why: "unknown security level '$value'" },
+    }
+}
+
+priv fn api_member(member: std.json.Cursor) -> Option<ApiMember> fails { std.json.Bad, Refused } {
+    let security = member.field("Security")?
+    let tags = tag_list(member)?
+    if tags.contains("NotScriptable") { return .None }
+    let (read, write) = if security.kind()? is .Object {
+        (level(security.field("Read")?.as_str()?)?, level(security.field("Write")?.as_str()?)?)
+    } else {
+        let required = level(security.as_str()?)?
+        (required, required)
+    }
+    if read >= 4 && write >= 4 { return .None }
+    let flags = read + (if tags.contains("ReadOnly") { 7 } else { write }) * 8
+    if tags.contains("Deprecated") { flags += 64 }
+    if tags.contains("Hidden") { flags += 128 }
+    let kind = member.field("MemberType")?.as_str()?
+    let label = match kind {
+        "Property" => "P",
+        "Event" => "E",
+        "Function" => "F",
+        "Callback" => "C",
+        _ => fail Refused { why: "unknown kind of member '$kind'" },
+    }
+    let name = column(member, "Name")?
+    if label == "P" {
+        let types = type_name(member.field("ValueType")?.decode<ApiType>()?)?
+        return .Some(ApiMember { label, flags, name, types })
+    }
+    let types = ""
+    if member.opt_field("ReturnType")? is .Some(result) {
+        if result.kind()? is .Array {
+            types.push("(")
+            let list = result
+            let comma = false
+            while list.next_elem()? is .Some(item) {
+                if comma { types.push(",") }
+                types.push(type_name(item.decode<ApiType>()?)?)
+                comma = true
+            }
+            types.push(")")
+        } else { types.push(type_name(result.decode<ApiType>()?)?) }
+    } else { types.push("()") }
+    let params = member.field("Parameters")?
+    while params.next_elem()? is .Some(param) {
+        let key = column(param, "Name")?
+        let ty = type_name(param.field("Type")?.decode<ApiType>()?)?
+        if param.opt_field("Default")?.is_some() { ty = nilable(ty) }
+        // A method that takes a user also takes the number that identifies one.
+        if label == "F" && ty is "User" | "User?" { ty.push("/number") }
+        types.push("|$key|$ty")
+    }
+    .Some(ApiMember { label, flags, name, types })
+}
+
+priv fn type_name(ty: ApiType) -> str fails { Refused } {
+    safe_column(ty.name)?
+    let optional = ty.name.ends_with("?")
+    let name = if optional { ty.name[..ty.name.len() - 1].clone() } else { ty.name.clone() }
+    let text = if ty.category == "Enum" { "Enum.$name" } else {
+        match name {
+            "int" | "int64" | "float" | "double" => "number",
+            "bool" => "boolean",
+            "null" => "()",
+            "ContentId" | "BinaryString" | "ProtectedString" => "string",
+            "CoordinateFrame" => "CFrame",
+            "OptionalCoordinateFrame" => "CFrame?",
+            "Instances" => "{Instance}",
+            "Function" => "(...any) -> ...any",
+            "Array" => "{any}",
+            "Map" => "{[any]:any}",
+            "Dictionary" => "{[string]:any}",
+            "Variant" => "any",
+            "Tuple" => "...any",
+            _ => name,
+        }
+    }
+    if optional { nilable(text) } else { text }
+}
+
+/// How a cell spells `text` or nil.
+priv fn nilable(text: str) -> str {
+    if text.ends_with("?") || text.starts_with("...") || text == "any" { return text.clone() }
+    if text.starts_with("(") { "($text)?" } else { "$text?" }
+}

@@ -3,7 +3,7 @@ namespace luve
 /// Where the paths in a document start.
 priv struct ImportStart {
     at: ModuleCursor,
-    /// Whether a path that finds no file certainly leads to no module. In Roblox, it may name an instance.
+    /// Whether a path that finds no file certainly leads to no module. With a source map, it may name an instance.
     certain: bool,
 }
 
@@ -23,6 +23,21 @@ priv fn unresolved_imports(
     let start: Option<ImportStart> = .None
     for i in 0..sites.len() {
         if found[i].is_some() { continue }
+        if module_name_in(sites[i].import) is .Some(name) {
+            let reason: Option<ModuleFaultReason> = match (try named_answer(roots, documents, importer, name)).ok() ?? .None {
+                .Some(.Missing) => .Some(.Unnamed),
+                .Some(.Ambiguous) => .Some(.SeveralNamed),
+                // Without a resolver only Luau's own `require` is known to look for a file.
+                .Some(.Unconfigured) => if sites[i].import is .Path(_) { .None } else { .Some(.UnknownLoader) },
+                _ => continue,
+            }
+            if reason is .Some(known) {
+                // What is not known of a loader holds for all that it loads.
+                if known == .UnknownLoader && faults.any({ fault => fault.reason == .UnknownLoader }) { continue }
+                faults.push(ModuleFault { token: sites[i].token, reason: known })
+                continue
+            }
+        }
         let .Path(specifier) = sites[i].import else { continue }
         if start.is_none() {
             start = (try importing_module(mut maps, roots, documents, importer)).ok() ?? .None
@@ -30,7 +45,7 @@ priv fn unresolved_imports(
         // Without a place in the files, no other path has one either.
         let .Some(from) = start else { return [] }
         let reason = (try path_fault(roots, documents, from.at, specifier)).ok() ?? .None
-        if reason is .Some(known) && (from.certain || known == .Outside) { faults.push(ModuleFault { token: sites[i].token, reason: known }) }
+        if reason is .Some(known) && (from.certain || known is .Outside | .Bare) { faults.push(ModuleFault { token: sites[i].token, reason: known }) }
     }
     faults
 }
@@ -48,7 +63,7 @@ priv fn importing_module(
     if path == root { return .None }
     let .Ok(project) = try load_settings(documents, root, path) else { return .None }
     let settings = file_settings(project, path)
-    let certain = roblox_project(mut maps, roots, documents, root, path, project, settings) == .Some(false)
+    let certain = host_project(mut maps, roots, documents, root, path, project, settings) == .Some(false)
     if map_location(documents, root, path)? is .Some(location) && current_map(mut maps, root, location, true)? is .Some(map) {
         if mapped_script(map, path_below(root, path).to_owned())?.is_some() { return .None }
         // A sourcemap may be older than the importer.
@@ -56,7 +71,7 @@ priv fn importing_module(
     }
     let module = module_path(path)?
     if !reachable(root, module, true)? { return .None }
-    let located = locate(documents, root, module, true)?
+    let located = locate(roots, documents, root, module, true)?
     if file_path(located?.uri?)? != opened_path { return .None }
     .Some(ImportStart { at: ModuleCursor { root: root.clone(), module, located, strict: true }, certain })
 }
@@ -77,23 +92,24 @@ priv fn path_fault(
     if path.starts_with("@") {
         let name = std.text.ascii_lower_str(alias_name(path).to_owned())
         if name == "self" {
-            at.located = locate(documents, at.root, at.module, true)?
+            at.located = locate(roots, documents, at.root, at.module, true)?
         } else {
-            let .Some(target) = alias_target(documents, from, name, mut at, mut steps)? else { return .None }
+            let .Some(target) = alias_target(roots, documents, from, name, mut at, mut steps)? else { return .None }
             if target.starts_with("./") || target.starts_with("../") {
                 steps.push(target)
             } else {
                 let configured = at.module.clone()
                 if !jump(roots, documents, target, mut at)? {
                     // The target is only entered if it lies in the workspace.
-                    return if at.module == configured { .None } else { absence(documents, at)? }
+                    return if at.module == configured { .None } else { absence(roots, documents, at)? }
                 }
             }
         }
     } else if path.starts_with("./") || path.starts_with("../") {
         if !ascend(roots, mut at)? { return .None }
     } else {
-        return .None
+        // A runtime can look for a name beside the file.
+        return if path_fault(roots, documents, from, "./$path")? is .Some(.Missing | .Suffix) { .Some(.Bare) } else { .None }
     }
     while steps.try_pop() is .Some(step) {
         let names = std.text.split_views(step, "/")
@@ -103,21 +119,22 @@ priv fn path_fault(
             if name == ".config" { return .None }
             if follow_path(roots, documents, mut at, "./$name")? { continue }
             if name == ".." || at.outside { return if at.outside { .Some(.Outside) } else { .None } }
-            let .Some(reason) = absence(documents, at)? else { return .None }
+            let .Some(reason) = absence(roots, documents, at)? else { return .None }
             let is_last = steps.is_empty() && i + 1 == names.len()
             let has_suffix = name.ends_with(".luau") || name.ends_with(".lua")
             return .Some(if reason == .Missing && is_last && has_suffix { .Suffix } else { reason })
         }
     }
     if at.outside { return .Some(.Outside) }
-    if at.located.is_none() { at.located = locate(documents, at.root, at.module, true)? }
+    if at.located.is_none() { at.located = locate(roots, documents, at.root, at.module, true)? }
     if at.located is .Some(here) && here.uri.is_some() { return .None }
-    absence(documents, at)?
+    absence(roots, documents, at)?
 }
 
 /// What the alias `name` stands for, relative to the configuration that `at` is moved to. Adds to
 /// `steps` the paths to follow from there. `.None` if no configuration in the workspace says.
 priv fn alias_target(
+    roots: [str],
     documents: std.SecureMap<str, Document>,
     from: ModuleCursor,
     name: str,
@@ -129,21 +146,21 @@ priv fn alias_target(
     } else {
         .None
     }
-    let .Some(definition) = find_alias(documents, name, own_directory, mut at)? else { return .None }
+    let .Some(definition) = find_alias(roots, documents, name, own_directory, mut at)? else { return .None }
     let budget = MAX_ALIAS_PATH_BYTES
     loop {
         let target = last_target(definition, [], mut steps, mut budget)?
         if !target.starts_with("@") { return .Some(target) }
-        let .Some(above) = find_alias(documents, alias_name(target), .None, mut at)? else { return .None }
+        let .Some(above) = find_alias(roots, documents, alias_name(target), .None, mut at)? else { return .None }
         definition = above
         steps.push(target)
     }
 }
 
 /// Why no file stands for the module that `at` stopped at: either the one it is at, which has none
-/// or several, or one below it, if a file stands for it. `.None` if a link or an unsaved file may.
-priv fn absence(documents: std.SecureMap<str, Document>, at: ModuleCursor) -> Option<ModuleFaultReason>
-    needs { std.sys.Fs }
+/// or several, or one below it, if a file stands for it. `.None` if an unsaved file or something else may.
+priv fn absence(roots: [str], documents: std.SecureMap<str, Document>, at: ModuleCursor) -> Option<ModuleFaultReason>
+    needs { std.sys.Fs, ConfigFiles }
     fails { ConfigError }
 {
     let module = at.module
@@ -152,14 +169,20 @@ priv fn absence(documents: std.SecureMap<str, Document>, at: ModuleCursor) -> Op
     let is_directory = match disk_entry(module) {
         .Directory => true,
         .Absent | .File => false,
+        .Link => {
+            let .Some(target) = follow_links(roots, module) else { return .Some(.Outside) }
+            disk_entry(target) is .Directory
+        },
         .Other | .Unknown => return .None,
     }
     if !is_directory && overlay_directory(documents, module) { return .None }
     let files: u64 = 0
     for suffix in [".luau", ".lua", "/init.luau", "/init.lua"] {
         let path = "$module$suffix"
-        if disk_entry(path) is .Other | .Unknown { return .None }
-        if is_file(documents, path, true)? { files += 1 }
+        let entry = disk_entry(path)
+        if entry is .Other | .Unknown { return .None }
+        if entry is .Link && follow_links(roots, path).is_none() { return .Some(.Outside) }
+        if is_file(roots, documents, path, true)? { files += 1 }
     }
     if at.located is .Some(here) && here.uri.is_some() { return .Some(.Missing) }
     .Some(if files == 0 { .Missing } else { .Ambiguous })

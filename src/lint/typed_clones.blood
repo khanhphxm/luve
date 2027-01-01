@@ -1,0 +1,128 @@
+namespace luve
+
+/// The most references to look at in one file.
+priv const MAX_CLONE_STEPS: u64 = 1_048_576
+
+/// A loop that only copies each entry of a table to the same key of `target`.
+@derive(Copy)
+priv struct CopyLoop {
+    target: BindingId,
+    /// The token of `target` in the loop's body.
+    token: u32,
+}
+
+/// Reports each loop in `block` that fills a new, still unused table of the same block.
+priv fn lint_table_clones(mut state: LintState, document: Document, context: LintContext, types: LocalTypes, block: Node, mut left: u64) {
+    if block.child_count < 2 || !lint_enabled(state, .ManualTableClone) { return }
+    for id in children_of(document.tree, block) {
+        let statement = document.tree.nodes[id.to_u64()]
+        if statement.kind != .ForIn { continue }
+        let .Some(copy) = copy_loop(document, types, statement) else { continue }
+        let declared = document.resolution.bindings[copy.target.raw.to_u64()].token
+        if !starts_empty(document, block, declared) { continue }
+        let references = document.resolution.references.view_of()
+        let from = std.slice.partition_point(references, { reference => reference.token <= declared })
+        let to = std.slice.partition_point(references, { reference => reference.token < copy.token })
+        // The searches for hidden and assigned globals below are linear but light.
+        let work = to - from + (references.len() + document.resolution.bindings.len()) / 64
+        if work > left { return }
+        left -= work
+        if references[from..to].any({ reference => reference.target == .Bound(copy.target) }) { continue }
+        if !can_clone(document, context, statement) { continue }
+        let file = parsed_file(document)
+        let name = quoted_name(file, declared)
+        let related = token_span(file, declared)
+        emit_lint(mut state, .ManualTableClone, node_span(document, statement),
+            "This loop only copies a table to $name. Use 'table.clone' instead.", .Some(related))
+    }
+}
+
+priv fn copy_loop(document: Document, types: LocalTypes, statement: Node) -> Option<CopyLoop> {
+    let tree = parsed_file(document).tree
+    let names = find_child(tree, statement, .Bindings)?
+    let body = find_child(tree, statement, .Block)?
+    if names.child_count != 2 || body.child_count != 1 { return .None }
+    let assign = first_child(tree, body)
+    if assign.kind != .Assign || assign.child_count != 2 { return .None }
+    let targets = first_child(tree, assign)
+    let values = last_child(tree, assign)
+    if targets.child_count != 1 || values.child_count != 1 { return .None }
+    let place = first_child(tree, targets)
+    if place.kind != .Index { return .None }
+    let table = first_child(tree, place)
+    let target = local_named(document, table)?
+    if !names_binding(document, last_child(tree, place), first_child(tree, names).first)
+        || !names_binding(document, first_child(tree, values), last_child(tree, names).first)
+    { return .None }
+    let source = copied_table(document, find_child(tree, statement, .Values)?)?
+    if copies_differently(types, document, source) { return .None }
+    .Some(CopyLoop { target, token: table.first })
+}
+
+/// What a loop over all entries of one table goes through. A call without `pairs` can also return
+/// an iterator, and `ipairs` can leave entries out.
+priv fn copied_table(document: Document, values: Node) -> Option<Node> {
+    let first = first_child(document.tree, values)
+    if values.child_count == 1 {
+        if first.kind == .Call {
+            let arguments = last_child(document.tree, first)
+            if !names_global(document, first_child(document.tree, first), b"pairs") || arguments.child_count != 1 {
+                return .None
+            }
+            return .Some(first_child(document.tree, arguments))
+        }
+        return if bare_value(document.tree, first).kind is .Name | .Member | .Index | .Table { .Some(first) } else { .None }
+    }
+    if !names_global(document, first, b"next") { return .None }
+    let rest = children_of(document.tree, values)
+    if rest.len() > 3 || rest.len() == 3 && document.tree.nodes[rest[2].to_u64()].kind != .Nil { return .None }
+    .Some(document.tree.nodes[rest[1].to_u64()])
+}
+
+/// Whether `source` is known to be an iterator, or a value with a metatable, which `table.clone`
+/// would copy as well.
+priv fn copies_differently(types: LocalTypes, document: Document, source: Node) -> bool {
+    let value = ungrouped(document.tree, source)
+    let ty: Option<TypeId> = match value.kind {
+        .Name => if local_named(document, value) is .Some(id) && type_at_token(types, id, value.first) is .Value(ty) {
+            .Some(ty)
+        } else { .None },
+        .Member => if types.sites.lookup(last_child(document.tree, value).first) is .Some(site) { .Some(site.ty) } else { .None },
+        _ => .None,
+    }
+    let .Some(known) = ty else { return false }
+    types.store.nodes[unaliased(types, known).raw.to_u64()] is .Function(_) | .Intersection(_) | .Metatable(_) | .Extern(_)
+}
+
+priv fn local_named(document: Document, node: Node) -> Option<BindingId> {
+    if node.kind != .Name { return .None }
+    bound_target(target_at(document, node.first)?)
+}
+
+priv fn names_binding(document: Document, node: Node, declared: u32) -> bool {
+    let .Some(id) = local_named(document, node) else { return false }
+    document.resolution.bindings[id.raw.to_u64()].token == declared
+}
+
+/// Whether a statement of `block` declares the local at `token` with the value `{}`.
+priv fn starts_empty(document: Document, block: Node, token: u32) -> bool {
+    let tree = parsed_file(document).tree
+    let .Some(local) = child_over(tree, block, token) else { return false }
+    if local.kind != .Local { return false }
+    let names = first_child(tree, local)
+    let values = last_child(tree, local)
+    if names.kind != .Bindings || values.kind != .Values { return false }
+    let ids = children_of(tree, names)
+    let i = std.slice.partition_point(ids, { id => tree.nodes[id.to_u64()].first < token })
+    if i >= values.child_count.to_u64() || tree.nodes[ids[i].to_u64()].first != token { return false }
+    let value = tree.nodes[children_of(tree, values)[i].to_u64()]
+    value.kind == .Table && value.child_count == 0
+}
+
+/// Whether the loop's iterator and `table.clone` are the standard ones at `statement`.
+priv fn can_clone(document: Document, context: LintContext, statement: Node) -> bool {
+    let file = parsed_file(document)
+    if lookup_at(file, document.resolution, node_start(file, statement), .Value, b"table").is_some() { return false }
+    let names: Vec<str> = ["table", "pairs", "next"]
+    !names.any({ name => !is_standard(context, name) || context.written.contains(name) })
+}

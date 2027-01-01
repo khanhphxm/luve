@@ -1,0 +1,171 @@
+namespace luve
+
+/// The bytes of a token that are copied at once. Few have more.
+priv const CHUNK: u64 = 32
+
+// What can make two tokens merge, one bit each. They do if the end of one and the start of the next share a bit.
+/// Both are names, keywords or numbers.
+priv const WORD: u8 = 1
+/// `..` and `.5`, or `1` and `..`.
+priv const DOT: u8 = 2
+/// `-` and `-`.
+priv const MINUS: u8 = 4
+/// `[` and `[[x]]`.
+priv const BRACKET: u8 = 8
+/// `>` and `=`.
+priv const EQUALS: u8 = 16
+/// `{` in a string and `{`.
+priv const BRACE: u8 = 32
+/// A line comment and anything.
+priv const LINE: u8 = 64
+
+/// The bits for the first byte of a token.
+priv const START_BITS: [u8; 256] = merge_bits('=', LINE)
+/// The bits for the last byte of a token, unless its kind says more.
+priv const END_BITS: [u8; 256] = merge_bits('>', 0)
+
+priv fn merge_bits(equals: u8, all: u8) -> [u8; 256] {
+    let bits: [u8; 256] = [all; 256]
+    for i in 0..256 {
+        if is_name_continue(i.to_u8()) {
+            bits[i] |= WORD
+        }
+    }
+    bits['.'] |= DOT
+    bits['-'] |= MINUS
+    bits['['] |= BRACKET
+    bits[equals.to_u64()] |= EQUALS
+    bits['{'] |= BRACE
+    bits
+}
+
+@inline(always)
+priv fn mask_if(set: bool) -> u8 {
+    if set { 0xff } else { 0 }
+}
+
+/// Joins the tokens that `edits` keeps, with a space between two only where they would merge.
+///
+/// Whether a token is renamed and whether it needs a space are hard to predict, so neither is a branch. Nor is what
+/// it could merge with.
+// Positions cannot wrap, as `source` fits a `u32`.
+@overflow(wrap)
+priv fn write_tokens(file: ParsedFile, edits: [TokenEdit]) -> Minified {
+    let source = file.source
+    // To index a constant copies all of it in a dev build.
+    let start_bits: [u8] = START_BITS
+    let end_bits: [u8] = END_BITS
+    // Whole chunks are copied, which can go past the end of the text.
+    let out: Vec<u8> = Vec.filled(source.len() + CHUNK + 1, 0)
+    let at: u64 = 0
+    let starts = byte_marks(source.len())
+    let comments = comment_filter(file)
+    // What the token before could merge with, and what keeps them apart.
+    let merging: u8 = 0
+    let gap: u8 = ' '
+    for i in 0..file.tokens.len() - 1 {
+        let token = file.tokens[i]
+        let from = token.start.to_u64()
+        let end = token.end.to_u64()
+        if token.kind is .Comment | .BlockComment {
+            if !keeps_comment(mut comments, file, i) {
+                continue
+            }
+            end = from + std.bytes.trim_ascii_end(source[from..end]).len()
+        }
+        let edit = edits[i]
+        if edit.dropped {
+            continue
+        }
+        if edit.before != 0 {
+            if merging & LINE != 0 {
+                out[at] = '\n'
+                at += 1
+            }
+            out[at] = edit.before
+            mark_byte(mut starts, at)
+            at += 1
+            merging = 0
+        }
+        let first = source[from].to_u64()
+        let last = source[end - 1].to_u64()
+        out[at] = gap
+        at += if start_bits[first] & merging != 0 { 1 } else { 0 }
+        mark_byte(mut starts, at)
+        if end + CHUNK <= source.len() {
+            let named = edit.name != NO_NAME
+            let text = source[from..from + CHUNK]
+            let head = std.bytes.load_u64_le(text, 0)
+            let len = if named { short_name_len(edit.name) } else { end - from }
+            let chunk = std.simd.u64x2.from_array([if named { edit.name.bytes.to_u64() } else { head }, std.bytes.load_u64_le(text, 8)])
+            std.simd.u64x2.store(chunk, mut out, at)
+            std.simd.u8x16.store(std.simd.u8x16.load(text, 16), mut out, at + 16)
+            let copied = CHUNK
+            while copied < len {
+                std.bytes.store_u64_le(mut out.items, at + copied, std.bytes.load_u64_le(source, from + copied))
+                copied += 8
+            }
+            at += len
+        } else {
+            at += copy_last(mut out, at, source[from..end], edit)
+        }
+        // Nothing merges with a `{`, `...` or `@[`, unlike others that end in the same byte.
+        let closed = mask_if(token.kind == .LBrace) | mask_if(token.kind == .Dot3) | mask_if(token.kind == .AttributeOpen)
+        let line = token.kind == .Comment
+        // `1.` and `and` make a malformed number.
+        merging = (end_bits[last] & ~closed) | ((WORD | DOT) & mask_if(token.kind == .Number)) | (LINE & mask_if(line))
+        gap = if line { '\n' } else { ' ' }
+    }
+    out.truncate(at)
+    // The `Eof`.
+    mark_byte(mut starts, at)
+    starts.words.truncate(at / 64 + 2)
+    Minified { text: std.bytes.Bytes.from_vec(move out), starts }
+}
+
+/// Writes a token that is too close to the end of the source to read a whole chunk. Returns its new length.
+@inline(never)
+priv fn copy_last(mut out: Vec<u8>, at: u64, text: [u8], edit: TokenEdit) -> u64 {
+    if edit.name != NO_NAME {
+        std.bytes.store_u32_le(mut out.items, at, edit.name.bytes)
+        return short_name_len(edit.name)
+    }
+    for i in 0..text.len() {
+        out[at + i] = text[i]
+    }
+    text.len()
+}
+
+/// Drops the `;` after statements, except before a `(`, which would turn into a call.
+priv fn drop_separators(file: ParsedFile, mut edits: Vec<TokenEdit>) {
+    if !has_semicolon(file) {
+        return
+    }
+    for block in file.tree.nodes {
+        if block.kind != .Block {
+            continue
+        }
+        for id in children_of(file.tree, block) {
+            let statement = file.tree.nodes[id.to_u64()]
+            let at = skip_comments(file.tokens, statement.end.to_u64())
+            if file.tokens[at].kind == .Semicolon
+                && file.tokens[skip_comments(file.tokens, at + 1)].kind != .LParen
+            {
+                edits[at].dropped = true
+            }
+        }
+    }
+}
+
+/// Whether a `;` is outside strings and comments, which is rare.
+priv fn has_semicolon(file: ParsedFile) -> bool {
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_byte(file.source, at, file.source.len(), ';')
+        let i = std.slice.partition_point(file.tokens, { token => token.end.to_u64() <= at })
+        if at == file.source.len() || file.tokens[i].kind == .Semicolon {
+            return at < file.source.len()
+        }
+        at = file.tokens[i].end.to_u64()
+    }
+}

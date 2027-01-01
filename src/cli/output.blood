@@ -4,6 +4,9 @@ namespace luve
 priv struct FileReplacement {
     file: SourceFile,
     bytes: std.bytes.Bytes,
+    /// The file, if it is still open for writing since it was read. Opening files is most of what it costs
+    /// to replace them. If the command fails before the file is replaced, only its end closes it.
+    open: Option<i32>,
 }
 
 /// Prints the result of a command, once it is complete.
@@ -32,7 +35,7 @@ priv fn replace_files(replacements: [FileReplacement])
     fails { CommandError }
 {
     let checks: Vec<Result<(), CommandError>> = std.tasks.for_n_bounded(replacements.len(), file_worker_count()) { i =>
-        try require_unchanged(replacements[i].file)
+        try check_replaceable(replacements[i])
     }
     for unchanged in move checks {
         unchanged?
@@ -82,17 +85,18 @@ priv fn replace_file(change: FileReplacement, files: u64, bytes: u64)
     needs { std.sys.Fs, std.os.Libc, Volumes }
     fails { CommandError }
 {
-    if change.bytes.len() >= change.file.text.bytes.len() {
-        let fd = open_unchanged(change.file)?
-        if Volumes.room_to_overwrite(fd) is .Some(room) && is_roomy(room, files, bytes) {
-            overwrite_file(move fd, change)?
-            return
-        }
-        std.sys.Fs.close_quiet(move fd)
+    let old = open_again(change)?
+    if change.bytes.len() >= change.file.text.bytes.len()
+        && Volumes.room_to_overwrite(old) is .Some(room)
+        && is_roomy(room, files, bytes) {
+        overwrite_file(move old, change)?
+        return
     }
+    // Not before the rename has ended: the system deletes the old file when it is closed.
+    defer std.sys.Fs.close_quiet(move old)
     let staged = stage_replacement(change.file.path, change.file.stat, change.bytes)?
     // Another program may have saved the file since. Only the rename is left after this.
-    require_unchanged(change.file) catch {
+    require_unchanged(old, change.file) catch {
         CommandError { message } => {
             staged.abort()
             fail CommandError { message }
@@ -104,6 +108,12 @@ priv fn replace_file(change: FileReplacement, files: u64, bytes: u64)
 /// Writes the new text, which is not shorter, over the old in the open file.
 priv fn overwrite_file(move fd: std.os.Fd, change: FileReplacement) needs { std.sys.Fs } fails { CommandError } {
     let path = change.file.path
+    require_unchanged(fd, change.file) catch {
+        CommandError { message } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail CommandError { message }
+        },
+    }
     let _ = std.sys.Fs.write_at(fd, 0, change.bytes) catch {
         std.sys.IoError { kind, .. } => {
             let restored = restore_text(fd, change.file.text.bytes)
@@ -169,21 +179,46 @@ priv fn restore_text(fd: std.os.Fd, text: [u8]) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Fails unless the file is still the one that was read, with the same text and permissions.
-priv fn require_unchanged(file: SourceFile) needs { std.sys.Fs } fails { CommandError } {
-    std.sys.Fs.close_quiet(open_unchanged(file)?)
+/// Fails unless the file can be opened for writing and `require_unchanged` holds.
+priv fn check_replaceable(change: FileReplacement) needs { std.sys.Fs } fails { CommandError } {
+    let fd = open_again(change)?
+    let unchanged = try require_unchanged(fd, change.file)
+    if change.open.is_some() {
+        let _ = std.os.into_raw(move fd)
+    } else {
+        std.sys.Fs.close_quiet(move fd)
+    }
+    unchanged?
 }
 
-/// Opens the file, for writing too, if it is still the one that was read, with the same text and permissions.
-priv fn open_unchanged(file: SourceFile) -> std.os.Fd needs { std.sys.Fs } fails { CommandError } {
+/// The file that was read, open for writing.
+priv fn open_again(change: FileReplacement) -> std.os.Fd needs { std.sys.Fs } fails { CommandError } {
+    if change.open is .Some(raw) {
+        return std.os.from_raw(raw)
+    }
+    let file: view SourceFile = change.file
     try {
         let fd = std.sys.Fs.open(file.path, .ReadWriteNoFollow)?
         errdefer std.sys.Fs.close_quiet(move fd)
-        let (stat, bytes) = read_open_file(fd)?
-        if !is_same_file(file.stat, stat) || !std.bytes.eq(bytes, file.text.bytes) {
+        if std.sys.Fs.stat_fd(fd)?.file_id() != file.stat.file_id() {
             fail changed_meanwhile(file.path)
         }
         move fd
+    } catch {
+        std.sys.IoError { kind, .. } => fail command_error(file.path, kind.message()),
+        CommandError { message } => fail CommandError { message },
+    }
+}
+
+/// Fails unless the file that was read, open as `fd`, is still at its path with the same text and
+/// permissions.
+priv fn require_unchanged(fd: std.os.Fd, file: SourceFile) needs { std.sys.Fs } fails { CommandError } {
+    try {
+        let stat = std.sys.Fs.lstat(file.path)?
+        let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_COMMAND_SOURCE_BYTES + 1)?
+        if !is_same_file(file.stat, stat) || !std.bytes.eq(bytes, file.text.bytes) {
+            fail changed_meanwhile(file.path)
+        }
     } catch {
         std.sys.IoError { kind, .. } => fail command_error(file.path, kind.message()),
         CommandError { message } => fail CommandError { message },

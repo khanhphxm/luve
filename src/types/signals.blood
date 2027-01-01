@@ -1,0 +1,172 @@
+namespace luve
+
+/// The type of one event, whose callbacks get `parameters` and any number of `tail` after them, which
+/// is also what waiting for it gives. It extends the plain type of `Host.event`, so it can be passed
+/// wherever that is expected.
+priv fn api_signal_tail(
+    mut store: TypeStore,
+    document: Document,
+    parameters: [(str, TypeId)],
+    tail: Option<TypeId>,
+) -> TypeId {
+    let rest: PackTail = if tail is .Some(ty) { .Variadic(ty) } else { .Closed }
+    let given = TypePack { head: Vec.with_capacity(parameters.len()), tail: rest }
+    let waited = TypePack { head: Vec.with_capacity(parameters.len()), tail: rest }
+    for (label, ty) in parameters {
+        given.head.push(PackItem { label: .Some(engine_token(mut store, document, label)), ty })
+        waited.head.push(PackItem { label: .None, ty })
+    }
+    let given = add_pack(mut store, move given)
+    let waited = add_pack(mut store, move waited)
+    signal_type(mut store, document, given, waited)
+}
+
+/// A signal whose callbacks take `given`. `payload` has the same types without labels.
+priv fn signal_type(mut store: TypeStore, document: Document, given: PackId, payload: PackId) -> TypeId {
+    let .Some(host) = store.host.clone() else { return unavailable_type(mut store) }
+    let name = event_name(host).to_owned()
+    let base = engine_value(mut store, name)
+    let members = signal_members(mut store, document, host, base, given, payload)
+    let fields = engine_table(mut store, move members)
+    let class = store.classes.len().to_u32()
+    store.classes.push(ExternClass { name, source: .Host(.Event), parent: .Some(base), fields, hooks: .None })
+    add_type(mut store, .Extern(class))
+}
+
+/// The members of the signal that can have any parameters.
+priv fn any_event_members(mut store: TypeStore, document: Document, host: Host, owner: TypeId) -> Vec<TypeField> {
+    let any = primitive_type(mut store, .Any)
+    let payload = add_pack(mut store, TypePack { head: [], tail: .Variadic(any) })
+    signal_members(mut store, document, host, owner, payload, payload)
+}
+
+/// `signal_payload` reads the payload back from the method that waits, the last member.
+priv fn signal_members(
+    mut store: TypeStore,
+    document: Document,
+    host: Host,
+    owner: TypeId,
+    given: PackId,
+    payload: PackId,
+) -> Vec<TypeField> {
+    let connection = engine_value(mut store, host.event.connection)
+    // The host ignores what a callback returns.
+    let any = primitive_type(mut store, .Any)
+    let ignored = add_pack(mut store, TypePack { head: [], tail: .Variadic(any) })
+    let callback = plain_function(mut store, given, ignored)
+    let returns = TypePack { head: [PackItem { label: .None, ty: connection }], tail: .Closed }
+    let listen = api_function(mut store, document, .Some(owner), ApiParameters { head: [("func", callback)] }, move returns)
+    let own = TypePack { head: [PackItem { label: .Some(engine_token(mut store, document, "self")), ty: owner }], tail: .Closed }
+    let receiver = add_pack(mut store, move own)
+    let wait = plain_function(mut store, receiver, payload)
+    let fields: Vec<TypeField> = []
+    add_members_named(mut store, document, host.event.listens, listen, mut fields)
+    add_members_named(mut store, document, host.event.waits, wait, mut fields)
+    fields
+}
+
+/// What the signal at index `class` gives to its callbacks and returns from `Wait`. `.None` for the
+/// plain signal, which has any payload, and for every other class.
+priv fn signal_payload(store: TypeStore, class: u32) -> Option<PackId> {
+    let entry: view ExternClass = store.classes[class.to_u64()]
+    if !(entry.source is .Host(.Event)) { return .None }
+    let .Table(table) = store.nodes[entry.fields.raw.to_u64()] else { return .None }
+    let fields = store.tables.at(table.to_u64())
+    if fields.is_empty() { return .None }
+    let .Function(wait) = store.nodes[fields[fields.len() - 1].value.raw.to_u64()] else { return .None }
+    .Some(store.functions[wait.to_u64()].returns)
+}
+
+/// Whether `class` is the plain signal, which `event` extends.
+priv fn plain_signal(store: TypeStore, class: u32, event: u32) -> bool {
+    let entry: view ExternClass = store.classes[class.to_u64()]
+    let other: view ExternClass = store.classes[event.to_u64()]
+    entry.source is .Host(.Named) && other.source is .Host(.Event) && entry.name == other.name
+}
+
+/// The type of an event with the `TypeArguments` at `list`. It takes one pack. Like Luau, ignores a
+/// pack that comes after types, since the types already make one.
+priv fn read_signal(mut store: TypeStore, document: Document, list: Node, depth: u64) -> Option<TypeId> {
+    if list.kind != .TypeArguments { return .None }
+    let types = TypePack { head: Vec.with_capacity(list.child_count.to_u64()), tail: .Closed }
+    let given: Option<PackId> = .None
+    for child in children_of(document.tree, list) {
+        match read_argument(mut store, document, document.tree.nodes[child.to_u64()], depth)? {
+            .Type(ty) => {
+                if given.is_some() { return .None }
+                types.head.push(PackItem { label: .None, ty })
+            }
+            .Pack(pack) => {
+                if given.is_some() { return .None }
+                given = .Some(pack)
+            }
+        }
+    }
+    let payload = if types.head.is_empty() && given is .Some(pack) { pack } else { add_pack(mut store, move types) }
+    .Some(signal_type(mut store, document, payload, payload))
+}
+
+/// The signal `ty` with what `scope` says about the names in its payload.
+priv fn substituted_signal(
+    mut facts: Inference,
+    document: Document,
+    mut work: Substitution,
+    ty: TypeId,
+    class: u32,
+    scope: u32,
+    depth: u64,
+) -> TypeId {
+    let .Some(payload) = signal_payload(facts.types.store, class) else { return ty }
+    if !spend_items(mut facts.solver, facts.types.store.packs.heads.at(payload.raw.to_u64()).len() + 1) {
+        return unavailable_type(mut facts.types.store)
+    }
+    let copy = copied_pack(mut facts, document, mut work, payload, scope, depth + 1)
+    if copy == payload { return ty }
+    if has_gap(facts.types.store, facts.types.store.packs.at(copy.raw.to_u64())) { return unavailable_type(mut facts.types.store) }
+    signal_type(mut facts.types.store, document, copy, copy)
+}
+
+/// Matches both ways, because the payload of a signal is invariant in Luau.
+priv fn match_signals(
+    mut facts: Inference,
+    document: Document,
+    mut work: GenericMatch,
+    a: Term,
+    left: u32,
+    b: Term,
+    right: u32,
+    depth: u64,
+) {
+    let .Some(x) = payload_part(facts.types.store, work, a, left, right) else { return }
+    let .Some(y) = payload_part(facts.types.store, work, b, right, left) else { return }
+    match_packs(mut facts, document, mut work, x, y, depth + 1)
+    match_packs(mut facts, document, mut work, y, x, depth + 1)
+}
+
+/// What the signal `class` gives, where it is compared with the class `other`.
+priv fn payload_part(store: TypeStore, work: GenericMatch, signal: Term, class: u32, other: u32) -> Option<PackPart> {
+    if signal_payload(store, class) is .Some(payload) { return .Some(PackPart { source: .Stored(payload), scope: signal.scope }) }
+    if plain_signal(store, class, other) { .Some(PackPart { source: .Repeated(work.any) }) } else { .None }
+}
+
+/// Whether the class `left` of `a` is a signal with the same payload as `b`, whose class `event` has `payload`.
+priv fn compare_signals(
+    types: LocalTypes,
+    document: Document,
+    mut work: GenericMatch,
+    mut state: RelationWork,
+    a: Term,
+    left: u32,
+    b: Term,
+    event: u32,
+    payload: PackId,
+    depth: u64,
+) -> Verdict {
+    let .Some(part) = payload_part(types.store, work, a, left, event) else { return verdict(false) }
+    let given = PackView { part }
+    let wanted = PackView { part: PackPart { source: .Stored(payload), scope: b.scope } }
+    let taken = compare_packs(types, document, mut work, mut state, given, wanted, depth + 1)
+    // The `any` of a plain signal accepts every payload, whatever its length.
+    if plain_signal(types.store, left, event) { return either_verdict(verdict(true), taken) }
+    both_verdicts(taken, compare_packs(types, document, mut work, mut state, wanted, given, depth + 1))
+}

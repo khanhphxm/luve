@@ -1,0 +1,389 @@
+namespace luve
+
+/// Puts values in place of names and drops the branches that can then never run. `known` has the values of
+/// the locals that never change, by their binding. `changes` is in source order.
+priv struct Definer {
+    file: ParsedFile,
+    resolution: view Resolution,
+    definitions: [DefinedName],
+    known: Map<u32, Constant>,
+    changes: Vec<TextChange>,
+}
+
+/// An assignment to what is defined, at the byte `offset`, and what is wrong with it.
+priv struct DefinedWrite {
+    offset: u32,
+    reason: str,
+}
+
+/// A part of an `if` statement or expression: a condition and what it guards, or the `else`. `keyword` is
+/// its first token.
+@derive(Copy)
+priv struct Branch {
+    keyword: u32,
+    condition: Option<Node>,
+    body: Node,
+}
+
+/// The source of `file`, which must have no errors, with `definitions` for what they define. `.None` if that
+/// changes nothing. What is dropped leaves its line breaks, so the other lines keep their numbers, and its
+/// legal notices. Fails if the file assigns what is defined, as its value would then depend on the time.
+///
+/// Only a condition that is known as a whole is decided, and nothing else is worked out: this is for
+/// `if __DEV__ then`, not a general optimizer.
+priv fn apply_definitions(file: ParsedFile, resolution: Resolution, definitions: [DefinedName]) -> Option<std.bytes.Bytes>
+    fails { DefinedWrite }
+{
+    let d = Definer { file, resolution, definitions, known: Map.new(), changes: [] }
+    check_assignments(d)?
+    find_known_locals(mut d)
+    define_in(mut d, file.tree.nodes[file.tree.root.to_u64()])
+    if d.changes.is_empty() {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(file.source.len())
+    let at: u64 = 0
+    for change in d.changes {
+        out.push_bytes(file.source[at..change.span.start.to_u64()])
+        push_dropped(mut out, file, change.span)
+        out.push_str(change.text)
+        at = change.span.end.to_u64()
+    }
+    out.push_bytes(file.source[at..])
+    .Some(out)
+}
+
+/// Writes what stays of the bytes in `span`: line breaks and legal notices. A notice that ends its line has a
+/// line break after it, as no span ends right behind a comment.
+priv fn push_dropped(mut out: std.bytes.Bytes, file: ParsedFile, span: ByteSpan) {
+    let comments = comment_filter(file)
+    let at = span.start.to_u64()
+    let first = std.slice.partition_point(file.tokens, { token => token.start < span.start })
+    for i in first..file.tokens.len() {
+        let token = file.tokens[i]
+        if token.start >= span.end {
+            break
+        }
+        if token.kind is .Comment | .BlockComment && keeps_comment(mut comments, file, i) {
+            push_line_breaks(mut out, file.source[at..token.start.to_u64()])
+            out.push_bytes(name_text(file, i.to_u32()))
+            at = token.end.to_u64()
+        }
+    }
+    push_line_breaks(mut out, file.source[at..span.end.to_u64()])
+}
+
+priv fn push_line_breaks(mut out: std.bytes.Bytes, text: [u8]) {
+    for _ in 0..std.bytes.count_byte(text, '\n') {
+        out.push_byte('\n')
+    }
+}
+
+priv fn check_assignments(d: Definer) fails { DefinedWrite } {
+    for node in d.file.tree.nodes {
+        match node.kind {
+            .Assign => {
+                for id in children_of(d.file.tree, first_child(d.file.tree, node)) {
+                    check_assigned(d, d.file.tree.nodes[id.to_u64()])?
+                }
+            }
+            .CompoundAssign => check_assigned(d, first_child(d.file.tree, node))?,
+            .Function => check_assigned(d, declared_name(d.file.tree, node))?,
+            _ => {}
+        }
+    }
+}
+
+priv fn check_assigned(d: Definer, target: Node) fails { DefinedWrite } {
+    if defined_by(d, target) is .Some(definition) {
+        fail DefinedWrite {
+            offset: node_start(d.file, target),
+            reason: "it assigns '${definition.name}', which --define says is always ${definition.text}",
+        }
+    }
+}
+
+/// Finds locals such as that of `local __DEV__ = _G.__DEV__`.
+priv fn find_known_locals(mut d: Definer) {
+    let written: Set<u32> = Set.new()
+    for reference in d.resolution.references {
+        if reference.access != .Read && reference.target is .Bound(id) {
+            let _ = written.insert(id.raw)
+        }
+    }
+    let locals: Map<u32, u32> = Map.new()
+    for i in 0..d.resolution.bindings.len() {
+        let binding = d.resolution.bindings[i]
+        if binding.kind == .Local && !binding.exported && !written.contains(i.to_u32()) {
+            locals.insert(binding.token, i.to_u32())
+        }
+    }
+    // Initializers only name earlier locals.
+    for at in 0..d.file.tree.nodes.len() {
+        let node = d.file.tree.nodes[at]
+        if node.kind != .Local {
+            continue
+        }
+        let bindings = first_child(d.file.tree, node)
+        let .Some(values) = find_child(d.file.tree, node, .Values) else { continue }
+        for i in 0..std.num.min(bindings.child_count, values.child_count) {
+            let .Some(id) = locals.lookup(child_at(d.file, bindings, i).first) else { continue }
+            if constant_value(d, child_at(d.file, values, i)) is .Some(value) {
+                d.known.insert(id, value)
+            }
+        }
+    }
+}
+
+priv fn constant_value(d: Definer, node: Node) -> Option<Constant> {
+    let tree = d.file.tree
+    match node.kind {
+        .Nil | .Boolean | .Number | .String => token_constant(d.file.source, d.file.tokens[node.first.to_u64()]),
+        .Group | .Cast => constant_value(d, first_child(tree, node)),
+        .Name | .Member | .Index => {
+            if defined_by(d, node) is .Some(definition) {
+                return .Some(definition.value.clone())
+            }
+            if node.kind == .Name && reference_at(d.resolution, node.first) is .Some(reference) {
+                return d.known.lookup(bound_target(reference.target)?.raw)
+            }
+            .None
+        }
+        .Unary if d.file.tokens[node.first.to_u64()].kind == .ReservedNot =>
+            .Some(.Boolean(!is_truthy(constant_value(d, first_child(tree, node))?))),
+        .Binary => {
+            let left = first_child(tree, node)
+            let value = constant_value(d, left)?
+            let operator = d.file.tokens[skip_comments(d.file.tokens, left.end.to_u64())].kind
+            match operator {
+                .ReservedAnd => if is_truthy(value) { constant_value(d, last_child(tree, node)) } else { .Some(value) },
+                .ReservedOr => if is_truthy(value) { .Some(value) } else { constant_value(d, last_child(tree, node)) },
+                .Equal => .Some(.Boolean(value == constant_value(d, last_child(tree, node))?)),
+                .NotEqual => .Some(.Boolean(value != constant_value(d, last_child(tree, node))?)),
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// The definition of what `node`, which is not assigned to, reads: a global `NAME`, `_G.NAME` or
+/// `_G["NAME"]`.
+priv fn defined_by(d: Definer, node: Node) -> Option<view DefinedName> from { d } {
+    let name = match node.kind {
+        .Name => {
+            let reference = reference_at(d.resolution, node.first)?
+            if !(reference.target is .Global) {
+                return .None
+            }
+            std.text.from_utf8_lossy(name_text(d.file, node.first))
+        }
+        .Member | .Index => {
+            let base = first_child(d.file.tree, node)
+            let key = last_child(d.file.tree, node)
+            let table = reference_at(d.resolution, base.first)?
+            if base.kind != .Name || !(table.target is .Global) || name_text(d.file, base.first) != b"_G" {
+                return .None
+            }
+            if key.kind == .String {
+                string_value(d.file.source, d.file.tokens[key.first.to_u64()])?
+            } else if node.kind == .Member {
+                std.text.from_utf8_lossy(name_text(d.file, key.first))
+            } else {
+                return .None
+            }
+        }
+        _ => return .None,
+    }
+    for i in 0..d.definitions.len() {
+        if d.definitions[i].name == name {
+            return .Some(d.definitions[i])
+        }
+    }
+    .None
+}
+
+/// Finds the changes in `node`, which is not a place that is assigned to.
+priv fn define_in(mut d: Definer, node: Node) {
+    if defined_by(d, node) is .Some(definition) {
+        let end = node_end(d.file, node)
+        // `1..x` is a malformed number.
+        let apart = definition.value is .Number(_) && !definition.text.starts_with("(") && d.file.source[end.to_u64()..].starts_with(b"..")
+        let text = if apart { "${definition.text} " } else { definition.text.clone() }
+        change_text(mut d, node_start(d.file, node), end, text)
+        return
+    }
+    match node.kind {
+        .Member | .Index | .Method | .Call | .Instantiate => define_suffixed(mut d, node),
+        .Assign => {
+            let targets = child_at(d.file, node, 0)
+            for i in 0..targets.child_count {
+                let target = child_at(d.file, targets, i)
+                define_target(mut d, target)
+            }
+            define_children(mut d, node, 1)
+        }
+        .CompoundAssign => {
+            let target = child_at(d.file, node, 0)
+            define_target(mut d, target)
+            define_children(mut d, node, 1)
+        }
+        .Function => define_children(mut d, node, node.child_count - 1),
+        .Block => define_block(mut d, node),
+        .If | .IfExpr => define_branches(mut d, node),
+        .Typeof | .TypeAlias | .TypeFunction | .TypeName | .TypeGroup | .TypeOptional | .TypeUnion
+            | .TypeIntersection | .TypeSingleton | .TypeFunctionSignature | .TypeTable | .TypeArguments
+            | .TypeParameters | .TypePack | .TypeVariadic | .TypeGenericPack | .TypeReturn => {}
+        _ => define_children(mut d, node, 0),
+    }
+}
+
+/// `node` is something with a suffix.
+priv fn define_suffixed(mut d: Definer, node: Node) {
+    let at = d.changes.len()
+    let base = child_at(d.file, node, 0)
+    define_in(mut d, base)
+    // A literal only takes a suffix in parentheses.
+    if defined_by(d, base) is .Some(definition) && !definition.text.starts_with("(") {
+        d.changes[at].text = "(${d.changes[at].text})"
+    }
+    define_children(mut d, node, 1)
+}
+
+/// `node` is a place that is assigned to, and not one that is defined.
+priv fn define_target(mut d: Definer, node: Node) {
+    if node.kind != .Name {
+        define_suffixed(mut d, node)
+    }
+}
+
+/// Skips the first `skipped` children.
+priv fn define_children(mut d: Definer, node: Node, skipped: u32) {
+    for i in skipped..node.child_count {
+        let child = child_at(d.file, node, i)
+        define_in(mut d, child)
+    }
+}
+
+/// Drops the statements that never run.
+priv fn define_block(mut d: Definer, block: Node) {
+    // Whether a statement comes before, whether a `;` ends it, and whether one after it is gone.
+    let follows = false
+    let separated = false
+    let dropped = false
+    for i in 0..block.child_count {
+        let statement = child_at(d.file, block, i)
+        let after = d.file.tokens[skip_comments(d.file.tokens, statement.end.to_u64())]
+        if never_runs(d, statement) {
+            let end = if after.kind == .Semicolon { after.end } else { node_end(d.file, statement) }
+            change_text(mut d, node_start(d.file, statement), end, "")
+            dropped = true
+            continue
+        }
+        let start = node_start(d.file, statement)
+        // A `(` would call the end of the statement before.
+        if dropped && follows && !separated && d.file.source[start.to_u64()] == '(' {
+            change_text(mut d, start, start, ";")
+        }
+        let at = d.changes.len()
+        define_in(mut d, statement)
+        if follows && !separated && d.changes.len() > at && d.changes[at].span.start == start
+            && d.changes[at].text.starts_with("(")
+        {
+            d.changes[at].text = ";${d.changes[at].text}"
+        }
+        follows = true
+        separated = after.kind == .Semicolon
+        dropped = false
+    }
+}
+
+priv fn never_runs(d: Definer, statement: Node) -> bool {
+    match statement.kind {
+        .While => constant_value(d, first_child(d.file.tree, statement)) is .Some(value) && !is_truthy(value),
+        .If => decided_branches(d, branches_of(d.file, statement)).is_empty(),
+        _ => false,
+    }
+}
+
+priv fn branches_of(file: ParsedFile, node: Node) -> Vec<Branch> {
+    let branches: Vec<Branch> = [
+        Branch { keyword: node.first, condition: .Some(child_at(file, node, 0)), body: child_at(file, node, 1) },
+    ]
+    for i in 2..node.child_count {
+        let part = child_at(file, node, i)
+        let condition: Option<Node> = if part.kind == .ElseIf { .Some(first_child(file.tree, part)) } else { .None }
+        branches.push(Branch { keyword: part.first, condition, body: last_child(file.tree, part) })
+    }
+    branches
+}
+
+/// Those of `branches` that may run. One that always does is like an `else`: it is the last, without its
+/// condition.
+priv fn decided_branches(d: Definer, branches: [Branch]) -> Vec<Branch> {
+    let kept: Vec<Branch> = []
+    for branch in branches {
+        let value: Option<Constant> = if branch.condition is .Some(condition) { constant_value(d, condition) } else { .Some(.Boolean(true)) }
+        match value {
+            .None => kept.push(branch),
+            .Some(known) if is_truthy(known) => {
+                kept.push(Branch { keyword: branch.keyword, condition: .None, body: branch.body })
+                break
+            }
+            .Some(_) => {}
+        }
+    }
+    kept
+}
+
+/// At least one branch of `node` may run.
+priv fn define_branches(mut d: Definer, node: Node) {
+    let branches = branches_of(d.file, node)
+    let kept = decided_branches(d, branches)
+    let statement = node.kind == .If
+    let last = node_end(d.file, node)
+    // What stays after the branches: the `end` of a statement.
+    let closing = if statement { d.file.tokens[node.end.to_u64() - 1].start } else { last }
+    if kept[0].condition.is_none() {
+        let body = kept[0].body
+        let whole = body.kind is .Name | .Number | .String | .Boolean | .Nil | .Group
+        let (opening, ending) = if statement { ("do", "end") } else if whole { (" ", " ") } else { ("(", ")") }
+        let start = if statement { opener_end(d.file, body) } else { node_start(d.file, body) }
+        change_text(mut d, node_start(d.file, node), start, opening.clone())
+        define_in(mut d, body)
+        change_text(mut d, branch_end(d.file, body, statement), last, ending.clone())
+        return
+    }
+    let from = node_start(d.file, node)
+    for i in 0..kept.len() {
+        let branch = kept[i]
+        let keyword = d.file.tokens[branch.keyword.to_u64()]
+        if branch.condition is .Some(condition) {
+            if keyword.start != from {
+                change_text(mut d, from, keyword.end, if i == 0 { "if" } else { "elseif" })
+            }
+            define_in(mut d, condition)
+        } else if keyword.start != from || keyword.kind != .ReservedElse {
+            change_text(mut d, from, opener_end(d.file, branch.body), "else")
+        }
+        define_in(mut d, branch.body)
+        from = branch_end(d.file, branch.body, true)
+    }
+    if from < closing {
+        change_text(mut d, from, closing, " ")
+    }
+}
+
+/// Where the `then` or `else` before `body` ends.
+priv fn opener_end(file: ParsedFile, body: Node) -> u32 {
+    file.tokens[token_before(file.tokens, body.first).to_u64()].end
+}
+
+/// Where the code after `body` starts if `next`, or where `body` ends.
+priv fn branch_end(file: ParsedFile, body: Node, next: bool) -> u32 {
+    if next { file.tokens[skip_comments(file.tokens, body.end.to_u64())].start } else { node_end(file, body) }
+}
+
+priv fn change_text(mut d: Definer, start: u32, end: u32, move text: str) {
+    d.changes.push(TextChange { span: ByteSpan { start, end }, text })
+}

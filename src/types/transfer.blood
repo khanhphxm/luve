@@ -40,6 +40,16 @@ priv struct TypeTransfer {
     tokens: Map<u32, u32> = [],
     spellings: Map<Vec<u8>, u32> = [],
     binders: TransferBinders = TransferBinders {},
+    /// Whether the copy is an interface that refers to what the source has from elsewhere. It then has
+    /// no copy of that, and is not complete before `finish_far`.
+    refers: bool = false,
+    far: FarParts = FarParts {},
+    far_ids: Map<FarPart, u32> = [],
+    /// What each of `far.parts` is in the source.
+    far_sources: Vec<TypePart> = [],
+    host_ids: Map<str, u32> = [],
+    /// See `shared_home`.
+    homes: Map<TransferKey, u32> = [],
 }
 
 @derive(Copy, Eq)
@@ -107,7 +117,7 @@ priv struct OpenPart {
 /// Copies `ty` from `source`, which belongs to `origin`. A type that is not known, or a name
 /// outside its binder, becomes `Unavailable`.
 priv fn transfer_type(mut work: TypeTransfer, source: LocalTypes, origin: Document, mut dest: LocalTypes, ty: TypeId) -> TypeId {
-    if !work.complete { return unavailable_type(mut dest.store) }
+    if !work.complete { return plain_copy(mut work, mut dest, .Unavailable) }
     TypeId { raw: transfer_part(mut work, source, origin, mut dest, TypePart { kind: .Type, raw: ty.raw }) }
 }
 
@@ -138,7 +148,7 @@ priv fn transfer_part(mut work: TypeTransfer, source: LocalTypes, origin: Docume
     }
     let copy = work.parts[0].raw
     work.parts.clear()
-    if work.complete { name_binders(mut work, mut dest) }
+    if work.complete { name_binders(mut work, source, origin, mut dest) }
     copy
 }
 
@@ -159,6 +169,12 @@ priv fn charge_bytes(mut work: TypeTransfer, count: u64) -> bool {
 priv fn visit_part(mut work: TypeTransfer, source: LocalTypes, origin: Document, mut dest: LocalTypes, at: u64) {
     let part = work.parts[at]
     if part.kind == .Type && visit_leaf(mut work, source, origin, mut dest, at) { return }
+    if work.refers && far_part(mut work, source, origin, part) is .Some(far) {
+        let id = far_id(mut work, far, part)
+        work.parts[at].raw = id
+        work.binders.mentions.push(FAR_NAMES + (id - FAR_ID).to_u64())
+        return
+    }
     let key = transfer_key(mut work, source, origin, part)
     if work.memo.lookup(key) is .Some(entry) && reuse_entry(mut work, entry) {
         let copy = work.entries[entry.to_u64()].copy
@@ -232,7 +248,7 @@ priv fn shared_class(mut work: TypeTransfer, source: LocalTypes, origin: Documen
     // Two of them can differ only in the types of their members, which nothing here compares.
     if is_class_view(source, index) { return index }
     let class: view ExternClass = source.store.classes[index.to_u64()]
-    let key = "${class.profile}:${class.origin}:${class.name}"
+    let key = if class.source is .File(file) { "$file:${class.name}" } else { class.name.clone() }
     let known = work.variants.lookup(key) ?? []
     let same = for other in known {
         if same_class_copy(source, origin, other, index) { break other }
@@ -254,7 +270,7 @@ priv fn same_class_copy(source: LocalTypes, origin: Document, a: u32, b: u32) ->
         if left == right { return true }
         let one: view ExternClass = source.store.classes[left.to_u64()]
         let two: view ExternClass = source.store.classes[right.to_u64()]
-        if one.name != two.name || one.origin != two.origin || one.hooks.is_some() != two.hooks.is_some() { return false }
+        if !same_declaration(source.store, one, two) || one.hooks.is_some() != two.hooks.is_some() { return false }
         if !same_class_fields(source.store, origin, one.fields, two.fields) { return false }
         if one.hooks is .Some(first) && two.hooks is .Some(second) && !same_class_fields(source.store, origin, first, second) {
             return false
@@ -271,8 +287,8 @@ priv fn same_class_copy(source: LocalTypes, origin: Document, a: u32, b: u32) ->
 priv fn same_class_fields(store: TypeStore, origin: Document, a: TypeId, b: TypeId) -> bool {
     let .Table(first) = store.nodes[a.raw.to_u64()] else { return false }
     let .Table(second) = store.nodes[b.raw.to_u64()] else { return false }
-    let left = store.tables[first.to_u64()].view_of()
-    let right = store.tables[second.to_u64()].view_of()
+    let left = store.tables.at(first.to_u64())
+    let right = store.tables.at(second.to_u64())
     if left.len() != right.len() { return false }
     for i in 0..left.len() {
         if left[i].access != right[i].access { return false }
@@ -290,23 +306,23 @@ priv fn same_class_fields(store: TypeStore, origin: Document, a: TypeId, b: Type
 priv fn visit_leaf(mut work: TypeTransfer, source: LocalTypes, origin: Document, mut dest: LocalTypes, at: u64) -> bool {
     let node = source.store.nodes[work.parts[at].raw.to_u64()]
     let copy = match node {
-        .Primitive(_) | .BooleanLiteral(_) => interned_type(mut dest.store, node),
-        .Extern(i) if source.store.classes[i.to_u64()].origin == STUDIO_BUILD && !is_class_view(source, i) => {
+        .Primitive(_) | .BooleanLiteral(_) => plain_copy(mut work, mut dest, node),
+        .Extern(i) if source.store.classes[i.to_u64()].source is .Host(_) && !is_class_view(source, i) => {
             let class: view ExternClass = source.store.classes[i.to_u64()]
             if !charge_bytes(mut work, class.name.len() + CLASS_BYTES) { return false }
-            engine_leaf(mut dest.store, class.name) ?? unavailable_type(mut dest.store)
+            host_copy(mut work, source, mut dest, i)
         }
-        .Pending(_) | .Unavailable => unavailable_type(mut dest.store),
+        .Pending(_) | .Unavailable => plain_copy(mut work, mut dest, .Unavailable),
         .Inferred(variable) => named_copy(mut work, mut dest, variable_key(variable)),
         .Named(id) => {
             if copied_alias(source, origin, id) { return false }
             if type_symbol(source.store, origin.resolution.bindings, id).kind == .Generic {
                 named_copy(mut work, mut dest, id.raw.to_u64())
-            } else { unavailable_type(mut dest.store) }
+            } else { plain_copy(mut work, mut dest, .Unavailable) }
         }
         .Applied(index) => {
             if copied_alias(source, origin, source.store.applications[index.to_u64()].alias) { return false }
-            unavailable_type(mut dest.store)
+            plain_copy(mut work, mut dest, .Unavailable)
         }
         _ => return false,
     }
@@ -384,7 +400,7 @@ priv fn open_type(mut work: TypeTransfer, source: LocalTypes, origin: Document, 
     match store.nodes[ty.raw.to_u64()] {
         .Optional(inner) | .Negation(inner) | .Suppressed(inner) => push_type(mut work, inner),
         .Union(index) | .Intersection(index) => {
-            let members = store.joins[index.to_u64()].view_of()
+            let members = store.joins.at(index.to_u64())
             if !charge_items(mut work, members.len()) { return }
             for member in members { push_type(mut work, member) }
         }
@@ -394,7 +410,7 @@ priv fn open_type(mut work: TypeTransfer, source: LocalTypes, origin: Document, 
             if operation.right is .Some(right) { push_type(mut work, right) }
         }
         .Table(index) => {
-            let fields = store.tables[index.to_u64()].view_of()
+            let fields = store.tables.at(index.to_u64())
             if !charge_items(mut work, fields.len()) { return }
             for field in fields {
                 if field.key is .Index(key) { push_type(mut work, key) }
@@ -408,11 +424,10 @@ priv fn open_type(mut work: TypeTransfer, source: LocalTypes, origin: Document, 
         }
         .Extern(index) => {
             let class: view ExternClass = store.classes[index.to_u64()]
-            // Each class has its own copy of its name and path, which can be long.
-            if !charge_bytes(mut work, class.name.len() + class.origin.len() + CLASS_BYTES) { return }
+            if !charge_bytes(mut work, class.name.len() + CLASS_BYTES) { return }
             if class.parent is .Some(parent) { push_type(mut work, parent) }
             if is_mapped_class(store, index) {
-                if instance_parent(store, origin, index) is .Some(field) { push_type(mut work, field.value) }
+                if instance_parent(store, index) is .Some(field) { push_type(mut work, field.value) }
                 return
             }
             push_type(mut work, class.fields)
@@ -436,7 +451,7 @@ priv fn open_type(mut work: TypeTransfer, source: LocalTypes, origin: Document, 
 }
 
 priv fn open_pack(mut work: TypeTransfer, store: TypeStore, id: PackId) {
-    let pack: view TypePack = store.packs[id.raw.to_u64()]
+    let pack = store.packs.at(id.raw.to_u64())
     if !charge_items(mut work, pack.head.len()) { return }
     for item in pack.head { push_type(mut work, item.ty) }
     if pack.tail is .Variadic(ty) | .HiddenAny(ty) { push_type(mut work, ty) }
@@ -454,7 +469,7 @@ priv fn close_part(mut work: TypeTransfer, source: LocalTypes, origin: Document,
         }
         .Pack => {
             let pack = close_pack(mut work, source.store, origin, mut dest.store, PackId { raw: part.raw })
-            dest.store.packs[copy.to_u64()] = move pack
+            dest.store.packs.set(copy.to_u64(), pack)
         }
         .Alias => {
             if source.bindings[part.raw.to_u64()] is .Alias(_) {
@@ -540,8 +555,8 @@ priv fn close_type(mut work: TypeTransfer, store: TypeStore, origin: Document, m
             .Operation(at)
         }
         .Table(index) => {
-            let fields: Vec<TypeField> = Vec.with_capacity(store.tables[index.to_u64()].len())
-            for field in store.tables[index.to_u64()] {
+            let fields: Vec<TypeField> = Vec.with_capacity(store.tables.at(index.to_u64()).len())
+            for field in store.tables.at(index.to_u64()) {
                 let key: FieldKey = match field.key {
                     .Name(token) => .Name(copy_word(mut work, store, origin, mut dest, token)),
                     .Index(_) => {
@@ -575,7 +590,7 @@ priv fn close_type(mut work: TypeTransfer, store: TypeStore, origin: Document, m
             }
             let fields = if is_mapped_class(store, index) {
                 let own: Vec<TypeField> = []
-                if instance_parent(store, origin, index) is .Some(TypeField { key: .Name(token), access, .. }) {
+                if instance_parent(store, index) is .Some(TypeField { key: .Name(token), access, .. }) {
                     let key = FieldKey.Name(copy_word(mut work, store, origin, mut dest, token))
                     own.push(TypeField { key, access, value: type_copy(work, next) })
                 }
@@ -584,11 +599,14 @@ priv fn close_type(mut work: TypeTransfer, store: TypeStore, origin: Document, m
             } else { type_copy(work, next) }
             let hooks: Option<TypeId> = if class.hooks.is_some() { .Some(type_copy(work, next + 1)) } else { .None }
             let at = dest.classes.len().to_u32()
+            let source = class.source
+            if class.source is .File(file) {
+                let declared: view ClassFile = store.class_files[file.to_u64()]
+                source = .File(class_file(mut dest, declared.path, declared.profile))
+            }
             dest.classes.push(ExternClass {
                 name: class.name.clone(),
-                origin: class.origin.clone(),
-                profile: class.profile,
-                instance: class.instance,
+                source,
                 parent,
                 fields,
                 hooks,
@@ -611,7 +629,7 @@ priv fn close_type(mut work: TypeTransfer, store: TypeStore, origin: Document, m
                 checked: store.functions[index.to_u64()].checked,
                 deprecated,
                 builtin: store.functions[index.to_u64()].builtin,
-                engine_call: store.functions[index.to_u64()].engine_call,
+                call_rule: store.functions[index.to_u64()].call_rule,
                 has_body: store.functions[index.to_u64()].has_body,
                 origin: writer,
                 generics,
@@ -635,15 +653,12 @@ priv fn close_type(mut work: TypeTransfer, store: TypeStore, origin: Document, m
     }
 }
 
-/// The `Parent` of an instance in the source map, which is all that another module gets of its place.
-/// Its children, and theirs, could be most of the project.
-priv fn instance_parent(store: TypeStore, origin: Document, index: u32) -> Option<TypeField> {
-    let table = class_table(store, index)?
-    for field in store.tables[table.to_u64()] {
-        let .Name(token) = field.key else { continue }
-        if type_field_name(store, origin, token) is .Some(name) && name == b"Parent" { return .Some(field) }
-    }
-    .None
+/// The field with the parent of an instance in the source map, which is all that another module gets of
+/// its place. Its children, and theirs, could be most of the project. `place_instance` puts it first.
+priv fn instance_parent(store: TypeStore, index: u32) -> Option<TypeField> {
+    if store.mapped.get_view(index) is .Some(place) && place.parent.is_none() { return .None }
+    let fields = store.tables.at(class_table(store, index)?.to_u64())
+    if fields.is_empty() { .None } else { .Some(fields[0]) }
 }
 
 priv fn close_join(work: TypeTransfer, mut dest: TypeStore, first: u64) -> u32 {
@@ -654,7 +669,7 @@ priv fn close_join(work: TypeTransfer, mut dest: TypeStore, first: u64) -> u32 {
 
 priv fn close_pack(mut work: TypeTransfer, store: TypeStore, origin: Document, mut dest: TypeStore, id: PackId) -> TypePack {
     let first = work.open[work.open.len() - 1].first
-    let pack: view TypePack = store.packs[id.raw.to_u64()]
+    let pack = store.packs.at(id.raw.to_u64())
     let head: Vec<PackItem> = Vec.with_capacity(pack.head.len())
     for i in 0..pack.head.len() {
         let label: Option<u32> = .None
@@ -703,7 +718,7 @@ priv fn copy_text(mut work: TypeTransfer, store: TypeStore, origin: Document, to
 priv fn add_word(mut work: TypeTransfer, mut dest: TypeStore, kind: TokenKind, move spelling: Vec<u8>) -> u32 {
     let _ = charge_bytes(mut work, spelling.len() + TRANSFER_ITEM_BYTES)
     let copy = work.word_base + dest.words.len().to_u32()
-    dest.words.push(TypeWord { kind, spelling })
+    dest.words.push(kind, spelling)
     copy
 }
 

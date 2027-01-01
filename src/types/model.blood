@@ -13,7 +13,7 @@ priv struct PackId {
     raw: u32,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 priv enum Primitive {
     Nil,
     Boolean,
@@ -84,6 +84,8 @@ priv struct ExplicitBindings {
     named: Vec<NamedArgument> = [],
     inferred: Vec<Replacement> = [],
     packs: Vec<(PackId, PackId)> = [],
+    /// The `any` of its own that `open_unbound` gives the parameters that `f<<A>>()` leaves out.
+    open: Option<TypeId> = .None,
 }
 
 /// Declared names and inferred variables occupy the first two ranges of 32-bit ids.
@@ -186,7 +188,7 @@ priv struct Signature {
     checked: bool,
     deprecated: Option<Deprecation>,
     builtin: Builtin,
-    engine_call: EngineCall,
+    call_rule: CallRule,
     /// A definition accepts extra arguments, unlike a fixed function type annotation.
     has_body: bool,
     /// A file can get one function through several modules, each with its own copy. Luau still takes
@@ -205,12 +207,39 @@ priv struct AliasType {
     body: TypeId,
 }
 
-/// Which instances a file can reach: the revisions of the sourcemap and of those from Studio, each 0
+/// A definition file, or this document if `path` is empty. The same declaration can resolve its field
+/// aliases differently in another `profile`, which is 0 for a file that no profile has.
+@derive(Eq)
+priv struct ClassFile {
+    path: str,
+    profile: u64,
+}
+
+/// Which declaration a class is, together with its name.
+@derive(Copy, Eq)
+priv enum ClassSource {
+    /// The file at this index of `class_files`.
+    File(u32),
+    Host(HostClass),
+}
+
+@derive(Copy, Eq)
+priv enum HostClass {
+    /// What the host declares under this name. Its members are added when something first asks.
+    Named,
+    /// A signal with the payload of one event.
+    Event,
+    /// An instance in the source map. Its own fields are its parent and children, and an importer finds
+    /// it in its own map. `.None` for one that a condition says more about.
+    Placed(Option<MappedNode>),
+}
+
+/// Which instances a file can reach: the revisions of the sourcemap and of those that are open, each 0
 /// without any.
 @derive(Copy, Eq)
 priv struct MapRevision {
     disk: u64 = 0,
-    studio: u64 = 0,
+    live: u64 = 0,
 }
 
 /// The instance at index `node` of a map.
@@ -223,11 +252,7 @@ priv struct MappedNode {
 @derive(Eq)
 priv struct ExternClass {
     name: str,
-    origin: str,
-    /// The same declaration can resolve its field aliases differently under another profile.
-    profile: u64,
-    /// Which instance this is, if the class stands for one. An importer finds it in its own map.
-    instance: Option<MappedNode>,
+    source: ClassSource,
     parent: Option<TypeId>,
     fields: TypeId,
     hooks: Option<TypeId>,
@@ -242,18 +267,23 @@ priv struct Metatable {
 priv struct TypeStore {
     /// The `source_key` of the file that writes the functions here without an origin.
     module: u64 = 0,
-    class_path: str = "",
+    /// The file whose classes are being declared, and all files of the classes here.
+    class_file: Option<u32> = .None,
+    class_files: Vec<ClassFile> = [],
     classes: Vec<ExternClass> = [],
-    roblox: Option<SecurityLevel> = .None,
+    host: Option<Host> = .None,
+    /// What scripts may use of `host`: a member that needs a higher level is out of reach.
+    level: u8 = 0,
     engine_names: Map<str, TypeId> = [],
     mapped: Map<u32, MappedInstance> = [],
-    strict_data_model: bool = false,
+    /// Whether an instance has no child beside those in the source map.
+    complete_places: bool = false,
     map: MapRevision = MapRevision {},
     enum_names: Map<u32, TypeId> = [],
     hidden_members: Set<u32> = [],
     deprecated_members: Set<u32> = [],
     /// Only symbols imported with an interface, following the document's own indices.
-    words: Vec<TypeWord> = [],
+    words: WordTable = WordTable {},
     external: Vec<TypeSymbol> = [],
     qualified: Map<u32, BindingId> = [],
     ambient_types: Map<str, BindingId> = [],
@@ -264,13 +294,14 @@ priv struct TypeStore {
     /// The primitives and boolean literals, each of which is added once.
     primitives: Vec<TypeId> = [],
     nodes: Vec<TypeNode> = [],
-    packs: Vec<TypePack> = [],
-    joins: Vec<Vec<TypeId>> = [],
-    tables: Vec<Vec<TypeField>> = [],
+    packs: PackTable = PackTable {},
+    joins: Lists<TypeId> = Lists {},
+    tables: Lists<TypeField> = Lists {},
     metatables: Vec<Metatable> = [],
     /// A module-level prototype cannot depend on a parameter of a function that uses it.
     shared_prototypes: Set<u32> = [],
     typeofs: Vec<StaticType> = [],
+    reductions: Vec<TypeReduction> = [],
     functions: Vec<Signature> = [],
     operations: Vec<TypeOperation> = [],
     applications: Vec<AppliedType> = [],
@@ -303,6 +334,7 @@ priv struct TypedSite {
 priv struct LocalTypes {
     module_result: Option<TypeId> = .None,
     imports: ImportedTypes = ImportedTypes {},
+    links: Links = Links {},
     environment: Ambient = Ambient {},
     mode: CheckMode = .Nocheck,
     issues: Vec<Diagnostic> = [],
@@ -310,7 +342,7 @@ priv struct LocalTypes {
     faults: Vec<ModuleFault> = [],
     /// Whether anything is left out because a limit on the whole document was reached.
     exhausted: bool = false,
-    engine_calls: Map<u32, EngineCall> = [],
+    call_rules: Map<u32, CallRule> = [],
     /// A missing member has no name token, but its separator always has a receiver.
     receivers: Map<u32, TypeId> = [],
     openings: Map<u32, TypeId> = [],
@@ -359,7 +391,7 @@ priv fn bare_signature(parameters: PackId, returns: PackId) -> Signature {
         checked: false,
         deprecated: .None,
         builtin: .Ordinary,
-        engine_call: .None,
+        call_rule: .None,
         has_body: false,
         origin: .None,
         generics: [],
@@ -387,6 +419,21 @@ priv fn declared_binding(store: TypeStore, token: u32) -> Option<BindingId> {
     if raw == std.u32.MAX { .None } else { .Some(BindingId { raw }) }
 }
 
+/// The index in `class_files` of the file at `path` as `profile` reads it.
+priv fn class_file(mut store: TypeStore, path: str, profile: u64) -> u32 {
+    for i in 0..store.class_files.len() {
+        if store.class_files[i].path == path && store.class_files[i].profile == profile { return i.to_u32() }
+    }
+    store.class_files.push(ClassFile { path: path.clone(), profile })
+    store.class_files.len().to_u32() - 1
+}
+
+/// The file that declares `class`, or `.None` for a class of the engine.
+priv fn class_path(store: TypeStore, class: ExternClass) -> Option<view str> from { store } {
+    let .File(file) = class.source else { return .None }
+    .Some(store.class_files[file.to_u64()].path)
+}
+
 priv fn add_type(mut store: TypeStore, node: TypeNode) -> TypeId {
     let id = TypeId { raw: store.nodes.len().to_u32() }
     store.nodes.push(node)
@@ -402,7 +449,7 @@ priv fn type_deprecation(types: LocalTypes, ty: TypeId, depth: u64 = 0) -> Optio
         .Function(index) => types.store.functions[index.to_u64()].deprecated,
         .Union(index) | .Intersection(index) => {
             let first: Option<Deprecation> = .None
-            for member in types.store.joins[index.to_u64()] {
+            for member in types.store.joins.at(index.to_u64()) {
                 let found = type_deprecation(types, member, depth + 1)?
                 if first.is_none() { first = .Some(found) }
             }
@@ -437,7 +484,7 @@ priv fn meta_base(types: LocalTypes, ty: TypeId) -> TypeId {
 
 priv fn add_pack(mut store: TypeStore, move pack: TypePack) -> PackId {
     let id = PackId { raw: store.packs.len().to_u32() }
-    store.packs.push(move pack)
+    store.packs.push(pack)
     id
 }
 
@@ -506,4 +553,16 @@ priv fn primitive_text(kind: Primitive) -> str {
         .Unknown => "unknown",
         .Never => "never",
     }
+}
+
+@derive(Copy, Eq, Show)
+priv enum CheckMode { Strict, Nonstrict, Nocheck }
+
+priv fn type_at_token(types: LocalTypes, id: BindingId, token: u32) -> BindingType {
+    let reads = types.reads.view_of()
+    let i = std.slice.partition_point(reads, { read => read.token < token })
+    if i < reads.len() && reads[i].token == token {
+        return if reads[i].ty is .Some(ty) { .Value(ty) } else { .Unavailable }
+    }
+    types.bindings[id.raw.to_u64()]
 }

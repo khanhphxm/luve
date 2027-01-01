@@ -1,0 +1,132 @@
+namespace luve
+
+/// What `luve init` makes of the files that it finds.
+priv struct Neighbors {
+    /// Members to add to the new configuration, each as its own lines.
+    settings: str = "",
+    /// One line for each file, for the user.
+    notes: Vec<str> = [],
+}
+
+/// How many files `luve init` looks through for names.
+priv const MAX_SURVEYED_FILES: u64 = 20_000
+
+/// Looks at the files in `directory` that say something about the project already. One that cannot be
+/// read is passed over: the commands that need it will say so.
+priv fn find_neighbors(directory: str) -> Neighbors needs { std.sys.Fs, std.sys.Random } {
+    let found = Neighbors {}
+    let .Ok(entries) = try std.sys.Fs.list(if directory.is_empty() { "." } else { directory }) else { return found }
+    let names = [entry.name.clone() for entry in entries if entry.kind == .File]
+    names.sort()
+    for name in names {
+        if name == DEFAULT_ROJO_PROJECT {
+            found.notes.push("$name: used. It turns on the Roblox globals and types.")
+        } else if name.ends_with(".project.json") {
+            found.notes.push("$name: not used. Only $DEFAULT_ROJO_PROJECT is found without settings; `roblox.sourcemap.project` can name this one.")
+        }
+        match name {
+            ".luaurc" | ".config.luau" => found.notes.push("$name: used as it is, for the language mode, aliases, globals and lints."),
+            "selene.toml" => found.notes.push("$name: not used. Its rules go under `diagnostics.severity`, with `-` for `_` in their names."),
+            "stylua.toml" | ".stylua.toml" => take_stylua(mut found, directory, name),
+            _ => {},
+        }
+    }
+    take_names(mut found, survey_names(directory))
+    found
+}
+
+/// Takes over what `format` has a setting for. StyLua's own defaults hold for what the file leaves out.
+priv fn take_stylua(mut found: Neighbors, directory: str, name: str) needs { std.sys.Fs } {
+    if !found.settings.is_empty() { return }
+    let .Ok(text) = try std.sys.Fs.read(std.path.join(directory, name)) else { return }
+    let .Ok(value) = try toml.parse_bytes(text) else {
+        found.notes.push("$name: not used, as it is not valid TOML.")
+        return
+    }
+    let width = toml_number(value, "column_width") ?? 120
+    let indent = toml_number(value, "indent_width") ?? 4
+    let spaces = toml_field(value, "indent_type") is .Some(.Str(kind)) && kind == "Spaces"
+    let shown = if spaces { "$indent" } else { "\"tabs\"" }
+    if !within("format.lineWidth", width) || (spaces && !within("format.indent", indent)) {
+        found.notes.push("$name: not used, as luve has no such width.")
+        return
+    }
+    found.settings.push("\n  // From $name.\n  \"format\": { \"lineWidth\": $width, \"indent\": $shown },\n")
+    found.notes.push("$name: line width and indentation taken over into `format`. Nothing else in it is used.")
+}
+
+priv fn toml_field(table: toml.Value, key: str) -> Option<toml.Value> {
+    let .Table(entries) = table else { return .None }
+    for entry in entries {
+        if entry.key == key { return .Some(entry.value.clone()) }
+    }
+    .None
+}
+
+priv fn toml_number(table: toml.Value, key: str) -> Option<u64> {
+    if toml_field(table, key) is .Some(.Int(number)) && number >= 0 { .Some(number.to_u64()) } else { .None }
+}
+
+/// Whether the setting at `path` can be `count`.
+priv fn within(path: str, count: u64) -> bool {
+    let .Some(at) = setting_index(path) else { assert false }
+    count >= SETTINGS[at].least.to_u64() && count <= SETTINGS[at].most.to_u64()
+}
+
+/// The names that files give to loaders, see `loader_binding`, and how many files have each name.
+priv struct NameSurvey {
+    loaded: Set<str> = Set.new(),
+    files: Map<str, u64> = Map.new(),
+}
+
+/// Adds a resolver if it finds nearly all names that are loaded. One that does not would only be in the way.
+priv fn take_names(mut found: Neighbors, survey: NameSurvey) {
+    let total = survey.loaded.len()
+    if total == 0 { return }
+    let single: u64 = 0
+    let several: u64 = 0
+    for name in survey.loaded.items_view() {
+        let count = survey.files.lookup(name) ?? 0
+        if count == 1 { single += 1 }
+        if count > 1 { several += 1 }
+    }
+    let counts = "$single of $total names match one file, $several match several, and ${total - single - several} match none"
+    if single * 10 < total * 9 {
+        found.notes.push("Modules loaded by name: $counts. That is too few for a rule; add `moduleResolution.resolvers` to say where names lead.")
+        return
+    }
+    found.settings.push("\n  // Where names such as in require(\"Name\") lead: to the one file that is called so.\n")
+    found.settings.push("  \"moduleResolution\": { \"resolvers\": [{ \"type\": \"name\", \"include\": [\"**/*.luau\", \"**/*.lua\"] }] },\n")
+    found.notes.push("Modules loaded by name: $counts. `moduleResolution.resolvers` now says where they lead.")
+}
+
+priv fn survey_names(directory: str) -> NameSurvey needs { std.sys.Fs, std.sys.Random } {
+    let survey = NameSurvey {}
+    let pending: Vec<str> = [directory.clone()]
+    let left = MAX_SURVEYED_FILES
+    while pending.try_pop() is .Some(current) {
+        let .Ok(entries) = try std.sys.Fs.list(if current.is_empty() { "." } else { current }) else { continue }
+        for entry in entries {
+            let path = std.path.join(current, entry.name)
+            if entry.kind == .Dir {
+                if entry.name != ".git" { pending.push(path) }
+                continue
+            }
+            if entry.kind != .File || !source_file_name(entry.name) || definition_file_name(entry.name) { continue }
+            if left == 0 { return survey }
+            left -= 1
+            if module_path("/$path") is .Some(module) {
+                let name = std.path.file_name(module) ?? ""
+                survey.files.insert(name.clone(), (survey.files.lookup(name) ?? 0) + 1)
+            }
+            let .Ok(text) = try std.sys.Fs.read(path) else { continue }
+            if text.len() > MAX_MODULE_BYTES || std.bytes.find(text, 0, text.len(), b"(script)") == text.len() { continue }
+            let document = closed_document(std.bytes.Bytes.from_vec(text))
+            let .Ok(.Some(resolved)) = try cached_resolution(mut document, .Source, true) else { continue }
+            for site in typed_sites(resolved) {
+                if site.import is .Named(name) { let _ = survey.loaded.insert(name.clone()) }
+            }
+        }
+    }
+    survey
+}

@@ -1,91 +1,22 @@
 namespace luve
 
-/// How often a parameter is called, and how often anything is asked of it.
-@derive(Copy)
-priv struct CalleeUses {
-    calls: u32 = 0,
-    demands: u32 = 0,
-}
-
 /// An argument for a parameter whose fields only the body of its function asks for.
 @derive(Copy)
 priv struct FieldCheck {
     value: Node,
     actual: TypeId,
     expected: TypeId,
+    /// The called function, and which of its parameters this is for.
+    function: u64,
+    index: u64,
+    /// Whether some choice of the function's generics takes the whole argument. The results of a
+    /// method that its body calls are one of those generics. `.Undetermined` without any.
+    fits: Relation = .Undetermined,
 }
 
 priv struct FieldChecks {
     items: Vec<FieldCheck> = [],
     writes: Vec<CheckedAccess> = [],
-}
-
-/// As in Luau, the first call through a parameter without an annotation decides what it takes, and
-/// the later ones have to fit that. Adds the later calls again with this signature as the callee.
-/// Call this before the parameters are settled, while a callee still tells which one it is.
-priv fn relate_callees(mut facts: Inference, document: Document) {
-    if facts.types.mode != .Strict || !document.tree.errors.is_empty() { return }
-    let uses: Map<u32, CalleeUses> = []
-    for entry in facts.call_checks {
-        let .Inferred(id) = facts.types.store.nodes[entry.site.callee.raw.to_u64()] else { continue }
-        let known = uses.lookup(id.raw) ?? CalleeUses {}
-        known.calls += 1
-        uses.insert(id.raw, known)
-    }
-    if !uses.values_view().any({ known => known.calls > 1 }) { return }
-    for demand in facts.parameters.demands {
-        let .Some(id) = record_owner(facts, demand.actual) else { continue }
-        let .Some(known) = uses.lookup(id.raw) else { continue }
-        known.demands += 1
-        uses.insert(id.raw, known)
-    }
-    let contracts: Map<u32, Option<TypeId>> = []
-    for i in 0..facts.call_checks.len() {
-        let site = facts.call_checks[i].site
-        let .Inferred(id) = facts.types.store.nodes[site.callee.raw.to_u64()] else { continue }
-        let .Some(known) = uses.lookup(id.raw) else { continue }
-        // Every call is a demand. Any other one can give the parameter a wider signature.
-        if known.calls < 2 || known.calls != known.demands { continue }
-        // The number of values is not known here.
-        let spelled = facts.call_checks[i].args.tail == .Closed && facts.call_checks[i].rest.is_none()
-        let .Some(contract) = contracts.lookup(id.raw) else {
-            contracts.insert(id.raw, if spelled { .Some(call_contract(mut facts, document, i)) } else { .None })
-            continue
-        }
-        let .Some(callee) = contract else { continue }
-        if !spelled { continue }
-        let unknown = unavailable_type(mut facts.types.store)
-        let args = TypePack { head: facts.call_checks[i].args.head.clone(), tail: .Closed }
-        for item in mut args.head {
-            if depends_on_inference(facts.types.store, item.ty) { item.ty = unknown }
-        }
-        facts.call_checks.push(CallEvidence { site: CheckedCall { call: site.call, callee, receiver: .None }, args: move args })
-    }
-}
-
-/// What a parameter that is still inferred ends up as says nothing about a call, because Luau
-/// relates the two instead of comparing them.
-priv fn depends_on_inference(store: TypeStore, ty: TypeId) -> bool {
-    store.nodes[ty.raw.to_u64()] is .Inferred(_) | .Pending(_)
-}
-
-/// The signature that the call at index `at` of `call_checks` gives its callee. Only scalars limit
-/// later arguments, since Luau widens the shape of a table that it infers.
-priv fn call_contract(mut facts: Inference, document: Document, at: u64) -> TypeId {
-    let anything = primitive_type(mut facts.types.store, .Unknown)
-    let head = facts.call_checks[at].args.head.clone()
-    for item in mut head {
-        item.label = .None
-        if !depends_on_inference(facts.types.store, item.ty) {
-            let work = ScalarWork {}
-            let set = bounded_scalar(facts.types, document, item.ty, mut facts.budget, mut work)
-            if set is .Some(known) && !known.suppress { continue }
-        }
-        item.ty = anything
-    }
-    let parameters = add_pack(mut facts.types.store, TypePack { head: move head, tail: .Closed })
-    let returns = add_pack(mut facts.types.store, TypePack { head: [], tail: .Closed })
-    plain_function(mut facts.types.store, parameters, returns)
 }
 
 /// Reports each parameter that no value fits, at its declaration. Luau says this there and not at
@@ -103,7 +34,7 @@ priv fn report_conflicts(mut facts: Inference, document: Document) {
         let .Some(second) = type_description(facts.types, document, conflict.second) else { continue }
         let use = uses.lookup(variable.ty.raw)
         type_problem(
-            mut facts, document, token_span(file, binding.token), "type-mismatch",
+            mut facts, document, token_span(file, binding.token), .TypeMismatch,
             "No value fits parameter '$name', because its uses expect both '$first' and '$second'.", use,
         )
     }
@@ -146,10 +77,10 @@ priv fn limiting_uses(facts: Inference, document: Document, conflicts: [BoundCon
 priv fn find_field_checks(mut facts: Inference, document: Document) -> FieldChecks {
     let checks = FieldChecks {}
     if facts.types.mode != .Strict || !document.tree.errors.is_empty() || facts.contract_tables.is_empty() { return checks }
-    let store: view TypeStore = facts.types.store
     for entry in facts.call_checks {
+        let store: view TypeStore = facts.types.store
         let .Some(function) = signature_of(store, unaliased(facts.types, entry.site.callee)) else { continue }
-        let head: view Vec<PackItem> = store.packs[store.functions[function].parameters.raw.to_u64()].head
+        let head = store.packs.heads.at(store.functions[function].parameters.raw.to_u64())
         for i in 0..std.num.min(head.len(), entry.args.head.len()) {
             let expected = head[i].ty
             let .Table(table) = store.nodes[expected.raw.to_u64()] else { continue }
@@ -157,10 +88,16 @@ priv fn find_field_checks(mut facts: Inference, document: Document) -> FieldChec
             let .Some(value) = argument_node(document, entry.site, i) else { continue }
             // `constructor_mismatch` compares the fields of a constructor.
             if ungrouped(document.tree, value).kind == .Table { continue }
-            checks.items.push(FieldCheck { value, actual: entry.args.head[i].ty, expected })
+            checks.items.push(FieldCheck { value, actual: entry.args.head[i].ty, expected, function, index: i })
         }
     }
     if checks.items.is_empty() { return checks }
+    // Once the parameters are generalized, one that the results do not mention is just `unknown`.
+    for i in 0..checks.items.len() {
+        let item = checks.items[i]
+        if !polymorphic(facts.types.store.functions[item.function]) { continue }
+        checks.items[i].fits = if refuses_argument(mut facts, document, item.function, item.index, item.actual) { .No } else { .Yes }
+    }
     for access in facts.accesses {
         if access.write { checks.writes.push(access) }
     }
@@ -191,8 +128,8 @@ priv fn check_fields(mut facts: Inference, document: Document, checks: FieldChec
         let .Some(open) = opened_member(mut facts, document, item.actual) else { continue }
         if !(facts.types.store.nodes[open.raw.to_u64()] is .Table(_) | .Metatable(_)) { continue }
         let .Table(contract) = facts.types.store.nodes[item.expected.raw.to_u64()] else { continue }
-        for i in 0..facts.types.store.tables[contract.to_u64()].len() {
-            let field = facts.types.store.tables[contract.to_u64()][i]
+        for i in 0..facts.types.store.tables.at(contract.to_u64()).len() {
+            let field = facts.types.store.tables.at(contract.to_u64())[i]
             let .Name(token) = field.key else { continue }
             if field.access == .Read && reads_anything(facts.types, field.value) { continue }
             let .Some(name) = type_field_name(facts.types.store, document, token) else { continue }
@@ -204,7 +141,9 @@ priv fn check_fields(mut facts: Inference, document: Document, checks: FieldChec
                 note_lost_writes(mut facts, document, mut work, checks.writes)
                 lacking = lacks_field(mut facts, document, mut work, item.actual)
             }
-            if !lacking && !(field.access == .Read && refuses_field(mut facts, document, item.actual, work.name, field.value)) {
+            if !lacking && !(field.access == .Read && refuses_field(mut facts, document, item.actual, work.name, field.value)
+                && item.fits != .Yes)
+            {
                 continue
             }
             if guessed_value(facts, document, mut work, item.value, item.actual) { break }
@@ -241,10 +180,8 @@ priv fn refuses_field(mut facts: Inference, document: Document, owner: TypeId, n
     {
         return false
     }
-    let work = ScalarWork {}
-    let _ = bounded_scalar(facts.types, document, target, mut facts.check_budget, mut work)
     // A field that is inferred as `string` can still hold the literal that the function needs.
-    if work.string_literal || work.boolean_literal { return false }
+    if names_literal(mut facts, document, .String, target) || names_literal(mut facts, document, .Boolean, target) { return false }
     let answer = settled_subtype(mut facts, document, given, target)
     answer.relation == .No && !answer.suppress
 }
@@ -278,5 +215,5 @@ priv fn report_field(mut facts: Inference, document: Document, item: FieldCheck,
             "This value has no property '$key', which the called function uses."
         } else { "Property '$key' of this value does not have the type that the called function needs." }
     }
-    type_problem(mut facts, document, span, "type-mismatch", move message, .Some(token))
+    type_problem(mut facts, document, span, .TypeMismatch, move message, .Some(token))
 }

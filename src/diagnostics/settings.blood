@@ -37,10 +37,143 @@ priv fn chosen_severity(policy: ReportPolicy, code: str) -> Option<Severity> {
     set_severity(policy.project, policy.file, code)
 }
 
-/// The problem with `text`, the open project configuration at `path`, if it has one. Inside a root
-/// that includes the files it extends. Elsewhere only the text itself is checked, and nothing is
-/// read from disk.
+/// What is wrong with one configuration.
+priv struct ConfigReport {
+    /// Absolute.
+    path: str,
+    problems: Vec<SettingProblem>,
+}
+
+/// What is wrong with the configuration at `config` and with those that it extends, or if they cannot be
+/// used, with the one at fault.
+priv fn config_reports(host: Host, documents: std.SecureMap<str, Document>, root: str, config: str) -> Vec<ConfigReport>
+    needs { std.sys.Fs, std.sys.Random, ConfigFiles }
+{
+    let project = load_project(documents, root, config) catch {
+        SettingsError.Invalid { problems, file } => {
+            let path = if file is .Some(name) { child_path(root, name) } else { config.clone() }
+            return [ConfigReport { path, problems: problems.clone() }]
+        },
+        error => return [ConfigReport { path: config.clone(), problems: [SettingProblem { message: settings_message(error) }] }],
+    }
+    [ConfigReport { path: project.layers[i].path.clone(), problems: layer_problems(host, documents, root, project, i) } for i in 0..project.layers.len()]
+}
+
+/// What is wrong with the layer at `index` of `project`, though its settings can be used.
+priv fn layer_problems(host: Host, documents: std.SecureMap<str, Document>, root: str, project: ProjectSettings, index: u64) -> Vec<SettingProblem>
+    needs { std.sys.Fs, std.sys.Random, ConfigFiles }
+{
+    let layer: view ProjectLayer = project.layers[index]
+    let problems = layer.file.warnings.clone()
+    for j in 0..=layer.file.overrides.len() {
+        let origin = SettingSource { layer: index.to_u32(), patch: j.to_u32() }
+        let patch: view SettingsPatch = source_patch(project, origin)
+        if patch.api_version is .Some(value) && !supported_version(host, project, FileSettings { api_version: .Some(origin) }) {
+            problems.push(SettingProblem {
+                message: "Roblox API version '$value' is not supported yet and does nothing; luve comes with ${host.version} (${host.build})",
+                place: setting_place(patch, "roblox.apiVersion"), is_warning: true,
+            })
+        }
+        let docs = doc_inputs(documents, root, project, origin, mut problems)
+        for source in docs {
+            if documentation([source.clone()]).issue is .Some(issue) {
+                problems.push(SettingProblem { message: issue.clone(), place: documentation_place(root, layer, patch, source.path), is_warning: true })
+            }
+        }
+        if patch.environment != .Some(.Standard) {
+            let settings = FileSettings {
+                output: if patch.output.is_some() { .Some(origin) } else { .None },
+                project: if patch.project.is_some() { .Some(origin) } else { .None },
+            }
+            for (_, problem) in missing_maps(documents, project, settings) { problems.push(problem.clone()) }
+        }
+        let .Some(items) = patch.definitions else { continue }
+        for i in 0..items.len() {
+            if !items[i].starts_with("https://") { continue }
+            if (try read_remote(root, items[i])) is .Err(error) {
+                problems.push(SettingProblem { message: settings_message(error), place: setting_place(patch, "types.definitions[$i]") })
+            }
+        }
+        let own = definition_sources(documents, root, project, FileSettings { definitions: [origin] }) catch {
+            SettingsError.Invalid { problems: found, .. } => {
+                for problem in found { problems.push(problem.clone()) }
+                continue
+            },
+            error => {
+                problems.push(SettingProblem { message: settings_message(error), place: setting_place(patch, "types.definitions") })
+                continue
+            },
+        }
+        if own.is_empty() { continue }
+        let environment = if patch.environment.is_some() { patch.environment } else { layer.file.settings.environment }
+        let given: Option<Host> = if environment == .Some(.Roblox) { .Some(host.clone()) } else { .None }
+        // The files of an override can use what those before it declare.
+        let before = if j == 0 { [] } else { definitions_before(project, index) }
+        let earlier = if before.is_empty() { [] } else {
+            (try definition_sources(documents, root, project, FileSettings { definitions: before.clone() })).ok() ?? []
+        }
+        before.push(origin)
+        let all = (try definition_sources(documents, root, project, FileSettings { definitions: before })).ok() ?? move own
+        let known: Option<DefinitionIssue> = if earlier.is_empty() { .None } else { profile_definitions(move earlier, given, 0).issue.clone() }
+        if profile_definitions(move all, given, 0).issue is .Some(issue) && known != .Some(issue.clone()) {
+            problems.push(SettingProblem { message: issue_text(issue), place: setting_place(patch, "types.definitions") })
+        }
+    }
+    problems.sort_by() { a, b => std.Ord.cmp(a.place.span.start, b.place.span.start) }
+    problems
+}
+
+/// The definitions that a file has from the layers up to `index` if no override matches it.
+priv fn definitions_before(project: ProjectSettings, index: u64) -> Vec<SettingSource> {
+    let last = index
+    loop {
+        if project.layers[last].file.settings.definitions.is_some() { return [SettingSource { layer: last.to_u32(), patch: 0 }] }
+        if last == 0 { return [] }
+        last -= 1
+    }
+}
+
+/// The place of the item that led to the file at `path`.
+priv fn documentation_place(root: str, layer: ProjectLayer, patch: SettingsPatch, path: str) -> SettingPlace {
+    let items = patch.documentation ?? []
+    for i in 0..items.len() {
+        let full = if items[i].starts_with("https://") { remote_path(root, items[i]) } else { project_path(layer.directory, items[i]) }
+        if full == path { return setting_place(patch, "types.documentation[$i]") }
+    }
+    setting_place(patch, "types.documentation")
+}
+
+/// The sourcemap and the Rojo project that `settings` name but that are not there, each with the
+/// source of the setting.
+priv fn missing_maps(documents: std.SecureMap<str, Document>, project: ProjectSettings, settings: FileSettings) -> Vec<(SettingSource, SettingProblem)>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let found: Vec<(SettingSource, SettingProblem)> = []
+    if settings.output is .Some(at) && source_patch(project, at).output is .Some(item) && is_missing(documents, project, at, item) {
+        found.push((at, SettingProblem {
+            message: "`$item` was not found; make it with `rojo sourcemap`",
+            place: setting_place(source_patch(project, at), "roblox.sourcemap.output"),
+        }))
+    }
+    if settings.project is .Some(at) && source_patch(project, at).project is .Some(item) && is_missing(documents, project, at, item) {
+        found.push((at, SettingProblem {
+            message: "`$item` was not found", place: setting_place(source_patch(project, at), "roblox.sourcemap.project"),
+        }))
+    }
+    found
+}
+
+priv fn is_missing(documents: std.SecureMap<str, Document>, project: ProjectSettings, at: SettingSource, item: str) -> bool
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let path = project_path(project.layers[at.layer.to_u64()].directory, item)
+    file_overlay(documents, path) is .Absent && (try entry_stat(path)) is .Ok(.None)
+}
+
+/// The problems of `text`, the open project configuration at `path`. Inside a root that includes the
+/// files it names. Elsewhere only the text itself is checked, and nothing is read from disk.
 priv fn config_report(
+    host: Host,
     documents: std.SecureMap<str, Document>,
     roots: [str],
     path: Option<str>,
@@ -48,69 +181,34 @@ priv fn config_report(
     jsonc: bool,
 ) -> Vec<Diagnostic> needs { std.sys.Fs, std.sys.Random, ConfigFiles } {
     let rooted: Option<RootedPath> = if path is .Some(name) { rooted_path(roots, name) } else { .None }
+    let own = try parse_settings(text, jsonc)
     let .Some(at) = rooted else {
-        parse_settings(text, jsonc) catch { error => return [config_diagnostic(error, "")] }
-        return []
-    }
-    let project = load_settings(documents, at.root, at.path) catch {
-        error => return [config_diagnostic(error, path_below(at.root, at.path))],
-    }
-    for i in 0..project.layers.len() {
-        let layer: view ProjectLayer = project.layers[i]
-        if layer.path != at.path { continue }
-        for j in 0..=layer.file.overrides.len() {
-            let origin = SettingSource { layer: i.to_u32(), patch: j.to_u32() }
-            if source_patch(project, origin).api_version is .Some(value)
-                && !supported_version(project, FileSettings { api_version: .Some(origin) })
-            {
-                return [config_diagnostic(.Invalid {
-                    message: "Roblox API version '$value' is not available; the installed snapshot is $STUDIO_VERSION ($STUDIO_BUILD)",
-                }, path_below(at.root, at.path))]
-            }
-            if source_patch(project, origin).documentation.is_some() {
-                let docs = doc_inputs(documents, at.root, project, origin) catch {
-                    error => return [config_diagnostic(error, path_below(at.root, at.path))],
-                }
-                if documentation(docs).issue is .Some(issue) {
-                    return [config_diagnostic(.Invalid { message: issue.clone() }, path_below(at.root, at.path))]
-                }
-            }
-            if source_patch(project, origin).definitions is .Some(items) {
-                for input in items {
-                    if input.starts_with("https://") {
-                        let _ = read_remote(at.root, input) catch {
-                            error => return [config_diagnostic(error, path_below(at.root, at.path))],
-                        }
-                    }
-                }
-            }
-            if source_patch(project, origin).definitions.is_none() { continue }
-            let policy = FileSettings { definitions: .Some(origin) }
-            let sources = definition_sources(documents, at.root, project, policy) catch {
-                error => return [config_diagnostic(error, path_below(at.root, at.path))],
-            }
-            let engine: Option<SecurityLevel> = if source_patch(project, origin).environment == .Some(.Roblox) {
-                .Some(.None)
-            } else { .None }
-            if !sources.is_empty() && definition_layer(move sources, engine).issue is .Some(issue) {
-                return [config_diagnostic(.Invalid { message: issue.clone() }, path_below(at.root, at.path))]
-            }
+        return match own {
+            .Ok(file) => [config_diagnostic(problem) for problem in file.warnings],
+            .Err(.Invalid { problems, .. }) => [config_diagnostic(problem) for problem in problems],
+            .Err(error) => [config_diagnostic(SettingProblem { message: settings_message(error) })],
         }
     }
-    []
+    // Two configurations in one directory are at odds before either is read.
+    if (try nearest_project(documents, at.root, at.path)) is .Err(error) {
+        return [config_diagnostic(SettingProblem { message: settings_message(error) })]
+    }
+    let reports = config_reports(host, documents, at.root, at.path)
+    for report in reports {
+        if report.path == at.path { return [config_diagnostic(problem) for problem in report.problems] }
+    }
+    // Only one that this one extends is at fault.
+    let place = if own is .Ok(file) { file.inherits_at } else { SettingPlace {} }
+    let error: SettingsError = .Invalid { problems: reports[0].problems.clone(), file: .Some(path_below(at.root, reports[0].path).to_owned()) }
+    [config_diagnostic(SettingProblem { message: settings_message(error), place })]
 }
 
-/// `error` as seen in the configuration `name`. An error in a file it extends, or without a known
-/// place, is reported at its start.
-priv fn config_diagnostic(error: SettingsError, name: str) -> Diagnostic {
-    let (message, at): (str, u64) = match error {
-        .Invalid { message, at, file } if (file ?? name) == name => (message.clone(), at ?? 0),
-        _ => (settings_message(error), 0),
-    }
+priv fn config_diagnostic(problem: SettingProblem) -> Diagnostic {
     Diagnostic {
-        span: ByteSpan { start: at.to_u32(), end: at.to_u32() },
+        span: problem.place.span,
         code: "invalid-config",
-        message,
+        severity: if problem.is_warning { .Warning } else { .Error },
+        message: problem.message.clone(),
         related: .None,
     }
 }

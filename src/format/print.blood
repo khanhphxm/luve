@@ -2,7 +2,11 @@ namespace luve
 
 /// Whitespace waits until the next text, so none is ever left at the end of a line.
 priv struct Printer {
-    out: std.bytes.Bytes,
+    style: FormatStyle,
+    /// Everything printed so far is `source[..same]`, unless `differs`. It is then in `out`.
+    same: u64 = 0,
+    differs: bool = false,
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
     crlf: bool,
     tabs: bool,
     column: u64,
@@ -14,12 +18,13 @@ priv struct Printer {
     broken: Vec<bool>,
 }
 
-priv fn print_layout(file: ParsedFile, l: Layout) -> std.bytes.Bytes {
+/// The laid out text, or `.None` if it is the same as the source.
+priv fn print_layout(file: ParsedFile, l: Layout) -> Option<std.bytes.Bytes> {
     let source = file.source
     let p = Printer {
-        out: std.bytes.Bytes.with_capacity(source.len() + source.len() / 8 + 2),
+        style: l.style,
         crlf: uses_crlf(file),
-        tabs: l.tab_lines > l.space_lines,
+        tabs: l.style.tabs ?? (l.tab_lines > l.space_lines),
         column: 0,
         indent: 0,
         space: false,
@@ -30,18 +35,18 @@ priv fn print_layout(file: ParsedFile, l: Layout) -> std.bytes.Bytes {
     let i: u64 = 0
     while i < ops.len() {
         match ops[i] {
-            .Text { start, end, width } => print_text(mut p, source[start.to_u64()..end.to_u64()], width),
-            .Lines { start, end, .. } => print_lines(mut p, source[start.to_u64()..end.to_u64()]),
+            .Text { start, end, width } => print_text(mut p, source, start.to_u64(), end.to_u64(), width),
+            .Lines { start, end, .. } => print_lines(mut p, source, start.to_u64(), end.to_u64()),
             .Kept { start, end } => print_kept(mut p, source, start.to_u64(), end.to_u64()),
-            .Byte(byte) => print_byte(mut p, byte),
+            .Byte(byte) => print_byte(mut p, source, byte),
             .BrokenByte { byte, space } => if is_broken(p) {
-                print_byte(mut p, byte)
+                print_byte(mut p, source, byte)
                 p.space = space
             },
             .Space { .. } => p.space = true,
             .Line => if is_broken(p) { request_break(mut p) } else { p.space = true },
             .Soft => if is_broken(p) { request_break(mut p) },
-            .Fill => if is_broken(p) && !fits_until_break(ops, i + 1, next_column(p) + 1) {
+            .Fill => if is_broken(p) && !fits_until_break(ops, i + 1, next_column(p) + 1, p.style.width) {
                 request_break(mut p)
             } else {
                 p.space = true
@@ -61,7 +66,7 @@ priv fn print_layout(file: ParsedFile, l: Layout) -> std.bytes.Bytes {
                     print_flat(mut p, source, ops[i + 1..close.to_u64()])
                     i = close.to_u64()
                 } else {
-                    p.broken.push(start + header.to_u64() > LINE_WIDTH)
+                    p.broken.push(start + header.to_u64() > p.style.width)
                 }
             }
             .Close { .. } => {
@@ -78,10 +83,16 @@ priv fn print_layout(file: ParsedFile, l: Layout) -> std.bytes.Bytes {
         }
         i += 1
     }
-    if !p.out.is_empty() {
-        print_line_break(mut p)
+    if !is_at_start(p) {
+        print_line_break(mut p, source)
     }
-    p.out
+    if !p.differs {
+        if p.same == source.len() {
+            return .None
+        }
+        copy_same(mut p, source)
+    }
+    .Some(p.out)
 }
 
 /// Prints the operations inside a group that is on one line. Such a group has no forced line break in
@@ -89,9 +100,9 @@ priv fn print_layout(file: ParsedFile, l: Layout) -> std.bytes.Bytes {
 priv fn print_flat(mut p: Printer, source: [u8], ops: [LayoutOp]) {
     for op in ops {
         match op {
-            .Text { start, end, width } => print_text(mut p, source[start.to_u64()..end.to_u64()], width),
-            .Lines { start, end, .. } => print_lines(mut p, source[start.to_u64()..end.to_u64()]),
-            .Byte(byte) => print_byte(mut p, byte),
+            .Text { start, end, width } => print_text(mut p, source, start.to_u64(), end.to_u64(), width),
+            .Lines { start, end, .. } => print_lines(mut p, source, start.to_u64(), end.to_u64()),
+            .Byte(byte) => print_byte(mut p, source, byte),
             .Space { .. } | .Line | .Fill => p.space = true,
             // The line break may be from before the group.
             .Blank => if p.breaks > 0 {
@@ -105,15 +116,15 @@ priv fn print_flat(mut p: Printer, source: [u8], ops: [LayoutOp]) {
 /// Whether a group fits on the line, along with what follows it. It ends at the operation `close`
 /// and at the column `end`.
 priv fn fits_flat(p: Printer, ops: [LayoutOp], close: u64, end: u64) -> bool {
-    if !fits_until_break(ops, close, end) {
+    if !fits_until_break(ops, close, end, p.style.width) {
         return false
     }
     if ops[close] is .Close { returns } && returns > 0 {
         // Parameters break before a return type does, if that is enough.
         let after = returns.to_u64()
         let width = flat_width(ops[close..after])
-        let closing = p.indent * INDENT_WIDTH + 1
-        return fits_until_break(ops, after, end + width) || !fits_until_break(ops, after, closing + width)
+        let closing = p.indent * p.style.indent + 1
+        return fits_until_break(ops, after, end + width, p.style.width) || !fits_until_break(ops, after, closing + width, p.style.width)
     }
     true
 }
@@ -146,8 +157,8 @@ priv fn request_break(mut p: Printer) {
 
 /// The column of the next text.
 priv fn next_column(p: Printer) -> u64 {
-    if p.breaks > 0 || p.out.is_empty() {
-        p.indent * INDENT_WIDTH
+    if p.breaks > 0 || is_at_start(p) {
+        p.indent * p.style.indent
     } else if p.space {
         p.column + 1
     } else {
@@ -174,11 +185,11 @@ priv fn flat_width(ops: [LayoutOp]) -> u64 {
     width
 }
 
-/// Whether what follows `from` fits after `column`, up to where the line can next break.
-priv fn fits_until_break(ops: [LayoutOp], from: u64, column: u64) -> bool {
+/// Whether what follows `from` fits after `column` and up to `limit`, up to where the line can next break.
+priv fn fits_until_break(ops: [LayoutOp], from: u64, column: u64, limit: u64) -> bool {
     let end = column
     for i in from..ops.len() {
-        if end > LINE_WIDTH {
+        if end > limit {
             return false
         }
         if ops[i] is .Line | .Soft | .Fill | .Hard {
@@ -186,18 +197,56 @@ priv fn fits_until_break(ops: [LayoutOp], from: u64, column: u64) -> bool {
         }
         end += op_width(ops[i])
     }
-    end <= LINE_WIDTH
+    end <= limit
 }
 
-priv fn print_text(mut p: Printer, text: [u8], width: u32) {
-    print_gap(mut p)
-    p.out.push_bytes(text)
+priv fn is_at_start(p: Printer) -> bool {
+    if p.differs { p.out.is_empty() } else { p.same == 0 }
+}
+
+/// Appends `source[start..end]`.
+@inline
+priv fn push_source(mut p: Printer, source: [u8], start: u64, end: u64) {
+    if !p.differs {
+        if start == p.same {
+            p.same = end
+            return
+        }
+        copy_same(mut p, source)
+    }
+    p.out.push_bytes(source[start..end])
+}
+
+@inline
+priv fn push_byte(mut p: Printer, source: [u8], byte: u8) {
+    if !p.differs {
+        if p.same < source.len() && source[p.same] == byte {
+            p.same += 1
+            return
+        }
+        copy_same(mut p, source)
+    }
+    p.out.push_byte(byte)
+}
+
+/// Starts to collect the text in `out`, as what comes next is not the same as in the source.
+@inline(never)
+priv fn copy_same(mut p: Printer, source: [u8]) {
+    p.differs = true
+    p.out = std.bytes.Bytes.with_capacity(source.len() + source.len() / 8 + 2)
+    p.out.push_bytes(source[..p.same])
+}
+
+priv fn print_text(mut p: Printer, source: [u8], start: u64, end: u64, width: u32) {
+    print_gap(mut p, source)
+    push_source(mut p, source, start, end)
     p.column += width.to_u64()
 }
 
-priv fn print_lines(mut p: Printer, text: [u8]) {
-    print_gap(mut p)
-    p.out.push_bytes(text)
+priv fn print_lines(mut p: Printer, source: [u8], start: u64, end: u64) {
+    print_gap(mut p, source)
+    push_source(mut p, source, start, end)
+    let text = source[start..end]
     p.column = columns(text[last_line(text)..])
 }
 
@@ -209,44 +258,44 @@ priv fn print_kept(mut p: Printer, source: [u8], start: u64, end: u64) {
         from = line
         p.indent = 0
     }
-    print_gap(mut p)
+    print_gap(mut p, source)
     p.indent = indent
-    p.out.push_bytes(source[from..end])
+    push_source(mut p, source, from, end)
 }
 
-priv fn print_byte(mut p: Printer, byte: u8) {
-    print_gap(mut p)
-    p.out.push_byte(byte)
+priv fn print_byte(mut p: Printer, source: [u8], byte: u8) {
+    print_gap(mut p, source)
+    push_byte(mut p, source, byte)
     p.column += 1
 }
 
-priv fn print_gap(mut p: Printer) {
+priv fn print_gap(mut p: Printer, source: [u8]) {
     // Nothing goes before the first text of the file.
-    if p.out.is_empty() {
+    if is_at_start(p) {
         p.breaks = 0
         p.space = false
         return
     }
     if p.breaks > 0 {
         for _ in 0..p.breaks {
-            print_line_break(mut p)
+            print_line_break(mut p, source)
         }
-        p.column = p.indent * INDENT_WIDTH
+        p.column = p.indent * p.style.indent
         let (byte, count): (u8, u64) = if p.tabs { ('\t', p.indent) } else { (' ', p.column) }
         for _ in 0..count {
-            p.out.push_byte(byte)
+            push_byte(mut p, source, byte)
         }
     } else if p.space {
-        p.out.push_byte(' ')
+        push_byte(mut p, source, ' ')
         p.column += 1
     }
     p.breaks = 0
     p.space = false
 }
 
-priv fn print_line_break(mut p: Printer) {
+priv fn print_line_break(mut p: Printer, source: [u8]) {
     if p.crlf {
-        p.out.push_byte('\r')
+        push_byte(mut p, source, '\r')
     }
-    p.out.push_byte('\n')
+    push_byte(mut p, source, '\n')
 }

@@ -129,26 +129,31 @@ priv fn parse_subexpression(mut p: Parser, limit: u64) {
         return
     }
     let m = mark(p)
-    if peek(p) is .ReservedNot | .Minus | .Hash || peek(p) == .Error && correct_bang(mut p) {
+    if peek(p) == .Name {
+        parse_chain(mut p, false)
+        eat_cast(mut p, m)
+    } else if peek(p) is .ReservedNot | .Minus | .Hash || peek(p) == .Error && correct_bang(mut p) {
         bump(mut p)
         parse_subexpression(mut p, UNARY_PRECEDENCE)
         finish(mut p, m, .Unary)
     } else {
         parse_operand(mut p)
-        if eat(mut p, .DoubleColon) {
-            parse_type(mut p)
-            finish(mut p, m, .Cast)
-        }
+        eat_cast(mut p, m)
     }
     loop {
-        let operator = binary_operator(p)
-        let (left, right) = precedence(operator)
-        if left <= limit {
+        let left = p.tokens[p.pos].shape & POWER
+        if left.to_u64() <= limit {
             break
         }
-        if operator != peek(p) {
+        let operator = peek(p)
+        if left == UNSURE {
+            operator = foreign_operator(p)
+            if operator == peek(p) || precedence(operator).0 <= limit {
+                break
+            }
             correct_operator(mut p, operator)
         }
+        let (_, right) = precedence(operator)
         bump(mut p)
         parse_subexpression(mut p, right)
         finish(mut p, m, .Binary)
@@ -159,33 +164,38 @@ priv fn parse_subexpression(mut p: Parser, limit: u64) {
     p.depth = depth
 }
 
+@inline(always)
+priv fn eat_cast(mut p: Parser, m: Mark) {
+    if eat(mut p, .DoubleColon) {
+        parse_type(mut p)
+        finish(mut p, m, .Cast)
+    }
+}
+
 /// Parses an expression of one token, which most are. Returns false and does nothing if the token
 /// after it does not rule out anything longer, or for any other expression.
 @inline(always)
 priv fn parse_lone_operand(mut p: Parser) -> bool {
-    let k: NodeKind = match peek(p) {
+    let token = p.tokens[p.pos]
+    // Nothing follows the `Eof`.
+    let next = p.tokens[std.num.min(p.pos + 1, p.tokens.len() - 1)]
+    if token.shape & (next.shape >> 1) & OPERAND == 0 || p.depth >= MAX_DEPTH {
+        return false
+    }
+    if token.shape & LITERAL != 0 {
+        check_literal(mut p)
+    }
+    let k: NodeKind = match token.kind {
         .Name => .Name,
         .Number => .Number,
         .QuotedString => .String,
         .ReservedNil => .Nil,
-        .ReservedTrue | .ReservedFalse => .Boolean,
-        _ => return false,
+        _ => .Boolean,
     }
-    if !ends_expression(p.tokens[p.pos + 1].kind) || p.depth >= MAX_DEPTH {
-        return false
-    }
-    if k is .Number | .String {
-        check_literal(mut p)
-    }
-    leaf(mut p, k)
+    let first = p.pos
+    move_to(mut p, first + 1)
+    emit_childless(mut p, k, first, first + 1)
     true
-}
-
-/// Whether no expression goes on with this token, nor is it a sign that one is missing before it.
-priv fn ends_expression(k: TokenKind) -> bool {
-    k is .RParen | .Comma | .RBrace | .RBracket | .Semicolon
-        | .ReservedThen | .ReservedDo | .ReservedEnd | .ReservedLocal | .ReservedReturn
-        | .ReservedIf | .ReservedElse | .ReservedElseif | .ReservedFunction | .ReservedFor
 }
 
 /// Reports a `!` in place of `not`. Returns false for anything else.
@@ -210,12 +220,7 @@ priv fn correct_operator(mut p: Parser, operator: TokenKind) {
     bump(mut p)
 }
 
-/// The operator at the cursor, where `&&`, `||` and `!=` count as what they stand for in Luau.
-@inline
-priv fn binary_operator(p: Parser) -> TokenKind {
-    if peek(p) is .Ampersand | .Pipe | .Error { foreign_operator(p) } else { peek(p) }
-}
-
+/// The operator that `&&`, `||` or `!=` at the cursor stands for, or the kind of the token there.
 @cold
 priv fn foreign_operator(p: Parser) -> TokenKind {
     let token = p.tokens[p.pos]
@@ -414,10 +419,12 @@ priv fn missing_expression(mut p: Parser) {
 @inline(always)
 priv fn parse_suffix(mut p: Parser, m: Mark, statement: bool) -> bool {
     match peek(p) {
-        .Dot => {
+        .Dot => if at_plain_key(p) {
+            finish_key(mut p, m, .Member)
+        } else {
             parse_key(mut p, statement)
             finish(mut p, m, .Member)
-        }
+        },
         .LBracket => {
             bump(mut p)
             parse_expression(mut p)
@@ -425,8 +432,12 @@ priv fn parse_suffix(mut p: Parser, m: Mark, statement: bool) -> bool {
             finish(mut p, m, .Index)
         }
         .Colon => {
-            parse_key(mut p, false)
-            finish(mut p, m, .Method)
+            if at_plain_key(p) {
+                finish_key(mut p, m, .Method)
+            } else {
+                parse_key(mut p, false)
+                finish(mut p, m, .Method)
+            }
             if at_instantiation(p) {
                 parse_instantiation(mut p, m)
             }
@@ -472,6 +483,29 @@ priv fn parse_key(mut p: Parser, assignable: bool) {
     } else {
         missing_key(mut p)
     }
+}
+
+/// Whether a name follows the separator at the cursor on the same line. Then it is no comment, nor
+/// the start of the next statement.
+@inline(always)
+priv fn at_plain_key(p: Parser) -> bool {
+    let next = p.tokens[p.pos + 1]
+    next.kind == .Name && !next.line_before
+}
+
+/// Emits a suffix of two tokens, the separator at the cursor and a name. `m` is where the chain so far
+/// starts, which is the last node.
+@inline(always)
+priv fn finish_key(mut p: Parser, m: Mark, k: NodeKind) {
+    let first = (p.pos + 1).to_u32()
+    move_to(mut p, p.pos + 2)
+    let name = p.tree.nodes.len()
+    let child_start = p.tree.children.len().to_u32()
+    p.tree.children.push((name - 1).to_u32())
+    p.tree.children.push(name.to_u32())
+    p.tree.nodes.push(Node { kind: .Name, first, end: first + 1, child_start: 0, child_count: 0 })
+    p.tree.nodes.push(Node { kind: k, first: m.pos.to_u32(), end: first + 1, child_start, child_count: 2 })
+    p.open[m.open] = (name + 1).to_u32()
 }
 
 /// The cursor is past the separator.

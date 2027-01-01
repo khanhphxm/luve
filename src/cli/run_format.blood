@@ -3,34 +3,50 @@ namespace luve
 /// The same on macOS and Linux, and elsewhere there is none.
 priv const SIGXFSZ: i32 = 25
 
+/// From which size on a file is formatted before those that are smaller.
+priv const LARGE_SOURCE_BYTES: u64 = 32_768
+
+/// How many files stay open at most from when they are read to when they are replaced.
+priv const MAX_KEPT_OPEN: u64 = 4_096
+
 /// Carries out `luve format` and gives its exit status, which is 1 if a check finds text that is
 /// not formatted. `cwd` is absolute. Nothing is printed or written unless every file named is valid.
-priv fn run_format(cwd: str, request: FormatRequest) -> u8
+priv fn run_format(cwd: str, request: FormatRequest, home: str = "") -> u8
     needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, Volumes, ConfigFiles }
     fails { CommandError }
 {
     match request {
         .Print(.Stdin) => {
             let text = read_stdin_source()?
-            print_result(format_text("<stdin>", text)? ?? text.bytes)?
+            print_result(format_text("<stdin>", text, stdin_style(cwd, home)?)? ?? text.bytes)?
             0
         },
         .Print(.File(path)) => {
-            let text = read_source_file(cwd, path)?.text
-            print_result(format_text(path, text)? ?? text.bytes)?
+            if locate_operand(cwd, path)?.stat.kind == .Dir {
+                fail command_error(path, "is a directory; format all files in it with --write, or list them with --check")
+            }
+            let SourceFile { path: full, text, .. } = read_source_file(cwd, path)?
+            print_result(format_text(path, text, format_styles([full], home)?[0])? ?? text.bytes)?
             0
         },
         .CheckStdin => {
             let text = read_stdin_source()?
             let unformatted: Vec<str> = []
-            if format_text("<stdin>", text)?.is_some() {
+            if format_text("<stdin>", text, stdin_style(cwd, home)?)?.is_some() {
                 unformatted.push("<stdin>")
             }
             report_unformatted(unformatted)?
         },
-        .CheckPaths(paths) => report_unformatted(unformatted_files(cwd, paths)?)?,
+        .CheckPaths(paths) => {
+            let (unformatted, total) = unformatted_files(cwd, paths, home)?
+            let count = unformatted.len()
+            let status = report_unformatted(unformatted)?
+            report_count("Not formatted:", count, total)
+            status
+        },
         .Write(paths) => {
-            format_files(cwd, paths)?
+            let (changed, total) = format_files(cwd, paths, home, std.os.nofile_soft_limit())?
+            report_count("Formatted", changed, total)
             0
         },
     }
@@ -39,18 +55,15 @@ priv fn run_format(cwd: str, request: FormatRequest) -> u8
 /// `text` formatted, with its byte order mark and `#!` line, or `.None` if it already is. `path` is what
 /// the user calls it. Fails rather than give a result that means something else, or that would be
 /// formatted differently again.
-priv fn format_text(path: str, text: SourceText) -> Option<std.bytes.Bytes> fails { CommandError } {
+priv fn format_text(path: str, text: SourceText, style: FormatStyle = FormatStyle {}) -> Option<std.bytes.Bytes> fails { CommandError } {
     let syntax = command_syntax(path, text)?
     let file = text_file(text, syntax)
-    let made = format_source(file)
-    if std.bytes.eq(made, source_body(text)) {
-        return .None
-    }
+    let .Some(made) = format_source(file, style) else { return .None }
     let CheckedOutput { text: result, syntax: reread } = checked_output(path, with_source_prefix(text, made))?
     if !same_syntax(file, text_file(result, reread)) {
         fail command_error(path, "formatting would change what it means, which is a bug in luve")
     }
-    if !std.bytes.eq(format_source(text_file(result, reread)), source_body(result)) {
+    if format_source(text_file(result, reread), style).is_some() {
         fail command_error(path, "formatting it again would change it again, which is a bug in luve")
     }
     .Some(result.bytes)
@@ -165,14 +178,25 @@ priv fn lasting_text(file: ParsedFile, token: Token) -> [u8] from { file } {
     file.source[token.start.to_u64()..end]
 }
 
-/// Formats the files at `paths` in place. All are read and formatted before the first is replaced. A
-/// file that cannot be read is reported before one that cannot be formatted.
-priv fn format_files(cwd: str, paths: [str])
-    needs { std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, Volumes }
+/// Formats the files at `paths`, or below them, in place, and gives how many changed and how many there
+/// are. All are read and formatted before the first is replaced. A file that cannot be read is reported
+/// before one that cannot be formatted. Which files count is as for `unformatted_files`. The process can
+/// have `descriptors` files open at once.
+priv fn format_files(cwd: str, paths: [str], home: str, descriptors: u64) -> (u64, u64)
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, Volumes, ConfigFiles }
     fails { CommandError }
 {
     let base = locate_operand(cwd, ".")?.path
-    let FilesToReplace { files, refusal } = find_files_to_replace(cwd, paths)
+    let FormatSelection { files: selected, searches, refusal: refused } = select_to_format(cwd, base, paths, home)
+    if refused.is_none() && !searches.is_empty() {
+        try {
+            selected.append_move(found_files(base, search_sources_to_format(searches)?)?)
+        } catch {
+            error => refused = .Some(error),
+        }
+    }
+    let FilesToReplace { files, refusal } = files_to_replace(move selected, move refused)
+    let styles = format_styles([file.path.clone() for file in files], home)?
     // All files are read, then none is formatted if some were refused, then all are formatted.
     let first_format = files.len() + 1
     let progress = std.sync.Mutex.new(FormatProgress<FileReplacement> {
@@ -181,64 +205,90 @@ priv fn format_files(cwd: str, paths: [str])
         results: [.None for _ in files],
     })
     let room = formatting_room()
-    std.tasks.for_n_unordered(files.len(), std.os.cpu_count()) { i =>
+    let order = large_first(files)
+    let kept_open: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let may_keep_open = most_kept_open(descriptors)
+    std.tasks.for_n_unordered(files.len(), std.os.cpu_count()) { turn =>
+        let i = order[turn]
         if !is_needed(progress, i) {
             return
         }
-        let file = open_source_file(files[i].name, files[i].path, .ReadWriteNoFollow) catch {
+        let (file, fd) = open_to_replace(files[i].name, files[i].path) catch {
             error => return note_failure(progress, i, error),
         }
+        let made: Option<std.bytes.Bytes> = .None
         room.with_permit(file.text.bytes.len()) {
             if is_needed(progress, first_format + i) {
-                match try format_replacement(base, file) {
-                    .Ok(change) => note_result(progress, i, change),
+                match try format_text(listed_path(base, file.path), file.text, styles[i]) {
+                    .Ok(bytes) => made = bytes,
                     .Err(error) => note_failure(progress, first_format + i, error),
                 }
             }
         }
+        let .Some(bytes) = made else {
+            std.sys.Fs.close_quiet(move fd)
+            return
+        }
+        let open: Option<i32> = if Volumes.room_to_overwrite(fd).is_some() && kept_open.fetch_add(1, .Relaxed) < may_keep_open {
+            .Some(std.os.into_raw(move fd))
+        } else {
+            std.sys.Fs.close_quiet(move fd)
+            .None
+        }
+        note_result(progress, i, .Some(FileReplacement { file, bytes, open }))
     }
     let changes = finished_results(move progress)?
     // A write past the limit of `ulimit -f` then fails, and the old text can be put back. Otherwise it
     // would end the process with half of the text in the file.
     let _ = std.sys.ProcSys.signal(SIGXFSZ, std.os.SIG_IGN)
     replace_files(changes)?
+    (changes.len(), files.len())
 }
 
-/// What is to replace `file`, unless it is formatted already.
-priv fn format_replacement(base: str, move file: SourceFile) -> Option<FileReplacement> fails { CommandError } {
-    match format_text(listed_path(base, file.path), file.text)? {
-        .Some(bytes) => .Some(FileReplacement { file, bytes }),
-        .None => .None,
-    }
+/// How many files can stay open and leave enough descriptors for the rest: each thread that formats has one
+/// file open, each that replaces has an old and a new one, and the runtime has a few of its own.
+priv fn most_kept_open(descriptors: u64) -> u64 needs { std.os.Libc } {
+    let needed = std.os.cpu_count() + 2 * file_worker_count() + 16
+    if descriptors <= needed { 0 } else { std.num.min(descriptors - needed, MAX_KEPT_OPEN) }
 }
 
-/// Which of the files at `paths`, or below them, are not formatted: as they are listed, in the order of
-/// their absolute paths. A file that is named itself counts even if the project's settings exclude it.
-priv fn unformatted_files(cwd: str, paths: [str]) -> Vec<str>
+/// The indices of the files in the order in which to format them. Large ones come first, so that at the
+/// end no thread is left with one while the others wait. Otherwise the order stays, as many small files in
+/// a row would have all threads wait for the system, which opens few files at once.
+priv fn large_first(files: [NamedFile]) -> Vec<u64> {
+    let order = [i for i in 0..files.len() if files[i].stat.len >= LARGE_SOURCE_BYTES]
+    order.append_move([i for i in 0..files.len() if files[i].stat.len < LARGE_SOURCE_BYTES])
+    order
+}
+
+/// Which of the files at `paths`, or below them, are not formatted, and how many there are: as they are
+/// listed, in the order of their absolute paths. A file that is named itself counts even if the project's
+/// settings exclude it.
+priv fn unformatted_files(cwd: str, paths: [str], home: str) -> (Vec<str>, u64)
     needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, ConfigFiles }
     fails { CommandError }
 {
     let base = locate_operand(cwd, ".")?.path
-    let CheckSelection { files, searches } = select_to_check(cwd, paths)?
-    for search in searches {
-        let found = select_sources(search.root, search.paths) catch {
-            AnalysisError { message } => fail CommandError { message },
-        }
-        files.append_move(move found)
+    let FormatSelection { files: named, searches, refusal } = select_to_format(cwd, base, paths, home)
+    if refusal is .Some(first) {
+        fail first
     }
+    let files = search_sources_to_format(searches)?
+    files.append_move([file.path.clone() for file in named])
     files.sort()
     files.dedup()
+    let styles = format_styles(files, home)?
     let progress = std.sync.Mutex.new(FormatProgress<str> { results: [.None for _ in files] })
     let room = formatting_room()
     std.tasks.for_n_unordered(files.len(), std.os.cpu_count()) { i =>
         if !is_needed(progress, i) {
             return
         }
-        let listed = listed_path(base, files[i])
+        let listed = std.path.relative(base, files[i])
         try {
-            let text = open_source_file(files[i], files[i], .ReadNonBlockNoFollow)?.text
+            let text = open_source_file(files[i], files[i])?.text
             room.with_permit(text.bytes.len()) {
-                if is_needed(progress, i) && format_text(listed, text)?.is_some() {
+                if is_needed(progress, i) && format_text(listed, text, styles[i])?.is_some() {
                     note_result(progress, i, .Some(visible_text(listed)))
                 }
             }
@@ -246,7 +296,16 @@ priv fn unformatted_files(cwd: str, paths: [str]) -> Vec<str>
             error => note_failure(progress, i, error),
         }
     }
-    finished_results(move progress)?
+    (finished_results(move progress)?, files.len())
+}
+
+/// Says on standard error how many of the files something is true of, as the lists are for other programs.
+priv fn report_count(what: str, count: u64, total: u64) needs { std.sys.Stdio } {
+    if total == 0 { return note_empty(0) }
+    std.sys.Stdio.eprintln(match total {
+        1 => "$what $count of 1 file",
+        _ => "$what $count of $total files",
+    })
 }
 
 /// Lists what a check found, one per line, and gives its exit status.

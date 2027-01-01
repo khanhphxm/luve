@@ -33,6 +33,14 @@ priv struct MapSnapshot {
     /// The file as it was just before it was last read, whatever came of that.
     file: std.sys.Stat,
     state: MapState,
+    /// The directories that the map names files in, as they were when `SourceMap.linked` was found.
+    directories: Vec<MapDirectory> = [],
+}
+
+@derive(Eq)
+priv struct MapDirectory {
+    path: str,
+    stat: Option<std.sys.Stat> = .None,
 }
 
 /// What the sourcemaps of the workspace roots last held.
@@ -69,9 +77,6 @@ priv fn map_location(
     path: str,
 ) -> Option<MapLocation> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
     let location = default_location(root)
-    if !may_have_project(documents, root, path) {
-        return .Some(location)
-    }
     let project = try { load_settings(documents, root, path)? } catch { e => fail location_error(e) }
     let settings = file_settings(project, path)
     if settings.environment == .Standard {
@@ -92,51 +97,16 @@ priv fn map_location(
     .Some(location)
 }
 
-/// Whether a project configuration could apply to the file at `path`. Most files have none, and this
-/// finds that out without opening the directories above them, as `load_settings` does.
-priv fn may_have_project(
-    documents: std.SecureMap<str, Document>,
-    root: str,
-    path: str,
-) -> bool needs { std.sys.Fs } {
-    let directory = std.path.parent(path) ?? "/"
-    loop {
-        if may_hold_project(documents, directory) {
-            return true
-        }
-        if directory == root || directory == "/" {
-            return false
-        }
-        directory = std.path.parent(directory) ?? "/"
-    }
-}
-
-/// True if a lookup fails, so that loading the configuration reports why.
-priv fn may_hold_project(documents: std.SecureMap<str, Document>, directory: str) -> bool
-    needs { std.sys.Fs }
-{
-    let prefix = if directory == "/" { "" } else { directory }
-    for name in [PROJECT_JSONC, PROJECT_JSON] {
-        let path = "$prefix/$name"
-        if !(file_overlay(documents, path) is .Absent) {
-            return true
-        }
-        let status = try has_entry(path)
-        if !(status is .Ok(false)) { return true }
-    }
-    false
-}
-
 priv fn location_error(error: SettingsError) -> ConfigError {
     match error {
-        .Invalid { .. } | .Outside | .Cycle => .Invalid,
+        .Invalid { .. } | .Outside => .Invalid,
         .Unavailable | .Missing => .Unavailable,
         .Limit => .Limit,
     }
 }
 
 /// The map of `root` at `location`, or `.None` if no file is there. `root` is normalized, and may be a
-/// symbolic link, but nothing below it may be one. With `strict`, a stale map is an error.
+/// symbolic link. With `strict`, a stale map is an error.
 priv fn current_map(
     mut maps: MapCache,
     root: str,
@@ -163,38 +133,43 @@ priv fn current_map(
     }
 }
 
+/// The map that `current_map` last found at `location`, without a look at the disk.
+priv fn known_map(maps: MapCache, root: str, location: MapLocation) -> Option<view SourceMap> from { maps } {
+    let index = snapshot_index(maps, root, location)?
+    match maps.snapshots[index].state {
+        .Current(map) | .Stale(map) => .Some(map),
+        .Failed(_) => .None,
+    }
+}
+
 /// The index of the snapshot of `location` in `root`, which is read again if the file changed. Fails
 /// only if the file cannot be read safely, and then no earlier map may be used either.
 priv fn refresh_map(mut maps: MapCache, root: str, location: MapLocation) -> Option<u64>
     needs { std.sys.Fs, ConfigFiles }
     fails { ConfigError }
 {
-    // Most roots have no map, and finding that out this way is much cheaper than opening them.
-    if !has_entry(location.path)? {
-        return .None
-    }
-    let holder = std.path.parent(location.path) ?? "/"
+    let .Some(entry) = find_contained(root, location.path)? else { return .None }
+    let seen = entry.stat
+    let place = entry.target ?? location.path
     // Looked up before the file is opened, so `load_map` notices if `root` is replaced in between.
-    let above: Option<std.sys.FileId> = if holder == root { .None } else { directory_id(root) }
-    let .Some(parent) = open_directory(root, holder)? else { return .None }
-    defer std.sys.Fs.close_quiet(move parent)
-    let .Some(fd) = open_below(parent, location.path, false)? else { return .None }
+    let root_directory = directory_id(root) ?? fail .Unavailable
+    let .Some(holding) = find_contained(root, std.path.parent(location.path) ?? "/")? else { return .None }
+    let .Some(directory) = holding.stat.file_id() else { fail .Unavailable }
+    use_contents(place)
+    if snapshot_index(maps, root, location) is .Some(index) {
+        if maps.snapshots[index].root_directory == root_directory &&
+            maps.snapshots[index].directory == directory &&
+            maps.snapshots[index].file == seen {
+            refresh_links(mut maps, index)
+            return .Some(index)
+        }
+    }
+    let .Some(fd) = open_contained(root, location.path)? else { return .None }
     defer std.sys.Fs.close_quiet(move fd)
-
-    let .Some(directory) = opened_stat(parent)?.file_id() else { fail .Unavailable }
-    let root_directory = if holder == root { directory } else { above ?? fail .Unavailable }
     let file = opened_stat(fd)?
     if file.kind != .File {
         fail .Unavailable
     }
-    if snapshot_index(maps, root, location) is .Some(index) {
-        if maps.snapshots[index].root_directory == root_directory &&
-            maps.snapshots[index].directory == directory &&
-            maps.snapshots[index].file == file {
-            return .Some(index)
-        }
-    }
-
     let loaded = load_map(root, root_directory, location.base, fd, file)?
     let previous = take_snapshot(mut maps, root, location)
     let state = match move loaded {
@@ -212,7 +187,80 @@ priv fn refresh_map(mut maps: MapCache, root: str, location: MapLocation) -> Opt
         file,
         state,
     })
+    refresh_links(mut maps, maps.snapshots.len() - 1)
     .Some(maps.snapshots.len() - 1)
+}
+
+/// Brings up to date which files of the map at `index` lie behind links. Rojo names those by a path
+/// through the link, but a module goes by the path that it really has.
+priv fn refresh_links(mut maps: MapCache, index: u64) needs { std.sys.Fs } {
+    let snapshot: view MapSnapshot = maps.snapshots[index]
+    let found: Option<MapLinks> = match snapshot.state {
+        .Current(map) | .Stale(map) => moved_links(snapshot, map),
+        .Failed(_) => .None,
+    }
+    let .Some(links) = move found else { return }
+    let MapLinks { directories, linked, changed } = move links
+    maps.snapshots[index].directories = move directories
+    if !changed { return }
+    maps.revision += 1
+    maps.snapshots[index].revision = maps.revision
+    let state = std.mem.replace(mut maps.snapshots[index].state, .Failed(.Unavailable))
+    maps.snapshots[index].state = match move state {
+        .Current(known) => {
+            known.linked = move linked
+            MapState.Current(move known)
+        },
+        .Stale(known) => {
+            known.linked = move linked
+            MapState.Stale(move known)
+        },
+        .Failed(error) => MapState.Failed(error),
+    }
+}
+
+/// What `refresh_links` finds.
+priv struct MapLinks {
+    directories: Vec<MapDirectory>,
+    linked: Vec<LinkedSource>,
+    /// Whether `linked` is not what the map has.
+    changed: bool,
+}
+
+/// `.None` if nothing moved since the last look.
+priv fn moved_links(snapshot: MapSnapshot, map: SourceMap) -> Option<MapLinks> needs { std.sys.Fs } {
+    let roots = [snapshot.root.clone()]
+    let directories = if snapshot.directories.is_empty() { source_directories(map, snapshot.root) } else { snapshot.directories.clone() }
+    for i in 0..directories.len() { directories[i].stat = (try std.sys.Fs.stat(directories[i].path)).ok() }
+    let moved = directories != snapshot.directories
+    for item in map.linked { moved = moved || really_at(roots, map, item.node) != .Some(item.file.clone()) }
+    if !moved { return .None }
+    let linked: Vec<LinkedSource> = []
+    for node in map.sources {
+        if really_at(roots, map, node) is .Some(file) { linked.push(LinkedSource { file, node }) }
+    }
+    linked.sort_by({ a, b => std.text.cmp(a.file, b.file) })
+    let changed = linked != map.linked
+    .Some(MapLinks { directories, linked, changed })
+}
+
+/// Every directory on the way from `root` to a source of `map`.
+priv fn source_directories(map: SourceMap, root: str) -> Vec<MapDirectory> {
+    let seen: Set<str> = []
+    for node in map.sources {
+        let path = child_path(root, source_of(map, node))
+        while (try std.path.parent(path)) is .Ok(above) && above != root && is_below(above, root) && seen.insert(above.clone()) {
+            path = above
+        }
+    }
+    seen.insert(root.clone())
+    [MapDirectory { path: path.clone() } for path in seen.items_view()]
+}
+
+/// Where the source of `node` is, relative to the only one of `roots`, if a link leads there.
+priv fn really_at(roots: [str], map: SourceMap, node: u32) -> Option<str> needs { std.sys.Fs } {
+    let real = follow_links(roots, child_path(roots[0], source_of(map, node)))?
+    .Some(path_below(roots[0], real).to_owned())
 }
 
 /// Reads the map open as `fd`, which was `file` just before. Its relative paths start from `base` in
@@ -253,16 +301,6 @@ priv fn resolve_root(root: str, directory: std.sys.FileId) -> str
         std.sys.IoError { .. } => fail .Unavailable,
     }
     fail .Unavailable
-}
-
-/// Whether anything, even a dangling link, is at `path`.
-priv fn has_entry(path: str) -> bool needs { std.sys.Fs } fails { ConfigError } {
-    try {
-        let _ = std.sys.Fs.stat(path)?
-        true
-    } catch {
-        std.sys.IoError { kind, .. } => if kind == .NotFound || kind == .NotDir { false } else { fail .Unavailable },
-    }
 }
 
 /// Waiting for a write to end cannot bring a map back under the limits, so `.Limit` keeps nothing.

@@ -1,0 +1,257 @@
+namespace luve
+
+/// What the configurations say about linting some files.
+priv struct LintSetup {
+    /// The nearest directory above the files that has a configuration, or the root.
+    directory: str,
+    policy: ReportPolicy,
+    settings: LintSettings,
+    /// For a file without a mode comment.
+    mode: CheckMode,
+    declared: Vec<str>,
+    /// The environments of its files, of which there are several only with `auto`.
+    environments: Vec<LintEnvironment> = [],
+}
+
+@derive(Copy)
+priv struct LintEnvironment {
+    /// As `placed_in_roblox` has it for the files. `.None` if the settings do not leave that open.
+    roblox: Option<bool>,
+    /// In `LintPlan.globals`.
+    globals: u64,
+}
+
+/// What an environment has that lint needs. It outlives the environment, which others may push out.
+priv struct LintGlobals {
+    /// That of `ProfileId`.
+    revision: u64,
+    globals: Globals,
+}
+
+priv struct LintJob {
+    path: str,
+    /// Or why the file cannot be checked.
+    choice: Result<LintChoice, UncheckedFile>,
+}
+
+@derive(Copy)
+priv struct LintChoice {
+    /// In `LintPlan.setups`.
+    setup: u64,
+    /// In `LintPlan.globals`. `.None` for a file that no rule looks at.
+    globals: Option<u64>,
+}
+
+priv struct LintRun {
+    reports: Vec<FileReport>,
+    /// The rules that the project turns on but that do nothing without types.
+    skipped: Vec<LintRule>,
+}
+
+/// The configurations of the files of one project, each read once.
+priv struct LintPlan {
+    root: str,
+    /// Where the links in `root` lead.
+    physical: str,
+    documents: std.SecureMap<str, Document>,
+    environments: EnvironmentStore = EnvironmentStore {},
+    /// How many environments were asked for. Each is a request of its own, so that they need not fit together.
+    requests: u64 = 0,
+    maps: MapCache,
+    setups: Vec<LintSetup> = [],
+    /// By the index of a setup, and the nearest directory above a file that has a default Rojo project.
+    places: Map<(u64, str), RobloxPlaces> = [],
+    globals: Vec<LintGlobals> = [],
+}
+
+/// Carries out `luve lint` in `cwd`, which is absolute, and gives the exit status.
+priv fn run_lint(cwd: str, request: LintRequest, home: str = "") -> u8
+    needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, ConfigFiles }
+    fails { CommandError }
+{
+    let project = select_in_project(cwd, request.root, request.paths, home)?
+    let LintRun { reports, skipped } = lint_sources(project.root, project.paths) catch {
+        AnalysisError { message } => fail CommandError { message: visible(message) },
+    }
+    respell_reports(mut reports, project.root, project.base)
+    note_empty(checked_files(reports))
+    if !skipped.is_empty() {
+        let names = std.text.join([lint_name(rule) for rule in skipped], ", ")
+        std.sys.Stdio.eprintln("luve: not checked, as only 'luve analyze' has types: $names")
+    }
+    print_result(rendered(reports, request.json)?)?
+    reports_status(reports)
+}
+
+/// The reports of what `select_sources` finds, in its order. One thread reads the configurations, and then
+/// several read and lint the files.
+priv fn lint_sources(root: str, inputs: [str]) -> LintRun
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, ConfigFiles }
+    fails { AnalysisError }
+{
+    let documents = nothing_open()?
+    let physical = std.sys.Fs.resolve(root) catch {
+        std.sys.IoError { .. } => fail AnalysisError { message: "the root $root is not a directory that can be read" },
+    }
+    let plan = LintPlan { root: root.clone(), physical, documents, maps: empty_maps() }
+    let jobs: Vec<LintJob> = []
+    let reports: Vec<FileReport> = []
+    let memory = new_project_memory()
+    defer std.sync.Shared.release_mutex(move memory)
+    provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+        // Every environment needs the standard one, which the search leaves time to make.
+        let workers = file_worker_count()
+        let (standard, searched) = scope {
+            let made = fork { standard_store() }
+            let searched = try select_sources(plan.documents, root, inputs, workers)
+            (std.tasks.Task.join_ok(move made), searched)
+        }
+        plan.environments = standard
+        let found = searched?
+        report_unread(mut reports, root, found.unread)?
+        for path in found.paths {
+            let choice = try choose_setup(mut plan, found, path)
+            jobs.push(LintJob { path: path.clone(), choice })
+        }
+    }
+    let results: Vec<Result<FileReport, UncheckedFile>> = std.tasks.for_n_bounded(jobs.len(), std.os.cpu_count()) { i =>
+        try lint_file(plan, jobs[i])
+    }
+    let broken: Vec<BrokenFile> = []
+    let at: u64 = 0
+    for result in move results {
+        match move result {
+            .Ok(report) => reports.push(move report),
+            .Err(cause) => add_unchecked(mut reports, mut broken, path_below(root, jobs[at].path).to_owned(), cause),
+        }
+        at += 1
+    }
+    report_unchecked(mut reports, move broken)?
+    add_config_warnings(mut reports, plan.environments.host, plan.documents, root, [job.path.clone() for job in jobs])?
+    let skipped = [rule for rule in TYPED_RULES if plan.setups.any({ setup =>
+        is_chosen(setup.settings.levels, rule) && setup.settings.levels.of[rule.index()] != .Off
+    })]
+    LintRun { reports, skipped }
+}
+
+priv fn standard_store() -> EnvironmentStore needs { std.sys.Random } {
+    let store = EnvironmentStore {}
+    prepare_standard(mut store)
+    store
+}
+
+/// `path` is one of those that `search` found.
+priv fn choose_setup(mut plan: LintPlan, search: SourceSearch, path: str) -> LintChoice
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { UncheckedFile }
+{
+    let index = find_setup(mut plan, nearest_above(search.configured, plan.root, path), path)?
+    let file = plan.setups[index].policy.file.clone()
+    if file.ignored || parse_mode(path) == .Definition { return LintChoice { setup: index, globals: .None } }
+    let roblox = if file.environment == .Auto {
+        chosen_roblox(mut plan, index, nearest_above(search.rojo, plan.root, path), path)
+    } else { Option<bool>.None }
+    let known = std.slice.find_index(plan.setups[index].environments.view_of(), { known => known.roblox == roblox })
+    if known is .Some(at) { return LintChoice { setup: index, globals: .Some(plan.setups[index].environments[at].globals) } }
+    plan.requests += 1
+    let profile = check_settings(
+        mut plan.environments, mut plan.maps, plan.documents, [plan.root.clone()], plan.root, path,
+        plan.setups[index].policy.project, plan.requests,
+    )?
+    let globals = std.slice.find_index(plan.globals.view_of(), { known => known.revision == profile.revision }) ?? plan.globals.len()
+    if globals == plan.globals.len() {
+        plan.globals.push(LintGlobals {
+            revision: profile.revision, globals: profile_globals(plan.environments, profile).to_owned(),
+        })
+    }
+    plan.setups[index].environments.push(LintEnvironment { roblox, globals })
+    LintChoice { setup: index, globals: .Some(globals) }
+}
+
+/// The nearest of `directories` above the file at `path`, or else `root`.
+priv fn nearest_above(directories: Set<str>, root: str, path: str) -> str {
+    let nearest = std.path.parent(path) ?? root.clone()
+    while nearest != root && !directories.contains(nearest) { nearest = std.path.parent(nearest) ?? root.clone() }
+    nearest
+}
+
+/// The index of what the configurations from `directory` up say about the file at `path`.
+priv fn find_setup(mut plan: LintPlan, directory: str, path: str) -> u64
+    needs { std.sys.Fs, ConfigFiles }
+    fails { UncheckedFile }
+{
+    for i in 0..plan.setups.len() {
+        let setup: view LintSetup = plan.setups[i]
+        // The name of a file can still select other settings.
+        if setup.directory == directory && file_settings(setup.policy.project, path) == setup.policy.file { return i }
+    }
+    let roots: Vec<str> = [plan.root.clone()]
+    let policy = report_policy(plan.documents, roots, path) catch {
+        error => fail settings_fault(plan.documents, plan.root, path, error),
+    }
+    let options = configured_options(plan.documents, roots, path, .None)
+    let settings = lint_settings(policy)
+    plan.setups.push(LintSetup { directory: directory.clone(), policy, settings, mode: options.mode, declared: options.globals })
+    plan.setups.len() - 1
+}
+
+/// Whether the file at `path` has the Roblox environment, where the setup at `index` leaves that open.
+/// `rojo` is the nearest directory above it that has a default Rojo project.
+priv fn chosen_roblox(mut plan: LintPlan, index: u64, move rojo: str, path: str) -> Option<bool>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let key = (index, move rojo)
+    let known = plan.places.index_of_opt(key)
+    if known.is_none() {
+        let policy: view ReportPolicy = plan.setups[index].policy
+        let places = roblox_places(mut plan.maps, plan.documents, plan.root, path, policy.project, policy.file)
+        plan.places.insert(move key, places)
+    }
+    let at = known ?? plan.places.len() - 1
+    placed_in_roblox(plan.places.values_view()[at], plan.maps, plan.root, path)
+}
+
+priv fn lint_file(plan: LintPlan, job: LintJob) -> FileReport
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { UncheckedFile }
+{
+    let name = path_below(plan.root, job.path).to_owned()
+    let choice = match job.choice {
+        .Ok(found) => found,
+        .Err(cause) => fail cause.clone(),
+    }
+    let setup: view LintSetup = plan.setups[choice.setup]
+    if setup.policy.file.ignored {
+        return FileReport { path: name, errors: 0, diagnostics: std.bytes.Bytes.from_vec(std.bytes.of_str("[]")) }
+    }
+    let text = read_lint_source(plan, job.path) catch { error => fail unread(name, unread_reason(error)) }
+    let closed = closed_document(move text)
+    let checked = cached_resolution(mut closed, parse_mode(job.path), false) catch {
+        std.sys.IoError { .. } => fail unread(name, "the system random source failed"),
+    }
+    let .Some(document) = checked else { assert false }
+    let issues = file_report(document, setup.policy) { seen =>
+        let mode = header_mode(parsed_file(seen)) ?? setup.mode
+        let lints = if choice.globals is .Some(at) {
+            lint_document(seen, plan.globals[at].globals, setup.declared, setup.settings, true, mode, .None)
+        } else { [] }
+        Findings { lints, mode }
+    }
+    let positions = report_positions(document.text, document.line_starts, issues, .Utf16) catch {
+        _ => fail unread(name, "its report is too large"),
+    }
+    encoded_report(name, file_uri(job.path), Problems { version: .None, diagnostics: issues, positions }) catch {
+        AnalysisError { message } => fail unread(name, message),
+    }
+}
+
+/// The text of the file at `path`, whose directories the search has already passed without links.
+priv fn read_lint_source(plan: LintPlan, path: str) -> std.bytes.Bytes needs { std.sys.Fs, ConfigFiles } fails { ModuleError } {
+    let opened = open_below_physical(plan.root, plan.physical, path, false) catch { _ => fail .Unavailable }
+    let .Some(fd) = move opened else { fail .Unavailable }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = module_stat(fd)?
+    if stat.kind != .File { fail .Unavailable }
+    if stat.len > MAX_MODULE_BYTES { fail .Limit }
+    read_module(fd, stat)?
+}

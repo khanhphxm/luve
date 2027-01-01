@@ -1,0 +1,161 @@
+namespace luve
+
+/// The place of a class in `TypeStore.mapped`, which stands for one instance in the source map.
+priv struct MappedInstance {
+    parent: Option<TypeId> = .None,
+    children: Map<str, TypeId> = [],
+    ambiguous: Set<str> = [],
+}
+
+/// What a call gives beyond the declared result. A rule names no class or method, so `Host.calls` says
+/// which functions have one.
+@derive(Copy, Eq, Show)
+priv enum CallRule {
+    None,
+    /// A new instance of the class that the first argument names.
+    Create,
+    /// Something of the same class as the receiver.
+    Copy,
+    /// The same for the first argument of a function.
+    CopyOf,
+    /// The only instance of the service that the argument names.
+    Service,
+    /// The same under an old name. Nothing is reported about what it gives.
+    OldService,
+    /// The same, or nil if there is none yet.
+    MaybeService,
+    /// Whether the receiver is of the class that the argument names.
+    IsClass,
+    /// The child with the name in the argument, or nil.
+    Child,
+    /// The same, which is only nil if a second argument limits the wait.
+    AwaitedChild,
+    /// The nearest ancestor with the name in the argument, or nil.
+    Ancestor,
+    /// Some instance of the class that the argument names, or nil.
+    OfClass,
+    /// Takes the name of a property of its receiver. The declared result always holds.
+    Property,
+}
+
+/// The rule that `Host.calls` spells as `text`.
+priv fn spelled_rule(text: str) -> CallRule {
+    match text {
+        "create" => .Create,
+        "copy" => .Copy,
+        "copy-of" => .CopyOf,
+        "get-service" => .Service,
+        "old-service" => .OldService,
+        "maybe-service" => .MaybeService,
+        "is-class" => .IsClass,
+        "child" => .Child,
+        "awaited-child" => .AwaitedChild,
+        "ancestor" => .Ancestor,
+        "of-class" => .OfClass,
+        "property" => .Property,
+        _ => .None,
+    }
+}
+
+/// Whether some class of the host has a method `name` with this rule.
+priv fn has_ruled_method(host: Host, name: [u8], wanted: CallRule) -> bool {
+    let at: u64 = 0
+    while at < host.calls.text.len() {
+        let row = next_row(host.calls, mut at)
+        let text = std.text.from_utf8_slice(name) ?? return false
+        if paired_cell(row, text) is .Some(rule) && spelled_rule(rule) == wanted { return true }
+    }
+    false
+}
+
+/// The first method that tells if its receiver is of a class.
+priv fn class_test_name(host: Host) -> Option<Vec<u8>> {
+    let at: u64 = 0
+    while at < host.calls.text.len() {
+        let row = next_row(host.calls, mut at)
+        let cell: u64 = 0
+        let _ = next_cell(row, mut cell)
+        while cell < row.len() {
+            let name = next_cell(row, mut cell)
+            if spelled_rule(next_cell(row, mut cell)) == .IsClass { return .Some(std.bytes.of_str(name)) }
+        }
+    }
+    .None
+}
+
+/// Gives the members of `fields` that `row` of `Host.calls` lists their rules.
+priv fn set_call_rules(mut store: TypeStore, document: Document, row: str, fields: [TypeField]) {
+    for field in fields {
+        let .Name(token) = field.key else { continue }
+        let name = std.text.from_utf8_slice(type_word(store, parsed_file(document), token)) ?? continue
+        if paired_cell(row, name) is .Some(rule) && signature_of(store, field.value) is .Some(index) {
+            store.functions[index].call_rule = spelled_rule(rule)
+        }
+    }
+}
+
+priv fn engine_class(types: LocalTypes, ty: TypeId) -> Option<view str> from { types } {
+    let index = class_index(types, ty)?
+    let class: view ExternClass = types.store.classes[index.to_u64()]
+    if !(class.source is .Host(_)) { return .None }
+    .Some(class.name)
+}
+
+/// Whether the first parameter of `rule` after any receiver is the name of a class or a property.
+priv fn takes_engine_name(rule: CallRule) -> bool {
+    rule is .Create | .Service | .OldService | .MaybeService | .IsClass | .OfClass | .Property
+}
+
+/// Whether the class `name` is one that `rule` can be given.
+priv fn names_class(host: Host, rule: CallRule, name: str) -> bool {
+    match rule {
+        .Create => creatable(host, name),
+        .Service | .OldService | .MaybeService => service_class(host, name),
+        .IsClass | .OfClass => true,
+        .None | .Copy | .CopyOf | .Child | .AwaitedChild | .Ancestor | .Property => false,
+    }
+}
+
+/// The selected call can have a more specific result than the declaration. Never change
+/// the shared function or the result at any other site.
+priv fn engine_result(mut facts: Inference, document: Document, call: Node, callee: TypeId, receiver: Option<TypeId>) -> Option<PackId> {
+    if facts.types.store.host.is_none() { return .None }
+    let i = called_signature(facts, callee)?
+    let rule = facts.types.store.functions[i].call_rule
+    if rule == .None { return .None }
+    let args = last_child(document.tree, call)
+    facts.types.call_rules.insert(args.first, rule)
+    let result = named_result(mut facts, document, args, callee, receiver, .None)?
+    let params = facts.types.store.functions[i].parameters
+    let token = callee_token(document.tree, first_child(document.tree, call))
+    let pack = selected_engine_result(mut facts, rule, params, token, result)
+    expect_list(mut facts, document, args, params, receiver_offset(receiver), .Argument, .Some(i))
+    let actual = argument_list(mut facts, document, args, receiver)
+    let _ = record_call(mut facts, document, call, callee, receiver, actual)
+    constrain_arguments(mut facts, document, i, actual)
+    .Some(pack)
+}
+
+priv fn selected_engine_result(mut facts: Inference, rule: CallRule, params: PackId, token: Option<u32>, result: TypeId) -> PackId {
+    let pack = add_pack(mut facts.types.store, TypePack { head: [PackItem { ty: result, label: .None }], tail: .Closed })
+    let index = facts.types.store.functions.len().to_u32()
+    let signature = bare_signature(params, pack)
+    signature.call_rule = rule
+    facts.types.store.functions.push(move signature)
+    if token is .Some(name) {
+        let selected = add_type(mut facts.types.store, .Function(index))
+        record_member(mut facts.types, name, selected)
+    }
+    pack
+}
+
+priv fn delayed_engine_result(mut facts: Inference, document: Document, function: TypeId, index: u64, site: CallSite, args: TypePack) -> Option<PackId> {
+    let rule = facts.types.store.functions[index].call_rule
+    let syntax = document.tree.nodes[site.arguments.to_u64()]
+    facts.types.call_rules.insert(syntax.first, rule)
+    let first: Option<TypeId> = if args.head.is_empty() { .None } else { .Some(args.head[0].ty) }
+    let receiver: Option<TypeId> = if site.offset == 1 { first } else { .None }
+    let result = named_result(mut facts, document, syntax, function, receiver, first)?
+    let params = facts.types.store.functions[index].parameters
+    .Some(selected_engine_result(mut facts, rule, params, site.token, result))
+}

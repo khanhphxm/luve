@@ -25,6 +25,10 @@ priv struct FileReport {
 priv struct Analyzer {
     root: str,
     server: Server,
+    /// What it knows of the disk. `ModuleLinks.seen` has the numbers of paths in it, so the two belong together.
+    memory: ProjectMemory = ProjectMemory {},
+    /// What the inputs of the first round select. It only depends on names and settings.
+    found: Option<SourceSearch> = .None,
     /// How much more source it may read.
     remaining: u64 = MAX_SEARCH_BYTES,
 }
@@ -34,77 +38,167 @@ priv fn new_analyzer(root: str) -> Analyzer needs { std.sys.Random } fails { Ana
     let server = new_server() catch {
         std.sys.IoError { .. } => fail AnalysisError { message: "the system random source failed" },
     }
-    server.roots = [root.clone()]
+    server.project.roots = [root.clone()]
     Analyzer { root: root.clone(), server }
 }
 
-/// The reports of what `select_sources` finds, in its order.
-priv fn analyze_sources(root: str, inputs: [str]) -> Vec<FileReport>
-    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+/// The reports of what `select_sources` finds, in its order. One thread solves the modules, and `workers`
+/// check the files that use them. The reports do not depend on how many there are.
+priv fn analyze_sources(root: str, inputs: [str], workers: u64) -> Vec<FileReport>
+    needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, ConfigFiles }
     fails { AnalysisError }
 {
-    let paths = select_sources(root, inputs)?
     let analyzer = new_analyzer(root)?
-    let reports: Vec<FileReport> = Vec.with_capacity(paths.len())
-    let broken: Vec<BrokenFile> = []
-    provide { ConfigFiles.Remembered(new_config_memo()) } {
-        for path in paths {
-            let _ = add_report(mut reports, mut broken, mut analyzer, path)?
-        }
-    }
-    report_unchecked(mut reports, move broken)?
-    reports
+    let cache: Option<AnalysisCache> = .None
+    report_files(mut analyzer, mut cache, inputs, workers)?
 }
 
 /// As `analyze_sources`, but takes the reports that are still current from the cache in `directory`,
 /// and keeps the others there. `program` is from `program_digest`.
-priv fn analyze_with_cache(root: str, inputs: [str], directory: str, program: [u8; 32]) -> Vec<FileReport>
-    needs { std.sys.Random, std.sys.Fs, std.os.Libc, ConfigFiles }
+priv fn analyze_with_cache(root: str, inputs: [str], directory: str, program: [u8; 32], workers: u64) -> Vec<FileReport>
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, ConfigFiles }
     fails { AnalysisError, CacheError }
 {
-    let cache = open_analysis_cache(directory, root, program)?
-    let paths = select_sources(root, inputs)?
+    let cache = Option.Some(open_analysis_cache(directory, root, program)?)
     let analyzer = new_analyzer(root)?
-    let reports = reuse_reports(mut analyzer, mut cache, paths)?
-    save_analysis_cache(mut cache)?
+    let reports = report_files(mut analyzer, mut cache, inputs, workers)?
+    if move cache is .Some(filled) { save_analysis_cache(mut filled)? }
     reports
 }
 
-/// The reports of `paths`, from `cache` or else from `analyzer`, which are for the same root.
-priv fn reuse_reports(mut analyzer: Analyzer, mut cache: AnalysisCache, paths: [str]) -> Vec<FileReport>
-    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+/// The reports of what `select_sources` finds for `inputs`, from `cache` or else from `analyzer`, which are
+/// for the same root. After an error, `analyzer` cannot be used again.
+priv fn report_files(mut analyzer: Analyzer, mut cache: Option<AnalysisCache>, inputs: [str], workers: u64) -> Vec<FileReport>
+    needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, ConfigFiles }
     fails { AnalysisError }
 {
-    let log = new_input_log()
-    defer std.sync.Shared.release_mutex(move log)
-    let memo = new_config_memo()
-    defer std.sync.Shared.release_mutex(move memo)
-    let reports: Vec<FileReport> = Vec.with_capacity(paths.len())
+    new_round(mut analyzer.memory)
+    let memory = std.sync.Shared.new_mutex(std.mem.replace(mut analyzer.memory, ProjectMemory {}))
+    let reports = try report_known(mut analyzer, mut cache, memory, inputs, workers)
+    analyzer.memory = memory.with_mutex() { mut state => std.mem.replace(mut state, ProjectMemory {}) }
+    std.sync.Shared.release_mutex(move memory)
+    reports?
+}
+
+priv fn report_known(
+    mut analyzer: Analyzer, mut cache: Option<AnalysisCache>, memory: std.sync.Shared<std.sync.Mutex<ProjectMemory>>, inputs: [str], workers: u64,
+) -> Vec<FileReport>
+    needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, ConfigFiles }
+    fails { AnalysisError }
+{
+    let root = analyzer.root.clone()
+    analyzer.server.types.solved.steady = true
+    analyzer.server.types.solved.environments.steady = true
+    let reports: Vec<FileReport> = []
     let broken: Vec<BrokenFile> = []
-    provide { ConfigFiles.Remembered(memo.share()) } {
-        for path in paths {
-            if cached_report(cache, path) is .Some(known) {
-                spend_cached(mut analyzer, cache, path)?
-                reports.push(FileReport {
-                    path: path_below(analyzer.root, path).to_owned(),
-                    errors: known.errors,
-                    diagnostics: known.diagnostics.clone(),
-                })
-                continue
-            }
-            record_recalled(memo)
-            let checked = provide { std.sys.Fs.Observed(log.share()) } {
-                add_report(mut reports, mut broken, mut analyzer, path)?
-            }
-            let seen = take_observed(log)
-            take_recalled(memo, mut seen)
-            if !checked { continue }
-            let report: view FileReport = reports[reports.len() - 1]
-            keep_report(mut cache, path, seen, report.errors, report.diagnostics)
+    let found = if std.mem.take(mut analyzer.found) is .Some(known) { known } else { provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+        select_sources(analyzer.server.project.documents, root, inputs, workers)?
+    } }
+    report_unread(mut reports, root, found.unread)?
+    let paths = found.paths.view_of()
+    let done: u64 = 0
+    while done < paths.len() {
+        let batch = provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+            prepare_batch(mut analyzer, cache, memory, paths[done..])
         }
+        let server: view Server = analyzer.server
+        let typed: view TypedWorkspace = server.types.solved
+        let maps: view MapCache = server.project.maps
+        let results: Vec<Result<FileReport, AnalysisError>> = std.tasks.for_n_bounded(batch.len(), workers) { i =>
+            try finish_file(typed, maps, server.project.encoding, batch[i])
+        }
+        let at: u64 = 0
+        for result in move results {
+            if batch[at].step is .Unchecked(cause) {
+                add_unchecked(mut reports, mut broken, batch[at].name.clone(), cause)
+            } else {
+                let report = (move result)?
+                if cache is .Some(_) && !(batch[at].step is .Known(_)) {
+                    let .Some(filled) = std.mem.take(mut cache) else { assert false }
+                    keep_report(mut filled, paths[done + at], std.mem.take(mut batch[at].seen), report.errors, report.diagnostics)
+                    cache = .Some(move filled)
+                }
+                reports.push(move report)
+            }
+            at += 1
+        }
+        done += batch.len()
     }
     report_unchecked(mut reports, move broken)?
+    provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+        add_config_warnings(mut reports, analyzer.server.types.solved.environments.host, analyzer.server.project.documents, root, paths)?
+    }
+    analyzer.found = .Some(move found)
     reports
+}
+
+/// How many files, and about how much text, are prepared before any of them is checked.
+priv const MAX_BATCH_FILES: u64 = 64
+priv const MAX_BATCH_BYTES: u64 = 1024 * 1024
+
+/// The first of `paths`, at least one. What they need stays in `analyzer` until the next batch.
+priv fn prepare_batch(
+    mut analyzer: Analyzer, cache: Option<AnalysisCache>, memory: std.sync.Shared<std.sync.Mutex<ProjectMemory>>, paths: [str],
+) -> Vec<PreparedFile> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    analyzer.server.types.solved.kept_from = analyzer.server.types.solved.request + 1
+    analyzer.server.types.solved.environments.kept_from = analyzer.server.types.solved.kept_from
+    let batch: Vec<PreparedFile> = []
+    let limit = analyzer.remaining - std.num.min(analyzer.remaining, MAX_BATCH_BYTES)
+    for path in paths {
+        if batch.len() == MAX_BATCH_FILES || !batch.is_empty() && analyzer.remaining <= limit { break }
+        analyzer.server.types.solved.starved = false
+        analyzer.server.types.solved.environments.starved = false
+        let remaining = analyzer.remaining
+        let file = prepare_cached(mut analyzer, cache, memory, path)
+        // The others may have taken the room that it needs, so it gets another try without them.
+        if !batch.is_empty() && (analyzer.server.types.solved.starved || analyzer.server.types.solved.environments.starved) {
+            analyzer.remaining = remaining
+            break
+        }
+        let stops = file.step is .Stopped(_)
+        batch.push(move file)
+        if stops { break }
+    }
+    batch
+}
+
+/// `prepare_file` unless the report is in `cache`. Notes what the report depends on if there is a cache.
+priv fn prepare_cached(
+    mut analyzer: Analyzer, cache: Option<AnalysisCache>, memory: std.sync.Shared<std.sync.Mutex<ProjectMemory>>, path: str,
+) -> PreparedFile needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let .Some(kept) = cache else { return prepare_file(mut analyzer, path) }
+    if cached_report(kept, path) is .Some(known) {
+        let name = path_below(analyzer.root, path).to_owned()
+        try { spend_cached(mut analyzer, kept, path)? } catch {
+            AnalysisError { message } => return PreparedFile { name, uri: "", step: .Stopped(AnalysisError { message }) },
+        }
+        let report = FileReport { path: name.clone(), errors: known.errors, diagnostics: known.diagnostics.clone() }
+        return PreparedFile { name, uri: "", step: .Known(move report) }
+    }
+    let start = log_from_now(memory)
+    let file = prepare_file(mut analyzer, path)
+    file.seen = tracked_since(memory, start, kept.inputs)
+    file
+}
+
+/// A file that nothing more has to be read for.
+priv struct PreparedFile {
+    /// As in `FileReport`.
+    name: str,
+    uri: str,
+    step: PreparedStep,
+    /// What `keep_report` needs, if there is a cache.
+    seen: Option<std.BTreeSet<str>> = .None,
+}
+
+priv enum PreparedStep {
+    Solved(SolvedFile),
+    Found(Problems),
+    /// From the cache.
+    Known(FileReport),
+    Unchecked(UncheckedFile),
+    /// Nothing can be reported at all.
+    Stopped(AnalysisError),
 }
 
 /// Counts a file with a cached report like one that is analyzed, so that a cache never decides whether
@@ -117,7 +211,7 @@ priv fn spend_cached(mut analyzer: Analyzer, cache: AnalysisCache, path: str)
     let name = path_below(analyzer.root, path)
     // An ignored file is not read. Only definition files are kept in the cache even so.
     if entry.kind == .Shared {
-        let project = load_settings(analyzer.server.documents, analyzer.root, path) catch {
+        let project = load_settings(analyzer.server.project.documents, analyzer.root, path) catch {
             error => fail stopped(name, settings_message(error)),
         }
         if file_settings(project, path).ignored { return }
@@ -127,44 +221,61 @@ priv fn spend_cached(mut analyzer: Analyzer, cache: AnalysisCache, path: str)
     }
 }
 
-/// Adds the report of the file at `path` to `reports`, or returns false and adds what kept it from
-/// being checked. `report_unchecked` must follow the last file.
-priv fn add_report(
-    mut reports: Vec<FileReport>, mut broken: Vec<BrokenFile>, mut analyzer: Analyzer, path: str,
-) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { AnalysisError } {
-    let report = analyze_file(mut analyzer, path) catch {
-        UncheckedFile { source, code, reason, start } => {
-            add_unchecked(mut reports, mut broken, path_below(analyzer.root, path).to_owned(), UncheckedFile { source, code, reason, start })
-            return false
-        },
-        AnalysisError { message } => fail AnalysisError { message },
+/// Everything about the report of the file at `path` that can change `analyzer`. The path is one that
+/// `select_sources` returned for the same root.
+priv fn prepare_file(mut analyzer: Analyzer, path: str) -> PreparedFile needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let name = path_below(analyzer.root, path).to_owned()
+    let uri = file_uri(path)
+    let step = prepare_step(mut analyzer, name, uri, path) catch {
+        UncheckedFile { source, code, reason, start, end, others } =>
+            PreparedStep.Unchecked(UncheckedFile { source, code, reason, start, end, others }),
+        AnalysisError { message } => PreparedStep.Stopped(AnalysisError { message }),
     }
-    reports.push(report)
-    true
+    PreparedFile { name, uri, step }
 }
 
-/// The report of the file at `path`, one that `select_sources` returned for the same root.
-priv fn analyze_file(mut analyzer: Analyzer, path: str) -> FileReport
+priv fn prepare_step(mut analyzer: Analyzer, name: str, uri: str, path: str) -> PreparedStep
     needs { std.sys.Random, std.sys.Fs, ConfigFiles }
     fails { AnalysisError, UncheckedFile }
 {
-    let name = path_below(analyzer.root, path).to_owned()
-    let uri = file_uri(path)
-    let documents: view std.SecureMap<str, Document> = analyzer.server.documents
+    let documents: view std.SecureMap<str, Document> = analyzer.server.project.documents
     let project = load_settings(documents, analyzer.root, path) catch {
         error => fail settings_fault(documents, analyzer.root, path, error),
     }
-    let found = disk_problems(mut analyzer.server, path, uri, mut analyzer.remaining) catch {
+    let prepared = prepare_problems(mut analyzer.server, path, uri, mut analyzer.remaining) catch {
         ModuleError.Unavailable => fail unread(name, unread_reason(.Unavailable)),
         ModuleError.Limit => fail unread(name, unread_reason(.Limit)),
         ModuleError.InvalidText => fail unread(name, unread_reason(.InvalidText)),
         error => fail stopped(name, error.message),
     }
-    let .Some(problems) = found else { fail unread(name, "it was removed during the analysis") }
+    if prepared is .Missing { fail unread(name, "it was removed during the analysis") }
     if !file_settings(project, path).ignored && parse_mode(path) != .Definition {
         check_inputs(mut analyzer.server, analyzer.root, path, project)?
     }
-    encoded_report(name, uri, problems)?
+    match move prepared {
+        .Solved(file) => .Solved(move file),
+        .Found(problems) => .Found(move problems),
+        .Missing => assert false,
+    }
+}
+
+/// The report of a file that can be checked. Several threads can do this at once.
+priv fn finish_file(typed: TypedWorkspace, maps: MapCache, encoding: Encoding, file: PreparedFile) -> FileReport
+    fails { AnalysisError }
+{
+    match file.step {
+        .Solved(solved) => {
+            let problems = solved_problems(typed, maps, encoding, file.uri, solved) catch {
+                error => fail stopped(file.name, error.message),
+            }
+            encoded_report(file.name, file.uri, problems)?
+        }
+        .Found(problems) => encoded_report(file.name, file.uri, problems)?,
+        .Known(report) => FileReport { path: report.path.clone(), errors: report.errors, diagnostics: report.diagnostics.clone() },
+        .Stopped(error) => fail AnalysisError { message: error.message.clone() },
+        // `prepare_batch` leaves these to the caller.
+        .Unchecked(_) => FileReport { path: file.name.clone(), errors: 0, diagnostics: std.bytes.Bytes.new() },
+    }
 }
 
 priv fn encoded_report(name: str, uri: str, problems: Problems) -> FileReport fails { AnalysisError } {

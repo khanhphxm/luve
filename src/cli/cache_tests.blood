@@ -21,7 +21,7 @@ priv fn engine_report(mut server: Server, path: str) -> (u64, std.bytes.Bytes)
 
 priv fn project_server(root: str) -> Server needs { std.sys.Random } fails { std.sys.IoError } {
     let server = new_server()?
-    server.roots = [root.clone()]
+    server.project.roots = [root.clone()]
     server
 }
 
@@ -35,9 +35,12 @@ priv fn analyzed(root: str, directory: str, program: [u8; 32] = TEST_PROGRAM) ->
     paths.sort()
     let cache = open_analysis_cache(directory, root, program)?
     let server = project_server(root)?
+    // As in `report_files`: what one file led to is not looked at again for the next.
+    server.types.solved.steady = true
+    server.types.solved.environments.steady = true
     let fresh = project_server(root)?
-    let log = new_input_log()
-    defer std.sync.Shared.release_mutex(move log)
+    let memory = new_project_memory()
+    defer std.sync.Shared.release_mutex(move memory)
     let names: Vec<str> = []
     for path in paths {
         let (errors, expected) = engine_report(mut fresh, path)?
@@ -47,10 +50,10 @@ priv fn analyzed(root: str, directory: str, program: [u8; 32] = TEST_PROGRAM) ->
             continue
         }
         names.push(path_below(root, path).to_owned())
-        let _ = take_observed(log)
-        let (found, diagnostics) = provide { std.sys.Fs.Observed(log.share()) } { engine_report(mut server, path)? }
+        let start = log_from_now(memory)
+        let (found, diagnostics) = provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } { engine_report(mut server, path)? }
         assert same_bytes(diagnostics, expected)
-        keep_report(mut cache, path, take_observed(log), found, diagnostics)
+        keep_report(mut cache, path, tracked_since(memory, start, cache.inputs), found, diagnostics)
     }
     save_analysis_cache(mut cache)?
     std.text.join(names, " ")
@@ -98,7 +101,7 @@ priv fn save_project(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 priv const EVERY_FILE: str = "Bridge.luau Lone.luau Main.luau alt/Value.luau extra.d.luau red/Value.luau spec/Test.luau"
 
 test "an unchanged project is not analyzed again, and its cache is not written again" {
-    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
         with_project() { root, directory =>
             save_project(root)?
             assert analyzed(root, directory)? == EVERY_FILE
@@ -111,20 +114,21 @@ test "an unchanged project is not analyzed again, and its cache is not written a
 }
 
 test "a stored report is what a later run gets, not a new analysis" {
-    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
         with_project() { root, directory =>
             save_input(root, "a.luau", "return 1")?
             let path = "$root/a.luau"
             let first = open_analysis_cache(directory, root, TEST_PROGRAM)?
             assert cached_report(first, path).is_none()
-            let log = new_input_log()
-            defer std.sync.Shared.release_mutex(move log)
+            let memory = new_project_memory()
+            defer std.sync.Shared.release_mutex(move memory)
             let server = project_server(root)?
-            provide { std.sys.Fs.Observed(log.share()) } {
+            let start = log_from_now(memory)
+            provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
                 let _ = engine_report(mut server, path)?
             }
             // No analysis gives this, so finding it again shows where it came from.
-            keep_report(mut first, path, take_observed(log), 41, "[\"marked\"]")
+            keep_report(mut first, path, tracked_since(memory, start, first.inputs), 41, "[\"marked\"]")
             save_analysis_cache(mut first)?
 
             let second = open_analysis_cache(directory, root, TEST_PROGRAM)?
@@ -136,7 +140,7 @@ test "a stored report is what a later run gets, not a new analysis" {
 }
 
 test "a changed file is analyzed again with those that reach it, and no others" {
-    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
         with_project() { root, directory =>
             save_project(root)?
             analyzed(root, directory)?
@@ -154,8 +158,26 @@ test "a changed file is analyzed again with those that reach it, and no others" 
     }
 }
 
+test "a downloaded definition file counts for every file" {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
+        with_project() { root, directory =>
+            let url = "https://example.com/api.d.luau"
+            save_input(root, "luve.json", "{\"types\":{\"definitions\":[\"$url\"]}}")?
+            save_input(root, "A.luau", "return { value = downloaded }")?
+            save_input(root, "B.luau", "--!strict\nlocal _b: string = require('./A').value")?
+            save_input(root, "C.luau", "--!strict\nlocal _c: string = require('./A').value")?
+            std.sys.Fs.make_dir_all(std.path.parent(remote_path(root, url))?)?
+            std.sys.write_text(remote_path(root, url), "declare downloaded: string")?
+            analyzed(root, directory)?
+            assert analyzed(root, directory)? == ""
+            std.sys.write_text(remote_path(root, url), "declare downloaded: number")?
+            assert analyzed(root, directory)? == "A.luau B.luau C.luau"
+        }?
+    }
+}
+
 test "names, aliases, definitions and settings count for every file" {
-    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
         with_project() { root, directory =>
             save_project(root)?
             analyzed(root, directory)?
@@ -179,7 +201,7 @@ test "names, aliases, definitions and settings count for every file" {
 }
 
 test "a sourcemap and the data that it maps count like modules" {
-    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
         with_project() { root, directory =>
             save_input(root, "User.luau", "--!strict\nlocal n: number = require(script.Parent.Data).count\nreturn n")?
             save_input(root, "Lone.luau", "return 1")?
@@ -201,7 +223,7 @@ test "a sourcemap and the data that it maps count like modules" {
 }
 
 test "files that no analysis reads do not count" {
-    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
         with_project() { root, _ =>
             save_project(root)?
             save_input(root, ".git/HEAD", "a")?
@@ -232,20 +254,21 @@ priv fn analyze_during(root: str, directory: str, meanwhile: () -> () fails E)
     fails { std.sys.IoError, CacheError, jsonrpc.RpcError, E }
 {
     let cache = open_analysis_cache(directory, root, TEST_PROGRAM)?
-    let log = new_input_log()
-    defer std.sync.Shared.release_mutex(move log)
+    let memory = new_project_memory()
+    defer std.sync.Shared.release_mutex(move memory)
     let server = project_server(root)?
     for name in ["a", "b"] {
         let path = "$root/$name.luau"
-        let (errors, diagnostics) = provide { std.sys.Fs.Observed(log.share()) } { engine_report(mut server, path)? }
-        keep_report(mut cache, path, take_observed(log), errors, diagnostics)
+        let start = log_from_now(memory)
+        let (errors, diagnostics) = provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } { engine_report(mut server, path)? }
+        keep_report(mut cache, path, tracked_since(memory, start, cache.inputs), errors, diagnostics)
     }
     meanwhile()?
     save_analysis_cache(mut cache)?
 }
 
 test "a report is not kept if its inputs were written during the analysis" {
-    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
         with_project() { root, directory =>
             save_input(root, "a.luau", "return 1")?
             save_input(root, "b.luau", "return 2")?
@@ -276,7 +299,7 @@ test "the program is identified by its contents" {
 }
 
 test "roots and programs do not share reports" {
-    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
         with_project() { root, directory =>
             save_input(root, "a.luau", "return 1")?
             save_input(root, "nested/a.luau", "return missing")?
@@ -290,7 +313,7 @@ test "roots and programs do not share reports" {
 }
 
 test "a damaged cache is not used, and is replaced" {
-    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
         with_project() { root, directory =>
             save_input(root, "a.luau", "return missing")?
             assert analyzed(root, directory)? == "a.luau"
@@ -313,7 +336,7 @@ test "a damaged cache is not used, and is replaced" {
 }
 
 test "every malformed body is refused, even with a valid checksum" {
-    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
         with_project() { root, directory =>
             save_input(root, "a.luau", "return missing")?
             assert analyzed(root, directory)? == "a.luau"
@@ -331,7 +354,7 @@ test "every malformed body is refused, even with a valid checksum" {
 }
 
 test "links are not followed to or from the cache" {
-    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, ConfigFiles.Host } {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
         with_project() { root, directory =>
             save_input(root, "a.luau", "return 1")?
             assert analyzed(root, directory)? == "a.luau"
@@ -347,6 +370,23 @@ test "links are not followed to or from the cache" {
             std.sys.Fs.symlink(directory, "$root/../link")?
             let refused = try open_analysis_cache("$root/../link", root, TEST_PROGRAM)
             assert refused.is_err()
+        }?
+    }
+}
+
+test "a report counts only as long as the links that it depends on lead to the same place" {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
+        with_project() { root, directory =>
+            save_input(root, "one/m.luau", "return 1")?
+            save_input(root, "two/m.luau", "return 'x'")?
+            save_input(root, "User.luau", "--!strict\nlocal n: number = require('./linked/m')\nreturn n")?
+            std.sys.Fs.symlink("one", "$root/linked")?
+            assert analyzed(root, directory)? == "User.luau one/m.luau two/m.luau"
+            assert analyzed(root, directory)? == ""
+            std.sys.Fs.remove("$root/linked")?
+            std.sys.Fs.symlink("two", "$root/linked")?
+            assert analyzed(root, directory)?.contains("User.luau")
+            assert analyzed(root, directory)? == ""
         }?
     }
 }

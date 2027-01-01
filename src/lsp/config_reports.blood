@@ -1,0 +1,90 @@
+namespace luve
+
+/// Brings the client up to date with what is wrong with the configurations of the open files. One that
+/// is open itself has its own report instead.
+priv fn refresh_configs(mut server: Server, mut header: std.bytes.Bytes)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, ConfigFiles }
+    fails { std.sys.IoError }
+{
+    if !server.reports.configs_in_doubt || server.phase != .Running { return }
+    server.reports.configs_in_doubt = false
+    let current = open_config_reports(server)
+    let settled: Vec<str> = []
+    server.reports.configs.for_each { path, _ => if !current.contains(path) { settled.push(path.clone()) } }
+    for path in settled {
+        let _ = server.reports.configs.remove(path)
+        // The report of an open document has taken its place, unless the client asks for that one.
+        if is_open(server.project.documents, path) && !server.client.pull_diagnostics { continue }
+        publish_config(mut server, path, Problems { version: .None, source: "luve", diagnostics: [], positions: [] })
+        write_frame(mut header, mut server.outbox.publication)?
+    }
+    while current.pop_first() is .Some((path, problems)) {
+        let state = std.hash.xxh64(std.bytes.of_str(std.text.show(problems)), 0)
+        if server.reports.configs.get_view(path) is .Some(known) && known == state { continue }
+        server.reports.configs.insert(path.clone(), state)
+        let positions = config_positions(server, path, problems)
+        let diagnostics = [config_diagnostic(problem) for problem in problems]
+        publish_config(mut server, path, Problems { version: .None, source: "luve", diagnostics, positions })
+        write_frame(mut header, mut server.outbox.publication)?
+    }
+}
+
+/// The problems of each closed configuration that applies to an open file, if it has any, by path.
+priv fn open_config_reports(server: Server) -> std.BTreeMap<str, Vec<SettingProblem>>
+    needs { std.sys.Fs, std.sys.Random, ConfigFiles }
+{
+    let found: std.BTreeMap<str, Vec<SettingProblem>> = std.BTreeMap.new()
+    let seen: Vec<str> = []
+    for document in server.project.documents.values_view() {
+        let .Some(path) = document.path else { continue }
+        if !source_file_name(path) { continue }
+        let .Some(at) = rooted_path(server.project.roots, path) else { continue }
+        // Two configurations in one directory: the file itself says so.
+        let .Ok(.Some(config)) = try nearest_project(server.project.documents, at.root, at.path) else { continue }
+        if seen.contains(config) { continue }
+        seen.push(config.clone())
+        for report in config_reports(server.types.solved.environments.host, server.project.documents, at.root, config) {
+            if report.problems.is_empty() || is_open(server.project.documents, report.path) { continue }
+            found.insert(report.path.clone(), report.problems.clone())
+        }
+    }
+    found
+}
+
+/// The start and end of each of `problems` in the encoding of the session.
+priv fn config_positions(server: Server, path: str, problems: [SettingProblem]) -> Vec<Position>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let known: Vec<Position> = []
+    for problem in problems {
+        known.push(problem.place.start)
+        known.push(problem.place.end)
+    }
+    if server.project.encoding == .Utf16 { return known }
+    let .Some(at) = rooted_path(server.project.roots, path) else { return known }
+    let .Ok(text) = try config_text(server.project.documents, at) else { return known }
+    let line_starts: Vec<u32> = []
+    ensure_line_starts(text, mut line_starts)
+    // The file may have changed since.
+    let found = try report_positions(text, line_starts, [config_diagnostic(problem) for problem in problems], server.project.encoding)
+    found.ok() ?? known
+}
+
+/// The text of the closed configuration at `at`.
+priv fn config_text(documents: std.SecureMap<str, Document>, at: RootedPath) -> std.bytes.Bytes
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let source = find_config(documents, at.root, at.path)?
+    defer close_source(move source)
+    if source is .File(fd) { read_config(fd)? } else { fail .Unavailable }
+}
+
+priv fn publish_config(mut server: Server, path: str, problems: Problems) {
+    let uri = file_uri(path)
+    encode_problems(
+        problems, uri, false, DiagnosticTags {}, { move buffer => begin_publish(uri, .None, move buffer) }, mut server.outbox.publication,
+    ) catch {
+        error => encode_log(error.message, mut server.outbox.publication),
+    }
+}

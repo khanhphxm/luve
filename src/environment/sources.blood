@@ -39,37 +39,48 @@ priv fn definition_sources(
     project: ProjectSettings,
     settings: FileSettings,
 ) -> Vec<DefinitionSource> needs { std.sys.Fs, ConfigFiles } fails { SettingsError } {
-    let .Some(at) = settings.definitions else { return [] }
-    let .Some(items) = source_patch(project, at).definitions else { return [] }
-    if items.is_empty() { return [] }
-    let layer: view ProjectLayer = project.layers[at.layer.to_u64()]
+    if settings.definitions.is_empty() { return [] }
     let unsaved = unsaved_definitions(documents)
     let search = DefinitionSearch {}
-    for listed in items {
-        let item = listed.clone()
-        if item.starts_with("https://") {
-            let path = remote_path(root, item)
-            if !search.seen.contains(path) {
-                // Missing cache entries get a config diagnostic without disabling independent
-                // local definitions. Never substitute a stale disk file for an editor buffer.
-                let .Ok(text) = try read_remote(root, item) else { continue }
-                count_definition(mut search, text.len()) catch { _ => fail definitions_over_limit("cached input") }
-                add_source(mut search, move path, move text)
+    for at in settings.definitions {
+        let layer: view ProjectLayer = project.layers[at.layer.to_u64()]
+        let .Some(items) = source_patch(project, at).definitions else { continue }
+        for index in 0..items.len() {
+            let item = items[index].clone()
+            let place = setting_place(source_patch(project, at), "types.definitions[$index]")
+            if item.starts_with("https://") {
+                let path = remote_path(root, item)
+                if !search.seen.contains(path) {
+                    // Missing cache entries get a config diagnostic without disabling independent
+                    // local definitions. Never substitute a stale disk file for an editor buffer.
+                    let .Ok(text) = try read_remote(root, item) else { continue }
+                    count_definition(mut search, text.len()) catch { _ => fail definitions_over_limit("cached input") }
+                    add_source(mut search, move path, move text)
+                }
+                continue
             }
-            continue
-        }
-        try { add_definitions(mut search, documents, unsaved, root, layer.directory, item)? } catch {
-            ConfigError.Limit => fail in_project(definitions_over_limit(item), root, layer.path),
-            ConfigError.Invalid | ConfigError.Unsupported | ConfigError.Ambiguous | ConfigError.Cycle | ConfigError.Unavailable =>
-                fail in_project(invalid_definitions(item, "is inaccessible or out of sync"), root, layer.path),
-            error => fail in_project(error, root, layer.path),
+            try { add_definitions(mut search, documents, unsaved, root, layer.directory, item)? } catch {
+                ConfigError.Limit => fail in_project(placed(definitions_over_limit(item), place), root, layer.path),
+                ConfigError.Invalid | ConfigError.Unsupported | ConfigError.Ambiguous | ConfigError.Cycle | ConfigError.Unavailable =>
+                    fail in_project(placed(invalid_definitions(item, "is inaccessible or out of sync"), place), root, layer.path),
+                error => fail in_project(placed(error, place), root, layer.path),
+            }
         }
     }
     search.sources
 }
 
+/// Every item of the lists of definitions that `settings` apply.
+priv fn listed_definitions(project: ProjectSettings, settings: FileSettings) -> Vec<str> {
+    let listed: Vec<str> = []
+    for at in settings.definitions {
+        for item in source_patch(project, at).definitions ?? [] { listed.push(item.clone()) }
+    }
+    listed
+}
+
 priv fn invalid_definitions(item: str, reason: str) -> SettingsError {
-    .Invalid { message: "definitions '$item' $reason" }
+    invalid_setting("definitions '$item' $reason")
 }
 
 priv fn definitions_over_limit(item: str) -> SettingsError {
@@ -118,7 +129,7 @@ priv fn add_definitions(
         fail ConfigError.Unavailable
     }
     let .Some(wildcard) = std.bytes.find_any2(relative, '*', '?') else {
-        let path = settings_path(root, directory, item)?
+        let path = linked_path(root, settings_path(root, directory, item)?)
         add_named(mut search, documents, unsaved, root, path, item)?
         return
     }
@@ -126,7 +137,7 @@ priv fn add_definitions(
     let base = directory.clone()
     let from: u64 = 0
     if std.bytes.rfind_byte(relative[..wildcard], '/') is .Some(slash) {
-        base = settings_path(root, directory, relative[..slash].clone())?
+        base = linked_path(root, settings_path(root, directory, relative[..slash].clone())?)
         from = slash + 1
     }
     let pattern = relative[from..].clone()
@@ -135,6 +146,11 @@ priv fn add_definitions(
     }
     let glob = DefinitionGlob { base: spelled_directory(mut search, root, base)?, pattern }
     add_matching(mut search, documents, unsaved, root, glob)?
+}
+
+/// `path`, below `root`, with the links in it followed that stay there.
+priv fn linked_path(root: str, move path: str) -> str needs { std.sys.Fs } {
+    follow_links([root.clone()], path) ?? path
 }
 
 /// Adds the file or directory at `path`, which `item` names.
@@ -156,7 +172,8 @@ priv fn add_named(
     if definition_file_name(name) && add_open(mut search, documents, spelled)? {
         return
     }
-    match kind_on_disk(root, spelled)? {
+    let kind: Option<std.sys.FileKind> = if find_contained(root, spelled)? is .Some(entry) { .Some(entry.stat.kind) } else { .None }
+    match kind {
         .Some(.File) => {
             if !definition_file_name(name) {
                 fail invalid_definitions(item, "must be a .d.luau or .d.lua file, or a directory")
@@ -196,7 +213,7 @@ priv fn add_matching(
     let opened = open_directory(root, glob.base)?
     defer close_opened(move opened)
     if opened is .Some(directory) {
-        find_definitions(mut search, mut paths, unsaved, glob, directory, glob.base, 0)?
+        find_definitions(mut search, mut paths, unsaved, root, glob, directory, glob.base, 0)?
     } else if !unsaved.is_empty() {
         let at = parent_directory("${glob.base}/")?
         find_unsaved(mut paths, unsaved, glob, at, glob.base)?
@@ -215,6 +232,7 @@ priv fn find_definitions(
     mut search: DefinitionSearch,
     mut paths: Vec<str>,
     unsaved: [UnsavedDefinition],
+    root: str,
     glob: DefinitionGlob,
     directory: std.os.Fd,
     path: str,
@@ -240,13 +258,13 @@ priv fn find_definitions(
             if depth == MAX_SOURCE_DEPTH {
                 fail .Limit
             }
-            let child = match move open_below(directory, below, true)? {
-                .Some(opened) => require_directory(move opened)?,
+            let child = match move open_physical(root, below, true)? {
+                .Some(opened) => move opened,
                 // Deleted since it was listed.
                 .None => continue,
             }
             defer std.sys.Fs.close_quiet(move child)
-            find_definitions(mut search, mut paths, unsaved, glob, child, below, depth + 1)?
+            find_definitions(mut search, mut paths, unsaved, root, glob, child, below, depth + 1)?
         }
     }
 }
@@ -289,7 +307,7 @@ priv fn add_open(
     mut search: DefinitionSearch,
     documents: std.SecureMap<str, Document>,
     path: str,
-) -> bool needs { std.sys.Fs } fails { ConfigError } {
+) -> bool needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
     let uri = match file_overlay(documents, path) {
         .Open(found) => found,
         .Unavailable => fail .Unavailable,
@@ -358,10 +376,7 @@ priv fn spelled_directory(mut search: DefinitionSearch, root: str, directory: st
     while from < directory.len() {
         let end = glob_segment_end(directory, from)
         // Whether another case leads to the same directory is up to the disk.
-        let opened = open_directory(root, directory[..end])?
-        let is_missing = opened.is_none()
-        close_opened(move opened)
-        if is_missing {
+        if find_contained(root, directory[..end])?.is_none() {
             return child_path(found, directory[from..])
         }
         let .Some(name) = listed_name(listed_entries(mut search, root, found)?, directory[from..end], true) else {
@@ -387,17 +402,6 @@ priv fn listed_entries(mut search: DefinitionSearch, root: str, directory: str) 
     }
     let .Some(entries) = search.listings.get_view(directory) else { fail .Unavailable }
     entries.view_of()
-}
-
-/// What `path` is. Fails if it is a link, or lies below one.
-priv fn kind_on_disk(root: str, path: str) -> Option<std.sys.FileKind>
-    needs { std.sys.Fs, ConfigFiles }
-    fails { ConfigError }
-{
-    let .Some(fd) = move open_module(root, path)? else { return .None }
-    defer std.sys.Fs.close_quiet(move fd)
-    let .Some(kind) = fd_kind(fd) else { fail .Unavailable }
-    .Some(kind)
 }
 
 priv fn child_path(directory: str, name: str) -> str {

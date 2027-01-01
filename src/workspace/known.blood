@@ -1,0 +1,443 @@
+namespace luve
+
+/// How many paths are kept from one epoch to the next at first. Past it all are dropped, for those that
+/// nothing asks for any more, and the limit doubles: every report has to be made again then, which must
+/// not happen over and over to a project that needs more. All of Nevermore, 1,804 files with their
+/// imports resolved, takes 15,832.
+priv const MIN_PATH_LIMIT: u64 = 32_768
+
+/// How long a folder must have been as it is to vouch for what is not in it. Some file systems count
+/// time in steps of two seconds.
+priv const QUIET_FOLDER_NS: i64 = 3_000_000_000
+
+/// Stands in a log for something that no path can tell, such as a directory read by its descriptor.
+priv const UNKNOWN_INPUT: u32 = std.u32.MAX
+
+/// What was last seen at one path. The path, its key, is as it was asked for, so two spellings of one file, and
+/// two hard links to it, are two of these.
+priv struct KnownPath {
+    seen: Result<std.sys.Stat, std.sys.IoKind>,
+    /// The epoch that `seen` is from.
+    epoch: u64,
+    /// The revision that brought what is at the path into being, took it away, or changed its kind.
+    placed: u64,
+    /// The revision that last changed anything about `seen`.
+    changed: u64,
+    /// The revision at which nothing was found here while the folder had long been as it was. Nothing is
+    /// here for as long as the folder does not change.
+    vouched: Option<u64> = .None,
+}
+
+/// Where the links in a path lead.
+priv struct KnownTarget {
+    target: Result<str, std.sys.IoKind>,
+    epoch: u64,
+}
+
+/// What is known of the files of a project. Everything seen in the current epoch counts as current. One
+/// analysis is one epoch. A server starts another with whatever it reads from its client, so an answer
+/// never rests on a look from before the question, whether or not the client tells what changed.
+priv struct ProjectMemory {
+    /// None is ever removed alone, so each keeps its index.
+    paths: Map<str, KnownPath> = [],
+    targets: Map<str, KnownTarget> = [],
+    epoch: u64 = 1,
+    /// When the epoch began, or 0 if that is not known.
+    began: i64 = 0,
+    /// Moves whenever a look finds something other than the last one did.
+    revision: u64 = 1,
+    /// Moves when nothing that rests on earlier looks counts any more, whatever it came from.
+    era: u64 = 0,
+    /// Moves whenever an open document may answer differently for the disk.
+    buffers: u64 = 0,
+    /// See `opened_links`. They are from `links_epoch` and `links_buffers`.
+    links: Vec<OpenedLink> = [],
+    links_epoch: u64 = 0,
+    links_buffers: u64 = 0,
+    /// What was looked at since the first `begin_inputs` that has not ended: twice the index in `paths`, plus
+    /// one if the contents count and not only what kind of thing is there. It only grows until all have
+    /// ended, so whatever several threads look at in between, each finds at least its own inputs.
+    log: Vec<u32> = [],
+    depth: u64 = 0,
+    facts: Map<ConfigQuestion, KnownFact> = [],
+    limit: u64 = MAX_FACT_BYTES,
+    path_limit: u64 = MIN_PATH_LIMIT,
+    used: u64 = 0,
+}
+
+/// Answers from `kept` what was asked before in the same epoch, and logs what is asked. It cannot tell
+/// what is read through a descriptor, so whoever opens a file or a directory calls `use_contents`.
+// `pub` because a `priv` layer can only be provided in the file that declares it.
+pub layer std.sys.Fs.Known(move kept: std.sync.Shared<std.sync.Mutex<ProjectMemory>>): std.sys.Fs
+    needs { std.sys.Fs }
+{
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let known = kept.with_mutex() { mut memory => recall_path(mut memory, path) }
+        let seen = if known is .Some(answer) { answer } else {
+            let fresh: Result<std.sys.Stat, std.sys.IoKind> = match try std.sys.Fs.stat(path) {
+                .Ok(stat) => .Ok(stat),
+                .Err(error) => .Err(error.kind),
+            }
+            kept.with_mutex() { mut memory => learn_path(mut memory, path, fresh) }
+            fresh
+        }
+        match seen {
+            .Ok(stat) => stat,
+            .Err(kind) => fail std.sys.IoError { kind, path: path.clone() },
+        }
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        let known = kept.with_mutex() { mut memory => recall_target(mut memory, path) }
+        let target = if known is .Some(answer) { answer } else {
+            let fresh: Result<str, std.sys.IoKind> = match try std.sys.Fs.resolve(path) {
+                .Ok(found) => .Ok(found),
+                .Err(error) => .Err(error.kind),
+            }
+            kept.with_mutex() { mut memory => learn_target(mut memory, path, fresh) }
+            fresh
+        }
+        match move target {
+            .Ok(found) => found,
+            .Err(kind) => fail std.sys.IoError { kind, path: path.clone() },
+        }
+    }
+    ..
+}
+
+/// To be shared by the layers that use it and whoever ends its epochs.
+/// Starts another epoch in which everything is looked up again, but each path keeps its number. For those
+/// who keep what `end_inputs` gave them.
+priv fn new_round(mut memory: ProjectMemory) {
+    memory.epoch += 1
+    forget_facts(mut memory)
+}
+
+priv fn new_project_memory() -> std.sync.Shared<std.sync.Mutex<ProjectMemory>> {
+    std.sync.Shared.new_mutex(ProjectMemory {})
+}
+
+/// Whatever is asked from now on is looked up again, once.
+priv fn new_epoch(mut memory: ProjectMemory) {
+    memory.epoch += 1
+    memory.began = 0
+    if memory.paths.len() <= memory.path_limit || memory.depth != 0 { return }
+    memory.path_limit *= 2
+    memory.era += 1
+    memory.paths = []
+    memory.targets = []
+    forget_facts(mut memory)
+}
+
+priv fn forget_facts(mut memory: ProjectMemory) {
+    memory.facts = []
+    memory.used = 0
+}
+
+/// Starts another epoch of what is remembered, if anything is.
+priv fn start_epoch() needs { ConfigFiles } {
+    let .Some(memory) = ConfigFiles.memory() else { return }
+    defer std.sync.Shared.release_mutex(move memory)
+    memory.with_mutex() { mut state => new_epoch(mut state) }
+}
+
+/// `start_epoch` for a server, which looks at the same places again and again. With the time, one look
+/// at a folder tells of every file that is not in it.
+priv fn start_timed_epoch() needs { ConfigFiles, std.sys.Clock } {
+    let .Some(memory) = ConfigFiles.memory() else { return }
+    defer std.sync.Shared.release_mutex(move memory)
+    let now = std.sys.Clock.wall().ns
+    memory.with_mutex() { mut state =>
+        new_epoch(mut state)
+        state.began = now
+    }
+}
+
+/// Whether the folder of `path`, seen again in this epoch, shows that there is still nothing at `path`.
+/// If so, that counts as seen.
+priv fn is_still_missing(mut memory: ProjectMemory, path: str, folder: str) -> bool {
+    let .Some(at) = memory.paths.index_of_opt(path) else { return false }
+    let .Some(above) = memory.paths.index_of_opt(folder) else { return false }
+    let around: view KnownPath = memory.paths.values_view()[above]
+    if around.epoch != memory.epoch { return false }
+    let known: view KnownPath = memory.paths.values_view()[at]
+    let still = match around.seen {
+        .Ok(stat) => stat.kind == .Dir && known.vouched is .Some(revision) && around.changed <= revision,
+        .Err(kind) => kind == .NotFound,
+    }
+    if !still { return false }
+    let epoch = memory.epoch
+    let paths = memory.paths.values_view_mut()
+    paths[at].epoch = epoch
+    log_input(mut memory, 2 * at.to_u32())
+    true
+}
+
+/// Notes that nothing was found at `path` after its folder was looked at in the same epoch. A file system
+/// can keep time so coarsely that a folder changes twice at one time, so it must not have changed lately.
+priv fn vouch_missing(mut memory: ProjectMemory, path: str, folder: str) {
+    let .Some(at) = memory.paths.index_of_opt(path) else { return }
+    let .Some(above) = memory.paths.index_of_opt(folder) else { return }
+    let .Ok(stat) = memory.paths.values_view()[above].seen else { return }
+    let latest = std.num.max(stat.modified.ns, stat.changed.ns)
+    if memory.began == 0 || latest + QUIET_FOLDER_NS > memory.began { return }
+    if memory.paths.values_view()[at].seen != .Err(.NotFound) { return }
+    let revision = memory.revision
+    let paths = memory.paths.values_view_mut()
+    paths[at].vouched = .Some(revision)
+}
+
+/// To be called when an open document may have come to stand for another file, or for none, and when
+/// one that configures something was edited.
+priv fn buffers_changed() needs { ConfigFiles } {
+    let .Some(memory) = ConfigFiles.memory() else { return }
+    defer std.sync.Shared.release_mutex(move memory)
+    memory.with_mutex() { mut state => state.buffers += 1 }
+}
+
+/// Starts to collect what is looked at, for `end_watch`. `.None` if nobody wants to know.
+priv fn begin_watch() -> Option<u64> needs { ConfigFiles } {
+    let .Some(memory) = ConfigFiles.memory() else { return .None }
+    defer std.sync.Shared.release_mutex(move memory)
+    memory.with_mutex() { mut state => if state.depth == 0 { .None } else { .Some(begin_inputs(mut state)) } }
+}
+
+/// Adds what was looked at since `begin_watch` gave `start` to `inputs`.
+priv fn end_watch(start: Option<u64>, mut inputs: Vec<u32>) needs { ConfigFiles } {
+    let .Some(from) = start else { return }
+    let .Some(memory) = ConfigFiles.memory() else { return }
+    defer std.sync.Shared.release_mutex(move memory)
+    let seen = memory.with_mutex() { mut state => end_inputs(mut state, from) }
+    for input in seen { inputs.push(input) }
+}
+
+/// Counts `inputs` as looked at again, for something that is known from them.
+priv fn reuse_inputs(inputs: [u32]) needs { ConfigFiles } {
+    if inputs.is_empty() { return }
+    let .Some(memory) = ConfigFiles.memory() else { return }
+    defer std.sync.Shared.release_mutex(move memory)
+    memory.with_mutex() { mut state =>
+        for input in inputs { log_input(mut state, input) }
+    }
+}
+
+priv fn log_input(mut memory: ProjectMemory, input: u32) {
+    if memory.depth != 0 { memory.log.push(input) }
+}
+
+priv fn recall_path(mut memory: ProjectMemory, path: str) -> Option<Result<std.sys.Stat, std.sys.IoKind>> {
+    let .Some(at) = memory.paths.index_of_opt(path) else { return .None }
+    let known: view KnownPath = memory.paths.values_view()[at]
+    if known.epoch != memory.epoch { return .None }
+    let seen = known.seen
+    log_input(mut memory, 2 * at.to_u32())
+    .Some(seen)
+}
+
+/// Keeps what a look at `path` found just now.
+priv fn learn_path(mut memory: ProjectMemory, path: str, seen: Result<std.sys.Stat, std.sys.IoKind>) {
+    let index = memory.paths.index_of_opt(path)
+    if index is .Some(at) {
+        let before = memory.paths.values_view()[at].seen
+        let same = before == seen
+        let same_kind = match before {
+            .Ok(old) => seen is .Ok(now) && now.kind == old.kind,
+            .Err(old) => seen is .Err(now) && now == old,
+        }
+        if !same { memory.revision += 1 }
+        let epoch = memory.epoch
+        let revision = memory.revision
+        let paths = memory.paths.values_view_mut()
+        paths[at].seen = seen
+        paths[at].epoch = epoch
+        if !same { paths[at].changed = revision }
+        if !same_kind { paths[at].placed = revision }
+    } else {
+        memory.paths.insert(path.clone(), KnownPath {
+            seen, epoch: memory.epoch, placed: memory.revision, changed: memory.revision,
+        })
+    }
+    log_input(mut memory, 2 * (index ?? memory.paths.len() - 1).to_u32())
+}
+
+priv fn recall_target(mut memory: ProjectMemory, path: str) -> Option<Result<str, std.sys.IoKind>> {
+    log_input(mut memory, if memory.paths.index_of_opt(path) is .Some(at) { 2 * at.to_u32() } else { UNKNOWN_INPUT })
+    let .Some(known) = memory.targets.get_view(path) else { return .None }
+    if known.epoch == memory.epoch { .Some(known.target.clone()) } else { .None }
+}
+
+/// Keeps where `path` led just now. No fact says that it depends on that, so a change ends them all.
+priv fn learn_target(mut memory: ProjectMemory, path: str, target: Result<str, std.sys.IoKind>) {
+    if memory.targets.get_view(path) is .Some(known) && known.target != target {
+        memory.revision += 1
+        memory.era += 1
+        forget_facts(mut memory)
+    }
+    memory.targets.insert(path.clone(), KnownTarget { target: target.clone(), epoch: memory.epoch })
+}
+
+/// Logs that the contents of `path` count, which was looked up in this epoch.
+priv fn use_contents(path: str) needs { ConfigFiles } {
+    let .Some(memory) = ConfigFiles.memory() else { return }
+    defer std.sync.Shared.release_mutex(move memory)
+    memory.with_mutex() { mut state =>
+        let input = if state.paths.index_of_opt(path) is .Some(at) { 2 * at.to_u32() + 1 } else { UNKNOWN_INPUT }
+        log_input(mut state, input)
+    }
+}
+
+priv fn recall_links(memory: ProjectMemory) -> Option<Vec<OpenedLink>> {
+    if memory.links_epoch != memory.epoch || memory.links_buffers != memory.buffers { return .None }
+    .Some(memory.links.clone())
+}
+
+priv fn learn_links(mut memory: ProjectMemory, links: Vec<OpenedLink>) {
+    if memory.links != links {
+        memory.links = links.clone()
+        memory.buffers += 1
+        memory.era += 1
+    }
+    memory.links_epoch = memory.epoch
+    memory.links_buffers = memory.buffers
+}
+
+priv fn release_memory(move shared: Option<std.sync.Shared<std.sync.Mutex<ProjectMemory>>>) {
+    if move shared is .Some(memory) { std.sync.Shared.release_mutex(move memory) }
+}
+
+/// Starts to log what is looked at. Gives where in the log that begins, for `end_inputs`.
+priv fn begin_inputs(mut memory: ProjectMemory) -> u64 {
+    memory.depth += 1
+    memory.log.len()
+}
+
+/// What was looked at since `begin_inputs` gave `start`, each once.
+priv fn end_inputs(mut memory: ProjectMemory, start: u64) -> Vec<u32> {
+    let looks = memory.log.slice(start, memory.log.len())
+    looks.sort()
+    looks.dedup()
+    // Many looks are repeated, and this is kept for long.
+    let inputs = looks.slice(0, looks.len())
+    memory.depth -= 1
+    if memory.depth == 0 { memory.log.clear() }
+    inputs
+}
+
+/// A path to look at again, and whether where it leads counts as well.
+priv struct PathDoubt {
+    path: str,
+    is_link: bool,
+    is_missing: bool,
+}
+
+/// Those of `inputs` that were not looked at in this epoch.
+priv fn doubtful_inputs(memory: ProjectMemory, inputs: [u32]) -> Vec<PathDoubt> {
+    let found: Vec<PathDoubt> = []
+    for input in inputs {
+        if input == UNKNOWN_INPUT { continue }
+        let at = (input / 2).to_u64()
+        if memory.paths.values_view()[at].epoch != memory.epoch {
+            let path = memory.paths.keys_view()[at].clone()
+            let is_missing = memory.paths.values_view()[at].seen == .Err(.NotFound)
+            found.push(PathDoubt { is_link: memory.targets.contains(path), is_missing, path })
+        }
+    }
+    found
+}
+
+/// Whether all of `inputs`, each looked at in this epoch, are as they were at `revision`.
+priv fn inputs_hold(memory: ProjectMemory, inputs: [u32], revision: u64) -> bool {
+    for input in inputs {
+        if input == UNKNOWN_INPUT { return false }
+        let known: view KnownPath = memory.paths.values_view()[(input / 2).to_u64()]
+        if known.epoch != memory.epoch { return false }
+        if (if input % 2 == 1 { known.changed } else { known.placed }) > revision { return false }
+    }
+    true
+}
+
+/// Looks again at each of `doubts`. No result matters here: `Known` keeps them.
+priv fn look_again_at(memory: std.sync.Shared<std.sync.Mutex<ProjectMemory>>, doubts: [PathDoubt]) needs { std.sys.Fs } {
+    for doubt in doubts {
+        if doubt.is_missing && !doubt.is_link {
+            let folder = std.path.parent(doubt.path) ?? "/"
+            let _ = (try std.sys.Fs.stat(folder)).is_ok()
+            let still = memory.with_mutex() { mut state => is_still_missing(mut state, doubt.path, folder) }
+            if still { continue }
+            let _ = (try std.sys.Fs.stat(doubt.path)).is_ok()
+            memory.with_mutex() { mut state => vouch_missing(mut state, doubt.path, folder) }
+            continue
+        }
+        let _ = (try std.sys.Fs.stat(doubt.path)).is_ok()
+        if doubt.is_link { let _ = (try std.sys.Fs.resolve(doubt.path)).is_ok() }
+    }
+}
+
+/// What an answer came from, to tell later whether it still holds. Open documents are not part of it.
+priv struct SeenInputs {
+    /// As `ProjectMemory.log` has them.
+    inputs: Vec<u32> = [],
+    /// What `ProjectMemory` had when the answer was begun.
+    revision: u64 = 0,
+    era: u64 = 0,
+    /// Without a memory nothing can be told.
+    known: bool = false,
+}
+
+@derive(Copy)
+priv struct InputMark {
+    start: u64 = 0,
+    revision: u64 = 0,
+    era: u64 = 0,
+}
+
+/// Starts to note what is looked at. `seen_since` must follow, whatever comes of the answer.
+priv fn mark_inputs() -> InputMark needs { ConfigFiles } {
+    let .Some(memory) = ConfigFiles.memory() else { return InputMark {} }
+    defer std.sync.Shared.release_mutex(move memory)
+    memory.with_mutex() { mut state =>
+        let start = begin_inputs(mut state)
+        InputMark { start, revision: state.revision, era: state.era }
+    }
+}
+
+priv fn seen_since(mark: InputMark) -> SeenInputs needs { ConfigFiles } {
+    let .Some(memory) = ConfigFiles.memory() else { return SeenInputs {} }
+    defer std.sync.Shared.release_mutex(move memory)
+    let inputs = memory.with_mutex() { mut state => end_inputs(mut state, mark.start) }
+    SeenInputs { inputs, revision: mark.revision, era: mark.era, known: true }
+}
+
+/// The files whose contents changed since the answer that came from `seen`. `.None` if anything else
+/// did, or if that cannot be told.
+priv fn changed_files(documents: std.SecureMap<str, Document>, seen: SeenInputs) -> Option<Vec<str>>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    if !seen.known { return .None }
+    let .Some(memory) = ConfigFiles.memory() else { return .None }
+    defer std.sync.Shared.release_mutex(move memory)
+    let _ = opened_links(documents)
+    let doubts = memory.with_mutex() { mut state =>
+        if state.era == seen.era { doubtful_inputs(state, seen.inputs) } else { [] }
+    }
+    look_again_at(memory, doubts)
+    memory.with_mutex() { mut state => if state.era == seen.era { changed_since(state, seen) } else { .None } }
+}
+
+priv fn changed_since(memory: ProjectMemory, seen: SeenInputs) -> Option<Vec<str>> {
+    let changed: Vec<str> = []
+    for input in seen.inputs {
+        if input == UNKNOWN_INPUT { return .None }
+        let at = (input / 2).to_u64()
+        let known: view KnownPath = memory.paths.values_view()[at]
+        if known.epoch != memory.epoch || known.placed > seen.revision { return .None }
+        if input % 2 == 1 && known.changed > seen.revision { changed.push(memory.paths.keys_view()[at].clone()) }
+    }
+    .Some(changed)
+}
+
+/// Notes `seen` for an answer that is made from the earlier one.
+priv fn see_again(seen: SeenInputs) needs { ConfigFiles } {
+    let .Some(memory) = ConfigFiles.memory() else { return }
+    defer std.sync.Shared.release_mutex(move memory)
+    memory.with_mutex() { mut state => for input in seen.inputs { log_input(mut state, input) } }
+}

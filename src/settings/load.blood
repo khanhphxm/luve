@@ -19,9 +19,7 @@ priv fn load_project(
     root: str,
     path: str,
 ) -> ProjectSettings needs { std.sys.Fs, ConfigFiles } fails { SettingsError } {
-    let .Some(memo) = ConfigFiles.memo() else { return read_chain(documents, root, path)? }
-    defer std.sync.Shared.release_mutex(move memo)
-    let .Chain(found) = remembered(memo, documents, root, .Chain(path.clone())) else { assert false }
+    let .Chain(found) = config_answer(documents, root, .Chain(path.clone())) else { assert false }
     found?
 }
 
@@ -36,30 +34,24 @@ priv fn read_chain(
     let layers: Vec<ProjectLayer> = []
     let next = path.clone()
     loop {
-        if layers.any({ layer => layer.path == next }) {
-            fail .Cycle
-        }
         if layers.len() == MAX_SETTINGS_DEPTH {
             fail .Limit
         }
         let directory = std.path.parent(next) ?? "/"
-        let file = read_project(documents, root, directory, next)?
-        let base = inherited_path(root, directory, next, file)?
+        let file = read_project(documents, root, directory, next) catch {
+            SettingsError.Missing if !layers.is_empty() => fail extends_fault(root, layers[layers.len() - 1], "was not found"),
+            error => fail error,
+        }
         layers.push(ProjectLayer { path: next, directory, file })
-        let .Some(inherited) = base else { break }
-        next = inherited
+        let last: view ProjectLayer = layers[layers.len() - 1]
+        let .Some(target) = last.file.inherits.clone() else { break }
+        next = settings_path(root, last.directory, target)?
+        if layers.any({ layer => layer.path == next }) {
+            fail extends_fault(root, last, "leads back to a configuration that extends this one")
+        }
     }
     layers.reverse()
     ProjectSettings { layers }
-}
-
-/// How many directories a search keeps open. For those further up, it walks from the root again.
-priv const MAX_HELD_DIRECTORIES: u64 = 16
-
-/// A directory that a search has yet to look in, and the length of its path.
-priv linear struct HeldDirectory {
-    fd: std.os.Fd,
-    end: u64,
 }
 
 /// The path of the configuration that applies to the file at `path`, on disk or open. A directory
@@ -72,28 +64,9 @@ priv fn nearest_project(
     if path != root && !is_below(path, root) {
         fail .Outside
     }
-    let directory = if path == root { path.clone() } else { std.path.parent(path) ?? "/" }
-    if ConfigFiles.memo() is .Some(memo) {
-        defer std.sync.Shared.release_mutex(move memo)
-        return try { recall_upward(memo, documents, root, move directory)? } catch { e => fail settings_error(e) }
-    }
-    let held: Vec<HeldDirectory> = Vec.new_linear()
-    let found = try search_upward(documents, root, move directory, mut held)
-    Vec.drain_with(move held) { move above => close_held(move above) }
-    try { found? } catch { e => fail settings_error(e) }
-}
-
-/// As `search_upward`, but looks in each directory only once for all files below it.
-priv fn recall_upward(
-    memo: std.sync.Shared<std.sync.Mutex<ConfigMemo>>,
-    documents: std.SecureMap<str, Document>,
-    root: str,
-    move directory: str,
-) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
-    let current = move directory
+    let current = if path == root { path.clone() } else { std.path.parent(path) ?? "/" }
     loop {
-        let .Project(answer) = remembered(memo, documents, root, .Project(current.clone())) else { assert false }
-        let found = answer?
+        let found = try { project_of(documents, root, current)? } catch { e => fail settings_error(e) }
         if found.is_some() || current == root {
             return found
         }
@@ -101,65 +74,13 @@ priv fn recall_upward(
     }
 }
 
-/// Looks in `directory` and those above it, up to `root`. Leaves those it did not get to in `held`.
-priv fn search_upward(
-    documents: std.SecureMap<str, Document>,
-    root: str,
-    move directory: str,
-    mut held: Vec<HeldDirectory>,
-) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
-    let current = move directory
-    loop {
-        let on_disk = take_directory(root, current, mut held)?
-        defer close_opened(move on_disk)
-        let found = project_at(documents, on_disk, current)?
-        if found.is_some() || current == root {
-            return found
-        }
-        current = std.path.parent(current) ?? "/"
-    }
-}
-
-/// Opens `directory`, or takes it from `held` if the walk to one below it passed it. `.None` if it
-/// is not on disk.
-priv fn take_directory(root: str, directory: str, mut held: Vec<HeldDirectory>) -> Option<std.os.Fd>
+/// As `project_in`, but looks in each directory only once for all files below it.
+priv fn project_of(documents: std.SecureMap<str, Document>, root: str, directory: str) -> Option<str>
     needs { std.sys.Fs, ConfigFiles }
     fails { ConfigError }
 {
-    let last = held.pop_linear() catch {
-        std.NotFound { .. } => return hold_walk(root, directory, mut held)?,
-    }
-    if last.end == directory.len() {
-        let HeldDirectory { fd, .. } = move last
-        return .Some(move fd)
-    }
-    // The walk ended above `directory`.
-    held.push_linear(move last)
-    .None
-}
-
-/// Opens `directory`, and adds the nearest of those above it to `held`, the topmost first.
-priv fn hold_walk(root: str, directory: str, mut held: Vec<HeldDirectory>) -> Option<std.os.Fd>
-    needs { std.sys.Fs, ConfigFiles }
-    fails { ConfigError }
-{
-    let first = directory.len()
-    for _ in 0..MAX_HELD_DIRECTORIES {
-        let .Some(slash) = std.bytes.rfind_byte(directory[..first], '/') else { break }
-        first = slash
-    }
-    walk_directory(root, directory) { move fd, end =>
-        if end >= first {
-            held.push_linear(HeldDirectory { fd: move fd, end })
-        } else {
-            std.sys.Fs.close_quiet(move fd)
-        }
-    }?
-}
-
-priv fn close_held(move above: HeldDirectory) needs { std.sys.Fs } {
-    let HeldDirectory { fd, .. } = move above
-    std.sys.Fs.close_quiet(move fd)
+    let .Project(found) = config_answer(documents, root, .Project(directory.clone())) else { assert false }
+    found?
 }
 
 /// The configuration that `directory` itself holds.
@@ -168,22 +89,11 @@ priv fn project_in(
     root: str,
     directory: str,
 ) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
-    let on_disk = open_directory(root, directory)?
-    defer close_opened(move on_disk)
-    project_at(documents, on_disk, directory)?
-}
-
-/// As `project_in`, with `directory` already open if it is on disk.
-priv fn project_at(
-    documents: std.SecureMap<str, Document>,
-    on_disk: Option<std.os.Fd>,
-    directory: str,
-) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
     let prefix = if directory == "/" { "" } else { directory }
     let jsonc = "$prefix/${PROJECT_JSONC}"
     let json = "$prefix/${PROJECT_JSON}"
-    let has_jsonc = has_config(documents, on_disk, jsonc)?
-    let has_json = has_config(documents, on_disk, json)?
+    let has_jsonc = has_config(documents, root, jsonc)?
+    let has_json = has_config(documents, root, json)?
     if has_jsonc && has_json {
         fail .Ambiguous
     }
@@ -195,10 +105,10 @@ priv fn project_at(
 
 priv fn has_config(
     documents: std.SecureMap<str, Document>,
-    on_disk: Option<std.os.Fd>,
+    root: str,
     path: str,
 ) -> bool needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
-    let source = find_config(documents, on_disk, path)?
+    let source = find_config(documents, root, path)?
     let found = !(source is .Missing)
     close_source(move source)
     found
@@ -210,9 +120,7 @@ priv fn read_project(
     directory: str,
     path: str,
 ) -> ProjectFile needs { std.sys.Fs, ConfigFiles } fails { SettingsError } {
-    let on_disk = try { open_directory(root, directory)? } catch { e => fail settings_error(e) }
-    defer close_opened(move on_disk)
-    let source = try { find_config(documents, on_disk, path)? } catch { e => fail settings_error(e) }
+    let source = try { find_config(documents, root, path)? } catch { e => fail settings_error(e) }
     defer close_source(move source)
     try {
         let file = parse_project(documents, source, path.ends_with(".jsonc"))?
@@ -241,29 +149,16 @@ priv fn parse_project(
     }
 }
 
-/// The path that `file`, the configuration at `path`, extends. Never a link target or a URL: it is
-/// only ever opened as a file below `root`.
-priv fn inherited_path(root: str, directory: str, path: str, file: ProjectFile) -> Option<str>
-    fails { SettingsError }
-{
-    let .Some(target) = file.inherits else { return .None }
-    if !target.ends_with(".json") && !target.ends_with(".jsonc") {
-        let error: SettingsError = .Invalid {
-            message: "\"extends\" must be a relative path to a .json or .jsonc file",
-        }
-        fail in_project(error, root, path)
-    }
-    .Some(settings_path(root, directory, target)?)
+/// The error for what `layer` extends.
+priv fn extends_fault(root: str, layer: ProjectLayer, reason: str) -> SettingsError {
+    let problem = SettingProblem { message: "`${layer.file.inherits ?? ""}` $reason", place: layer.file.inherits_at }
+    .Invalid { problems: [problem], file: .Some(path_below(root, layer.path).to_owned()) }
 }
 
 /// Says which file is at fault, as it may be one that the nearest configuration only inherits.
 priv fn in_project(error: SettingsError, root: str, path: str) -> SettingsError {
     match error {
-        .Invalid { message, at, .. } => .Invalid {
-            message: message.clone(),
-            at,
-            file: .Some(path_below(root, path).to_owned()),
-        },
+        .Invalid { problems, .. } => .Invalid { problems: problems.clone(), file: .Some(path_below(root, path).to_owned()) },
         _ => error,
     }
 }
@@ -275,9 +170,7 @@ priv fn path_below(root: str, path: str) -> view str from { path } {
 
 priv fn settings_error(error: ConfigError) -> SettingsError {
     match error {
-        .Ambiguous => .Invalid {
-            message: "both ${PROJECT_JSONC} and ${PROJECT_JSON} exist in one directory",
-        },
+        .Ambiguous => invalid_setting("both ${PROJECT_JSONC} and ${PROJECT_JSON} exist in one directory"),
         .Limit => .Limit,
         _ => .Unavailable,
     }

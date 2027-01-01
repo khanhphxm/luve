@@ -31,14 +31,14 @@ priv struct InputSnapshot {
     root: str,
     /// `root` without symbolic links.
     physical: str = "",
-    /// Stands for the name and kind of everything below the root, where the root lies, and what the
-    /// shared inputs hold.
+    /// Stands for the name and kind of everything below the root, where the root lies and the links
+    /// below it lead, and what the shared inputs hold.
     structure: [u8; 32] = OVERSIZED,
     /// The directories, and the files whose contents matter, by path.
     entries: std.BTreeMap<str, InputEntry> = std.BTreeMap.new(),
     /// The paths of `entries`. `.None` for a file with several, as a later change may part them.
     paths: std.BTreeMap<std.sys.FileId, Option<str>> = std.BTreeMap.new(),
-    /// The symbolic links, in lower case. Nothing is known of what lies below them.
+    /// The symbolic links, in lower case. What lies below them goes by its real path.
     links: std.BTreeSet<str> = std.BTreeSet.new(),
     /// Whether everything could be read. If not, no analysis may be kept or reused.
     complete: bool = true,
@@ -101,10 +101,13 @@ priv fn scan_inputs(
         hash_text(mut hash, entry.name)
         let below = child_path(path, entry.name)
         if entry.kind == .Symlink {
+            let target = try std.sys.Fs.resolve(below)
+            hash.update(if target.is_ok() { "+" } else { "-" })
+            if target is .Ok(place) { hash_text(mut hash, place) }
             found.links.insert(std.text.ascii_lower_str(below))
         } else if entry.kind == .Dir && entry.name != ".git" {
             if depth == MAX_SOURCE_DEPTH { fail .Limit }
-            let opened = open_below(directory, below, true) catch {
+            let opened = open_physical(found.root, below, true) catch {
                 error => if error == .Limit { fail .Limit } else { .None },
             }
             let .Some(child) = move opened else {
@@ -116,7 +119,7 @@ priv fn scan_inputs(
             scan_inputs(mut found, mut hash, previous, child, below, depth + 1)?
         } else if role == .Tracked || role == .Shared {
             let kind: InputKind = if role == .Shared { .Shared } else { .Tracked }
-            let digest = scan_file(mut found, previous, directory, below, kind)?
+            let digest = scan_file(mut found, previous, below, kind)?
             if kind == .Shared {
                 hash.update(if digest.is_some() { "+" } else { "-" })
                 hash.update(digest ?? OVERSIZED)
@@ -126,15 +129,23 @@ priv fn scan_inputs(
     hash.update("e")
 }
 
-/// Adds the file at `path` in `parent`, and gives its digest.
+/// Adds the file at `path`, and gives its digest.
 priv fn scan_file(
     mut found: InputSnapshot,
     previous: Option<InputSnapshot>,
-    parent: std.os.Fd,
     path: str,
     kind: InputKind,
 ) -> Option<[u8; 32]> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
-    let opened = open_below(parent, path, false) catch {
+    // The stat says which file it is and when it last changed, so no other file can pass for it here.
+    if previous is .Some(earlier) && earlier.entries.get_view(path) is .Some(old) && old.confirmed && old.digest.is_some()
+        && old.kind == kind && old.stat.len <= MAX_SNAPSHOT_BYTES - found.bytes && (try std.sys.Fs.stat(path)) == .Ok(old.stat)
+    {
+        if old.stat.len <= MAX_INPUT_BYTES { found.bytes += old.stat.len }
+        let digest = old.digest
+        add_snapshot_entry(mut found, path, InputEntry { kind, stat: old.stat, digest, confirmed: true })
+        return digest
+    }
+    let opened = open_physical(found.root, path, false) catch {
         error => if error == .Limit { fail .Limit } else { .None },
     }
     let .Some(fd) = move opened else {
@@ -234,4 +245,39 @@ priv fn covers_lookup(inputs: InputSnapshot, path: str) -> bool {
         if folded.byte(at) == '/' && inputs.links.contains(folded[..at].clone()) { return false }
     }
     true
+}
+
+/// The tracked files whose contents `inputs` name, or `.None` if one of `inputs` is something that
+/// `snapshot` says nothing about, so that a change to it would go unnoticed.
+priv fn tracked_inputs(memory: ProjectMemory, inputs: [u32], snapshot: InputSnapshot) -> Option<std.BTreeSet<str>> {
+    let found: std.BTreeSet<str> = std.BTreeSet.new()
+    for input in inputs {
+        if input == UNKNOWN_INPUT { return .None }
+        let path = memory.paths.keys_view()[(input / 2).to_u64()].clone()
+        let known: view KnownPath = memory.paths.values_view()[(input / 2).to_u64()]
+        if !covers_lookup(snapshot, path) { return .None }
+        // The structure of the snapshot tells where each link leads.
+        if snapshot.links.contains(std.text.ascii_lower_str(path)) { continue }
+        if input % 2 == 0 || known.seen.is_err() { continue }
+        let .Some(entry) = snapshot.entries.get_view(path) else { return .None }
+        if entry.kind == .Tracked {
+            let _ = found.insert(path)
+        }
+    }
+    .Some(found)
+}
+
+/// Starts to log what is looked at, until `tracked_since`.
+priv fn log_from_now(memory: std.sync.Shared<std.sync.Mutex<ProjectMemory>>) -> u64 {
+    memory.with_mutex() { mut state => begin_inputs(mut state) }
+}
+
+/// `tracked_inputs` of all that was looked at since `log_from_now` gave `start`.
+priv fn tracked_since(
+    memory: std.sync.Shared<std.sync.Mutex<ProjectMemory>>, start: u64, snapshot: InputSnapshot,
+) -> Option<std.BTreeSet<str>> {
+    memory.with_mutex() { mut state =>
+        let inputs = end_inputs(mut state, start)
+        tracked_inputs(state, inputs, snapshot)
+    }
 }

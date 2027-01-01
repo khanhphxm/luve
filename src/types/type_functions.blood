@@ -1,0 +1,259 @@
+namespace luve
+
+@derive(Copy, Eq)
+priv enum TypeFunction {
+    KeyOf,
+    RawKeyOf,
+    Index,
+    RawGet,
+}
+
+/// A use of a built-in type function. `ty` is a placeholder until `subject` and `key` are known.
+@derive(Copy)
+priv struct TypeReduction {
+    function: TypeFunction,
+    /// The `TypeName` in the source.
+    node: Node,
+    subject: TypeId,
+    key: Option<TypeId>,
+    ty: TypeId,
+    fault: Option<ReductionFault> = .None,
+}
+
+@derive(Copy)
+priv enum ReductionFault {
+    /// The type holds something other than tables.
+    NoKeys,
+    /// Not every table in the type has the key.
+    NoProperty,
+}
+
+@derive(Copy)
+priv enum Reduced {
+    Done(TypeId),
+    Waiting(u32),
+    /// The answer depends on a generic, a class, or something that inference does not know.
+    Unknown,
+    Fault(ReductionFault),
+}
+
+priv fn type_function(name: [u8]) -> Option<TypeFunction> {
+    if name == b"keyof" { return .Some(.KeyOf) }
+    if name == b"rawkeyof" { return .Some(.RawKeyOf) }
+    if name == b"index" { return .Some(.Index) }
+    if name == b"rawget" { .Some(.RawGet) } else { .None }
+}
+
+/// The placeholder for `node`, whose `TypeArguments` are `list`. An argument comes before the
+/// function that takes it in `store.reductions`.
+priv fn read_reduction(mut store: TypeStore, document: Document, node: Node, list: Node, function: TypeFunction, depth: u64) -> Option<TypeId> {
+    let count: u32 = if function is .KeyOf | .RawKeyOf { 1 } else { 2 }
+    if list.kind != .TypeArguments || list.child_count != count { return .None }
+    let file = parsed_file(document)
+    let subject = read_single(mut store, document, child_at(file, list, 0), depth)?
+    let key: Option<TypeId> = if count == 2 { .Some(read_single(mut store, document, child_at(file, list, 1), depth)?) } else { .None }
+    let ty = add_type(mut store, .Unavailable)
+    store.reductions.push(TypeReduction { function, node, subject, key, ty })
+    .Some(ty)
+}
+
+/// Gives each placeholder from index `start` on its type. One with a `typeof` waits for the solver,
+/// since later code can still add fields to the table that it names.
+priv fn open_reductions(mut facts: Inference, document: Document, start: u64) {
+    for i in start..facts.types.store.reductions.len() {
+        let ty = facts.types.store.reductions[i].ty
+        match reduced_type(mut facts, document, i.to_u32()) {
+            .Done(found) => facts.types.store.nodes[ty.raw.to_u64()] = facts.types.store.nodes[found.raw.to_u64()],
+            .Waiting(_) => {
+                let task = facts.solver.tasks.len().to_u32()
+                facts.solver.tasks.push(CallTask { work: .Value { target: ty, operation: .Reduce(i.to_u32()) } })
+                facts.types.store.nodes[ty.raw.to_u64()] = .Pending(task)
+            }
+            .Unknown | .Fault(_) => {}
+        }
+    }
+}
+
+/// The result of the function at `index`. Notes in it why there is none.
+priv fn reduced_type(mut facts: Inference, document: Document, index: u32) -> Reduced {
+    let at = index.to_u64()
+    let use = facts.types.store.reductions[at]
+    let tables: Vec<TypeId> = []
+    let result = match reduction_tables(mut facts, document, use.subject, mut tables, 0) {
+        .Done(_) => if use.key is .Some(key) {
+            indexed_type(mut facts, document, tables, key, use.function == .RawGet)
+        } else {
+            key_type(mut facts, document, tables, use.function == .RawKeyOf)
+        },
+        other => other,
+    }
+    if result is .Fault(fault) { facts.types.store.reductions[at].fault = .Some(fault) }
+    result
+}
+
+/// Adds the tables that `ty` is a union of, with their metatables.
+priv fn reduction_tables(mut facts: Inference, document: Document, ty: TypeId, mut tables: Vec<TypeId>, depth: u64) -> Reduced {
+    if depth == MAX_TYPE_DEPTH || !spend_members(mut facts, 1) { return .Unknown }
+    let open = opened_context(mut facts, document, ty)
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        .Pending(task) => .Waiting(task),
+        .Table(_) | .Metatable(_) => {
+            tables.push(open)
+            .Done(open)
+        }
+        .Union(join) => {
+            for i in 0..facts.types.store.joins.at(join.to_u64()).len() {
+                let member = facts.types.store.joins.at(join.to_u64())[i]
+                let part = reduction_tables(mut facts, document, member, mut tables, depth + 1)
+                if !(part is .Done(_)) { return part }
+            }
+            .Done(open)
+        }
+        .Primitive(.Any | .Never) | .Unavailable | .Named(_) | .Applied(_) | .Inferred(_) | .Operation(_) | .Intersection(_)
+            | .Extern(_) | .Negation(_) | .Suppressed(_) => .Unknown,
+        .Primitive(_) | .StringLiteral(_) | .BooleanLiteral(_) | .Optional(_) | .Function(_) => .Fault(.NoKeys),
+    }
+}
+
+/// What a lookup by any key can reach in a table: its own fields, then those of each `__index` table.
+/// Returns why if some part is not known.
+priv fn reduction_layers(mut facts: Inference, document: Document, table: TypeId, raw: bool, mut layers: Vec<u32>) -> Reduced {
+    let at = table
+    for _ in 0..MAX_TYPE_DEPTH {
+        let base = at
+        let next: Option<TypeId> = .None
+        if meta_parts(facts.types, at) is .Some(parts) {
+            base = opened_context(mut facts, document, parts.base)
+            if !raw {
+                match meta_field(mut facts, document, parts.meta, b"__index") {
+                    .Found(ty) => next = .Some(opened_context(mut facts, document, ty)),
+                    .Absent => {}
+                    .Waiting(ty) => return if blocked(facts.types.store, ty) is .Some(task) { .Waiting(task) } else { .Unknown },
+                    _ => return .Unknown,
+                }
+            }
+        }
+        if blocked(facts.types.store, base) is .Some(task) { return .Waiting(task) }
+        let .Table(own) = facts.types.store.nodes[base.raw.to_u64()] else { return .Unknown }
+        layers.push(own)
+        let .Some(parent) = next else { return .Done(table) }
+        if blocked(facts.types.store, parent) is .Some(task) { return .Waiting(task) }
+        // A function can answer for any key.
+        if !(facts.types.store.nodes[parent.raw.to_u64()] is .Table(_) | .Metatable(_)) { return .Unknown }
+        if parent == at { return .Done(table) }
+        at = parent
+    }
+    .Unknown
+}
+
+/// The keys that all of `tables` have.
+priv fn key_type(mut facts: Inference, document: Document, tables: [TypeId], raw: bool) -> Reduced {
+    let common: Vec<TypeId> = []
+    let any_string = false
+    let first = true
+    for table in tables {
+        let layers: Vec<u32> = []
+        let known = reduction_layers(mut facts, document, table, raw, mut layers)
+        if !(known is .Done(_)) { return known }
+        let names: Vec<TypeId> = []
+        let open = false
+        for layer in layers {
+            for i in 0..facts.types.store.tables.at(layer.to_u64()).len() {
+                match facts.types.store.tables.at(layer.to_u64())[i].key {
+                    .Name(token) => {
+                        let taken = names.any({ other =>
+                            if facts.types.store.nodes[other.raw.to_u64()] is .StringLiteral(own) {
+                                same_type_field(facts.types.store, document, own, token)
+                            } else { false }
+                        })
+                        if !taken { names.push(add_type(mut facts.types.store, .StringLiteral(token))) }
+                    }
+                    .Index(ty) => {
+                        let key = opened_context(mut facts, document, ty)
+                        if blocked(facts.types.store, key) is .Some(task) { return .Waiting(task) }
+                        if facts.types.store.nodes[key.raw.to_u64()] == TypeNode.Primitive(.String) { open = true } else { names.push(key) }
+                    }
+                    .Array => names.push(primitive_type(mut facts.types.store, .Number)),
+                }
+            }
+        }
+        if open {
+            // Every name is one of its keys.
+            if first { any_string = true }
+        } else if first || any_string {
+            common = move names
+            any_string = false
+        } else {
+            common.retain { own => names.any({ other => same_reduced_key(facts.types.store, document, own, other) }) }
+        }
+        first = false
+    }
+    if any_string { return .Done(primitive_type(mut facts.types.store, .String)) }
+    if common.is_empty() { return .Done(primitive_type(mut facts.types.store, .Never)) }
+    .Done(union_of(mut facts.types.store, move common))
+}
+
+priv fn same_reduced_key(store: TypeStore, document: Document, a: TypeId, b: TypeId) -> bool {
+    if store.nodes[a.raw.to_u64()] is .StringLiteral(x) && store.nodes[b.raw.to_u64()] is .StringLiteral(y) {
+        return same_type_field(store, document, x, y)
+    }
+    let fuel = MAX_TYPE_DEPTH
+    same_type(store, a, b, mut fuel)
+}
+
+/// The union of what all of `tables` hold for every member of `key`.
+priv fn indexed_type(mut facts: Inference, document: Document, tables: [TypeId], key: TypeId, raw: bool) -> Reduced {
+    let keys: Vec<TypeId> = []
+    let open = opened_context(mut facts, document, key)
+    if blocked(facts.types.store, open) is .Some(task) { return .Waiting(task) }
+    if facts.types.store.nodes[open.raw.to_u64()] is .Union(join) {
+        for i in 0..facts.types.store.joins.at(join.to_u64()).len() {
+            let member = facts.types.store.joins.at(join.to_u64())[i]
+            keys.push(opened_context(mut facts, document, member))
+        }
+    } else { keys.push(open) }
+    let found: Vec<TypeId> = []
+    for table in tables {
+        let layers: Vec<u32> = []
+        let known = reduction_layers(mut facts, document, table, raw, mut layers)
+        if !(known is .Done(_)) { return known }
+        for wanted in keys {
+            if blocked(facts.types.store, wanted) is .Some(task) { return .Waiting(task) }
+            if !(facts.types.store.nodes[wanted.raw.to_u64()] is .Primitive(.Nil | .Boolean | .Number | .String) | .StringLiteral(_) | .BooleanLiteral(_)) {
+                return .Unknown
+            }
+            let value = keyed_value(mut facts, document, layers, wanted)
+            // `rawget` can be asked for anything, and then gives nil.
+            if raw && value is .Fault(_) { value = .Done(primitive_type(mut facts.types.store, .Nil)) }
+            let .Done(ty) = value else { return value }
+            if blocked(facts.types.store, ty) is .Some(task) { return .Waiting(task) }
+            if !found.contains(ty) { found.push(ty) }
+        }
+    }
+    if found.is_empty() { return .Unknown }
+    .Done(union_of(mut facts.types.store, move found))
+}
+
+/// What the first of `layers` that takes `key` holds for it.
+priv fn keyed_value(mut facts: Inference, document: Document, layers: [u32], key: TypeId) -> Reduced {
+    let name: Option<u32> = if facts.types.store.nodes[key.raw.to_u64()] is .StringLiteral(token) { .Some(token) } else { .None }
+    for layer in layers {
+        let indexer: Option<TypeField> = .None
+        for i in 0..facts.types.store.tables.at(layer.to_u64()).len() {
+            let field = facts.types.store.tables.at(layer.to_u64())[i]
+            if !(field.key is .Name(_)) {
+                indexer = .Some(field)
+            } else if name is .Some(token) && field.key is .Name(own) && same_type_field(facts.types.store, document, own, token) {
+                return .Done(field.value)
+            }
+        }
+        let .Some(field) = indexer else { continue }
+        let taken = if field.key is .Index(ty) { ty } else { primitive_type(mut facts.types.store, .Number) }
+        match subtype(facts.types, document, key, taken, mut facts.budget).relation {
+            .Yes => return .Done(field.value),
+            .No => {}
+            .Undetermined => return .Unknown,
+        }
+    }
+    .Fault(.NoProperty)
+}

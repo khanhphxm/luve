@@ -1,8 +1,14 @@
 namespace luve
 
-/// How long to wait between two looks at the project.
+/// How long to wait between two looks at the project if the system does not report changes.
 priv const WATCH_INTERVAL_MS: i64 = 500
-/// How many looks a project that keeps changing may put a report off for.
+/// How long to wait for a report of the system before looking all the same, in case one was lost.
+priv const SAFETY_INTERVAL_MS: u64 = 15_000
+/// How long the system must report nothing for a burst of changes to be over.
+priv const QUIET_MS: u64 = 20
+/// How long changes that do not stop may put a report off for.
+priv const MAX_BURST_MS: u64 = 2_000
+/// Without reports of the system, how many looks a project that keeps changing may put a report off for.
 priv const MAX_SETTLING_LOOKS: u64 = 10
 
 /// What the project looked like when it was last looked at.
@@ -12,6 +18,19 @@ priv struct InputWatch {
     output: Option<std.sys.FileId>,
     /// `.None` if the project was gone or too large.
     seen: Option<InputSnapshot>,
+}
+
+/// Goes on with `root` instead, if that is another directory: settings that come or go can move the project.
+priv fn follow_root(mut watch: InputWatch, mut hints: ChangeHints, root: str) needs { std.sys.Fs, ConfigFiles } {
+    if watch.root == root { return }
+    let opened = open_hints(root, hints.wanted)
+    let .Ok(seen) = try snapshot_inputs(root, .None) else {
+        close_hints(move opened)
+        return
+    }
+    close_hints(std.mem.replace(mut hints, move opened))
+    watch.root = root.clone()
+    watch.seen = .Some(move seen)
 }
 
 /// Starts to watch what lies below `root`. Must be called before the first analysis, so that a change
@@ -25,26 +44,116 @@ priv fn watch_inputs(root: str, output: Option<str>) -> InputWatch
     InputWatch { root: root.clone(), output: directory, seen: .Some(snapshot_inputs(root, .None)?) }
 }
 
+/// Tells when to look at the project again. What changed is only ever taken from a look.
+priv linear struct ChangeHints {
+    /// `.None` if the system cannot say.
+    events: Option<watch.Watch>,
+    /// Whether to ask it at all.
+    wanted: bool,
+}
+
+/// Must be called before the first look, so that no change falls between the two. Without `events`, hints
+/// only come from the clock.
+priv fn open_hints(root: str, events: bool) -> ChangeHints needs { std.sys.Fs } {
+    if !events { return ChangeHints { events: .None, wanted: events } }
+    let config = watch.Config.new()
+    config.ignore.push(".git")
+    config.coalesce_ms = QUIET_MS
+    let .Ok(opened) = try watch.Watch.open(move config) else { return ChangeHints { events: .None, wanted: events } }
+    if opened.attach(root).is_none() {
+        watch.Watch.close(move opened)
+        return ChangeHints { events: .None, wanted: events }
+    }
+    ChangeHints { events: .Some(move opened), wanted: events }
+}
+
+priv fn close_hints(move hints: ChangeHints) needs { std.sys.Fs } {
+    let ChangeHints { events, .. } = move hints
+    match move events {
+        .Some(opened) => watch.Watch.close(move opened),
+        .None => {},
+    }
+}
+
+/// Waits until the project may have changed, and then for the end of the burst, as an editor or a checkout
+/// may write many files.
+priv fn await_hint(mut hints: ChangeHints) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let hint = hint_within(mut hints, SAFETY_INTERVAL_MS)
+    while hint == .Irrelevant { hint = hint_within(mut hints, SAFETY_INTERVAL_MS) }
+    if hint == .Relevant {
+        for _ in 0..MAX_BURST_MS / QUIET_MS {
+            if hint_within(mut hints, QUIET_MS) != .Relevant { break }
+        }
+    }
+    if hint == .Unknown { std.sys.Clock.sleep(std.time.millis(WATCH_INTERVAL_MS)) }
+}
+
+@derive(Copy, Eq)
+priv enum Hint {
+    Relevant,
+    /// Only files that no analysis reads were written.
+    Irrelevant,
+    Nothing,
+    /// The system does not say.
+    Unknown,
+}
+
+priv fn hint_within(mut hints: ChangeHints, wait_ms: u64) -> Hint needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    match move std.mem.replace(mut hints.events, .None) {
+        .None => .Unknown,
+        .Some(opened) => {
+            let batch: Vec<watch.Event> = []
+            let lost: Vec<watch.Overflow> = []
+            let waited = try opened.next_batch(mut batch, wait_ms)
+            let _ = opened.take_overflow(mut lost)
+            // After it was moved or lost, the directory may be reported on no longer.
+            if waited.is_err() || opened.count() == 0 {
+                watch.Watch.close(move opened)
+                return .Unknown
+            }
+            // Puts it back in the place of the `.None` from above.
+            close_hints(ChangeHints { events: std.mem.replace(mut hints.events, .Some(move opened)), wanted: false })
+            if !lost.is_empty() { return .Relevant }
+            if batch.is_empty() { return .Nothing }
+            if batch.any({ event => may_matter(event) }) { .Relevant } else { .Irrelevant }
+        }
+    }
+}
+
+/// A new name matters even if the file does not, because it may be a directory.
+priv fn may_matter(event: watch.Event) -> bool {
+    if event.kind != .Update { return true }
+    let directory = std.path.parent(event.path) ?? "/"
+    input_role(directory, std.path.file_name_view(event.path) ?? "") is .Tracked | .Shared
+}
+
 /// Returns once the project is not what it was when this last returned, or when the watch began, and
 /// has stopped changing. Compares contents, so a file that is only touched does not count, except for
 /// one written since then and before this is called: what the analysis in between read is unknown.
-priv fn await_change(mut watch: InputWatch) needs { std.sys.Fs, std.sys.Clock, ConfigFiles } {
+/// The result is whether such a write was to more than tracked files.
+priv fn await_change(mut watch: InputWatch, mut hints: ChangeHints) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc, ConfigFiles }
+{
     let next = look_again(watch)
-    let changed = !same_look(watch.seen, next) || !untouched(watch, next)
+    let disturbed = !untouched(watch, next, false)
+    let changed = !same_look(watch.seen, next) || !untouched(watch, next, true)
     while !changed {
         watch.seen = move next
-        std.sys.Clock.sleep(std.time.millis(WATCH_INTERVAL_MS))
+        await_hint(mut hints)
         next = look_again(watch)
         changed = !same_look(watch.seen, next)
     }
-    // Until two looks in a row agree, as an editor or a checkout may write many files.
-    for _ in 0..MAX_SETTLING_LOOKS {
-        watch.seen = move next
-        std.sys.Clock.sleep(std.time.millis(WATCH_INTERVAL_MS))
-        next = look_again(watch)
-        if same_look(watch.seen, next) { break }
+    if hints.events.is_none() {
+        // Nobody says when a burst is over, so wait until two looks in a row agree.
+        for _ in 0..MAX_SETTLING_LOOKS {
+            watch.seen = move next
+            std.sys.Clock.sleep(std.time.millis(WATCH_INTERVAL_MS))
+            next = look_again(watch)
+            if same_look(watch.seen, next) { break }
+        }
     }
     watch.seen = move next
+    disturbed
 }
 
 priv fn look_again(watch: InputWatch) -> Option<InputSnapshot> needs { std.sys.Fs, ConfigFiles } {
@@ -55,9 +164,36 @@ priv fn same_look(left: Option<InputSnapshot>, right: Option<InputSnapshot>) -> 
     if left is .Some(known) { right is .Some(found) && same_inputs(known, found) } else { right.is_none() }
 }
 
-priv fn untouched(watch: InputWatch, next: Option<InputSnapshot>) -> bool {
+/// Whether nothing was written since the last look. Tracked files only count if `tracked`.
+priv fn untouched(watch: InputWatch, next: Option<InputSnapshot>, tracked: bool) -> bool {
     if watch.seen is .Some(known) && next is .Some(found) {
-        return undisturbed(known, found, true, watch.output)
+        return undisturbed(known, found, tracked, watch.output)
     }
     true
+}
+
+/// What one round of a watch leaves for the next.
+priv struct WatchedAnalysis {
+    analyzer: Analyzer,
+    /// The reports of the last round, and the look that they are for.
+    cache: AnalysisCache,
+}
+
+/// Brings `kept` from the look that it is for to `now`. `.None` if more than the contents of tracked
+/// files differs, as then every file may have another report.
+priv fn carry_over(move kept: WatchedAnalysis, now: InputSnapshot) -> Option<WatchedAnalysis> {
+    let before: view InputSnapshot = kept.cache.inputs
+    if !before.complete || !now.complete || before.structure != now.structure { return .None }
+    let written: std.BTreeSet<str> = std.BTreeSet.new()
+    now.entries.for_each { path, entry =>
+        if entry.kind == .Tracked && !same_entry_stat(entry, before, path) { let _ = written.insert(path.clone()) }
+    }
+    let stale: Vec<str> = []
+    kept.cache.reports.for_each { path, report =>
+        if written.contains(path) || report.inputs.any({ input => written.contains(input) }) { stale.push(path.clone()) }
+    }
+    for path in stale { let _ = kept.cache.reports.remove(path) }
+    written.for_each { path => changed_input(mut kept.analyzer.server.types.solved, path) }
+    kept.analyzer.remaining = MAX_SEARCH_BYTES
+    .Some(move kept)
 }

@@ -13,31 +13,53 @@ priv const ROOMY: Option<VolumeRoom> = .Some(VolumeRoom { unit_bytes: 4096, unit
 priv fn replaced_with(move file: SourceFile, text: str) -> FileReplacement {
     let bytes = std.bytes.Bytes.new()
     bytes.push_str(text)
-    FileReplacement { file, bytes }
+    FileReplacement { file, bytes, open: .None }
 }
 
 priv fn read_files_to_replace(cwd: str, paths: [str]) -> Vec<SourceFile>
     needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks }
     fails { CommandError }
 {
-    let found = find_files_to_replace(cwd, paths)
-    let read = [open_source_file(file.name, file.path, .ReadWriteNoFollow)? for file in found.files]
+    let FormatSelection { files: named, refusal, .. } = select_to_format(cwd, cwd, paths)
+    let found = files_to_replace(move named, move refusal)
+    let read: Vec<SourceFile> = []
+    for file in found.files {
+        let (text, fd) = open_to_replace(file.name, file.path)?
+        std.sys.Fs.close_quiet(move fd)
+        read.push(text)
+    }
     if found.refusal is .Some(error) {
         fail error
     }
     read
 }
 
+/// `replaced_with` for each of the files. They are still open since they were read if `keep_open`.
+priv fn all_replaced_with(move files: Vec<SourceFile>, text: str, keep_open: bool) -> Vec<FileReplacement>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let replacements: Vec<FileReplacement> = []
+    for file in move files {
+        let change = replaced_with(file, text)
+        if keep_open {
+            change.open = .Some(std.os.into_raw(std.sys.Fs.open(change.file.path, .ReadWriteNoFollow)?))
+        }
+        replacements.push(change)
+    }
+    replacements
+}
+
 /// Reads `a.luau` and `b.luau` in `base`, as `old a` and `old b`, to be replaced with `new a` and `new b`.
-priv fn two_replacements(base: str) -> Vec<FileReplacement>
+priv fn two_replacements(base: str, keep_open: bool) -> Vec<FileReplacement>
     needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks }
-    fails { std.sys.IoError, std.NotFound, CommandError }
+    fails { std.sys.IoError, CommandError }
 {
     let replacements: Vec<FileReplacement> = []
     for name in ["a", "b"] {
         std.sys.write_text("$base/$name.luau", "old $name")?
         let files = read_files_to_replace(base, ["$name.luau"])?
-        replacements.push(replaced_with(files.pop()?, "new $name"))
+        replacements.append_move(all_replaced_with(move files, "new $name", keep_open)?)
     }
     replacements
 }
@@ -92,21 +114,23 @@ test "a text that is not shorter goes into the same file, and a shorter one into
         let temp = std.r#test.TempDir.with_prefix("cli")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let base = temp.path()
-        for (old, new, same_file) in [
-            ("old", "new, and longer", true),
-            ("old", "new", true),
-            ("", "new", true),
-            ("old, and longer", "new", false),
-            ("old", "", false),
-        ] {
-            std.sys.write_text("$base/a.luau", old)?
-            set_mode("$base/a.luau", 0o666)?
-            let id = std.sys.Fs.lstat("$base/a.luau")?.file_id()
-            replace_files([replaced_with(file, new) for file in move read_files_to_replace(base, ["a.luau"])?])?
-            assert texts_in(base)? == "a.luau=$new"
-            let stat = std.sys.Fs.lstat("$base/a.luau")?
-            assert (stat.file_id() == id) == same_file
-            assert stat.mode.to_u32() & 0o777 == 0o666
+        for keep_open in [false, true] {
+            for (old, new, same_file) in [
+                ("old", "new, and longer", true),
+                ("old", "new", true),
+                ("", "new", true),
+                ("old, and longer", "new", false),
+                ("old", "", false),
+            ] {
+                std.sys.write_text("$base/a.luau", old)?
+                set_mode("$base/a.luau", 0o666)?
+                let id = std.sys.Fs.lstat("$base/a.luau")?.file_id()
+                replace_files(all_replaced_with(move read_files_to_replace(base, ["a.luau"])?, new, keep_open)?)?
+                assert texts_in(base)? == "a.luau=$new"
+                let stat = std.sys.Fs.lstat("$base/a.luau")?
+                assert (stat.file_id() == id) == same_file
+                assert stat.mode.to_u32() & 0o777 == 0o666
+            }
         }
     }
 }
@@ -200,29 +224,31 @@ test "a write that stops halfway puts the old text back, or says that the file i
         defer std.r#test.TempDir.close_quiet(move temp)
         let base = temp.path()
         let real = std.sys.Fs.resolve(base)?
-        for (faults, reason, left) in [
-            (FileFaults { writes: 1 }, "No space left on device", "old"),
-            // The old text does not fit either, but what is past that place never changed.
-            (FileFaults { capacity: 2 }, "No space left on device", "old"),
-            (
-                FileFaults { writes: 2 },
-                "No space left on device; its old text could not be put back, so it is damaged",
-                "oew",
-            ),
-            (
-                FileFaults { close: true },
-                "No space left on device, after its new text was written, so it may be damaged",
-                "new, and longer",
-            ),
-        ] {
-            std.sys.write_text("$base/a.luau", "old")?
-            let files = read_files_to_replace(base, ["a.luau"])?
-            let replacements = [replaced_with(file, "new, and longer") for file in move files]
-            let shared = std.sync.Shared.new(std.sync.Mutex.new(faults.clone()))
-            defer std.sync.Shared.release_mutex(move shared)
-            let error = provide { std.sys.Fs.Failing(shared) } { replacing_error(replacements) }
-            assert error == "$real/a.luau: $reason"
-            assert texts_in(base)? == "a.luau=$left"
+        for keep_open in [false, true] {
+            for (faults, reason, left) in [
+                (FileFaults { writes: 1 }, "No space left on device", "old"),
+                // The old text does not fit either, but what is past that place never changed.
+                (FileFaults { capacity: 2 }, "No space left on device", "old"),
+                (
+                    FileFaults { writes: 2 },
+                    "No space left on device; its old text could not be put back, so it is damaged",
+                    "oew",
+                ),
+                (
+                    FileFaults { close: true },
+                    "No space left on device, after its new text was written, so it may be damaged",
+                    "new, and longer",
+                ),
+            ] {
+                std.sys.write_text("$base/a.luau", "old")?
+                let files = read_files_to_replace(base, ["a.luau"])?
+                let replacements = all_replaced_with(move files, "new, and longer", keep_open)?
+                let shared = std.sync.Shared.new(std.sync.Mutex.new(faults.clone()))
+                defer std.sync.Shared.release_mutex(move shared)
+                let error = provide { std.sys.Fs.Failing(shared) } { replacing_error(replacements) }
+                assert error == "$real/a.luau: $reason"
+                assert texts_in(base)? == "a.luau=$left"
+            }
         }
     }
 }
@@ -233,19 +259,21 @@ test "what another program saves while the new text is staged is kept" {
         defer std.r#test.TempDir.close_quiet(move temp)
         let base = temp.path()
         let real = std.sys.Fs.resolve(base)?
-        // The files are replaced in this order, and `a.luau` is the only one that is staged. The other
-        // one is written over in place.
-        for (saved, before) in [("a.luau", ""), ("b.luau", "\nluve: already replaced: $real/a.luau")] {
-            std.sys.write_text("$base/a.luau", "old, and longer")?
-            std.sys.write_text("$base/b.luau", "old")?
-            let files = read_files_to_replace(base, ["a.luau", "b.luau"])?
-            let replacements = [replaced_with(file, "new") for file in move files]
-            let faults = std.sync.Shared.new(std.sync.Mutex.new(FileFaults { save: .Some(("$base/$saved", "own")) }))
-            defer std.sync.Shared.release_mutex(move faults)
-            let error = provide { std.sys.Fs.Failing(faults) } { replacing_error(replacements) }
-            assert error == "$real/$saved: changed while the command ran, so it is not replaced$before"
-            assert std.sys.Fs.read_text("$base/$saved")? == "own"
-            assert std.sys.Fs.list(base)?.len() == 2
+        for keep_open in [false, true] {
+            // The files are replaced in this order, and `a.luau` is the only one that is staged. The other
+            // one is written over in place.
+            for (saved, before) in [("a.luau", ""), ("b.luau", "\nluve: already replaced: $real/a.luau")] {
+                std.sys.write_text("$base/a.luau", "old, and longer")?
+                std.sys.write_text("$base/b.luau", "old")?
+                let files = read_files_to_replace(base, ["a.luau", "b.luau"])?
+                let replacements = all_replaced_with(move files, "new", keep_open)?
+                let faults = std.sync.Shared.new(std.sync.Mutex.new(FileFaults { save: .Some(("$base/$saved", "own")) }))
+                defer std.sync.Shared.release_mutex(move faults)
+                let error = provide { std.sys.Fs.Failing(faults) } { replacing_error(replacements) }
+                assert error == "$real/$saved: changed while the command ran, so it is not replaced$before"
+                assert std.sys.Fs.read_text("$base/$saved")? == "own"
+                assert std.sys.Fs.list(base)?.len() == 2
+            }
         }
     }
 }
@@ -259,18 +287,20 @@ test "a save during the write leaves one whole text, and is not mixed with the n
         let real = std.sys.Fs.resolve(base)?
         let save: Option<(str, str)> = .Some((path.clone(), "the editor's own save"))
         let changed = "$real/a.luau: changed while the command ran, so it is not replaced"
-        for (faults, said, left) in [
-            (FileFaults { save_before_write: save.clone() }, "replaced", "new"),
-            (FileFaults { save_after_write: save.clone() }, changed, "the editor's own save"),
-        ] {
-            std.sys.write_text(path, "old")?
-            let files = read_files_to_replace(base, ["a.luau"])?
-            let replacements = [replaced_with(file, "new") for file in move files]
-            let shared = std.sync.Shared.new(std.sync.Mutex.new(faults.clone()))
-            defer std.sync.Shared.release_mutex(move shared)
-            let result = provide { std.sys.Fs.Failing(shared) } { replacing_error(replacements) }
-            assert std.sys.Fs.read_text(path)? == left
-            assert result == said
+        for keep_open in [false, true] {
+            for (faults, said, left) in [
+                (FileFaults { save_before_write: save.clone() }, "replaced", "new"),
+                (FileFaults { save_after_write: save.clone() }, changed.clone(), "the editor's own save"),
+            ] {
+                std.sys.write_text(path, "old")?
+                let files = read_files_to_replace(base, ["a.luau"])?
+                let replacements = all_replaced_with(move files, "new", keep_open)?
+                let shared = std.sync.Shared.new(std.sync.Mutex.new(faults.clone()))
+                defer std.sync.Shared.release_mutex(move shared)
+                let result = provide { std.sys.Fs.Failing(shared) } { replacing_error(replacements) }
+                assert std.sys.Fs.read_text(path)? == left
+                assert result == said
+            }
         }
     }
 }
@@ -283,12 +313,10 @@ test "a file that would not be replaced as expected is refused before anything i
         std.sys.write_text("$base/a.luau", "old")?
         std.sys.write_text("$base/linked.luau", "old")?
         std.sys.write_text("$base/fixed.luau", "old")?
-        std.sys.Fs.make_dir_all("$base/dir")?
         std.sys.Fs.symlink("$base/a.luau", "$base/link.luau")?
         std.sys.Fs.link_os(std.path.OsPath.from_str("$base/linked.luau"), std.path.OsPath.from_str("$base/second.luau"))?
         set_mode("$base/fixed.luau", 0o444)?
         for (path, reason) in [
-            ("dir", "is a directory"),
             ("link.luau", "is a symbolic link; name the file it leads to"),
             ("second.luau", "has several hard links, so it is not replaced"),
             ("fixed.luau", "Permission denied"),
@@ -315,34 +343,36 @@ test "if one file changed since it was read, none is replaced" {
         let stale = "$base/b.luau"
         let reason = "changed while the command ran, so it is not replaced"
 
-        let replacements = two_replacements(base)?
-        std.sys.write_text(stale, "own b")?
-        assert replacing_error(replacements).ends_with("/b.luau: $reason")
-        assert texts_in(base)? == "a.luau=old a, b.luau=own b"
+        for keep_open in [false, true] {
+            let replacements = two_replacements(base, keep_open)?
+            std.sys.write_text(stale, "own b")?
+            assert replacing_error(replacements).ends_with("/b.luau: $reason")
+            assert texts_in(base)? == "a.luau=old a, b.luau=own b"
 
-        // The same text in another file, as after a save by an editor.
-        replacements = two_replacements(base)?
-        std.sys.write_text("$base/other", "old b")?
-        std.sys.Fs.rename("$base/other", stale)?
-        assert replacing_error(replacements).ends_with("/b.luau: $reason")
-        assert texts_in(base)? == "a.luau=old a, b.luau=old b"
+            // The same text in another file, as after a save by an editor.
+            replacements = two_replacements(base, keep_open)?
+            std.sys.write_text("$base/other", "old b")?
+            std.sys.Fs.rename("$base/other", stale)?
+            assert replacing_error(replacements).ends_with("/b.luau: $reason")
+            assert texts_in(base)? == "a.luau=old a, b.luau=old b"
 
-        replacements = two_replacements(base)?
-        set_mode(stale, 0o755)?
-        assert replacing_error(replacements).ends_with("/b.luau: $reason")
+            replacements = two_replacements(base, keep_open)?
+            set_mode(stale, 0o755)?
+            assert replacing_error(replacements).ends_with("/b.luau: $reason")
 
-        replacements = two_replacements(base)?
-        std.sys.Fs.link_os(std.path.OsPath.from_str(stale), std.path.OsPath.from_str("$base/second"))?
-        assert replacing_error(replacements).ends_with("/b.luau: $reason")
-        std.sys.Fs.remove("$base/second")?
+            replacements = two_replacements(base, keep_open)?
+            std.sys.Fs.link_os(std.path.OsPath.from_str(stale), std.path.OsPath.from_str("$base/second"))?
+            assert replacing_error(replacements).ends_with("/b.luau: $reason")
+            std.sys.Fs.remove("$base/second")?
 
-        replacements = two_replacements(base)?
-        std.sys.Fs.remove(stale)?
-        std.sys.Fs.symlink("$base/a.luau", stale)?
-        assert replacing_error(replacements) != "replaced"
-        std.sys.Fs.remove(stale)?
-        assert replacing_error(replacements).ends_with("/b.luau: No such file or directory")
-        assert texts_in(base)? == "a.luau=old a"
+            replacements = two_replacements(base, keep_open)?
+            std.sys.Fs.remove(stale)?
+            std.sys.Fs.symlink("$base/a.luau", stale)?
+            assert replacing_error(replacements) != "replaced"
+            std.sys.Fs.remove(stale)?
+            assert replacing_error(replacements).ends_with("/b.luau: No such file or directory")
+            assert texts_in(base)? == "a.luau=old a"
+        }
     }
 }
 
