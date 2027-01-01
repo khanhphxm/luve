@@ -1,0 +1,159 @@
+namespace luve
+
+/// Drops the local variables and functions that nothing names, and then those that only these named. Where
+/// what a variable starts with may do something, as a call can, the call stays as a statement.
+///
+/// A name that only a type uses counts, as long as the type stays. `found` must be what `edits` keeps of the
+/// file, and is so again afterwards. `nodes` has at least the nodes of the kinds in `REWRITABLE`.
+priv fn drop_unused(
+    file: ParsedFile, resolution: Resolution, nodes: [u32], mut found: NameTally, mut edits: Vec<TokenEdit>, mut made: Rewrites,
+) {
+    let declared: Vec<u32> = Vec.filled(file.tokens.len(), NO_SLOT)
+    for i in 0..resolution.bindings.len() {
+        let binding = resolution.bindings[i]
+        if binding.kind is .Local | .Function && !binding.exported {
+            declared[binding.token.to_u64()] = i.to_u32()
+        }
+    }
+    // From the end on, as names are only used after they are declared. So all that could use one was looked at.
+    let at = nodes.len()
+    while at > 0 {
+        at -= 1
+        let id = nodes[at]
+        let node = file.tree.nodes[id.to_u64()]
+        if node.kind is .Local | .LocalFunction && !edits[node.first.to_u64()].dropped
+            && is_unused(file, resolution, found, declared, node)
+            && removable(file, resolution, id) is .Some(kept)
+        {
+            let part = if kept == id { Node { end: node.first, ..node } } else { file.tree.nodes[kept.to_u64()] }
+            forget_uses(resolution, edits, mut found, node.first, part.first)
+            drop_code(file, mut edits, node.first, part.first)
+            forget_uses(resolution, edits, mut found, part.end, node.end)
+            drop_code(file, mut edits, part.end, node.end)
+            made.list.push(Rewrite { kind: .Unused, node: id, child: kept })
+        }
+    }
+}
+
+/// Whether nothing but `node` itself names what it declares.
+priv fn is_unused(file: ParsedFile, resolution: Resolution, found: NameTally, declared: [u32], node: Node) -> bool {
+    if node.kind == .LocalFunction {
+        let id = declared[declared_name(file.tree, node).first.to_u64()]
+        if id == NO_SLOT {
+            return false
+        }
+        let uses = found.counts[id.to_u64()]
+        return uses == 1 || uses <= 1 + own_uses(resolution, id, node)
+    }
+    for id in children_of(file.tree, first_child(file.tree, node)) {
+        let name = declared[file.tree.nodes[id.to_u64()].first.to_u64()]
+        if name == NO_SLOT || found.counts[name.to_u64()] != 1 {
+            return false
+        }
+    }
+    true
+}
+
+/// How often `node` names the local function `id` that it declares. Stops at the first use if that is after it.
+priv fn own_uses(resolution: Resolution, id: u32, node: Node) -> u64 {
+    let references = resolution.references.view_of()
+    let count: u64 = 0
+    for reference in references[std.slice.partition_point(references, { entry => entry.token < node.first })..] {
+        if reference.token >= node.end {
+            break
+        }
+        if reference.target is .Bound(target) && target.raw == id {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Takes the uses in the tokens `first..end` off the counts.
+priv fn forget_uses(resolution: Resolution, edits: [TokenEdit], mut found: NameTally, first: u32, end: u32) {
+    let references = resolution.references.view_of()
+    for reference in references[std.slice.partition_point(references, { entry => entry.token < first })..] {
+        if reference.token >= end {
+            break
+        }
+        if reference.target is .Bound(id) && !edits[reference.token.to_u64()].dropped {
+            found.counts[id.raw.to_u64()] -= 1
+        }
+    }
+}
+
+/// What must stay of the declaration `id` if nothing uses its names: a call in it, or nothing, which is `id`
+/// itself. `.None` if more would have to.
+priv fn removable(file: ParsedFile, resolution: Resolution, id: u32) -> Option<u32> {
+    let tree = file.tree
+    let node = tree.nodes[id.to_u64()]
+    // That of a condition is no statement.
+    if tree.nodes[parent_of(tree, id).to_u64()].kind != .Block || sets_outer_field(file, resolution, id) {
+        return .None
+    }
+    let kept = id
+    if node.kind == .Local && find_child(tree, node, .Values) is .Some(values) {
+        for value in children_of(tree, values) {
+            if has_no_effect(file, resolution, value) {
+                continue
+            }
+            let call = value
+            while tree.nodes[call.to_u64()].kind is .Group | .Cast {
+                call = children_of(tree, tree.nodes[call.to_u64()])[0]
+            }
+            if kept != id || tree.nodes[call.to_u64()].kind != .Call {
+                return .None
+            }
+            kept = call
+        }
+    }
+    .Some(kept)
+}
+
+/// Whether the expression `id` does nothing but give a value. To read a global or a field can call a
+/// metamethod or fail, and so can arithmetic.
+priv fn has_no_effect(file: ParsedFile, resolution: Resolution, id: u32) -> bool {
+    let tree = file.tree
+    let node = tree.nodes[id.to_u64()]
+    let children = children_of(tree, node)
+    match node.kind {
+        .Number | .String | .Boolean | .Nil | .Vararg | .FunctionExpr => true,
+        .Name => reference_at(resolution, node.first) is .Some(reference) && reference.target is .Bound(_),
+        .Group | .Cast => has_no_effect(file, resolution, children[0]),
+        .Unary => match file.tokens[node.first.to_u64()].kind {
+            .ReservedNot => has_no_effect(file, resolution, children[0]),
+            .Minus => tree.nodes[children[0].to_u64()].kind == .Number,
+            _ => false,
+        },
+        .Binary => {
+            if !has_no_effect(file, resolution, children[0]) || !has_no_effect(file, resolution, children[1]) {
+                return false
+            }
+            match operator_of(file, node) {
+                .ReservedAnd | .ReservedOr => true,
+                // Only two tables or userdata can have an `__eq`.
+                .Equal | .NotEqual => is_plain_literal(tree, children[0]) || is_plain_literal(tree, children[1]),
+                _ => false,
+            }
+        }
+        .Table => {
+            for i in 0..node.child_count {
+                let field = child_at(file, node, i)
+                let parts = children_of(tree, field)
+                let computed = parts.len() == 2 && file.tokens[field.first.to_u64()].kind == .LBracket
+                if computed && !(tree.nodes[parts[0].to_u64()].kind is .String | .Number) {
+                    return false
+                }
+                if !has_no_effect(file, resolution, parts[parts.len() - 1]) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn is_plain_literal(tree: Tree, id: u32) -> bool {
+    tree.nodes[id.to_u64()].kind is .Number | .String | .Boolean | .Nil
+}
