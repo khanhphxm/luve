@@ -1,7 +1,9 @@
 namespace luve
 
 /// The bytes of short names, in the order they are used. A name does not start with the last 11.
-priv const NAME_BYTES: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+///
+/// Letters that other code has often come first, as that compresses better than the order of the alphabet.
+priv const NAME_BYTES: str = "etaoinsrlcdhpmufgbvkwyxzqjETAOINSRLCDHPMUFGBVKWYXZQJ0123456789_"
 priv const NAME_STARTS: u64 = 52
 
 /// The longest short names. Every word that means something to Luau where a name can be, such as `type`, is
@@ -14,14 +16,23 @@ priv const SHORT_NAMES: u64 = 209_716
 /// How often a `self` must be named, and once for its declaration, to be worth a parameter.
 priv const PAYING_USES: u64 = 3
 
-/// For a variable that keeps its name.
-priv const NO_SLOT: u32 = 4_294_967_295
+/// No index into a list.
+priv const NONE: u32 = 4_294_967_295
 
 /// How often the variables that share a slot are named.
 @derive(Copy)
 priv struct SlotUse {
     slot: u64,
     count: u64,
+}
+
+/// Where a variable is used: its token, the byte that starts it, and the next use of the same variable or `NONE`.
+@derive(Copy)
+priv struct NameUse {
+    token: u32,
+    at: u32,
+    binding: u32,
+    next: u32,
 }
 
 /// What the references of a file say about its names, without those that are dropped. Only for a file without
@@ -33,8 +44,10 @@ priv struct NameTally {
     last: Vec<u32>,
     /// The short names that mean something other than a variable, property or label of the file, as tokens.
     others: Vec<u32>,
-    /// Every use of a binding, as its token and the index of the binding.
-    bound: Vec<(u32, u32)>,
+    /// Every use of a binding, in the order of the source. `link_uses` sets `next`, and the first one of each
+    /// binding or `NONE`.
+    uses: Vec<NameUse>,
+    first_use: Vec<u32>,
     /// Whether the file may use the `debug` library, which can tell the names of functions.
     debug: bool,
 }
@@ -46,15 +59,14 @@ priv struct NameTally {
 /// one are never visible together. The slots used most get the shortest names, none of which the
 /// file uses for anything but a property or a label.
 ///
+/// Those that get one letter then take the first from `take_letter` instead. So code that looks the
+/// same elsewhere gets the same names more often, which compresses better.
+///
 /// The `self` of a method counts as a parameter, and is written as one, if that pays. In the parts `typed`, which
 /// keep their types, it stays: as a parameter it would need its type too.
-priv fn shorten_names(file: ParsedFile, resolution: Resolution, found: NameTally, typed: [ByteSpan], mut edits: Vec<TokenEdit>) {
-    let taken: Vec<u64> = []
-    for token in found.others {
-        if !edits[token.to_u64()].dropped {
-            take_name(mut taken, name_text(file, token))
-        }
-    }
+priv fn shorten_names(file: ParsedFile, resolution: Resolution, mut found: NameTally, typed: [ByteSpan], mut edits: Vec<TokenEdit>) {
+    link_uses(mut found, edits)
+    let taken = taken_names(file, found, edits)
     let slots: Vec<u32> = Vec.with_capacity(resolution.bindings.len())
     let uses: Vec<SlotUse> = []
     let next: Vec<u64> = Vec.filled(resolution.scopes.len(), 0)
@@ -62,17 +74,15 @@ priv fn shorten_names(file: ParsedFile, resolution: Resolution, found: NameTally
     for i in 0..resolution.bindings.len() {
         let binding = resolution.bindings[i]
         if edits[binding.token.to_u64()].dropped {
-            slots.push(NO_SLOT)
+            slots.push(NONE)
             continue
         }
         let name = binding_name(file, binding)
-        // An underscore marks a variable as unused on purpose.
-        let unused = found.counts[i] == 1 && name[0] == '_'
         let method = binding.kind == .Receiver && found.counts[i] >= PAYING_USES
             && part_with(typed, file.tokens[binding.token.to_u64()].start).is_none()
-        if !(is_private(binding) || method) || unused || found.debug && binding.kind == .Function {
+        if !(is_private(binding) || method) || found.debug && binding.kind == .Function {
             take_name(mut taken, name)
-            slots.push(NO_SLOT)
+            slots.push(NONE)
             continue
         }
         let slot = free_slot(resolution.scopes, next, binding.scope)
@@ -93,19 +103,31 @@ priv fn shorten_names(file: ParsedFile, resolution: Resolution, found: NameTally
     if !assign_names(mut uses, taken, mut names, old_bytes) {
         return
     }
+    let letters = free_letters(taken)
+    let hidden: Vec<u32> = Vec.filled(slots.len(), NONE)
     let chosen: Vec<ShortName> = Vec.with_capacity(slots.len())
     for i in 0..slots.len() {
-        let name = if slots[i] == NO_SLOT { NO_NAME } else { names[slots[i].to_u64()] }
+        if slots[i] == NONE {
+            chosen.push(NO_NAME)
+            continue
+        }
+        let name = names[slots[i].to_u64()]
+        if short_name_len(name) == 1 {
+            name = take_letter(mut letters, mut hidden, resolution, found, i.to_u32())
+        }
         chosen.push(name)
         let binding = resolution.bindings[i]
-        if name != NO_NAME && binding.kind == .Receiver {
+        if binding.kind == .Receiver {
             name_receiver(file, binding.token, name, mut edits)
-        } else if name != NO_NAME {
+        } else {
             edits[binding.token.to_u64()].name = name
         }
     }
-    for (token, binding) in found.bound {
-        edits[token.to_u64()].name = chosen[binding.to_u64()]
+    for entry in found.uses {
+        let name = chosen[entry.binding.to_u64()]
+        if name != NO_NAME {
+            edits[entry.token.to_u64()].name = name
+        }
     }
 }
 
@@ -119,23 +141,128 @@ priv fn name_receiver(file: ParsedFile, colon: u32, name: ShortName, mut edits: 
     edits[open] = TokenEdit { name, before: RECEIVER }
 }
 
+/// The short names in `found.others` that stay.
+priv fn taken_names(file: ParsedFile, found: NameTally, edits: [TokenEdit]) -> Vec<u64> {
+    let taken: Vec<u64> = []
+    for token in found.others {
+        if !edits[token.to_u64()].dropped {
+            take_name(mut taken, name_text(file, token))
+        }
+    }
+    taken
+}
+
+/// Links the uses that stay.
+priv fn link_uses(mut found: NameTally, edits: [TokenEdit]) {
+    for back in 1..=found.uses.len() {
+        let i = found.uses.len() - back
+        if edits[found.uses[i].token.to_u64()].dropped {
+            continue
+        }
+        let binding = found.uses[i].binding.to_u64()
+        found.uses[i].next = found.first_use[binding]
+        found.first_use[binding] = i.to_u32()
+    }
+}
+
+/// A name of one letter that is free in a file, and the last variable that took it.
+@derive(Copy)
+priv struct Letter {
+    name: ShortName,
+    /// Or `NONE`.
+    holder: u32 = NONE,
+    /// Where the holder is visible, in bytes. Empty without one.
+    start: u32 = 0,
+    end: u32 = 0,
+    /// The next use of the holder from the point on that was reached, and its byte. Or `NONE` twice.
+    next: u32 = NONE,
+    next_at: u32 = NONE,
+}
+
+priv fn free_letters(taken: [u64]) -> Vec<Letter> {
+    let gone: u64 = 0
+    for index in taken {
+        if index < NAME_STARTS {
+            gone |= 1 << index
+        }
+    }
+    let letters: Vec<Letter> = []
+    for i in 0..NAME_STARTS {
+        if gone >> i & 1 == 0 {
+            letters.push(Letter { name: ShortName { bytes: 1 << 24 | NAME_BYTES.byte(i).to_u32() } })
+        }
+    }
+    letters
+}
+
+/// The first letter that no variable has which is used while `id` hides it. Variables must come in the order in
+/// which they become visible. `hidden` has who held the letter of each before.
+///
+/// There always is one: a variable with such a use is visible there, so each has another slot, and no more slots
+/// than letters have a name of one letter.
+priv fn take_letter(mut letters: Vec<Letter>, mut hidden: Vec<u32>, resolution: Resolution, found: NameTally, id: u32) -> ShortName {
+    let binding = resolution.bindings[id.to_u64()]
+    let start = binding.visible_from
+    let end = resolution.scopes[binding.scope.raw.to_u64()].end
+    for i in 0..letters.len() {
+        // Most are in use. The next use of a holder that is no longer visible is an earlier one.
+        if letters[i].next_at >= start && letters[i].next_at < end {
+            continue
+        }
+        let letter = letters[i]
+        if letter.end <= start && letter.holder != NONE {
+            letter = letter_before(letter, hidden, resolution, found, start)
+        }
+        while letter.next_at < start {
+            letter.next = found.uses[letter.next.to_u64()].next
+            letter.next_at = if letter.next == NONE { NONE } else { found.uses[letter.next.to_u64()].at }
+        }
+        if letter.next_at >= end && (letter.start != start || letter.holder == NONE) {
+            hidden[id.to_u64()] = letter.holder
+            let next = found.first_use[id.to_u64()]
+            let next_at = if next == NONE { NONE } else { found.uses[next.to_u64()].at }
+            letters[i] = Letter { name: letter.name, holder: id, start, end, next, next_at }
+            return letter.name
+        }
+        letters[i] = letter
+    }
+    assert false
+}
+
+/// The `letter` as its last holder had it that is still visible at the byte `start`.
+priv fn letter_before(letter: Letter, hidden: [u32], resolution: Resolution, found: NameTally, start: u32) -> Letter {
+    let holder = letter.holder
+    while holder != NONE {
+        let binding = resolution.bindings[holder.to_u64()]
+        let end = resolution.scopes[binding.scope.raw.to_u64()].end
+        if end > start {
+            let next = found.first_use[holder.to_u64()]
+            let next_at = if next == NONE { NONE } else { found.uses[next.to_u64()].at }
+            return Letter { name: letter.name, holder, start: binding.visible_from, end, next, next_at }
+        }
+        holder = hidden[holder.to_u64()]
+    }
+    Letter { name: letter.name }
+}
+
 priv fn tally_names(file: ParsedFile, resolution: Resolution, edits: [TokenEdit]) -> NameTally {
     let counts: Vec<u64> = Vec.filled(resolution.bindings.len(), 1)
     let last: Vec<u32> = Vec.filled(resolution.bindings.len(), 0)
     let others: Vec<u32> = []
-    let bound: Vec<(u32, u32)> = Vec.with_capacity(resolution.references.len())
+    let uses: Vec<NameUse> = Vec.with_capacity(resolution.references.len())
+    let first_use: Vec<u32> = Vec.filled(resolution.bindings.len(), NONE)
     let debug = false
     for reference in resolution.references {
         if edits[reference.token.to_u64()].dropped {
             continue
         }
+        let token = file.tokens[reference.token.to_u64()]
         if reference.target is .Bound(id) {
             counts[id.raw.to_u64()] += 1
             last[id.raw.to_u64()] = reference.token
-            bound.push((reference.token, id.raw))
+            uses.push(NameUse { token: reference.token, at: token.start, binding: id.raw, next: NONE })
             continue
         }
-        let token = file.tokens[reference.token.to_u64()]
         let len = token.end - token.start
         if len.to_u64() <= MAX_SHORT_NAME_BYTES && !(reference.target is .Member) {
             others.push(reference.token)
@@ -143,7 +270,7 @@ priv fn tally_names(file: ParsedFile, resolution: Resolution, edits: [TokenEdit]
             debug = debug || name_text(file, reference.token) == b"debug"
         }
     }
-    NameTally { counts, last, others, bound, debug }
+    NameTally { counts, last, others, uses, first_use, debug }
 }
 
 priv fn is_private(binding: Binding) -> bool {
