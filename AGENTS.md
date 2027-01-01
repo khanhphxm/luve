@@ -3,6 +3,27 @@
 A Luau toolkit written entirely in Blood: language server, analyzer, linter,
 formatter, minifier and bundler on one shared core.
 
+## Packages
+
+Each folder in `src` is a package with a `package.blood`, and the compiler refuses what its `deps` do not allow:
+
+| Package | For | May use |
+|---|---|---|
+| `syntax` | Text, tokens, the parser, the tree, which name means what. Knows no files | - |
+| `project` | The files of a project: finding and opening them, settings, what a `require` leads to, sourcemaps | `syntax` |
+| `roblox` | What is true of Roblox alone: its API and documentation as data, how its scripts find each other | `project` |
+| `analysis` | Types: inference, environments, types of other modules, the problems they show | `project` |
+| `lint` | Rules about code that is legal but suspect, and their fixes | `analysis`, `roblox` |
+| `format` | The layout of source text | `project` |
+| `minify` | The same program in fewer bytes | `syntax` |
+| `bundle` | A program and the modules it requires in one file | `project`, `roblox`, `minify` |
+| `editor` | The language server | `lint`, `format` |
+| `cli` | The `luve` command. Its namespace is `luve` | all |
+
+Each may also use what those it uses may use. New code goes into the lowest package that can do its job, and what two
+packages need into the lower one. Make an item `pub` only once another package uses it. A test that needs a higher
+package goes into `tests` there, under the path of the code: `editor/tests/analysis/types/aliases_tests.blood`.
+
 ## Development
 
 Read the `blood` skill before writing Blood code.

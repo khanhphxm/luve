@@ -49,7 +49,7 @@ class Messy(Program):
         text = self.constant()
         return self.pick(f'({text})', f'(({text}))', f'( {text}{self.pick(" ", " -- why", "")}\n)', f'(\n\t{text}\n)', text)
 
-    def unused(self):
+    def unused_code(self):
         """Statements with locals that nothing uses, or only each other."""
         a, b, c = self.fresh(), self.fresh(), self.fresh()
         end = self.pick('\n', '\n', ';', '; ', ' -- about it\n', ' --[[ it ]] ')
@@ -84,8 +84,8 @@ class Messy(Program):
         if kind == 3:
             name = self.fresh()
             native = self.pick('@native ', '@native\n', '@[native] ', '@[native, checked]\n', '@[checked, native] ', '@native -- hot\n')
-            return f'{native}local function {name}(...) {self.unused()} return 1 end{end}print({name}(), {native}function() return 2 end){end}'
-        return self.unused()
+            return f'{native}local function {name}(...) {self.unused_code()} return 1 end{end}print({name}(), {native}function() return 2 end){end}'
+        return self.unused_code()
 
     def text(self):
         return '--!native\n' + super().text()
