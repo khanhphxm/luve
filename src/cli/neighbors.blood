@@ -31,7 +31,7 @@ priv fn find_neighbors(directory: str) -> Neighbors needs { std.sys.Fs, std.sys.
             _ => {},
         }
     }
-    take_names(mut found, survey_names(directory))
+    take_names(mut found, survey_names(directory), directory)
     found
 }
 
@@ -73,31 +73,97 @@ priv fn within(path: str, count: u64) -> bool {
     count >= SETTINGS[at].least.to_u64() && count <= SETTINGS[at].most.to_u64()
 }
 
-/// The names that files give to loaders, see `loader_binding`, and how many files have each name.
+/// The names that files give to loaders, see `loader_binding`, and where the files with each name are.
 priv struct NameSurvey {
     loaded: Set<str> = Set.new(),
-    files: Map<str, u64> = Map.new(),
+    files: Map<str, Vec<str>> = Map.new(),
+    /// The directories that an `init` file makes one module of.
+    modules: Set<str> = Set.new(),
 }
 
-/// Adds a resolver if it finds nearly all names that are loaded. One that does not would only be in the way.
-priv fn take_names(mut found: Neighbors, survey: NameSurvey) {
-    let total = survey.loaded.len()
-    if total == 0 { return }
+/// How many of the names that are loaded match one file, and how many several.
+priv fn count_names(survey: NameSurvey, left_out: [str]) -> (u64, u64) {
     let single: u64 = 0
     let several: u64 = 0
     for name in survey.loaded.items_view() {
-        let count = survey.files.lookup(name) ?? 0
+        let files = survey.files.get_view(name) ?? continue
+        let count: u64 = 0
+        for file in files { if !left_out.any({ directory => is_below(file, directory) }) { count += 1 } }
         if count == 1 { single += 1 }
         if count > 1 { several += 1 }
     }
+    (single, several)
+}
+
+/// The directories to leave out so that no name that is loaded matches several files, if it is certain which
+/// of them is meant: the only one that is not inside another module, as such a file is part of that module.
+/// Empty if that does not settle every name, or if a name would lose its only file.
+priv fn inner_copies(survey: NameSurvey) -> Vec<str> {
+    let found: Vec<str> = []
+    for name in survey.loaded.items_view() {
+        let files = survey.files.get_view(name) ?? continue
+        if files.len() < 2 { continue }
+        for file in files {
+            if module_around(survey.modules, file) is .Some(directory) && !found.contains(directory) { found.push(directory) }
+        }
+    }
+    let (single, several) = count_names(survey, [])
+    let (after, left) = count_names(survey, found)
+    if left != 0 || after != single + several { return [] }
+    found.sort()
+    found
+}
+
+/// The innermost of `modules`, directories with an `init` file, that the file at `path` is inside of. An
+/// `init` file is its directory, not inside it.
+priv fn module_around(modules: Set<str>, path: str) -> Option<str> {
+    let directory = std.path.parent(path) ?? return .None
+    if is_init_file(path) { directory = std.path.parent(directory) ?? return .None }
+    while !modules.contains(directory) { directory = std.path.parent(directory) ?? return .None }
+    .Some(directory)
+}
+
+priv fn is_init_file(path: str) -> bool {
+    let name = std.path.file_name(path) ?? ""
+    source_file_name(name) && name.starts_with("init.")
+}
+
+/// Adds a resolver if it finds nearly all names that are loaded. One that does not would only be in the way.
+priv fn take_names(mut found: Neighbors, survey: NameSurvey, root: str) {
+    let total = survey.loaded.len()
+    if total == 0 { return }
+    let left_out = inner_copies(survey)
+    let (single, several) = count_names(survey, left_out)
     let counts = "$single of $total names match one file, $several match several, and ${total - single - several} match none"
+    if several != 0 { found.notes.push(several_files(survey)) }
     if single * 10 < total * 9 {
         found.notes.push("Modules loaded by name: $counts. That is too few for a rule; add `moduleResolution.resolvers` to say where names lead.")
         return
     }
     found.settings.push("\n  // Where names such as in require(\"Name\") lead: to the one file that is called so.\n")
-    found.settings.push("  \"moduleResolution\": { \"resolvers\": [{ \"type\": \"name\", \"include\": [\"**/*.luau\", \"**/*.lua\"] }] },\n")
+    let exclude = ""
+    if !left_out.is_empty() {
+        found.settings.push("  // What is excluded is inside another module and has the same name as a file that is not.\n")
+        exclude = ", \"exclude\": ${std.json.encode(["${below_root(root, directory)}/**" for directory in left_out])}"
+    }
+    found.settings.push("  \"moduleResolution\": { \"resolvers\": [{ \"type\": \"name\", \"include\": [\"**/*.luau\", \"**/*.lua\"]$exclude }] },\n")
     found.notes.push("Modules loaded by name: $counts. `moduleResolution.resolvers` now says where they lead.")
+}
+
+/// `directory` as a configuration in `root` spells it. An empty `root` is the working directory.
+priv fn below_root(root: str, directory: str) -> str {
+    if root.is_empty() { directory.clone() } else { path_below(root, directory).to_owned() }
+}
+
+/// Names the first files that share a name that is loaded, as only the user can tell which is meant.
+priv fn several_files(survey: NameSurvey) -> str {
+    for name in survey.loaded.items_view() {
+        let files = survey.files.get_view(name) ?? continue
+        if files.len() > 1 {
+            return "Several files are called `$name`: ${std.text.join(files, ", ")}. `exclude` in a resolver can leave out all but one."
+        }
+    }
+    ""
 }
 
 priv fn survey_names(directory: str) -> NameSurvey needs { std.sys.Fs, std.sys.Random } {
@@ -117,10 +183,13 @@ priv fn survey_names(directory: str) -> NameSurvey needs { std.sys.Fs, std.sys.R
             left -= 1
             if module_path("/$path") is .Some(module) {
                 let name = std.path.file_name(module) ?? ""
-                survey.files.insert(name.clone(), (survey.files.lookup(name) ?? 0) + 1)
+                let known = survey.files.lookup(name) ?? []
+                known.push(path.clone())
+                survey.files.insert(name.clone(), move known)
             }
+            if is_init_file(path) { let _ = survey.modules.insert(current.clone()) }
             let .Ok(text) = try std.sys.Fs.read(path) else { continue }
-            if text.len() > MAX_MODULE_BYTES || std.bytes.find(text, 0, text.len(), b"(script)") == text.len() { continue }
+            if text.len() > MAX_MODULE_BYTES || std.bytes.find(text, 0, text.len(), b"local require") == text.len() { continue }
             let document = closed_document(std.bytes.Bytes.from_vec(text))
             let .Ok(.Some(resolved)) = try cached_resolution(mut document, .Source, true) else { continue }
             for site in typed_sites(resolved) {
