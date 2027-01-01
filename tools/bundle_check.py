@@ -277,6 +277,19 @@ CASES = {
         'a.luau': 'local t = table.freeze({}) t.x = 1 return t', 'b.luau': 'local t = {} t.x.y = 1 return t', 'c.luau': 'local t = { x = 1 } local u = t u.x = nil return -t.x',
         'd.luau': 'local t = setmetatable({}, { __index = function() error("index") end }) local x = t.x return 1', 'e.luau': 'local x return x', 'f.luau': 'local t = { f = nil } return t.f',
         'g.luau': 'return 1, 2', 'h.luau': 'return nil', 'i.luau': 'local t = {} t[0 / 0] = 1 return t', 'j.luau': 'local t = setmetatable({}, { __newindex = error }) t.x = 1 return t', 'k.luau': 'return table.freeze(table.freeze({}))'},
+    'modules with loops that cannot fail': {
+        'main.luau': 'local crc = require("./crc") print(crc[255], table.isfrozen(crc), require("./sum").n, require("./sum").last[3], require("./crc") == crc)',
+        'crc.luau': 'local t = table.create(256) :: { number }\nfor i = 0, 255 do\n local c = i\n for _ = 1, 8 do if bit32.band(c, 1) == 1 then c = bit32.bxor(bit32.rshift(c, 1), 0xEDB88320) else c = bit32.rshift(c, 1) end end\n t[i] = c\nend\ntable.freeze(t) return t',
+        'sum.luau': 'local m = { n = 0, last = {} } local n = 0 for i = 10, 1, -3 do n += i n = n + i do local row = {} row[i] = n m.last[i] = row end end m.n = n m.last = {} m.last[3] = "x" return m'},
+    'modules with loops that look like they cannot fail': {
+        'main.luau': ' '.join(f'for _ = 1, 2 do print(pcall(function() return require("./{n}") end)) end' for n in 'abcdefghijkl'),
+        'a.luau': 'local t = { x = {} } for i = 1, 2 do t.x.y = i t.x = nil end return t', 'b.luau': 'local t = {} for i = 1, 2 do t.x = i table.freeze(t) end return t',
+        'c.luau': 'local n = 1 for i = 1, 2 do n = n / 0 - n / 0 end local t = {} t[n] = 1 return t', 'd.luau': 'for i = 1, "x" do end return 1',
+        'e.luau': 'local t = {} for i = 1, 2 do t.x = i setmetatable(t, { __newindex = function() error("set") end }) t[i] = 1 end return t', 'f.luau': 'local n = 1 for i = 1, 2 do n = "a" .. i end return -n',
+        'g.luau': 'for i = 1, 1 do return 1 end', 'h.luau': 'return table.create(-1)', 'i.luau': 'local t = {} if #t == 0 then t.x = {} end t.x.y.z = 1 return t', 'j.luau': 'return { bit32.band({}, 1) }',
+        'k.luau': 'local t = { x = {} } for i = 1, 1 do t = { x = 1 } end t.x.y = 1 return t', 'l.luau': 'local t for i = 1, 2 do local u = { n = i } if i == 2 then t.n = 1 end t = u end return t'},
+    'many modules of which some are required often': {
+        'main.luau': ' '.join(f'print(require("./m{i}"))' for i in range(120)), **{f'm{i}.luau': f'print({i}) return {{ {i}, require("./last") }}' for i in range(119)}, 'm119.luau': 'return require("./last")', 'last.luau': 'print("last") return f and 1 or "last"'},
     'modules that can only run where they are': {
         'main.luau': 'local seen = "main" local function f() return require("./a") end print(f() == f()) local t repeat local n = require("./b") print(n == t) t = n until t print(require("./c")())\nlocal x = print\nrequire("./d").f()\nprint(require("./e").name)',
         'a.luau': 'return {}', 'b.luau': 'return {}', 'c.luau': 'return function() return seen end', 'd.luau': 'return { f = function() print("f") end }', 'e.luau': 'return { name = require("./g") }', 'g.luau': 'return "g"'},
@@ -494,9 +507,13 @@ class Graph:
         lines = [f'print("> {name}")', 'local t = { n = 1, s = "s", inner = {} }']
         for _ in range(r.randrange(6)):
             new, old, key = f'q{len(lines)}', r.choice(known), r.choice(['n', 's', 'inner', 'f', 'gone'])
-            kind = r.randrange(12)
+            kind = r.randrange(14)
             if kind < 3 and self.names[i + 1:]:
                 lines.append(f'local {new} = {self.call(name, r.choice(self.names[i + 1:]))}')
+            elif kind > 11:
+                body = r.choice([f'{old}[i] = n', f'{old}.{key} = i', f'n = bit32.bxor(n, i)', f'n += i', f'{old}.{key} = {{ n = n }}', f'{old}.inner.{key} = i', f'table.freeze({old})', f'n = {old}.{key}', f'if n == i then {old}.{key} = nil else {old}.s = n end', f'local u = {{ {old}, n = i }} u.s = n u[i] = u.n'])
+                lines.append(f'do local n = {r.choice([0, 1, 7])} ' + r.choice(['for i = 1, 3 do {} end', 'if n == 1 then local i = n {} end', 'for i = n, 0, -2 do {} end']).replace('{}', body + ' ' + r.choice(['', f'{old}.{key} = n', f'n = n / 0', f'{old}[n] = i'])) + ' end')
+                continue
             elif kind < 6:
                 lines.append(r.choice([f'{old}.{key} = {{ n = 2 }}', f'function {old}.{key}() return {old} end', f'{old}["{key}"] = nil', f'{old}.inner.{key} = {old}.{key}', f'{old}[{old}.{key}] = 1']))
                 continue

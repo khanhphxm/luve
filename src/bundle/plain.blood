@@ -10,6 +10,8 @@ priv enum PlainValue {
     Nil,
     Boolean,
     Number,
+    /// A number that is not NaN, which no table can have as a key.
+    Count,
     String,
     Function,
     /// A table that the module made, by its index in `PlainScan.tables`.
@@ -27,9 +29,11 @@ priv struct PlainScan {
     loads: Set<u32>,
     uses: Vec<TokenUse>,
     written: Vec<bool>,
-    /// Those of the locals that are never assigned.
+    /// What each local has, whenever it is read.
     values: Map<u32, PlainValue> = [],
     tables: Vec<PlainTable> = [],
+    /// How many of `tables` are older than the block around the statement, which may run any number of times.
+    outer_tables: u64 = 0,
 }
 
 /// The globals of Luau that are tables, and never change.
@@ -98,9 +102,12 @@ priv fn is_plain_statement(mut scan: PlainScan, document: project.Document, stat
             let .Some(bindings) = syntax.find_child(file.tree, statement, .Bindings) else { return false }
             for i in 0..bindings.child_count {
                 let .Some(id) = syntax.binding_at(document.resolution, syntax.child_at(file, bindings, i).first) else { return false }
+                // The last value can be a call that gives more.
+                let value = values.get_cloned(i.to_u64()) ?? .Any
                 if !scan.written[id.raw.to_u64()] {
-                    // The last value can be a call that gives more.
-                    scan.values.insert(id.raw, values.get_cloned(i.to_u64()) ?? .Any)
+                    scan.values.insert(id.raw, value)
+                } else if value is .Number | .Count {
+                    scan.values.insert(id.raw, .Number)
                 }
             }
             true
@@ -112,14 +119,58 @@ priv fn is_plain_statement(mut scan: PlainScan, document: project.Document, stat
             let .Some(value) = plain_value(mut scan, document, syntax.first_child(file.tree, values)) else { return false }
             is_plain_target(mut scan, document, syntax.first_child(file.tree, targets), value)
         }
+        .Do | .If | .ElseIf | .Else | .For => is_plain_branch(mut scan, document, statement),
         _ => false,
     }
+}
+
+/// `is_plain_statement` for one with blocks, and for its branches.
+priv fn is_plain_branch(mut scan: PlainScan, document: project.Document, statement: syntax.Node) -> bool {
+    let file = project.parsed_file(document)
+    for id in syntax.children_of(file.tree, statement) {
+        let part = file.tree.nodes[id.to_u64()]
+        let is_plain = match part.kind {
+            .Block => is_plain_block(mut scan, document, part),
+            .ElseIf | .Else => is_plain_branch(mut scan, document, part),
+            .Binding => {
+                let .Some(counter) = syntax.binding_at(document.resolution, part.first) else { return false }
+                if !scan.written[counter.raw.to_u64()] { scan.values.insert(counter.raw, .Count) }
+                true
+            }
+            .Values => syntax.children_of(file.tree, part).all({ bound => plain_value(mut scan, document, file.tree.nodes[bound.to_u64()]) is .Some(.Number | .Count) }),
+            // The condition of a branch.
+            _ => plain_value(mut scan, document, part).is_some(),
+        }
+        if !is_plain { return false }
+    }
+    true
+}
+
+/// Whether all statements of the block are plain, run once, often or not at all. What fields have is not known in it
+/// and after it, unless it sets them first.
+priv fn is_plain_block(mut scan: PlainScan, document: project.Document, block: syntax.Node) -> bool {
+    let file = project.parsed_file(document)
+    let outer = std.mem.replace(mut scan.outer_tables, scan.tables.len())
+    forget_fields(mut scan)
+    for id in syntax.children_of(file.tree, block) {
+        if !is_plain_statement(mut scan, document, file.tree.nodes[id.to_u64()]) { return false }
+    }
+    forget_fields(mut scan)
+    scan.outer_tables = outer
+    true
+}
+
+priv fn forget_fields(mut scan: PlainScan) {
+    for i in 0..scan.tables.len() { scan.tables[i].fields.clear() }
 }
 
 /// Whether `value` can be assigned to `target`, which is done.
 priv fn is_plain_target(mut scan: PlainScan, document: project.Document, target: syntax.Node, value: PlainValue) -> bool {
     let file = project.parsed_file(document)
-    if target.kind == .Name { return true }
+    if target.kind == .Name {
+        let .Some(.Bound(id)) = project.target_at(document, target.first) else { return true }
+        return scan.values.lookup(id.raw) != .Some(.Number) || value is .Number | .Count
+    }
     if !(target.kind is .Member | .Index | .Method) { return false }
     let .Some(.Table(owner)) = plain_value(mut scan, document, syntax.first_child(file.tree, target)) else { return false }
     let key = syntax.last_child(file.tree, target)
@@ -130,12 +181,12 @@ priv fn is_plain_target(mut scan: PlainScan, document: project.Document, target:
     }
     let .Some(kind) = plain_value(mut scan, document, key) else { return false }
     scan.tables[owner].fields.clear()
-    is_plain_key(file, key, kind)
+    is_plain_key(kind)
 }
 
 /// Whether a table can have the key. A number that is computed can be none.
-priv fn is_plain_key(file: syntax.ParsedFile, key: syntax.Node, kind: PlainValue) -> bool {
-    kind is .Boolean | .String | .Function | .Table(_) || syntax.bare_value(file.tree, key).kind == .Number
+priv fn is_plain_key(kind: PlainValue) -> bool {
+    kind is .Count | .Boolean | .String | .Function | .Table(_)
 }
 
 /// What the expression `node` gives, or `.None` if getting it could fail, yield or run code of the module.
@@ -145,7 +196,7 @@ priv fn plain_value(mut scan: PlainScan, document: project.Document, node: synta
     match node.kind {
         .Nil => .Some(.Nil),
         .Boolean => .Some(.Boolean),
-        .Number => .Some(.Number),
+        .Number => .Some(.Count),
         .String => .Some(.String),
         .FunctionExpr => .Some(.Function),
         .Group | .Cast => plain_value(mut scan, document, syntax.first_child(file.tree, node)),
@@ -189,7 +240,7 @@ priv fn plain_unary(mut scan: PlainScan, document: project.Document, node: synta
     let value = plain_value(mut scan, document, syntax.first_child(file.tree, node))?
     match file.tokens[node.first.to_u64()].kind {
         .ReservedNot => .Some(.Boolean),
-        .Minus if value == .Number => .Some(.Number),
+        .Minus if value is .Number | .Count => .Some(.Number),
         .Hash if value == .String => .Some(.Number),
         _ => .None,
     }
@@ -199,20 +250,20 @@ priv fn plain_binary(mut scan: PlainScan, document: project.Document, node: synt
     let file = project.parsed_file(document)
     let left = plain_value(mut scan, document, syntax.first_child(file.tree, node))?
     let right = plain_value(mut scan, document, syntax.last_child(file.tree, node))?
-    let both_numbers = left == .Number && right == .Number
+    let both_numbers = left is .Number | .Count && right is .Number | .Count
     match syntax.operator_of(file, node) {
         .ReservedAnd | .ReservedOr => .Some(.Any),
         .Equal | .NotEqual if is_simple(left) || is_simple(right) => .Some(.Boolean),
         .Less | .Greater | .LessEqual | .GreaterEqual if both_numbers => .Some(.Boolean),
         .Plus | .Minus | .Star | .Slash | .FloorDiv | .Percent | .Caret if both_numbers => .Some(.Number),
-        .Dot2 if left is .String | .Number && right is .String | .Number => .Some(.String),
+        .Dot2 if left is .String | .Number | .Count && right is .String | .Number | .Count => .Some(.String),
         _ => .None,
     }
 }
 
 /// Whether no operator looks for a metatable.
 priv fn is_simple(value: PlainValue) -> bool {
-    value is .Nil | .Boolean | .Number | .String | .Function
+    value is .Nil | .Boolean | .Number | .Count | .String | .Function
 }
 
 priv fn plain_table(mut scan: PlainScan, document: project.Document, node: syntax.Node) -> Option<PlainValue> {
@@ -228,7 +279,7 @@ priv fn plain_table(mut scan: PlainScan, document: project.Document, node: synta
             made.fields.insert(name, value)
         } else {
             let kind = plain_value(mut scan, document, key)?
-            if !is_plain_key(file, key, kind) { return .None }
+            if !is_plain_key(kind) { return .None }
             made.fields.clear()
         }
     }
@@ -248,7 +299,20 @@ priv fn plain_call(mut scan: PlainScan, document: project.Document, node: syntax
     for id in syntax.children_of(file.tree, arguments) {
         given.push(plain_value(mut scan, document, file.tree.nodes[id.to_u64()])?)
     }
+    if creates_table(document, callee, arguments) {
+        scan.tables.push(PlainTable {})
+        return .Some(.Table(scan.tables.len() - 1))
+    }
     plain_result(mut scan, document, callee, given)
+}
+
+/// Whether it is `table.create` with a number that there surely is room for.
+priv fn creates_table(document: project.Document, callee: syntax.Node, arguments: syntax.Node) -> bool {
+    let file = project.parsed_file(document)
+    if callee.kind != .Member || arguments.child_count != 1 || !project.names_global(document, syntax.first_child(file.tree, callee), b"table")
+        || syntax.name_text(file, syntax.last_child(file.tree, callee).first) != b"create" { return false }
+    let size = syntax.child_at(file, arguments, 0)
+    size.kind == .Number && syntax.name_text(file, size.first).len() < 6 && syntax.name_text(file, size.first).all(std.text.is_ascii_digit)
 }
 
 /// What a call of `callee` with the arguments `given` gives.
@@ -257,8 +321,17 @@ priv fn plain_result(mut scan: PlainScan, document: project.Document, callee: sy
     if project.names_global(document, callee, b"print") {
         return if given.all(is_simple) { .Some(.Any) } else { .None }
     }
+    if callee.kind == .Member && project.names_global(document, syntax.first_child(file.tree, callee), b"bit32") {
+        let count: u64 = match syntax.token_str(file, file.tokens[syntax.last_child(file.tree, callee).first.to_u64()]) {
+            "band" | "bor" | "bxor" | "lshift" | "rshift" | "arshift" | "lrotate" | "rrotate" => 2,
+            "bnot" => 1,
+            _ => return .None,
+        }
+        return if given.len() == count && given.all({ value => value is .Number | .Count }) { .Some(.Count) } else { .None }
+    }
     let .Some(.Table(index)) = given.get_cloned(0) else { return .None }
-    if scan.tables[index].is_frozen || scan.tables[index].has_metatable { return .None }
+    // In another round of a loop the code before this would find the table changed.
+    if scan.tables[index].is_frozen || scan.tables[index].has_metatable || index < scan.outer_tables { return .None }
     if project.names_global(document, callee, b"setmetatable") && given.len() == 2 && given[1] is .Table(_) {
         scan.tables[index].has_metatable = true
         return .Some(given[0])
