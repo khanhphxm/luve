@@ -7,31 +7,75 @@ namespace minify
 // So to drop a variable, or the last use of one, can add an instruction to a later `local`. The functions here tell
 // when. `edits` has what is gone before.
 
+/// What the functions here look up more than once. Few files need it, so it is made when the first asks.
+priv struct RegisterFacts {
+    known: bool,
+    /// Every `local` with one variable and one value that ends in a call.
+    call_locals: Vec<u32>,
+    /// By binding, its last reference as an index, or `NONE`. And by reference, the one before of the same binding.
+    last: Vec<u32>,
+    before: Vec<u32>,
+    /// By binding, whether a function inside its own uses it.
+    captured: Vec<bool>,
+}
+
+priv fn no_register_facts() -> RegisterFacts {
+    RegisterFacts { known: false, call_locals: [], last: [], before: [], captured: [] }
+}
+
+priv fn learn_registers(mut known: RegisterFacts, file: syntax.ParsedFile, resolution: syntax.Resolution) {
+    if known.known { return }
+    known.known = true
+    let tree = file.tree
+    let id: u32 = 0
+    for node in tree.nodes {
+        if node.kind == .Local && syntax.first_child(tree, node).child_count == 1 && syntax.find_child(tree, node, .Values) is .Some(values)
+            && values.child_count == 1 && ends_in_call(tree, values)
+        {
+            known.call_locals.push(id)
+        }
+        id += 1
+    }
+    known.last = Vec.filled(resolution.bindings.len(), NONE)
+    known.captured = Vec.filled(resolution.bindings.len(), false)
+    known.before = Vec.filled(resolution.references.len(), NONE)
+    for i in 0..resolution.references.len() {
+        let reference = resolution.references[i]
+        let .Bound(id) = reference.target else { continue }
+        known.before[i] = known.last[id.raw.to_u64()]
+        known.last[id.raw.to_u64()] = i.to_u32()
+        if reference.captured { known.captured[id.raw.to_u64()] = true }
+    }
+}
+
 /// Whether it can add an instruction to a later `local` that the statement `id` in `block` goes, which declares
 /// variables that nothing uses. Leaves out the uses of others in it.
-priv fn frees_register(file: syntax.ParsedFile, resolution: syntax.Resolution, found: NameTally, edits: [TokenEdit], id: u32, block: u32) -> bool {
+priv fn frees_register(
+    mut known: RegisterFacts, file: syntax.ParsedFile, resolution: syntax.Resolution, found: NameTally, edits: [TokenEdit], id: u32, block: u32,
+) -> bool {
     let tree = file.tree
     let node = tree.nodes[id.to_u64()]
     let single = node.kind == .LocalFunction || syntax.first_child(tree, node).child_count == 1
     if node.kind == .Local && single && takes_no_register(tree, node) {
         return false
     }
+    learn_registers(mut known, file, resolution)
     let function = function_scope_of(resolution, scope_at(resolution, syntax.node_start(file, node)))
     let end = tree.nodes[block.to_u64()].end
     // Several variables are in new registers, which are free again at the end of the block.
-    let laters = call_locals(file, resolution, edits, node.end, if single { .None } else { .Some(end) }, function)
+    let laters = call_locals(known, file, resolution, edits, node.end, if single { .None } else { .Some(end) }, function)
     if laters.is_empty() {
         return false
     }
     for i in 0..resolution.bindings.len() {
         let binding = resolution.bindings[i]
-        if found.captured[i] || binding.token >= node.first && binding.token < node.end || binding.token >= tree.nodes[laters[laters.len() - 1].to_u64()].first
-            || found.counts[i] > 1 && found.last[i] > tree.nodes[laters[laters.len() - 1].to_u64()].first
+        if found.facts[i].captured || binding.token >= node.first && binding.token < node.end || binding.token >= tree.nodes[laters[laters.len() - 1].to_u64()].first
+            || found.facts[i].uses > 0 && found.facts[i].use > tree.nodes[laters[laters.len() - 1].to_u64()].first
             || function_scope_of(resolution, binding.scope.raw) != function || !(binding.kind is .Local | .Function | .Parameter | .Loop | .Receiver)
         {
             continue
         }
-        let last = if found.counts[i] == 1 { 0 } else { last_kept_use(resolution, edits, i, NO_SPAN, NO_SPAN) }
+        let last = if found.facts[i].uses == 0 { 0 } else { last_kept_use(known, resolution, edits, i, NO_SPAN, NO_SPAN) }
         for later in laters {
             if last >= statement_around(file, resolution, binding, later) || !holds_register(file, resolution, function, i, later) {
                 continue
@@ -49,7 +93,9 @@ priv fn frees_register(file: syntax.ParsedFile, resolution: syntax.Resolution, f
 
 /// Whether it can add an instruction to a later `local` that the uses of variables in the tokens of `gone` go,
 /// without those in its part `kept`.
-priv fn ends_variable(file: syntax.ParsedFile, resolution: syntax.Resolution, edits: [TokenEdit], gone: WrittenSpan, kept: WrittenSpan) -> bool {
+priv fn ends_variable(
+    mut known: RegisterFacts, file: syntax.ParsedFile, resolution: syntax.Resolution, edits: [TokenEdit], gone: WrittenSpan, kept: WrittenSpan,
+) -> bool {
     let references = resolution.references.view_of()
     for reference in references[std.slice.partition_point(references, { entry => entry.token < gone.first })..] {
         if reference.token >= gone.end {
@@ -65,17 +111,18 @@ priv fn ends_variable(file: syntax.ParsedFile, resolution: syntax.Resolution, ed
         if is_within(gone, binding.token) {
             continue
         }
-        if references.any({ entry => entry.captured && entry.target == reference.target }) {
+        learn_registers(mut known, file, resolution)
+        if known.captured[i] {
             continue
         }
         let function = function_scope_of(resolution, binding.scope.raw)
-        let new = last_kept_use(resolution, edits, i, gone, kept)
-        for later in call_locals(file, resolution, edits, std.num.max(new, binding.token), .None, function) {
+        let new = last_kept_use(known, resolution, edits, i, gone, kept)
+        for later in call_locals(known, file, resolution, edits, std.num.max(new, binding.token), .None, function) {
             if !holds_register(file, resolution, function, i, later) {
                 continue
             }
             let statement = statement_around(file, resolution, binding, later)
-            if new < statement && statement <= last_use(resolution, i) {
+            if new < statement && statement <= last_use(known, resolution, i) {
                 return true
             }
         }
@@ -97,26 +144,22 @@ priv fn takes_no_register(tree: syntax.Tree, node: syntax.Node) -> bool {
 
 /// The statements from the token `first` on, and before `end` if there is one, in the function with the scope `function` that declare one variable with
 /// what a call gives.
-priv fn call_locals(file: syntax.ParsedFile, resolution: syntax.Resolution, edits: [TokenEdit], first: u32, end: Option<u32>, function: u32) -> Vec<u32> {
+priv fn call_locals(
+    known: RegisterFacts, file: syntax.ParsedFile, resolution: syntax.Resolution, edits: [TokenEdit], first: u32, end: Option<u32>, function: u32,
+) -> Vec<u32> {
     let tree = file.tree
     let found: Vec<u32> = []
     let limit = resolution.scopes[function.to_u64()].end
-    for at in std.slice.partition_point(tree.nodes, { node => node.end <= first })..tree.nodes.len() {
-        let node = tree.nodes[at]
-        if end is .Some(last) && node.first >= last && node.kind == .Local {
+    for at in std.slice.partition_point(known.call_locals, { id => tree.nodes[id.to_u64()].end <= first })..known.call_locals.len() {
+        let id = known.call_locals[at]
+        let node = tree.nodes[id.to_u64()]
+        if end is .Some(last) && node.first >= last || syntax.node_start(file, node) >= limit {
             break
         }
-        if node.kind != .Local || node.first < first || edits[node.first.to_u64()].dropped || syntax.first_child(tree, node).child_count != 1 {
-            continue
-        }
-        if syntax.node_start(file, node) >= limit {
-            break
-        }
-        let .Some(values) = syntax.find_child(tree, node, .Values) else { continue }
-        if values.child_count == 1 && ends_in_call(tree, values) && is_statement(tree, at.to_u32())
+        if node.first >= first && !edits[node.first.to_u64()].dropped && is_statement(tree, id)
             && function_scope_of(resolution, scope_at(resolution, syntax.node_start(file, node))) == function
         {
-            found.push(at.to_u32())
+            found.push(id)
         }
     }
     found
@@ -164,25 +207,19 @@ priv fn statement_around(file: syntax.ParsedFile, resolution: syntax.Resolution,
 }
 
 /// The last token that names the variable `i`, or 0.
-priv fn last_use(resolution: syntax.Resolution, i: u64) -> u32 {
-    let last: u32 = 0
-    for reference in resolution.references {
-        if reference.target is .Bound(id) && id.raw.to_u64() == i {
-            last = reference.token
-        }
-    }
-    last
+priv fn last_use(known: RegisterFacts, resolution: syntax.Resolution, i: u64) -> u32 {
+    if known.last[i] == NONE { 0 } else { resolution.references[known.last[i].to_u64()].token }
 }
 
 /// The same without what `edits` drops and what goes with the tokens of `gone`, which is all but its part `kept`.
-priv fn last_kept_use(resolution: syntax.Resolution, edits: [TokenEdit], i: u64, gone: WrittenSpan, kept: WrittenSpan) -> u32 {
-    let last: u32 = 0
-    for reference in resolution.references {
-        if reference.target is .Bound(id) && id.raw.to_u64() == i && !edits[reference.token.to_u64()].dropped
-            && (!is_within(gone, reference.token) || is_within(kept, reference.token))
-        {
-            last = reference.token
+priv fn last_kept_use(known: RegisterFacts, resolution: syntax.Resolution, edits: [TokenEdit], i: u64, gone: WrittenSpan, kept: WrittenSpan) -> u32 {
+    let at = known.last[i]
+    while at != NONE {
+        let token = resolution.references[at.to_u64()].token
+        if !edits[token.to_u64()].dropped && (!is_within(gone, token) || is_within(kept, token)) {
+            return token
         }
+        at = known.before[at.to_u64()]
     }
-    last
+    0
 }

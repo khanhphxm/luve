@@ -6,15 +6,18 @@ namespace minify
 /// A name that only a type uses counts, as long as the type stays. `found` must be what `edits` keeps of the
 /// file, and is so again afterwards.
 priv fn drop_unused(
-    file: syntax.ParsedFile, resolution: syntax.Resolution, mut found: NameTally, mut edits: Vec<TokenEdit>, mut made: Rewrites,
+    file: syntax.ParsedFile, resolution: syntax.Resolution, mut registers: RegisterFacts, mut found: NameTally, mut edits: Vec<TokenEdit>,
+    mut made: Rewrites,
 ) {
+    // Those that have lost some of their uses.
+    let forgotten: Vec<u64> = []
     // The blocks that have lost a statement.
     let blocks: Vec<u32> = []
     // From the end on, as names are only used after they are declared. So all that could use one was looked at.
     let i = resolution.bindings.len()
     while i > 0 {
         i -= 1
-        if found.counts[i] != 1 && !(resolution.bindings[i].kind == .Function && only_names_itself(file, resolution, found, i)) {
+        if found.facts[i].uses != 0 && !(resolution.bindings[i].kind == .Function && only_names_itself(file, resolution, found, i)) {
             continue
         }
         let binding = resolution.bindings[i]
@@ -24,7 +27,7 @@ priv fn drop_unused(
         let id = local_statement(file.tree, binding.token)
         let node = file.tree.nodes[id.to_u64()]
         let unused = if node.kind == .LocalFunction {
-            found.counts[i] <= 1 + own_uses(resolution, i.to_u32(), node)
+            found.facts[i].uses.to_u64() <= own_uses(resolution, i.to_u32(), node)
         } else {
             node.kind == .Local && declares_unused(file, resolution, found, i, node)
         }
@@ -34,19 +37,25 @@ priv fn drop_unused(
         let block = parent_of(file.tree, id)
         let .Some(kept) = removable(file, resolution, edits, made, id, block) else { continue }
         let part = if kept == id { syntax.Node { end: node.first, ..node } } else { file.tree.nodes[kept.to_u64()] }
-        if frees_register(file, resolution, found, edits, id, block)
-            || ends_variable(file, resolution, edits, WrittenSpan { first: node.first, end: node.end }, WrittenSpan { first: part.first, end: part.end })
+        if frees_register(mut registers, file, resolution, found, edits, id, block)
+            || ends_variable(mut registers, file, resolution, edits, WrittenSpan { first: node.first, end: node.end }, WrittenSpan { first: part.first, end: part.end })
         {
             continue
         }
-        forget_uses(resolution, edits, mut found, node.first, part.first)
+        learn_registers(mut registers, file, resolution)
+        forget_uses(resolution, edits, mut found, mut forgotten, node.first, part.first)
         drop_code(file, mut edits, node.first, part.first)
-        forget_uses(resolution, edits, mut found, part.end, node.end)
+        forget_uses(resolution, edits, mut found, mut forgotten, part.end, node.end)
         drop_code(file, mut edits, part.end, node.end)
         made.unused.push((id, kept))
         if !blocks.contains(block) {
             blocks.push(block)
         }
+    }
+    forgotten.sort()
+    for at in 0..forgotten.len() {
+        let i = forgotten[at]
+        if at == 0 || forgotten[at - 1] != i { found.facts[i] = uses_left(registers, resolution, edits, i) }
     }
     made.unused.sort_by({ a, b => a.0.cmp(b.0) })
     for id in blocks {
@@ -54,11 +63,27 @@ priv fn drop_unused(
     }
 }
 
+/// What the uses of the binding `i` that are left say about it. Only after `learn_registers`.
+priv fn uses_left(known: RegisterFacts, resolution: syntax.Resolution, edits: [TokenEdit], i: u64) -> LocalFacts {
+    let facts = LocalFacts {}
+    let at = known.last[i]
+    while at != NONE {
+        let reference = resolution.references[at.to_u64()]
+        if !edits[reference.token.to_u64()].dropped {
+            let use = if facts.uses == 0 { reference.token } else { facts.use }
+            count_use(mut facts, reference)
+            facts.use = use
+        }
+        at = known.before[at.to_u64()]
+    }
+    facts
+}
+
 /// Whether all uses of the local function `binding` may be in itself.
 priv fn only_names_itself(file: syntax.ParsedFile, resolution: syntax.Resolution, found: NameTally, binding: u64) -> bool {
     let start = file.tokens[resolution.bindings[binding].token.to_u64()].start
     let inner = std.slice.partition_point(resolution.scopes, { scope => scope.start <= start })
-    inner < resolution.scopes.len() && file.tokens[found.last[binding].to_u64()].start < resolution.scopes[inner].end
+    inner < resolution.scopes.len() && file.tokens[found.facts[binding].use.to_u64()].start < resolution.scopes[inner].end
 }
 
 /// The statement that declares the local variable at `token`. Of the nodes that end after it, which are in order,
@@ -79,7 +104,7 @@ priv fn declares_unused(file: syntax.ParsedFile, resolution: syntax.Resolution, 
     }
     for i in 0..names.len() {
         let other = binding + 1 - names.len() + i
-        if resolution.bindings[other].token != file.tree.nodes[names[i].to_u64()].first || found.counts[other] != 1 {
+        if resolution.bindings[other].token != file.tree.nodes[names[i].to_u64()].first || found.facts[other].uses != 0 {
             return false
         }
     }
@@ -101,17 +126,19 @@ priv fn own_uses(resolution: syntax.Resolution, id: u32, node: syntax.Node) -> u
     count
 }
 
-/// Takes the uses in the tokens `first..end` off the counts.
-priv fn forget_uses(resolution: syntax.Resolution, edits: [TokenEdit], mut found: NameTally, first: u32, end: u32) {
+/// Takes the uses in the tokens `first..end` off the counts, and adds the bindings to `forgotten`.
+priv fn forget_uses(resolution: syntax.Resolution, edits: [TokenEdit], mut found: NameTally, mut forgotten: Vec<u64>, first: u32, end: u32) {
     let references = resolution.references.view_of()
     for reference in references[std.slice.partition_point(references, { entry => entry.token < first })..] {
         if reference.token >= end {
             break
         }
         if reference.target is .Bound(id) && !edits[reference.token.to_u64()].dropped {
-            found.counts[id.raw.to_u64()] -= 1
+            let i = id.raw.to_u64()
+            found.facts[i].uses -= 1
             // Where the last one is now is not known.
-            found.last[id.raw.to_u64()] = 0
+            found.facts[i].use = 0
+            forgotten.push(i)
         }
     }
 }
