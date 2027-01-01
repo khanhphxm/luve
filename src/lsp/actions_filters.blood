@@ -1,59 +1,68 @@
 namespace luve
 
-/// Allows a lint in the innermost statement around it, with a comment on a line of its own.
-priv fn statement_filter(document: Document, problem: Diagnostic) -> Option<CodeAction> {
-    let rule = comment_name(problem.code)?
-    let target = statement_around(document, problem.span)?.first
+/// Silences `problem` with a comment above its line, or adds it to one of ours that is already there.
+priv fn line_ignore(document: Document, problem: Diagnostic) -> Option<CodeAction> {
+    // A problem with a comment should be fixed instead.
+    if !can_silence(problem.code) || problem.code is "invalid-lint-filter" | "comment-directive" | "unused-ignore" { return .None }
     let source = document.text.view_of()
     let tokens = document.tokens.view_of()
-    let at = tokens[target.to_u64()].start
-    let line = document.line_starts[
-        std.slice.partition_point(document.line_starts, { start => start <= at }) - 1
-    ]
-    let indent = source[line.to_u64()..at.to_u64()]
-    for byte in indent {
+    let start = problem.span.start
+    let line = start_of_line(document, start)
+    let change: Option<TextChange> = .None
+    for item in read_ignores(parsed_file(document)).list {
+        // One that covers more than this line is about other code too.
+        if item.code.is_none() || item.cover.start < line || start < item.cover.start || start >= item.cover.end { continue }
+        let separator = if source[item.end.to_u64() - 1] == ',' { " " } else { ", " }
+        change = .Some(TextChange { span: ByteSpan { start: item.end, end: item.end }, text: "$separator${problem.code}" })
+    }
+    if change.is_none() {
+        // A line can start inside a string. Then the comment goes above the statement.
+        let at = first_on_line(source, tokens, line) ?? first_on_line(source, tokens, start_of_line(document, statement_start(document, start)?))?
+        let indent = std.text.from_utf8_lossy(source[start_of_line(document, at).to_u64()..at.to_u64()])
+        change = .Some(TextChange {
+            span: ByteSpan { start: at, end: at }, text: "-- luve: ignore ${problem.code}${newline_of(source)}$indent",
+        })
+    }
+    .Some(CodeAction { title: "Ignore ${problem.code} on this line", changes: [change?], fixes: [problem.clone()] })
+}
+
+priv fn start_of_line(document: Document, at: u32) -> u32 {
+    document.line_starts[std.slice.partition_point(document.line_starts, { start => start <= at }) - 1]
+}
+
+/// Where the first token starts on the line that starts at `line`, if only blanks are before it.
+priv fn first_on_line(source: [u8], tokens: [Token], line: u32) -> Option<u32> {
+    let next = std.slice.partition_point(tokens, { token => token.start < line })
+    if next > 0 && tokens[next - 1].end > line { return .None }
+    let at = tokens[next].start
+    for byte in source[line.to_u64()..at.to_u64()] {
         if byte != ' ' && byte != '\t' { return .None }
     }
-    // A comment above the statement counts for it, and one inside it can overrule this one.
-    let from = target.to_u64()
-    while from > 0 && tokens[from - 1].kind is .Comment | .BlockComment { from -= 1 }
-    let to = std.slice.partition_point(tokens, { token => token.start < problem.span.start })
-    if filter_conflicts(document, from, to, problem.code, false) { return .None }
-    .Some(CodeAction {
-        title: "Allow $rule for this statement",
-        changes: [TextChange {
-            span: ByteSpan { start: at, end: at },
-            text: "-- selene: allow($rule)${newline_of(source)}${std.text.from_utf8_lossy(indent)}",
-        }],
-        fixes: [problem.clone()],
-    })
+    .Some(at)
 }
 
-/// Allows a lint in the whole file, unless `native_filter` does.
-priv fn file_filter(document: Document, problem: Diagnostic) -> Option<CodeAction> {
-    let rule = comment_name(problem.code)?
-    if lint_named(problem.code) is .Some(first) && is_native(first) || filter_conflicts(document, 0, document.tokens.len(), problem.code, true) {
-        return .None
+/// Where the innermost statement around the byte `at` starts. The blocks inside a node come before it.
+priv fn statement_start(document: Document, at: u32) -> Option<u32> {
+    let tree: view Tree = document.tree
+    for block in tree.nodes {
+        if block.kind != .Block { continue }
+        for id in children_of(tree, block) {
+            let span = node_span(document, tree.nodes[id.to_u64()])
+            if span.start <= at && at < span.end { return .Some(span.start) }
+        }
     }
-    let line = import_line(document, 0, document.text.len().to_u32())?
-    .Some(CodeAction {
-        title: "Allow $rule in this file",
-        changes: [TextChange {
-            span: ByteSpan { start: line.at, end: line.at },
-            text: "${line.before}--# selene: allow($rule)${line.after}",
-        }],
-        fixes: [problem.clone()],
-    })
+    .None
 }
 
-/// Turns off one lint of Luau in the whole file, in the way that Luau itself understands.
-priv fn native_filter(document: Document, problem: Diagnostic) -> Option<CodeAction> {
+/// Turns off a lint in the whole file, by the name that Luau itself knows if it has the lint too.
+priv fn file_ignore(document: Document, problem: Diagnostic) -> Option<CodeAction> {
+    if !is_lint(problem.code) || problem.code == "invalid-lint-filter" { return .None }
     // A comment that sets the Selene rule for this asks for the problem to be shown.
-    if !is_lint(problem.code) || filter_conflicts(document, 0, document.tokens.len(), problem.code, true) { return .None }
-    let name = source_name(native_rule(document, problem)?)
+    if filter_conflicts(document, problem.code) { return .None }
+    let name = source_name(native_rule(document, problem) ?? selene_named(problem.code)?)
     let line = import_line(document, 0, document.text.len().to_u32())?
     .Some(CodeAction {
-        title: "Allow $name in this file",
+        title: "Ignore $name in this file",
         changes: [TextChange {
             span: ByteSpan { start: line.at, end: line.at },
             text: "${line.before}--!nolint $name${line.after}",
@@ -80,35 +89,10 @@ priv fn native_rule(document: Document, problem: Diagnostic) -> Option<LintRule>
     .Some(rule)
 }
 
-/// What the comments of Selene call the rule with the code `code`. Only lints can be filtered, not
-/// errors. A problem with a filter should be fixed instead.
-priv fn comment_name(code: str) -> Option<str> {
-    if !is_lint(code) || code == "invalid-lint-filter" { return .None }
-    .Some(source_name(selene_named(code)?).replace("-", "_"))
-}
-
-/// The innermost statement that holds all of `span`. The blocks inside a node come before it.
-priv fn statement_around(document: Document, span: ByteSpan) -> Option<Node> {
-    let tree: view Tree = document.tree
-    for block in tree.nodes {
-        if block.kind != .Block || block.end == block.first { continue }
-        let around = node_span(document, block)
-        if around.start > span.start || around.end < span.end { continue }
-        for id in children_of(tree, block) {
-            let statement = tree.nodes[id.to_u64()]
-            if statement.end == statement.first { continue }
-            let held = node_span(document, statement)
-            if held.start <= span.start && held.end >= span.end { return .Some(statement) }
-        }
-    }
-    .None
-}
-
-/// Whether a comment in the tokens `from..to` would clash with a new filter that allows `code`, or
-/// overrule it. `whole` is whether that filter is for the whole file.
-priv fn filter_conflicts(document: Document, from: u64, to: u64, code: str, whole: bool) -> bool {
+/// Whether a comment of Selene would overrule one for the whole file that turns off `code`.
+priv fn filter_conflicts(document: Document, code: str) -> bool {
     let file = parsed_file(document)
-    for token in file.tokens[from..to] {
+    for token in file.tokens {
         if !(token.kind is .Comment | .BlockComment) { continue }
         let text = file.source[token.start.to_u64()..token.end.to_u64()]
         if std.bytes.find(text, 0, text.len(), b"selene") == text.len() { continue }
@@ -117,8 +101,7 @@ priv fn filter_conflicts(document: Document, from: u64, to: u64, code: str, whol
         while at < body.len() {
             let stop = std.bytes.find_byte2(body, at, body.len(), '\r', '\n')
             if read_directive(body[at..stop]) is .Some(directive) {
-                let matters = if directive.global { whole } else { directive.level != .Off }
-                if matters && names_rule(directive.names, code) { return true }
+                if (directive.global || directive.level != .Off) && names_rule(directive.names, code) { return true }
             }
             at = stop + 1
         }
