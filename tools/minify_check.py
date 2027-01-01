@@ -132,7 +132,7 @@ class Program:
                          'not local_dev and MODE == "live"', '(DEV :: any)', 'say(n) > 0 and DEV', 'LEVEL < 3')
 
     def note(self):
-        """A comment that must stay, even inside types and branches that go."""
+        """A comment, also inside types and branches that go."""
         return self.pick(' ', ' ', ' ', ' -- Copyright\n', ' --[[ Copyright ]] ')
 
     def cast(self, text):
@@ -324,8 +324,8 @@ def check_program(luve, seed, scratch):
     if (after.returncode, after.stdout) != (0, before.stdout):
         return f'DIFFERENT, seed {seed}: {after.stderr.decode()[:300]}\n{text}'
     with open(out) as file:
-        if file.read().count('Copyright') != text.count('Copyright'):
-            return f'LOST A NOTICE, seed {seed}\n{text}'
+        if '--' in file.read():
+            return f'LEFT A COMMENT, seed {seed}\n{text}'
     return 'same'
 
 
