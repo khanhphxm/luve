@@ -31,7 +31,7 @@ from pathlib import Path
 PLACE = re.compile(r'(.+?)(?::(\d+):(\d+)(?:-(\d+):(\d+))?)?')
 CONTEXTS = {'textDocument/codeAction': {'diagnostics': []}, 'textDocument/references': {'includeDeclaration': True}}
 CAPABILITIES = {
-    'general': {'positionEncodings': ['utf-8']}, 'workspace': {'workspaceEdit': {'documentChanges': True}},
+    'general': {'positionEncodings': ['utf-8']}, 'workspace': {'workspaceEdit': {'documentChanges': True}, 'fileOperations': {'willRename': True}},
     'textDocument': {
         'diagnostic': {}, 'rename': {'prepareSupport': True}, 'hover': {'contentFormat': ['markdown']},
         'documentSymbol': {'hierarchicalDocumentSymbolSupport': True},

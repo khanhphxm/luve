@@ -1,0 +1,337 @@
+namespace luve
+
+/// What the server answers before files move in the project `/w`, which holds `files`. First each edit, as
+/// `file line:character text`, then each line of the message about what it left alone.
+priv fn answer_to_moves(files: [(str, str)], moves: [(str, str)]) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error, std.json.Bad, std.sys.IoError }
+{
+    for (path, text) in files { put_text("/w/$path", text)? }
+    let server = server_in(.Running)?
+    server.project.roots = ["/w"]
+    server.client.document_changes = true
+    listed_moves(mut server, moves)?
+}
+
+priv fn move_body(moves: [(str, str)]) -> str {
+    let files = ["{\"oldUri\":\"file:///w/$from\",\"newUri\":\"file:///w/$to\"}" for (from, to) in moves]
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace/willRenameFiles\",\"params\":{\"files\":[${std.text.join(files, ",")}]}}"
+}
+
+priv fn listed_moves(mut server: Server, moves: [(str, str)]) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error, std.json.Bad }
+{
+    let out = std.bytes.Bytes.new()
+    assert handle_message(std.bytes.of_str(move_body(moves)), mut server, mut out).is_none()
+    let .Result { raw } = lifecycle_outcome(out)? else { assert false }
+    let lines: Vec<str> = []
+    if raw != "null" {
+        let result = std.bytes.of_str(raw)
+        let changes = std.json.Cursor.new(result).field("documentChanges")?
+        while changes.next_elem()? is .Some(change) {
+            let path = change.field("textDocument")?.field("uri")?.as_str()?.replace("file:///w/", "")
+            for edit in change.field("edits")?.decode<Vec<RenameEdit>>()? {
+                lines.push("$path ${edit.range.start.line}:${edit.range.start.character} ${edit.new_text}")
+            }
+        }
+    }
+    let warning = server.outbox.warning.view_of()
+    if !warning.is_empty() {
+        let message = std.json.Cursor.new(warning).field("params")?.field("message")?.as_str()?
+        let said = message.lines()
+        for i in 1..said.len() { lines.push(said[i].clone()) }
+    }
+    lines
+}
+
+priv const LIBRARY: [(str, str); 5] = [
+    (".luaurc", r#"{"aliases":{"lib":"./lib"}}"#),
+    ("lib/maid.luau", "local util = require('./util')\nreturn util"),
+    ("lib/util.luau", "return 1"),
+    ("main.luau", "local a = require(\"./lib/maid\")\nlocal b = require(`@lib/maid`)\nreturn require([[./lib/util]])"),
+    ("sub/x.luau", "local m = require(\"../lib/maid\")\nlocal broken = ("),
+]
+
+test "a module that gets another name is required by it, in the same form and quotes, even in broken files" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert answer_to_moves(LIBRARY, [("lib/maid.luau", "lib/Cleaner.luau")])? == [
+            "main.luau 0:18 \"./lib/Cleaner\"",
+            "main.luau 1:18 `@lib/Cleaner`",
+            "sub/x.luau 0:18 \"../lib/Cleaner\"",
+        ]
+    }
+}
+
+test "a module that leaves its folder takes its own requires along, and an alias that no longer covers it gives way" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert answer_to_moves(LIBRARY, [("lib/maid.luau", "sub/deep/maid.luau")])? == [
+            "lib/maid.luau 0:21 '../../lib/util'",
+            "main.luau 0:18 \"./sub/deep/maid\"",
+            "main.luau 1:18 \"./sub/deep/maid\"".replace("\"", "`"),
+            "sub/x.luau 0:18 \"./deep/maid\"",
+        ]
+    }
+}
+
+test "a folder that moves keeps the requires inside it, and its alias follows it" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert answer_to_moves(LIBRARY, [("lib", "packages/library")])? == [
+            ".luaurc 0:18 \"./packages/library\"",
+            "main.luau 0:18 \"./packages/library/maid\"",
+            "main.luau 2:15 [[./packages/library/util]]",
+            "sub/x.luau 0:18 \"../packages/library/maid\"",
+        ]
+    }
+}
+
+test "an alias written in Luau follows its folder, and one inside a folder that moves still leads out of it" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let files = [
+            (".config.luau", "return { luau = { aliases = { lib = './lib/' } } }"),
+            ("app/.luaurc", r#"{"aliases":{"data":"../data"}}"#),
+            ("app/main.luau", "local a = require(\"@lib/x\")\nreturn require(\"@data/x\")"),
+            ("lib/x.luau", "return 1"),
+            ("data/x.luau", "return 1"),
+        ]
+        assert answer_to_moves(files, [("lib", "deep/lib")])? == [".config.luau 0:36 './deep/lib/'"]
+        assert answer_to_moves(files, [("app", "deep/app")])? == ["app/.luaurc 0:20 \"../../data\""]
+    }
+}
+
+test "modules that swap places are each followed" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert answer_to_moves(LIBRARY, [("lib/maid.luau", "lib/util.luau"), ("lib/util.luau", "lib/maid.luau")])? == [
+            "lib/maid.luau 0:21 './maid'",
+            "main.luau 0:18 \"./lib/util\"",
+            "main.luau 1:18 `@lib/util`",
+            "main.luau 2:15 [[./lib/maid]]",
+            "sub/x.luau 0:18 \"../lib/util\"",
+        ]
+    }
+}
+
+test "a file that becomes a folder keeps its name and looks for its neighbors from above" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let files = [
+            ("a/init.luau", "local own = require(\"@self/part\")\nreturn require(\"./b\")"),
+            ("a/part.luau", "return require(\"../b\")"),
+            ("b.luau", "return 1"),
+            ("main.luau", "return require(\"./a\")"),
+        ]
+        assert answer_to_moves(files, [("b.luau", "b/init.luau")])? == []
+        assert answer_to_moves(files, [("a/init.luau", "c.luau")])? == [
+            "a/init.luau 0:20 \"./a/part\"",
+            "main.luau 0:15 \"./c\"",
+        ]
+    }
+}
+
+test "what moves into the folder of an init file is reached from inside, and back out again" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert answer_to_moves([("a/init.luau", "return require(\"./part\")"), ("part.luau", "return 1")], [("part.luau", "a/part.luau")])? == ["a/init.luau 0:15 \"@self/part\""]
+        assert answer_to_moves([("b/init.luau", "return require(\"./b/part\")"), ("b/part.luau", "return 1")], [("b/part.luau", "b/other.luau")])? == ["b/init.luau 0:15 \"./b/other\""]
+    }
+}
+
+test "unsaved text counts, and its edit names the version" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        for (path, text) in LIBRARY { put_text("/w/$path", text)? }
+        for changes in [true, false] {
+            let server = server_in(.Running)?
+            server.project.roots = ["/w"]
+            server.client.document_changes = changes
+            insert_document(mut server.project.documents, "file:///w/sub/x.luau", 7, "\nreturn require('../lib/util')")
+            insert_document(mut server.project.documents, "file:///w/main.luau", 3, "return 1")
+            let out = std.bytes.Bytes.new()
+            let _ = handle_message(std.bytes.of_str(move_body([("lib/util.luau", "lib/u.luau")])), mut server, mut out)
+            let .Result { raw } = lifecycle_outcome(out)? else { assert false }
+            let inside = r#"[{"range":{"start":{"line":0,"character":21},"end":{"line":0,"character":29}},"newText":"'./u'"}]"#
+            let open = r#"[{"range":{"start":{"line":1,"character":15},"end":{"line":1,"character":28}},"newText":"'../lib/u'"}]"#
+            assert raw == if changes {
+                "{\"documentChanges\":[{\"textDocument\":{\"uri\":\"file:///w/lib/maid.luau\",\"version\":null},\"edits\":$inside},{\"textDocument\":{\"uri\":\"file:///w/sub/x.luau\",\"version\":7},\"edits\":$open}]}"
+            } else {
+                "{\"changes\":{\"file:///w/lib/maid.luau\":$inside,\"file:///w/sub/x.luau\":$open}}"
+            }
+        }
+    }
+}
+
+test "nothing to change is null, as is everything once the user turned this off" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert answer_to_moves(LIBRARY, [("sub/x.luau", "sub/y.luau")])? == []
+        let server = server_in(.Running)?
+        server.project.roots = ["/w"]
+        server.client.document_changes = true
+        server.preferences.shared = read_preferences(.Some(std.json.Cursor.new(b"{\"updateRequiresOnFileMove\":{\"enabled\":false}}")))?
+        assert listed_moves(mut server, [("lib", "library")])? == []
+    }
+}
+
+test "what cannot be proven is left alone and said, and holds up nothing else" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let files = [
+            ("mods/a.luau", "return 1"),
+            ("mods/b.luau", "return 1"),
+            ("taken.luau", "return 1"),
+            ("main.luau", "local name = ...\nlocal x = require(\"./mods/\" .. name)\nlocal y = require(\"./mods/a\")\nreturn require(\"./mods/b\")"),
+        ]
+        assert answer_to_moves(files, [("mods/a.luau", "mods/c.luau"), ("mods/b.luau", "taken.luau")])? == [
+            "main.luau 2:18 \"./mods/c\"",
+            "taken.luau: the name is taken, so nothing is changed for b.luau",
+            "main.luau:2: the path is computed",
+        ]
+        assert answer_to_moves(files, [("mods/a.luau", "../out/a.luau")])? == [
+            "/out/a.luau: it leaves the project, so nothing in it can load this",
+            "main.luau:2: the path is computed",
+            "main.luau:3: no path is certain to lead to the new place",
+        ]
+    }
+}
+
+test "a name that settings resolve follows the file" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let files = [
+            ("luve.jsonc", r#"{"moduleResolution":{"resolvers":[{"type":"pattern","pattern":"shared/*","paths":["src/shared/*.luau"]},{"type":"name","include":["**/*.luau"]}]}}"#),
+            ("src/shared/Maid.luau", "return 1"),
+            ("main.luau", "local a = require(\"Maid\")\nreturn require(\"shared/Maid\")"),
+        ]
+        assert answer_to_moves(files, [("src/shared/Maid.luau", "src/shared/Cleaner.luau")])? == [
+            "main.luau 0:18 \"Cleaner\"",
+            "main.luau 1:15 \"shared/Cleaner\"",
+        ]
+        assert answer_to_moves(files, [("src/shared/Maid.luau", "src/other/Maid.luau")])? == ["main.luau 1:15 \"Maid\""]
+    }
+}
+
+/// A source map whose instances are `path=class@file`, each after the one that holds it. The first is the root.
+priv fn place_map(instances: [str]) -> str {
+    let out = ""
+    let depth: u64 = 0
+    for i in 0..instances.len() {
+        let (place, class_and_file) = split_pair(instances[i], "=")
+        let (class_name, file) = split_pair(class_and_file, "@")
+        let level = place.split("/").len()
+        if i > 0 { if level > depth { out.push(",\"children\":[") } else { for _ in level..depth { out.push("}]") } } }
+        if i > 0 && level <= depth { out.push("},") }
+        depth = level
+        out.push("{\"name\":\"${std.path.file_name_view(place) ?? ""}\",\"className\":\"$class_name\"")
+        if !file.is_empty() { out.push(",\"filePaths\":[\"$file\"]") }
+    }
+    for _ in 1..depth { out.push("}]") }
+    "$out}"
+}
+
+priv fn split_pair(text: str, mark: str) -> (str, str) {
+    let parts = text.split(mark)
+    (parts[0].clone(), if parts.len() > 1 { parts[1].clone() } else { "" })
+}
+
+priv const GAME: [str; 9] = [
+    "Game=DataModel",
+    "Game/ReplicatedStorage=ReplicatedStorage",
+    "Game/ReplicatedStorage/Shared=Folder",
+    "Game/ReplicatedStorage/Shared/Maid=ModuleScript@shared/Maid.luau",
+    "Game/ReplicatedStorage/Shared/Util=ModuleScript@shared/Util.luau",
+    "Game/ServerScriptService=ServerScriptService",
+    "Game/ServerScriptService/Server=Folder",
+    "Game/ServerScriptService/Server/Main=Script@server/Main.server.luau",
+    "Game/ServerScriptService/Server/Other=ModuleScript@server/Other.luau",
+]
+
+priv const GAME_PROJECT: str = r#"{"name":"Game","tree":{"$className":"DataModel","ReplicatedStorage":{"Shared":{"$path":"shared"}},"ServerScriptService":{"Server":{"$path":"server"}}}}"#
+
+priv const MAIN: str = """
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Shared = ReplicatedStorage:WaitForChild('Shared')
+local a = require(Shared.Maid)
+local b = require(game.ReplicatedStorage.Shared:WaitForChild("Maid"))
+local c = require(script.Parent["Other"])
+local d = require(Shared:FindFirstChild("Maid") :: ModuleScript)
+"""
+
+priv fn game_files() -> Vec<(str, str)> {
+    [
+        ("luve.jsonc", r#"{"environment":"roblox"}"#),
+        ("default.project.json", GAME_PROJECT),
+        ("sourcemap.json", place_map(GAME)),
+        ("shared/Maid.luau", "return require(script.Parent.Util)"),
+        ("shared/Util.luau", "return 1"),
+        ("server/Main.server.luau", MAIN),
+        ("server/Other.luau", "return require(\"../../ReplicatedStorage/Shared/Maid\")"),
+    ]
+}
+
+test "paths through instances follow a module, each in the form that it has" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert answer_to_moves(game_files(), [("shared/Maid.luau", "shared/Cleaner.luau")])? == [
+            "server/Main.server.luau 2:25 Cleaner",
+            "server/Main.server.luau 3:61 \"Cleaner\"",
+            "server/Main.server.luau 5:40 \"Cleaner\"",
+            "server/Other.luau 0:15 \"../../ReplicatedStorage/Shared/Cleaner\"",
+        ]
+        assert answer_to_moves(game_files(), [("shared/Maid.luau", "shared/new/The Maid.luau")])? == [
+            "server/Main.server.luau 2:18 Shared.new[\"The Maid\"]",
+            "server/Main.server.luau 3:18 game.ReplicatedStorage.Shared:WaitForChild(\"new\"):WaitForChild(\"The Maid\")",
+            "server/Main.server.luau 5:18 Shared:FindFirstChild(\"new\"):FindFirstChild(\"The Maid\")",
+            "server/Other.luau 0:15 \"../../ReplicatedStorage/Shared/new/The Maid\"",
+            "shared/Maid.luau 0:15 script.Parent.Parent.Util",
+        ]
+    }
+}
+
+test "a name that needs brackets gets them only for as long as it does" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let places = place_map(["Root=Folder", "Root/a.spec=ModuleScript@a.spec.luau", "Root/Use=ModuleScript@Use.luau"])
+        let files = [("sourcemap.json", places), ("a.spec.luau", "return 1"), ("Use.luau", "return require(script.Parent[\"a.spec\"])")]
+        assert answer_to_moves(files, [("a.spec.luau", "b.spec.luau")])? == ["Use.luau 0:29 \"b.spec\""]
+        assert answer_to_moves(files, [("a.spec.luau", "b.luau")])? == ["Use.luau 0:28 .b"]
+    }
+}
+
+test "a script that moves to another service is led back to what it uses" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert answer_to_moves(game_files(), [("server/Main.server.luau", "shared/Main.server.luau")])? == [
+            "server/Main.server.luau 4:18 game:GetService(\"ServerScriptService\")[\"Server\"][\"Other\"]",
+        ]
+    }
+}
+
+test "a Rojo project follows the folder that it names, so the instances stay where they are" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert answer_to_moves(game_files(), [("shared", "common/all")])? == ["default.project.json 0:87 \"common/all\""]
+        let answer = answer_to_moves(game_files(), [("shared", "server/shared")])?
+        assert answer.len() == 5
+        assert answer[0] == "default.project.json: it names shared, which moves into another folder that it names, so it has to change by hand"
+        for i in 1..5 { assert answer[i].ends_with("no path is certain to lead to the new place") }
+    }
+}
+
+test "the script of a package that leaves what its project names is nowhere" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let files = [
+            ("sourcemap.json", place_map(["Root=Folder", "Root/types=ModuleScript@types/src/init.lua", "Root/Use=ModuleScript@Use.lua"])),
+            ("types/default.project.json", r#"{"name":"types","tree":{"$path":"src"}}"#),
+            ("types/src/init.lua", "return 1"),
+            ("Use.lua", "return require(script.Parent.types)"),
+        ]
+        assert answer_to_moves(files, [("types/src/init.lua", "types/types.lua")])? == ["Use.lua:1: no path is certain to lead to the new place"]
+        assert answer_to_moves(files, [("types", "kinds")])? == []
+    }
+}
+
+test "a path that leaves its service uses the local that holds the other one" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let files = game_files()
+        let places = [it.clone() for it in GAME]
+        places.push("Game/ServerScriptService/Server/Use=ModuleScript@server/Use.luau")
+        files.push(("sourcemap.json", place_map(places)))
+        files.push(("server/Use.luau", "local Storage = game:GetService(\"ReplicatedStorage\")\nlocal Server = game:GetService(\"ServerScriptService\")\nreturn require(script.Parent.Other)"))
+        assert answer_to_moves(files, [("server/Use.luau", "server/Use it.luau")])? == []
+        assert answer_to_moves(files, [("server/Other.luau", "shared/Other.luau")])?.contains("server/Use.luau 2:15 Storage.Shared.Other")
+        // Back again, what had grown longer is short.
+        let map = place_map(["Root=Folder", "Root/other=Folder", "Root/other/Near=ModuleScript@other/Near.luau", "Root/shared=Folder", "Root/shared/Util=ModuleScript@shared/Util.luau"])
+        let near = [("sourcemap.json", map), ("default.project.json", "{"), ("other/Near.luau", "return require(script.Parent.Parent.shared.Util)")]
+        assert answer_to_moves(near, [("other/Near.luau", "shared/Near.luau")])? == ["other/Near.luau 0:15 script.Parent.Util"]
+    }
+}

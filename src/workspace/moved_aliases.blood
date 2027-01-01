@@ -1,0 +1,139 @@
+namespace luve
+
+/// A configuration whose aliases have to be written anew for them to lead where they did.
+priv struct MovedConfig {
+    /// Where it is now.
+    path: str,
+    edits: Vec<SourceEdit>,
+    /// All of it, once edited.
+    text: str,
+}
+
+/// What to change in the configuration at `path`, which holds `text`, so that each alias still stands for the
+/// same file or folder after `moves`. `.None` if nothing has to.
+priv fn moved_config(text: [u8], path: str, moves: [PathMove]) -> Option<MovedConfig> needs { std.sys.Fs } {
+    let is_luau = path.ends_with(".luau")
+    written_targets(text, path, moves, alias_targets(text, is_luau), is_luau) { old => moved_module(moves, old) }
+}
+
+/// What to change in the Rojo project at `path` for it to follow `followed`, see `MovedTargets`.
+priv fn moved_project(text: [u8], path: str, moves: [PathMove], followed: Set<str>) -> Option<MovedConfig> {
+    let targets = project_targets(text)
+    targets.retain() { item => followed.contains(project_path(std.path.parent(path) ?? "/", item.1)) }
+    written_targets(text, path, moves, targets, false) { old => new_place(moves, old) }
+}
+
+/// Writes each of `targets`, with the string that it is in, for where `place` says that it will be.
+priv fn written_targets(
+    text: [u8], path: str, moves: [PathMove], targets: [(Token, str)], is_luau: bool, place: (str) -> str,
+) -> Option<MovedConfig> {
+    let directory = std.path.parent(path) ?? "/"
+    let target_directory = std.path.parent(new_place(moves, path)) ?? "/"
+    let edits: Vec<SourceEdit> = []
+    for (token, target) in targets {
+        if target.is_empty() || target.starts_with("@") || target.starts_with("~") || target.contains("\\") { continue }
+        let absolute = target.starts_with("/")
+        let old = if absolute { std.path.normalize(target) } else { project_path(directory, target) }
+        let new = place(old)
+        if if absolute { new == old } else { new == project_path(target_directory, target) } { continue }
+        let written = if absolute { new } else { relative_module(target_directory, new) }
+        if !absolute && !target.starts_with(".") && written.starts_with("./") { written = written[2..].clone() }
+        if target.ends_with("/") && !written.ends_with("/") { written.push("/") }
+        // A `.luaurc` has no escapes, and a path in JSON seldom needs one.
+        let quoted = if is_luau { string_like(text, token, written) } else { "${quote_text(text[token.start.to_u64()])}$written${quote_text(text[token.start.to_u64()])}" }
+        edits.push(SourceEdit { start: token.start, end: token.end, text: quoted })
+    }
+    if edits.is_empty() { return .None }
+    edits.sort_by({ a, b => std.Ord.cmp(a.start, b.start) })
+    let changed = changed_part(text, 0, text.len().to_u32(), edits)?
+    .Some(MovedConfig { path: path.clone(), edits, text: changed })
+}
+
+/// Where the module or folder that is now at `module`, a path without suffix, will be.
+priv fn moved_module(moves: [PathMove], module: str) -> str needs { std.sys.Fs } {
+    for suffix in [".luau", ".lua"] {
+        let file = "$module$suffix"
+        if disk_entry(file) is .Absent { continue }
+        return module_path(new_place(moves, file)) ?? module.clone()
+    }
+    new_place(moves, module)
+}
+
+/// The string with each `$path` of a Rojo project, and its value. Those with escapes are left out.
+priv fn project_targets(text: [u8]) -> Vec<(Token, str)> {
+    let found: Vec<(Token, str)> = []
+    let at: u64 = 0
+    // The name before the last `:`, and whether that is the one inside the braces of a `$path`.
+    let name = ""
+    let last = ""
+    let inside = false
+    loop {
+        let token = next_config_token(text, mut at)
+        match token.kind {
+            .Eof => return found,
+            .Colon => name = last.clone(),
+            .LBrace => inside = name == "$$path",
+            .Comma | .RBrace => name = "",
+            .QuotedString => {
+                last = config_text_of(text, token)
+                if (name == "$$path" || inside && name == "optional") && !last.contains("\\") { found.push((token, last.clone())) }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// How to get from `folder` to `module`, both absolute, starting with `./` or `../`.
+priv fn relative_module(folder: str, module: str) -> str {
+    let path = std.path.relative(folder, module)
+    if path == "." || path.is_empty() { return "./" }
+    if path == ".." || path.ends_with("/..") { return "$path/" }
+    if path.starts_with("../") { path } else { "./$path" }
+}
+
+/// The string with the target of every alias, and its value.
+priv fn alias_targets(text: [u8], is_luau: bool) -> Vec<(Token, str)> {
+    let found: Vec<(Token, str)> = []
+    if !is_luau {
+        if (try parse_luaurc(text)).is_err() { return [] }
+        let at: u64 = 0
+        let depth: u64 = 0
+        let section = ""
+        let key: Option<Token> = .None
+        loop {
+            let token = next_config_token(text, mut at)
+            match token.kind {
+                .Eof => return found,
+                .LBrace => {
+                    depth += 1
+                    if depth == 2 && key is .Some(named) { section = config_text_of(text, named) }
+                    key = .None
+                },
+                .RBrace => depth -= 1,
+                .QuotedString => {
+                    if key.is_some() && depth == 2 && section == "aliases" { found.push((token, config_text_of(text, token))) }
+                    key = if key.is_some() { .None } else { .Some(token) }
+                },
+                .Comma => key = .None,
+                _ => {},
+            }
+        }
+    }
+    let tokens = lex(text)
+    let tree = parse(text, tokens, .Source)
+    let file = ParsedFile { source: text, tokens, tree }
+    let .Ok(config) = try returned_table(file) else { return [] }
+    let .Some(luau) = table_entry(file, config, "luau") else { return [] }
+    if luau.kind != .Table { return [] }
+    let .Some(aliases) = table_entry(file, luau, "aliases") else { return [] }
+    if aliases.kind != .Table { return [] }
+    for id in children_of(tree, aliases) {
+        let value = entry_value(tree, tree.nodes[id.to_u64()])
+        if string_literal(file, value) is .Some(target) { found.push((tokens[value.first.to_u64()], target)) }
+    }
+    found
+}
+
+priv fn config_text_of(text: [u8], token: Token) -> str {
+    std.text.from_utf8_lossy(text[token.start.to_u64() + 1..token.end.to_u64() - 1])
+}

@@ -1,0 +1,309 @@
+namespace luve
+
+/// Why a `require` that no longer leads to its module is left as it is.
+@derive(Copy, Eq)
+priv enum MoveFault {
+    /// Only running the code tells what it loads.
+    Computed,
+    /// It names an instance, and no source map says where that is.
+    Unmapped,
+    /// Nothing that can be written there leads to the new place for certain.
+    Unreachable,
+}
+
+/// A call to `require` that may have to change.
+priv struct MovedCall {
+    /// The `require`.
+    token: u32,
+    argument: Node,
+    /// `.None` if the path is computed.
+    import: Option<Import>,
+    /// Where the module will be that it loads now. That of a computed path is the folder that holds every module it can load.
+    wanted: str,
+    /// Whether a relative path goes further up than it has to, as its author wants it.
+    climbs: bool = false,
+}
+
+/// What a file needs for its calls to lead where they did.
+priv struct MovedCalls {
+    edits: Vec<SourceEdit> = [],
+    /// By the `require` of each.
+    faults: Vec<(u32, MoveFault)> = [],
+}
+
+/// What to write in `document`, which will be at `uri`, for each of `calls`. To be called with the file system and with
+/// `project` as they will be. `before` are the source maps as they are.
+priv fn repair_calls(
+    document: Document, calls: [MovedCall], mut project: Project, before: MapCache, uri: str,
+) -> MovedCalls needs { std.sys.Fs, ConfigFiles } {
+    let found = MovedCalls {}
+    for call in calls {
+        let .Some(import) = call.import else {
+            let there = folder_of_computed(project.maps, project.roots, project.documents, uri, document, call.argument)
+            if there != .Some(call.wanted.clone()) || !keeps_modules(before, project, uri, call.wanted) { found.faults.push((call.token, .Computed)) }
+            continue
+        }
+        let leads = leads_to(mut project, uri, import, call.wanted)
+        // A path that only grew longer on an earlier move gets short again.
+        if leads && import is .Path(_) | .Named(_) && (call.climbs || !climbs_too_far(import, file_path(uri) ?? "", call.wanted) || place_on_map(project.maps, project.roots, project.documents, file_path(uri) ?? "").is_some()) { continue }
+        let edits = match import {
+            .InstancePath(_) => repaired_instance(document, call, mut project, before, uri),
+            .Path(text) | .Named(text) => repaired_text(document, call, import, text, mut project, uri),
+        }
+        let .Some(changes) = move edits else {
+            if leads { continue }
+            found.faults.push((call.token, .Unreachable))
+            continue
+        }
+        // Two calls can go through one local.
+        for change in move changes { if !found.edits.contains(change) { found.edits.push(change) } }
+    }
+    found.edits.sort_by({ a, b => std.Ord.cmp(a.start, b.start) })
+    found
+}
+
+priv fn leads_to(mut project: Project, uri: str, import: Import, wanted: str) -> bool needs { std.sys.Fs, ConfigFiles } {
+    loaded_file(mut project.maps, project.roots, project.documents, uri, import) == .Some(wanted.clone())
+}
+
+/// The file that `import` loads in the document `uri`, if that is certain.
+priv fn loaded_file(
+    mut maps: MapCache, roots: [str], documents: std.SecureMap<str, Document>, uri: str, import: Import,
+) -> Option<str> needs { std.sys.Fs, ConfigFiles } {
+    let found: Option<Option<str>> = try resolve_import(mut maps, roots, documents, uri, import, false)
+    let path = file_path((found?)?)?
+    let place = workspace_path(roots, path)
+    .Some(place ?? path)
+}
+
+priv fn repaired_text(
+    document: Document, call: MovedCall, import: Import, text: str, mut project: Project, uri: str,
+) -> Option<Vec<SourceEdit>> needs { std.sys.Fs, ConfigFiles } {
+    let token = document.tokens[call.argument.first.to_u64()]
+    for candidate in module_texts(mut project, uri, import, text, call)? {
+        let same_kind: Import = if import is .Named(_) { .Named(candidate.clone()) } else { .Path(candidate.clone()) }
+        if leads_to(mut project, uri, same_kind, call.wanted) {
+            return .Some([SourceEdit { start: token.start, end: token.end, text: string_like(document.text, token, candidate) }])
+        }
+    }
+    .None
+}
+
+/// The source map that has a place for the file `path`, and its script there.
+priv fn place_on_map(maps: MapCache, roots: [str], documents: std.SecureMap<str, Document>, path: str) -> Option<(u64, u32)>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let root = roots[enclosing_root(roots, path)?]
+    let .Ok(.Some(location)) = try map_location(documents, root, path) else { return .None }
+    let index = snapshot_index(maps, root, location)?
+    .Some((index, sourced_node(known_map(maps, root, location)?, path_below(root, path))?))
+}
+
+priv fn snapshot_map(maps: MapCache, index: u64) -> Option<view SourceMap> from { maps } {
+    match maps.snapshots[index].state {
+        .Current(map) | .Stale(map) => .Some(map),
+        .Failed(_) => .None,
+    }
+}
+
+priv fn repaired_instance(
+    document: Document, call: MovedCall, mut project: Project, before: MapCache, uri: str,
+) -> Option<Vec<SourceEdit>> needs { std.sys.Fs, ConfigFiles } {
+    let (index, script) = place_on_map(project.maps, project.roots, project.documents, file_path(uri)?)?
+    let after = snapshot_map(project.maps, index)?
+    let snapshot: view MapSnapshot = project.maps.snapshots[index]
+    let old = snapshot_index(before, snapshot.root, snapshot.location)?
+    let now = snapshot_map(before, old)?
+    if now.nodes.len() <= script.to_u64() { return .None }
+    let paths = written_paths(document, call.argument)?
+    let repaired = repaired_path(document, paths, now, after, script)?
+    let RepairedPath { changes, steps } = move repaired
+    if !leads_to(mut project, uri, .InstancePath(move steps), call.wanted) { return .None }
+    .Some(changes)
+}
+
+/// What could be written in place of `text` for it to lead to `call.wanted`, the most alike first. None of it
+/// is certain to.
+priv fn module_texts(mut project: Project, uri: str, import: Import, text: str, call: MovedCall) -> Option<Vec<str>>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let wanted = call.wanted.clone()
+    let importer = workspace_path(project.roots, file_path(uri)?)?
+    let root = project.roots[enclosing_root(project.roots, importer)?].clone()
+    let texts: Vec<str> = []
+    if module_name_in(import).is_some() {
+        let names = names_of_module(project.documents, root, importer, wanted)
+        // A name that the same resolver knows is most like the one before.
+        let first = resolver_of_name(project.documents, root, importer, text)
+        for (at, name) in names { if first == .Some(at) { texts.push(name.clone()) } }
+        for (at, name) in names { if first != .Some(at) { texts.push(name.clone()) } }
+        return .Some(texts)
+    }
+    let path = text.replace("\\", "/")
+    let alias: Option<str> = if path.starts_with("@") { .Some(alias_name(path).to_owned()) } else { .None }
+    if place_on_map(project.maps, project.roots, project.documents, importer) is .Some((index, script)) {
+        add_instance_texts(mut texts, project, index, script, root, alias, path, wanted)
+    }
+    let module = module_path(importer)?
+    let target = module_path(wanted)?
+    let folder = std.path.parent(module) ?? "/"
+    // From an `init` file, what lies inside is reached by `@self`, unless the author goes by way of the folder.
+    let inside = is_below(target, module) && !path.starts_with("./${std.path.file_name_view(module) ?? ""}/")
+    if alias is .Some(name) {
+        if name != "self" {
+            add_alias_text(mut texts, project, importer, name, target)
+            for other in visible_aliases(project, root, importer) {
+                if other != std.text.ascii_lower_str(name) { add_alias_text(mut texts, project, importer, other, target) }
+            }
+        }
+    }
+    if inside { texts.push("@self/${path_below(module, target)}") }
+    if alias.is_none() {
+        let ups = steps_up(path)
+        let above = folder.clone()
+        for _ in 0..ups { above = std.path.parent(above) ?? "/" }
+        if call.climbs && is_below(target, above) { texts.push("${if ups == 0 { "./" } else { "../".repeat(ups) }}${path_below(above, target)}") }
+    }
+    let direct = relative_module(folder, target)
+    // A folder is named rather than reached from inside.
+    if direct == "./" || direct.ends_with("../") { texts.push("${if direct == "./" { "" } else { direct }}../${std.path.file_name_view(target) ?? ""}") }
+    texts.push(direct)
+    if path.contains("\\") || text.contains("\\") && !text.contains("/") {
+        for i in 0..texts.len() { texts[i] = texts[i].replace("/", "\\") }
+    }
+    .Some(texts)
+}
+
+/// How many folders the relative `path` leaves before it enters one.
+priv fn steps_up(path: str) -> u64 {
+    let ups: u64 = 0
+    for part in path.split("/") {
+        if part == ".." { ups += 1 } else if part != "." { break }
+    }
+    ups
+}
+
+/// Whether the relative path in `import`, from the file `importer` to the file `target`, goes further up than it has to.
+priv fn climbs_too_far(import: Import, importer: str, target: str) -> bool {
+    let .Path(text) = import else { return false }
+    let .Some(module) = module_path(importer) else { return false }
+    !text.starts_with("@") && steps_up(text.replace("\\", "/")) > steps_up(relative_module(std.path.parent(module) ?? "/", module_path(target) ?? target))
+}
+
+/// The index of the first resolver that `name` has the form for.
+priv fn resolver_of_name(documents: std.SecureMap<str, Document>, root: str, importer: str, name: str) -> Option<u64>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let .Ok(project) = try load_settings(documents, root, importer) else { return .None }
+    let at = file_settings(project, importer).resolvers?
+    let resolvers = source_patch(project, at).resolvers ?? []
+    for i in 0..resolvers.len() {
+        match resolvers[i] {
+            .Name { .. } => if !name.contains("/") { return .Some(i) },
+            .Pattern { pattern, paths } => if !pattern_paths(root, project.layers[at.layer.to_u64()].directory, pattern, paths, name).is_empty() { return .Some(i) },
+        }
+    }
+    .None
+}
+
+priv fn add_alias_text(mut texts: Vec<str>, project: Project, importer: str, name: str, target: str) needs { std.sys.Fs, ConfigFiles } {
+    let .Ok(.Some(start)) = try alias_start(project.roots, project.documents, importer, name) else { return }
+    if target == start { texts.push("@$name") }
+    if is_below(target, start) { texts.push("@$name/${path_below(start, target)}") }
+}
+
+/// The module or folder that the alias `name` stands for in the file `importer`.
+priv fn alias_start(roots: [str], documents: std.SecureMap<str, Document>, importer: str, name: str) -> Option<str>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let root = roots[enclosing_root(roots, importer)?]
+    let .Some(source) = importer_cursor(roots, documents, root, importer, file_path(file_uri(importer))?, false)? else { return .None }
+    let .Some(at) = enter_path(roots, documents, importer, move source, "@$name")? else { return .None }
+    .Some(at.module)
+}
+
+/// The names of the aliases that hold in the file `importer`, the nearest first.
+priv fn visible_aliases(project: Project, root: str, importer: str) -> Vec<str> needs { std.sys.Fs, ConfigFiles } {
+    let names: Vec<str> = []
+    let folder = importer.clone()
+    while folder != root {
+        folder = std.path.parent(folder) ?? return names
+        let .Ok(aliases) = try directory_aliases(project.documents, root, folder) else { continue }
+        for alias in aliases { if !names.contains(alias.name) { names.push(alias.name.clone()) } }
+    }
+    names
+}
+
+/// In a file that the source map has a place for, a path goes from instance to instance.
+priv fn add_instance_texts(
+    mut texts: Vec<str>, project: Project, index: u64, script: u32, root: str, alias: Option<str>, path: str, wanted: str,
+) needs { std.sys.Fs, ConfigFiles } {
+    let .Some(map) = snapshot_map(project.maps, index) else { return }
+    let .Some(goal) = sourced_node(map, path_below(root, wanted)) else { return }
+    if alias is .Some(name) {
+        if (try instance_path_target(map, script, "@$name", root, project.documents)) is .Ok(.Some(start)) && below_instance(map, start, goal) is .Some(way) {
+            texts.push("@$name${names_on(map, way)}")
+        }
+    }
+    if !path.starts_with("./${map.nodes[script.to_u64()].name}/") && below_instance(map, script, goal) is .Some(way) { texts.push("@self${names_on(map, way)}") }
+    let .Some(start) = map.nodes[script.to_u64()].parent else { return }
+    let .Some((ups, shared)) = common_ancestor(map, start, goal) else { return }
+    let .Some(way) = below_instance(map, shared, goal) else { return }
+    texts.push("${if ups == 0 { "." } else { "..${"/..".repeat(ups - 1)}" }}${names_on(map, way)}")
+}
+
+priv fn names_on(map: SourceMap, way: [u32]) -> str {
+    let text = ""
+    for node in way { text.push("/${map.nodes[node.to_u64()].name}") }
+    text
+}
+
+/// The folder that holds all that a computed path can lead to, as far as its beginning tells. `.None` if it tells nothing.
+priv fn folder_of_computed(
+    maps: MapCache, roots: [str], documents: std.SecureMap<str, Document>, uri: str, document: Document, argument: Node,
+) -> Option<str> needs { std.sys.Fs, ConfigFiles } {
+    let file = parsed_file(document)
+    let importer = workspace_path(roots, file_path(uri)?)?
+    let root = roots[enclosing_root(roots, importer)?]
+    let node = bare_value(file.tree, argument)
+    if node.kind is .Binary | .Interpolation {
+        while node.kind == .Binary { node = bare_value(file.tree, first_child(file.tree, node)) }
+        let token = file.tokens[node.first.to_u64()]
+        let start: Option<str> = if node.kind == .String { string_value(document.text, token) } else if node.kind == .Interpolation {
+            (try std.text.from_utf8_slice(document.text.view_of()[token.start.to_u64() + 1..token.end.to_u64() - 1])).ok()
+        } else { .None }
+        let written = start?
+        let path = written[..std.bytes.rfind_byte(written, '/')? + 1]
+        let .Ok(.Some(source)) = try importer_cursor(roots, documents, root, importer, file_path(uri)?, false) else { return .None }
+        let .Ok(.Some(at)) = try enter_path(roots, documents, importer, move source, path) else { return .None }
+        return .Some(at.module)
+    }
+    let (index, script) = place_on_map(maps, roots, documents, importer)?
+    let map = snapshot_map(maps, index)?
+    while node.kind is .Member | .Index | .Method | .Call {
+        if instance_steps(document, node) is .Some(steps) && instance_target(map, script, steps) is .Some(place) { return .Some("#$place") }
+        node = bare_value(file.tree, first_child(file.tree, node))
+    }
+    let steps = instance_steps(document, node)?
+    .Some("#${instance_target(map, script, steps)?}")
+}
+
+/// Whether each module below `folder`, from `folder_of_computed`, still goes by the same names from there.
+priv fn keeps_modules(before: MapCache, project: Project, uri: str, folder: str) -> bool needs { std.sys.Fs, ConfigFiles } {
+    if !folder.starts_with("#") { return true }
+    let place = (std.num.parse_u64(folder[1..]) ?? return false).to_u32()
+    let path = file_path(uri) ?? return false
+    let .Some((index, _)) = place_on_map(project.maps, project.roots, project.documents, path) else { return false }
+    let .Some(after) = snapshot_map(project.maps, index) else { return false }
+    let snapshot: view MapSnapshot = project.maps.snapshots[index]
+    let old = snapshot_index(before, snapshot.root, snapshot.location) ?? return false
+    let .Some(now) = snapshot_map(before, old) else { return false }
+    for node in now.sources {
+        let .Some(way) = below_instance(now, place, node) else { continue }
+        if way.is_empty() { continue }
+        let .Some(then) = below_instance(after, place, node) else { return false }
+        if names_on(now, way) != names_on(after, then) { return false }
+    }
+    true
+}

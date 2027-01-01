@@ -66,6 +66,8 @@ function answers(settings: object | null): Promise<string[]> {
       const answer = await server.sendRequest(`textDocument/${method}`, { textDocument: { uri }, position: { line, character }, ...more });
       found.push(JSON.stringify(answer));
     }
+    const files = [{ oldUri: pathToFileURL(join(root, "Module.luau")).href, newUri: pathToFileURL(join(root, "Moved.luau")).href }];
+    found.push(JSON.stringify(await server.sendRequest("workspace/willRenameFiles", { files })));
     return found;
   });
 }
