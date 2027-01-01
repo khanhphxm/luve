@@ -1,0 +1,267 @@
+namespace minify
+
+/// Keeps the types that tell Luau that the last operand of a `+` or `*` is a number, if its first one is a constant
+/// number. Nothing but `strip_types` may have changed `edits` before.
+///
+/// From -O2 on, Luau then compiles `2 * x` as `x * 2`, which is an instruction less. It knows this of a variable from
+/// its annotation or its value, and of an operation from both of its operands.
+priv fn keep_number_types(file: syntax.ParsedFile, resolution: syntax.Resolution, nodes: [u32], mut edits: Vec<TokenEdit>) {
+    let kept: Vec<WrittenSpan> = []
+    for id in nodes {
+        let node = file.tree.nodes[id.to_u64()]
+        if node.kind != .Binary || !(syntax.operator_of(file, node) is .Plus | .Star) {
+            continue
+        }
+        let operands = syntax.children_of(file.tree, node)
+        if is_number_constant(file, resolution, operands[0], 0) && is_known_number(file, resolution, mut kept, operands[1], 0) {
+            for span in kept {
+                for i in span.first.to_u64()..span.end.to_u64() {
+                    edits[i].dropped = false
+                }
+            }
+        }
+        kept.clear()
+    }
+}
+
+/// How many variables in a row `is_known_number` follows to their value.
+priv const MAX_FOLLOWED: u64 = 8
+
+/// Whether Luau knows before the code runs that the expression `id` is a number. Adds the types to `kept` that say so.
+priv fn is_known_number(file: syntax.ParsedFile, resolution: syntax.Resolution, mut kept: Vec<WrittenSpan>, id: u32, followed: u64) -> bool {
+    let tree = file.tree
+    let node = tree.nodes[id.to_u64()]
+    let children = syntax.children_of(tree, node)
+    match node.kind {
+        .Number => true,
+        .Group => is_known_number(file, resolution, mut kept, children[0], followed),
+        .Unary => file.tokens[node.first.to_u64()].kind == .Hash
+            || file.tokens[node.first.to_u64()].kind == .Minus && is_known_number(file, resolution, mut kept, children[0], followed),
+        .Binary => syntax.operator_of(file, node) is .Plus | .Minus | .Star | .Slash | .FloorDiv | .Percent | .Caret
+            && is_known_number(file, resolution, mut kept, children[0], followed)
+            && is_known_number(file, resolution, mut kept, children[1], followed),
+        .Cast => {
+            let named = is_number_type(file, syntax.last_child(tree, node))
+            if named {
+                kept.push(WrittenSpan { first: syntax.first_child(tree, node).end, end: node.end })
+            }
+            named
+        }
+        .Member => holds_number(file, resolution, mut kept, syntax.first_child(tree, node), .Some(node.end - 1)),
+        .Index => holds_number(file, resolution, mut kept, syntax.first_child(tree, node), .None),
+        .Call => is_math_call(file, resolution, node) || calls_for_number(file, resolution, mut kept, node),
+        .Name => {
+            let .Some(reference) = syntax.reference_at(resolution, node.first) else { return false }
+            let .Bound(target) = reference.target else { return false }
+            let binding = resolution.bindings[target.raw.to_u64()]
+            if !(binding.kind is .Local | .Parameter | .Loop) {
+                return false
+            }
+            let at = first_around(tree, binding.token)
+            while tree.nodes[at].kind != .Binding {
+                if tree.nodes[at].first < binding.token {
+                    // That of `for i = `.
+                    return tree.nodes[at].kind == .For
+                }
+                at += 1
+            }
+            let declared = tree.nodes[at]
+            if declared.child_count > 1 {
+                let named = is_number_type(file, syntax.last_child(tree, declared))
+                if named {
+                    kept.push(WrittenSpan { first: syntax.first_child(tree, declared).end, end: declared.end })
+                }
+                return named
+            }
+            if binding.kind == .Loop {
+                return loops_over_numbers(file, resolution, mut kept, at.to_u32())
+            }
+            binding.kind == .Local && followed < MAX_FOLLOWED
+                && given_value(tree, at.to_u32()) is .Some(value) && is_known_number(file, resolution, mut kept, value, followed + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the `Binding` `id` is the second one of a loop over a table of which the type says that it has numbers.
+priv fn loops_over_numbers(file: syntax.ParsedFile, resolution: syntax.Resolution, mut kept: Vec<WrittenSpan>, id: u32) -> bool {
+    let tree = file.tree
+    let names = parent_of(tree, id)
+    let node = tree.nodes[parent_of(tree, names).to_u64()]
+    let .Some(values) = syntax.find_child(tree, node, .Values) else { return false }
+    let list = syntax.children_of(tree, tree.nodes[names.to_u64()])
+    if node.kind != .ForIn || list.len() != 2 || list[1] != id || values.child_count != 1 {
+        return false
+    }
+    let table = syntax.first_child(tree, values)
+    if table.kind == .Call && syntax.last_child(tree, table).child_count == 1
+        && (syntax.name_text(file, table.first) == b"pairs" || syntax.name_text(file, table.first) == b"ipairs")
+    {
+        table = syntax.first_child(tree, syntax.last_child(tree, table))
+    }
+    holds_number(file, resolution, mut kept, table, .None)
+}
+
+/// Whether the type of the table `base` says that its field `name` is a number, or what it has by index. This is so
+/// for `p.x` with `p: Point`. Adds to `kept` that annotation and, if it is a name, the declaration of that.
+priv fn holds_number(file: syntax.ParsedFile, resolution: syntax.Resolution, mut kept: Vec<WrittenSpan>, base: syntax.Node, name: Option<u32>) -> bool {
+    let tree = file.tree
+    if base.kind != .Name {
+        return false
+    }
+    let .Some(declared) = annotated_binding(file, resolution, base.first) else { return false }
+    let table = syntax.last_child(tree, declared)
+    let alias: Option<WrittenSpan> = .None
+    if table.kind == .TypeName && table.end == table.first + 1 {
+        let .Some(reference) = syntax.reference_at(resolution, table.first) else { return false }
+        let .Bound(target) = reference.target else { return false }
+        let at = first_around(tree, resolution.bindings[target.raw.to_u64()].token)
+        while !(tree.nodes[at].kind is .TypeAlias | .Block) {
+            at += 1
+        }
+        let statement = tree.nodes[at]
+        if statement.kind != .TypeAlias || syntax.find_child(tree, statement, .TypeParameters).is_some() {
+            return false
+        }
+        table = syntax.last_child(tree, statement)
+        let around = tree.nodes[parent_of(tree, at.to_u32()).to_u64()]
+        alias = .Some(if around.kind == .Export {
+            WrittenSpan { first: around.first, end: around.end }
+        } else {
+            WrittenSpan { first: statement.first, end: statement.end }
+        })
+    }
+    if table.kind != .TypeTable {
+        return false
+    }
+    for id in syntax.children_of(tree, table) {
+        let field = tree.nodes[id.to_u64()]
+        let fits = if name is .Some(token) {
+            field.kind == .TypeProperty && syntax.name_text(file, syntax.first_child(tree, field).first) == syntax.name_text(file, token)
+        } else {
+            field.kind == .TypeIndexer
+        }
+        if fits && is_number_type(file, syntax.last_child(tree, field)) {
+            kept.push(WrittenSpan { first: syntax.first_child(tree, declared).end, end: declared.end })
+            if alias is .Some(span) {
+                kept.push(span)
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// The `Binding` with a type that declares the variable at `token`.
+priv fn annotated_binding(file: syntax.ParsedFile, resolution: syntax.Resolution, token: u32) -> Option<syntax.Node> {
+    let .Bound(target) = syntax.reference_at(resolution, token)?.target else { return .None }
+    let binding = resolution.bindings[target.raw.to_u64()]
+    if !(binding.kind is .Local | .Parameter | .Loop) {
+        return .None
+    }
+    let at = first_around(file.tree, binding.token)
+    while file.tree.nodes[at].kind != .Binding {
+        if file.tree.nodes[at].first < binding.token {
+            return .None
+        }
+        at += 1
+    }
+    let declared = file.tree.nodes[at]
+    if declared.child_count > 1 { .Some(declared) } else { .None }
+}
+
+/// Whether Luau knows the value of the expression `id` before the code runs, and that it is a number.
+priv fn is_number_constant(file: syntax.ParsedFile, resolution: syntax.Resolution, id: u32, followed: u64) -> bool {
+    let tree = file.tree
+    let node = tree.nodes[id.to_u64()]
+    match node.kind {
+        .Number => true,
+        .Group | .Cast => is_number_constant(file, resolution, syntax.children_of(tree, node)[0], followed),
+        .Unary => file.tokens[node.first.to_u64()].kind == .Minus && is_number_constant(file, resolution, syntax.children_of(tree, node)[0], followed),
+        .Binary => is_number_constant(file, resolution, syntax.children_of(tree, node)[0], followed)
+            && is_number_constant(file, resolution, syntax.children_of(tree, node)[1], followed),
+        .Member => is_math_member(file, resolution, node) && (syntax.name_text(file, node.end - 1) == b"pi" || syntax.name_text(file, node.end - 1) == b"huge"),
+        .Name => {
+            let .Some(reference) = syntax.reference_at(resolution, node.first) else { return false }
+            let .Bound(target) = reference.target else { return false }
+            let binding = resolution.bindings[target.raw.to_u64()]
+            if binding.kind != .Local || followed == MAX_FOLLOWED {
+                return false
+            }
+            let at = first_around(tree, binding.token)
+            while tree.nodes[at].kind != .Binding {
+                at += 1
+            }
+            given_value(tree, at.to_u32()) is .Some(value) && is_number_constant(file, resolution, value, followed + 1)
+                && !resolution.references.any({ entry => entry.access != .Read && entry.target == reference.target })
+        }
+        _ => false,
+    }
+}
+
+/// The first node that ends after `token`. Those around it come after it.
+priv fn first_around(tree: syntax.Tree, token: u32) -> u64 {
+    std.slice.partition_point(tree.nodes, { entry => entry.end <= token })
+}
+
+/// Whether `call` is one of a local function that says that it returns a number. Adds that type to `kept`.
+priv fn calls_for_number(file: syntax.ParsedFile, resolution: syntax.Resolution, mut kept: Vec<WrittenSpan>, call: syntax.Node) -> bool {
+    let tree = file.tree
+    let callee = syntax.first_child(tree, call)
+    if callee.kind != .Name {
+        return false
+    }
+    let .Some(reference) = syntax.reference_at(resolution, callee.first) else { return false }
+    let .Bound(target) = reference.target else { return false }
+    let binding = resolution.bindings[target.raw.to_u64()]
+    if binding.kind != .Function {
+        return false
+    }
+    let at = first_around(tree, binding.token)
+    while tree.nodes[at].kind != .LocalFunction {
+        if tree.nodes[at].kind == .Function {
+            return false
+        }
+        at += 1
+    }
+    let body = syntax.last_child(tree, tree.nodes[at])
+    let .Some(annotation) = syntax.find_child(tree, body, .TypeReturn) else { return false }
+    let .Some(parameters) = syntax.find_child(tree, body, .Parameters) else { return false }
+    if annotation.child_count != 1 || !is_number_type(file, syntax.first_child(tree, annotation)) {
+        return false
+    }
+    kept.push(WrittenSpan { first: parameters.end, end: annotation.end })
+    true
+}
+
+priv fn is_number_type(file: syntax.ParsedFile, node: syntax.Node) -> bool {
+    node.end == node.first + 1 && syntax.name_text(file, node.first) == b"number"
+}
+
+/// Whether `call` is one of a function in `math` that gives a number.
+priv fn is_math_call(file: syntax.ParsedFile, resolution: syntax.Resolution, call: syntax.Node) -> bool {
+    let callee = syntax.first_child(file.tree, call)
+    callee.kind == .Member && is_math_member(file, resolution, callee) && !(syntax.name_text(file, callee.end - 1) == b"random" || syntax.name_text(file, callee.end - 1) == b"noise")
+}
+
+priv fn is_math_member(file: syntax.ParsedFile, resolution: syntax.Resolution, member: syntax.Node) -> bool {
+    syntax.first_child(file.tree, member).kind == .Name && syntax.name_text(file, member.first) == b"math"
+        && syntax.reference_at(resolution, member.first) is .Some(reference) && reference.target is .Global
+}
+
+/// The value that the `local` around the `Binding` `id` gives it.
+priv fn given_value(tree: syntax.Tree, id: u32) -> Option<u32> {
+    let names = parent_of(tree, id)
+    let statement = tree.nodes[parent_of(tree, names).to_u64()]
+    if statement.kind != .Local {
+        return .None
+    }
+    let values = syntax.children_of(tree, syntax.find_child(tree, statement, .Values)?)
+    let list = syntax.children_of(tree, tree.nodes[names.to_u64()])
+    for i in 0..std.num.min(list.len(), values.len()) {
+        if list[i] == id {
+            return .Some(values[i])
+        }
+    }
+    .None
+}
