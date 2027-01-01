@@ -12,6 +12,9 @@ priv struct LuauNameFacts {
     imports: Vec<(u32, u32)> = [],
     methods: Map<u32, u32> = [],
     type_names: Set<u32> = [],
+    bodies: Map<u32, (u32, u32)> = [],
+    tables: Set<u32> = [],
+    stores: Set<u32> = [],
 }
 
 @derive(Copy)
@@ -27,6 +30,9 @@ priv struct LuauLocalUse {
     used: bool = false,
     assigned: bool = false,
     first_read: Option<u32> = .None,
+    read: bool = false,
+    stored: bool = false,
+    recursed: bool = false,
 }
 
 priv fn luau_names(mut state: LintState, document: project.Document, context: LintContext) {
@@ -50,14 +56,28 @@ priv fn luau_name_facts(document: project.Document, context: LintContext) -> Lua
     let facts = LuauNameFacts { sites: context.sites, typeofs: ranges_of(tree, kinds, .Typeof) }
     for id in syntax.nodes_of(kinds, .Local) { luau_note_locals(mut facts, document, tree.nodes[id.to_u64()], id) }
     for id in syntax.nodes_of(kinds, .LocalFunction) {
-        let name = syntax.declared_name(tree, tree.nodes[id.to_u64()]).first
+        let node = tree.nodes[id.to_u64()]
+        let name = syntax.declared_name(tree, node).first
         facts.declared.insert(name, LuauDeclaration { statement: id, function: true })
+        let body = syntax.last_child(tree, node)
+        facts.bodies.insert(name, (body.first, body.end))
     }
     for id in syntax.nodes_of(kinds, .Function) {
         let node = tree.nodes[id.to_u64()]
         let target = syntax.declared_name(tree, node)
         if target.kind == .Method {
             facts.methods.insert(syntax.token_before(document.tokens, syntax.last_child(tree, target).first), node.first)
+        }
+    }
+    for id in syntax.nodes_of(kinds, .Assign) {
+        for target in syntax.children_of(tree, syntax.first_child(tree, tree.nodes[id.to_u64()])) {
+            let place = tree.nodes[target.to_u64()]
+            if place.kind is .Member | .Index { luau_note_store(mut facts, syntax.first_child(tree, place)) }
+        }
+    }
+    if is_standard(context, "table") {
+        for id in syntax.nodes_of(kinds, .CallStatement) {
+            if inserted_table(document, syntax.first_child(tree, tree.nodes[id.to_u64()])) is .Some(table) { luau_note_store(mut facts, table) }
         }
     }
     if !context.sites.sandboxes.is_empty() {
@@ -70,14 +90,31 @@ priv fn luau_name_facts(document: project.Document, context: LintContext) -> Lua
     facts
 }
 
+priv fn luau_note_store(mut facts: LuauNameFacts, table: syntax.Node) {
+    if table.kind == .Name { let _ = facts.stores.insert(table.first) }
+}
+
+priv fn inserted_table(document: project.Document, call: syntax.Node) -> Option<syntax.Node> {
+    let tree = document.tree
+    if call.kind != .Call { return .None }
+    let callee = syntax.first_child(tree, call)
+    if callee.kind != .Member || !project.names_global(document, syntax.first_child(tree, callee), b"table") { return .None }
+    if syntax.name_text(project.parsed_file(document), syntax.last_child(tree, callee).first) != b"insert" { return .None }
+    let arguments = syntax.last_child(tree, call)
+    if arguments.kind != .Arguments || arguments.child_count == 0 { return .None }
+    .Some(syntax.first_child(tree, arguments))
+}
+
 priv fn luau_note_locals(mut facts: LuauNameFacts, document: project.Document, local: syntax.Node, statement: u32) {
     let tree = document.tree
     let .Some(names) = syntax.find_child(tree, local, .Bindings) else { return }
     let given: u32 = 0
     let open = false
     let import = false
+    let initial: Vec<u32> = []
     if syntax.find_child(tree, local, .Values) is .Some(values) && values.child_count > 0 {
         let last = syntax.last_child(tree, values)
+        initial = syntax.children_of(tree, values).to_vec()
         given = values.child_count
         open = last.kind is .Vararg | .Call
         import = given == 1 && names.child_count == 1 && last.kind == .Call && project.is_global_require(document, syntax.first_child(tree, last))
@@ -87,6 +124,7 @@ priv fn luau_note_locals(mut facts: LuauNameFacts, document: project.Document, l
         let name = syntax.first_child(tree, tree.nodes[bindings[i].to_u64()]).first
         facts.declared.insert(name, LuauDeclaration { statement, import, initialized: open || i < given.to_u64() })
         if import { facts.imports.push((local.first, name)) }
+        if i < initial.len() && syntax.bare_value(tree, tree.nodes[initial[i].to_u64()]).kind == .Table { let _ = facts.tables.insert(name) }
     }
 }
 
@@ -114,16 +152,22 @@ priv fn luau_lint_locals(
                 let at = id.to_u64()
                 let previous = result.bindings[at]
                 if functions[binding.scope.raw.to_u64()] == functions[previous.scope.raw.to_u64()]
+                    && !lint_ignored(context.options.shadow_ignore, syntax.binding_name(file, binding))
                     && !luau_repeat_reported(state, binding, declaration, previous, facts, uses[at])
                 {
                     let message = "${syntax.quoted_name(file, binding.token)} hides an earlier variable in this function."
                     emit_lint(mut state, .LocalShadow, analysis.token_span(file, binding.token), message, luau_binding_span(file, previous))
                 }
             } else if globals_known {
-                luau_lint_hidden_global(mut state, document, facts, globals, binding)
+                luau_lint_hidden_global(mut state, document, context, facts, globals, binding)
             }
-        } else if declaration is .Some(declared) {
-            luau_lint_unused_local(mut state, file, binding, declared)
+        }
+        if declaration is .Some(declared) && !syntax.is_shared(binding) {
+            if !use.used {
+                luau_lint_unused_local(mut state, file, context, binding, declared, false)
+            } else if is_never_read(use) {
+                luau_lint_unused_local(mut state, file, context, binding, declared, use.stored || use.assigned)
+            }
         }
         if analysis.in_ranges(facts.typeofs, binding.token) { continue }
         if hidden[i] is .Some(id) {
@@ -152,10 +196,19 @@ priv fn luau_local_uses(document: project.Document, facts: LuauNameFacts) -> Vec
             // Luau does this only for an import through `require`. But without any other variable the type would be
             // unknown too.
             uses[id].used = true
+            uses[id].read = true
             continue
         }
         let written = reference.access == .Write
         if !written || facts.sites.functions.contains(reference.token) { uses[id].used = true }
+        if !written {
+            let declared = document.resolution.bindings[id].token
+            if facts.stores.contains(reference.token) && facts.tables.contains(declared) {
+                uses[id].stored = true
+            } else if facts.bodies.lookup(declared) is .Some(body) && body.0 <= reference.token && reference.token < body.1 {
+                uses[id].recursed = true
+            } else { uses[id].read = true }
+        }
         if analysis.in_ranges(facts.typeofs, reference.token) { continue }
         if written {
             uses[id].assigned = true
@@ -165,6 +218,11 @@ priv fn luau_local_uses(document: project.Document, facts: LuauNameFacts) -> Vec
     }
     luau_use_imports(document, facts, mut uses)
     uses
+}
+
+priv fn is_never_read(use: LuauLocalUse) -> bool {
+    // After another assignment, the variable can hold a table that something else uses.
+    !use.read && (use.recursed || use.stored != use.assigned)
 }
 
 /// Luau takes the `M` of a type `M.T` for the last import above it with that name, even one out of scope.
@@ -225,12 +283,14 @@ priv fn luau_binding_span(file: syntax.ParsedFile, binding: syntax.Binding) -> O
 priv fn luau_lint_hidden_global(
     mut state: LintState,
     document: project.Document,
+    context: LintContext,
     facts: LuauNameFacts,
     globals: LuauGlobals,
     binding: syntax.Binding,
 ) {
     if !lint_enabled(state, .LocalShadow) { return }
     let file = project.parsed_file(document)
+    if lint_ignored(context.options.shadow_ignore, syntax.binding_name(file, binding)) { return }
     let name = std.text.from_utf8_lossy(syntax.binding_name(file, binding))
     let .Some(id) = globals.names.lookup(name) else { return }
     let global = globals.items[id.to_u64()]
@@ -240,8 +300,10 @@ priv fn luau_lint_hidden_global(
     emit_lint(mut state, .LocalShadow, analysis.token_span(file, token), message, .Some(analysis.token_span(file, global.first)))
 }
 
-priv fn luau_lint_unused_local(mut state: LintState, file: syntax.ParsedFile, binding: syntax.Binding, declared: LuauDeclaration) {
-    if syntax.name_text(file, binding.token)[0] == '_' { return }
+priv fn luau_lint_unused_local(
+    mut state: LintState, file: syntax.ParsedFile, context: LintContext, binding: syntax.Binding, declared: LuauDeclaration, is_set: bool,
+) {
+    if lint_ignored(context.options.unused_ignore, syntax.name_text(file, binding.token)) { return }
     let (rule, kind) = if declared.function {
         (project.LintRule.FunctionUnused, "Function ")
     } else if declared.import {
@@ -249,8 +311,7 @@ priv fn luau_lint_unused_local(mut state: LintState, file: syntax.ParsedFile, bi
     } else {
         (project.LintRule.LocalUnused, "")
     }
-    let message = "$kind${syntax.quoted_name(file, binding.token)} is never used. If that's on purpose, start its name with `_`."
-    emit_lint(mut state, rule, analysis.token_span(file, binding.token), message)
+    emit_lint(mut state, rule, analysis.token_span(file, binding.token), unused_message(file, kind, binding.token, is_set, context.options))
 }
 
 priv fn luau_lint_repeated_local(
