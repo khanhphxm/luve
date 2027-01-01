@@ -3,9 +3,15 @@ namespace luve
 /// Where the paths in a document start.
 priv struct ImportStart {
     at: ModuleCursor,
-    /// Whether a path that finds no file certainly leads to no module. With a source map, it may name an instance.
+    /// Whether a path that finds no file certainly leads to no module. In a project of the host, it may name an
+    /// instance, which `may_have_instance` tells.
     certain: bool,
+    path: str,
+    project: ProjectSettings,
 }
+
+/// Files that Rojo also makes a module or another instance of.
+priv const INSTANCE_SUFFIXES: [str; 9] = [".json", ".jsonc", ".toml", ".yml", ".yaml", ".model.json", ".rbxm", ".rbxmx", ".project.json"]
 
 /// The `sites` in the document `importer` whose path leads out of the workspace, or certainly to no
 /// module, in order. `found` says which of them lead to one. Paths that go through a link or depend on
@@ -21,6 +27,7 @@ priv fn unresolved_imports(
 ) -> Vec<ModuleFault> needs { std.sys.Fs, ConfigFiles } {
     let faults: Vec<ModuleFault> = []
     let start: Option<ImportStart> = .None
+    let aliases: Set<str> = []
     for i in 0..sites.len() {
         if found[i].is_some() { continue }
         if module_name_in(sites[i].import) is .Some(name) {
@@ -44,10 +51,34 @@ priv fn unresolved_imports(
         }
         // Without a place in the files, no other path has one either.
         let .Some(from) = start else { return [] }
-        let reason = (try path_fault(roots, documents, from.at, specifier)).ok() ?? .None
-        if reason is .Some(known) && (from.certain || known is .Outside | .Bare) { faults.push(ModuleFault { token: sites[i].token, reason: known }) }
+        let missing = ""
+        let .Some(known) = (try path_fault(roots, documents, from.at, specifier, mut missing)).ok() ?? .None else { continue }
+        if known == .UnknownAlias {
+            // Programs outside of the host come with aliases of their own, such as `@lune`.
+            if !from.certain && !is_runtime_alias(missing) && aliases.insert(missing) { faults.push(ModuleFault { token: sites[i].token, reason: known }) }
+            continue
+        }
+        if from.certain || known is .Outside | .Bare || is_no_instance(mut maps, documents, from, specifier, missing) {
+            faults.push(ModuleFault { token: sites[i].token, reason: known })
+        }
     }
     faults
+}
+
+/// Whether nothing gives an instance in place of the file or directory `missing`, which `specifier` leads to.
+priv fn is_no_instance(
+    mut maps: MapCache, documents: std.SecureMap<str, Document>, from: ImportStart, specifier: str, missing: str,
+) -> bool needs { std.sys.Fs, ConfigFiles } {
+    // Tools that convert paths let those in an `init` file start in its own directory.
+    if from.at.located is .Some(here) && here.is_directory && specifier.starts_with(".") {
+        let meant = std.path.normalize("${from.at.module}/$specifier")
+        for suffix in ["", ".luau", ".lua"] {
+            if !(disk_entry("$meant$suffix") is .Absent) { return false }
+        }
+    }
+    if missing.is_empty() || INSTANCE_SUFFIXES.any({ suffix => !(disk_entry("$missing$suffix") is .Absent) }) { return false }
+    let name = std.path.file_name(missing) catch { NotFound { .. } => return false }
+    !may_have_instance(mut maps, documents, from.at.root, from.path, from.project, file_settings(from.project, from.path), name)
 }
 
 /// Where the paths in the document `importer` start, if they lead to files.
@@ -73,16 +104,18 @@ priv fn importing_module(
     if !reachable(root, module, true)? { return .None }
     let located = locate(roots, documents, root, module, true)?
     if file_path(located?.uri?)? != opened_path { return .None }
-    .Some(ImportStart { at: ModuleCursor { root: root.clone(), module, located, strict: true }, certain })
+    .Some(ImportStart { at: ModuleCursor { root: root.clone(), module, located, strict: true }, certain, path, project })
 }
 
 /// Why `specifier`, which did not resolve, leads nowhere from the module `from`. `.None` if that is
-/// not certain. Follows it as `resolve_file` does.
+/// not certain. Follows it as `resolve_file` does, and sets `missing` to the first path that is not there, or to
+/// the alias that is not defined.
 priv fn path_fault(
     roots: [str],
     documents: std.SecureMap<str, Document>,
     from: ModuleCursor,
     specifier: str,
+    mut missing: str,
 ) -> Option<ModuleFaultReason> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
     if specifier.len() > MAX_SPECIFIER_BYTES || std.bytes.find_byte_opt(specifier, 0).is_some() { return .None }
     let path = specifier.replace("\\", "/")
@@ -94,7 +127,9 @@ priv fn path_fault(
         if name == "self" {
             at.located = locate(roots, documents, at.root, at.module, true)?
         } else {
-            let .Some(target) = alias_target(roots, documents, from, name, mut at, mut steps)? else { return .None }
+            let .Some(target) = alias_target(roots, documents, from, name, mut at, mut steps, mut missing)? else {
+                return if missing.is_empty() { .None } else { .Some(.UnknownAlias) }
+            }
             if target.starts_with("./") || target.starts_with("../") {
                 steps.push(target)
             } else {
@@ -109,7 +144,7 @@ priv fn path_fault(
         if !ascend(roots, mut at)? { return .None }
     } else {
         // A runtime can look for a name beside the file.
-        return if path_fault(roots, documents, from, "./$path")? is .Some(.Missing | .Suffix) { .Some(.Bare) } else { .None }
+        return if path_fault(roots, documents, from, "./$path", mut missing)? is .Some(.Missing | .Suffix) { .Some(.Bare) } else { .None }
     }
     while steps.try_pop() is .Some(step) {
         let names = std.text.split_views(step, "/")
@@ -120,6 +155,7 @@ priv fn path_fault(
             if follow_path(roots, documents, mut at, "./$name")? { continue }
             if name == ".." || at.outside { return if at.outside { .Some(.Outside) } else { .None } }
             let .Some(reason) = absence(roots, documents, at)? else { return .None }
+            missing = at.module.clone()
             let is_last = steps.is_empty() && i + 1 == names.len()
             let has_suffix = name.ends_with(".luau") || name.ends_with(".lua")
             return .Some(if reason == .Missing && is_last && has_suffix { .Suffix } else { reason })
@@ -140,18 +176,25 @@ priv fn alias_target(
     name: str,
     mut at: ModuleCursor,
     mut steps: Vec<str>,
+    mut missing: str,
 ) -> Option<str> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
     let own_directory: Option<str> = if from.located is .Some(here) && here.is_directory {
         .Some(from.module.clone())
     } else {
         .None
     }
-    let .Some(definition) = find_alias(roots, documents, name, own_directory, mut at)? else { return .None }
+    let .Some(definition) = find_alias(roots, documents, name, own_directory, mut at)? else {
+        missing = name.clone()
+        return .None
+    }
     let budget = MAX_ALIAS_PATH_BYTES
     loop {
         let target = rooted_target(last_target(definition, [], mut steps, mut budget)?)
         if !target.starts_with("@") { return .Some(target) }
-        let .Some(above) = find_alias(roots, documents, alias_name(target), .None, mut at)? else { return .None }
+        let .Some(above) = find_alias(roots, documents, alias_name(target), .None, mut at)? else {
+            missing = alias_name(target).to_owned()
+            return .None
+        }
         definition = above
         steps.push(target)
     }
