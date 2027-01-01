@@ -74,7 +74,9 @@ def run(command, cwd, seconds=SECONDS):
 
 
 def shown(text):
-    """The text without what a bundle cannot keep: addresses, and names and lines of chunks."""
+    """The text without what a bundle cannot keep: addresses, and names and lines of chunks. The table that stands for
+    a module which exports values and is not done yet is frozen in Luau, and only locked in a bundle."""
+    text = text.replace("'freeze' (table has a protected metatable)", "'freeze' (table is already frozen)")
     return LUNE_CHUNK.sub('CHUNK', CHUNK.sub('CHUNK', ADDRESS.sub('ADDRESS', text)))
 
 
