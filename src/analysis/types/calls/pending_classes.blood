@@ -1,0 +1,146 @@
+namespace analysis
+
+// A class is known only once every method of it is. Until then it has fewer parts than later, so to read a member
+// that is missing, to compare it or to remember what it is would depend on which methods were solved so far.
+
+priv fn names_of(generics: [TypeParameter]) -> Vec<syntax.BindingId> {
+    let names: Vec<syntax.BindingId> = []
+    for parameter in generics { names.push(parameter.binding) }
+    names
+}
+
+/// Whether nothing inside the function `ty` can have one of `names`, as it is declared outside their scopes. To
+/// replace them, its result need not be known.
+priv fn is_free_of(facts: Inference, document: project.Document, names: [syntax.BindingId], ty: TypeId) -> bool {
+    if names.is_empty() { return false }
+    let .Some(index) = signature_of(facts.types.store, ty) else { return false }
+    let .Some(body) = declaring_body(facts, index) else { return false }
+    let start = document.tokens[document.tree.nodes[body.to_u64()].first.to_u64()].start
+    for id in names {
+        if id.raw.to_u64() >= document.resolution.bindings.len() { continue }
+        let scope = document.resolution.scopes[document.resolution.bindings[id.raw.to_u64()].scope.raw.to_u64()]
+        if scope.start <= start && start < scope.end { return false }
+    }
+    true
+}
+
+/// The body of the function at `index`. Signatures are declared in the order of their bodies, and so are their functions.
+priv fn declaring_body(facts: Inference, index: u64) -> Option<u32> {
+    let low: u64 = 0
+    let high = facts.signatures.len()
+    while low < high {
+        let middle = (low + high) / 2
+        let own = signature_of(facts.types.store, facts.signatures[middle].ty)?
+        if own == index { return .Some(facts.signatures[middle].body) }
+        if own < index { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+/// Whether what an alias does not show can still become known.
+priv fn can_still_open(facts: Inference) -> bool { facts.memory.own != .Settled }
+
+/// What has to be known before the alias `ty` can be opened.
+priv fn alias_blocker(mut facts: Inference, document: project.Document, ty: TypeId) -> Option<MemberRead> {
+    if !can_still_open(facts) { return .None }
+    let binding = match facts.types.store.nodes[ty.raw.to_u64()] {
+        .Named(id) => id,
+        .Applied(i) => facts.types.store.applications[i.to_u64()].alias,
+        _ => return .None,
+    }
+    if binding.raw.to_u64() >= facts.types.bindings.len() { return .None }
+    let .Alias(index) = facts.types.bindings[binding.raw.to_u64()] else { return .None }
+    let names = names_of(facts.types.store.aliases[index.to_u64()].generics)
+    let body = facts.types.store.aliases[index.to_u64()].body
+    for part in reach_types(mut facts, document, [body], names).types {
+        if blocked(facts.types.store, part).is_some() { return .Some(.Waiting(part)) }
+        if is_free_of(facts, document, names, part) { continue }
+        let .Some(function) = signature_of(facts.types.store, part) else { continue }
+        let pack = facts.types.store.functions[function].returns
+        if pending_pack(facts.types.store, pack).is_some() { return .Some(.WaitingPack(pack)) }
+    }
+    .None
+}
+
+/// Whether `work` calls a generic function with an argument whose class is not known yet.
+priv fn compares_open_class(mut facts: Inference, document: project.Document, work: CallWork) -> bool {
+    let .Invoke { callee, arguments, .. } = work else { return false }
+    let .Some(index) = signature_of(facts.types.store, unaliased(facts.types, callee)) else { return false }
+    if !polymorphic(facts.types.store.functions[index]) { return false }
+    let roots: Vec<TypeId> = []
+    for item in facts.solver.arguments[arguments.to_u64()].head { roots.push(item.ty) }
+    let parameters = facts.types.store.functions[index].parameters
+    for item in facts.types.store.packs.heads.at(parameters.raw.to_u64()) { roots.push(item.ty) }
+    let seen: Set<u32> = []
+    while roots.try_pop() is .Some(ty) {
+        if seen.len() > 256 || !seen.insert(ty.raw) { continue }
+        let alias = match facts.types.store.nodes[ty.raw.to_u64()] {
+            .Optional(inner) | .Suppressed(inner) => {
+                roots.push(inner)
+                continue
+            }
+            .Union(i) | .Intersection(i) => {
+                for part in facts.types.store.joins.at(i.to_u64()) { roots.push(part) }
+                continue
+            }
+            .Table(i) => {
+                for field in facts.types.store.tables.at(i.to_u64()) { roots.push(field.value) }
+                continue
+            }
+            .Named(id) => id,
+            .Applied(i) => {
+                for argument in facts.types.store.applications[i.to_u64()].arguments { if argument is .Type(part) { roots.push(part) } }
+                facts.types.store.applications[i.to_u64()].alias
+            }
+            _ => continue,
+        }
+        if is_open_class(mut facts, document, alias) { return true }
+    }
+    false
+}
+
+priv fn is_open_class(mut facts: Inference, document: project.Document, alias: syntax.BindingId) -> bool {
+    if alias.raw.to_u64() >= document.resolution.bindings.len() { return false }
+    let .Alias(index) = facts.types.bindings[alias.raw.to_u64()] else { return false }
+    if facts.solver.open_parts.lookup(alias.raw) is .Some(known) {
+        let .Some(part) = known else { return false }
+        if is_open_part(facts, part) { return true }
+    }
+    let found: Option<TypeId> = .None
+    for part in reach_types(mut facts, document, [facts.types.store.aliases[index.to_u64()].body], []).types {
+        if !is_open_part(facts, part) { continue }
+        found = .Some(part)
+        break
+    }
+    facts.solver.open_parts.insert(alias.raw, found)
+    found.is_some()
+}
+
+priv fn is_open_part(facts: Inference, ty: TypeId) -> bool {
+    if blocked(facts.types.store, ty).is_some() { return true }
+    let .Some(function) = signature_of(facts.types.store, ty) else { return false }
+    pending_pack(facts.types.store, facts.types.store.functions[function].returns).is_some()
+}
+
+/// For when nothing else can go on. Makes the calls in `solver.held` ready whose classes are known by now, or else the
+/// first in the source, so that a class that waits for itself still settles.
+priv fn release_held(mut facts: Inference, document: project.Document) -> bool {
+    if facts.solver.held.is_empty() { return false }
+    for task in std.mem.take(mut facts.solver.held) {
+        if compares_open_class(mut facts, document, facts.solver.tasks[task.to_u64()].work) { facts.solver.held.push(task) } else { facts.solver.ready.push(task) }
+    }
+    if !facts.solver.ready.is_empty() { return true }
+    let places: Map<u32, u32> = []
+    for i in 0..facts.walked.tasks.len() { places.insert(facts.walked.tasks[i], i.to_u32()) }
+    let first: u64 = 0
+    for i in 1..facts.solver.held.len() {
+        let own = facts.solver.held[i]
+        let other = facts.solver.held[first]
+        if (places.lookup(own) ?? own) < (places.lookup(other) ?? other) { first = i }
+    }
+    let task = facts.solver.held[first]
+    let _ = facts.solver.held.try_remove(first)
+    let _ = facts.solver.released.insert(task)
+    facts.solver.ready.push(task)
+    true
+}

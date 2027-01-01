@@ -1,0 +1,326 @@
+namespace analysis
+
+/// Which of several steps comes next, where no order is better than another. Without a seed it is the first.
+/// With one it is any, which is how a test shows that the order does not matter.
+priv struct FreeOrder {
+    seed: u64 = 0,
+}
+
+@overflow(wrap)
+priv fn pick(mut order: FreeOrder, count: u64) -> u64 {
+    if order.seed == 0 || count < 2 { return 0 }
+    order.seed = order.seed * 6364136223846793005 + 1442695040888963407
+    let mixed = (order.seed ^ (order.seed >> 33)) * 0xFF51_AFD7_ED55_8CCD
+    (mixed >> 20) % count
+}
+
+@derive(Copy)
+priv struct BodyJob {
+    body: PendingBody,
+    /// How many functions of the same wave are around it.
+    depth: u32,
+}
+
+/// Every body is walked once, after the one around it. What it gives to others is hidden until all are walked, so
+/// no body depends on which others came before it. Callbacks whose callee was not known are the next wave.
+priv struct BodyProgress {
+    ready: Vec<BodyJob> = [],
+    next: u64 = 0,
+    wave: u32 = 0,
+}
+
+/// How long the lists are that a walk adds to. See `OpenedPart`.
+@derive(Copy)
+priv struct ListEnds {
+    tasks: u64,
+    calls: u64,
+    variables: u64,
+    demands: u64,
+    unions: u64,
+    obligations: u64,
+    returns: u64,
+    operators: u64,
+    casts: u64,
+    loops: u64,
+    accesses: u64,
+    slots: u64,
+}
+
+/// What one step of the walk adds to the lists starts at `starts`, and ends where the next part starts.
+@derive(Copy)
+priv struct WalkedPart {
+    wave: u32,
+    depth: u32,
+    first: u32,
+    starts: ListEnds,
+}
+
+/// What the walk found out that others must not see before all bodies are walked.
+priv struct WalkedBodies {
+    /// While this holds, a result is hidden from every body but its own.
+    hiding: bool = true,
+    /// Known results with the task that makes them wait, and those of the body that is being walked.
+    hidden: Vec<(PackId, u32)> = [],
+    fresh: Vec<(PackId, u32)> = [],
+    widened: Vec<WidenedLocal> = [],
+    inserts: Vec<OuterInsert> = [],
+    /// By table, the token of the first read with a computed key in the source.
+    first_reads: Map<u32, u32> = [],
+    parts: Vec<WalkedPart> = [],
+    /// The indexes of `solver.tasks`, `call_checks` and `parameters.variables` in the order of the source. Empty if
+    /// they are in that order.
+    tasks: Vec<u32> = [],
+    calls: Vec<u32> = [],
+    variables: Vec<u32> = [],
+}
+
+/// An assignment to a local without a type, whose type is then that of all its values.
+@derive(Copy)
+priv struct WidenedLocal {
+    id: syntax.BindingId,
+    token: u32,
+    value: Option<TypeId>,
+}
+
+/// A `table.insert` into a table that another body made.
+@derive(Copy)
+priv struct OuterInsert {
+    owner: TypeId,
+    table: u32,
+    token: u32,
+    value: TypeId,
+    body: u32,
+}
+
+priv fn begin_bodies(mut facts: Inference) -> BodyProgress {
+    let left = BodyProgress {}
+    take_bodies(mut facts, mut left, 0)
+    left
+}
+
+priv fn take_bodies(mut facts: Inference, mut left: BodyProgress, depth: u32) {
+    for body in std.mem.take(mut facts.deferred.pending) { left.ready.push(BodyJob { body, depth }) }
+}
+
+/// Returns false if `stop` holds before all are walked.
+priv fn walk_bodies(mut facts: Inference, document: project.Document, mut left: BodyProgress, stop: () -> bool) -> bool {
+    let walked: u64 = 0
+    loop {
+        if left.next == left.ready.len() {
+            if facts.deferred.callbacks.is_empty() { break }
+            begin_wave(mut facts, document, mut left)
+        }
+        if walked >= TOKENS_PER_LOOK {
+            if stop() { return false }
+            walked = 0
+        }
+        let other = free_body(mut facts, left)
+        left.ready.swap(left.next, other)
+        let job = left.ready[left.next]
+        left.next += 1
+        walked += (job.body.block.end - job.body.block.first).to_u64()
+        facts.walked.parts.push(WalkedPart { wave: left.wave, depth: job.depth + 1, first: job.body.block.first, starts: list_ends(facts) })
+        walk_body(mut facts, document, job.body)
+        take_bodies(mut facts, mut left, job.depth + 1)
+    }
+    publish_walk(mut facts, document)
+    true
+}
+
+/// Gives the callbacks their expected types, for which the results of all bodies so far count.
+priv fn begin_wave(mut facts: Inference, document: project.Document, mut left: BodyProgress) {
+    left.wave += 1
+    facts.walked.parts.push(WalkedPart { wave: left.wave, depth: 0, first: 0, starts: list_ends(facts) })
+    let contexts = std.mem.take(mut facts.contexts)
+    std.slice.sort_by_key(mut contexts, { context => context.arguments.first })
+    show_results(mut facts)
+    for context in contexts { resume_arguments(mut facts, document, context) }
+    hide_results(mut facts, 0)
+    left.ready.clear()
+    left.next = 0
+    for body in std.mem.take(mut facts.deferred.callbacks) { left.ready.push(BodyJob { body, depth: 0 }) }
+    std.slice.sort_by_key(mut left.ready, { job => job.body.block.first })
+}
+
+priv fn walk_body(mut facts: Inference, document: project.Document, body: PendingBody) {
+    let mark = flow_mark(mut facts.flow)
+    for j in body.start..body.end {
+        let input = facts.deferred.inputs[j]
+        let ty = capture_value(mut facts, document, input.id, input.slot)
+        facts.deferred.active[input.id.raw.to_u64()] = j.to_u32()
+        flow_narrow(mut facts.flow, input.id, ty)
+    }
+    if facts.expected_returns.lookup(body.function) is .Some(expected) {
+        expect_callback_literals(mut facts, document, body.function, expected.pack)
+    }
+    begin_returns(mut facts, document, body.function)
+    let exit = flow_block(mut facts, document, body.block)
+    finish_returns(mut facts, document, exit)
+    let from = facts.walked.hidden.len()
+    for entry in std.mem.take(mut facts.walked.fresh) { facts.walked.hidden.push(entry) }
+    hide_results(mut facts, from)
+    flow_restore(mut facts.flow, mark)
+    for j in body.start..body.end {
+        facts.deferred.active[facts.deferred.inputs[j].id.raw.to_u64()] = std.u32.MAX
+    }
+}
+
+/// The place in `left.ready` of a body that can come next. Bodies that use the same parameter without a type of a
+/// function around them share what is known of it, so the first of them in the source has to come first.
+priv fn free_body(mut facts: Inference, left: BodyProgress) -> u64 {
+    let chosen = left.next + pick(mut facts.order, left.ready.len() - left.next)
+    if facts.order.seed == 0 { return chosen }
+    let shared = open_captures(facts, left.ready[chosen].body)
+    if shared.is_empty() { return chosen }
+    let first = chosen
+    for i in left.next..left.ready.len() {
+        let job = left.ready[i]
+        if (job.depth, job.body.block.first) >= (left.ready[first].depth, left.ready[first].body.block.first) { continue }
+        if open_captures(facts, job.body).any({ id => shared.contains(id) }) { first = i }
+    }
+    first
+}
+
+priv fn open_captures(facts: Inference, body: PendingBody) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for j in body.start..body.end {
+        let slot = facts.deferred.inputs[j].slot
+        for ty in [slot.current, slot.assigned] { if ty is .Some(value) { add_open_parts(facts, mut found, value, 0) } }
+    }
+    found
+}
+
+priv fn add_open_parts(facts: Inference, mut found: Vec<u32>, ty: TypeId, depth: u64) {
+    if record_owner(facts, ty) is .Some(id) {
+        found.push(facts.parameters.variables[id.raw.to_u64()].binding.raw)
+        return
+    }
+    if depth == 3 { return }
+    match facts.types.store.nodes[ty.raw.to_u64()] {
+        .Table(i) => { for field in facts.types.store.tables.at(i.to_u64()) { add_open_parts(facts, mut found, field.value, depth + 1) } }
+        .Metatable(i) => add_open_parts(facts, mut found, facts.types.store.metatables[i.to_u64()].base, depth + 1),
+        .Optional(inner) => add_open_parts(facts, mut found, inner, depth + 1),
+        _ => {}
+    }
+}
+
+/// Hides the results from index `from` of `walked.hidden` on behind their tasks.
+priv fn hide_results(mut facts: Inference, from: u64) {
+    for i in from..facts.walked.hidden.len() {
+        let (target, task) = facts.walked.hidden[i]
+        let at = target.raw.to_u64()
+        let TypePack { head, tail } = facts.types.store.packs.at(at).to_pack()
+        let source = add_pack(mut facts.types.store, TypePack { head: [], tail })
+        let prefix = facts.solver.prefixes.len().to_u32()
+        facts.solver.prefixes.push(move head)
+        facts.solver.tasks[task.to_u64()].work = .Forward { target, source, prefix }
+        facts.types.store.packs.set(at, TypePack { head: [], tail: .Pending(task) })
+    }
+}
+
+priv fn show_results(mut facts: Inference) {
+    for i in 0..facts.walked.hidden.len() {
+        let (target, task) = facts.walked.hidden[i]
+        let .Forward { source, prefix, .. } = facts.solver.tasks[task.to_u64()].work else { continue }
+        let tail = facts.types.store.packs.tails[source.raw.to_u64()]
+        let pack = TypePack { head: std.mem.take(mut facts.solver.prefixes[prefix.to_u64()]), tail }
+        facts.types.store.packs.set(target.raw.to_u64(), pack)
+        facts.solver.tasks[task.to_u64()].work = .Body(target)
+    }
+}
+
+/// Whether a read with a computed key at `token` is the one that gives the table its key. The first in the source is.
+priv fn is_first_read(mut facts: Inference, table: u32, token: u32) -> bool {
+    if facts.walked.first_reads.lookup(table) is .Some(known) && known <= token { return false }
+    facts.walked.first_reads.insert(table, token)
+    true
+}
+
+/// Shows the results of all bodies, and puts what they found in the order of the source. From here on, nothing tells
+/// in which order they were walked.
+priv fn publish_walk(mut facts: Inference, document: project.Document) {
+    facts.walked.hiding = false
+    show_results(mut facts)
+    facts.walked.hidden = []
+    let widened = std.mem.take(mut facts.walked.widened)
+    std.slice.sort_by_key(mut widened, { entry => entry.token })
+    for entry in widened { widen_local(mut facts, document, entry.id, entry.value) }
+    let inserts = std.mem.take(mut facts.walked.inserts)
+    std.slice.sort_by_key(mut inserts, { entry => entry.token })
+    for entry in inserts {
+        facts.returns.body = entry.body
+        insert_value(mut facts, document, entry.owner, entry.table, entry.token, entry.value)
+    }
+    facts.returns.body = std.u32.MAX
+    order_lists(mut facts)
+}
+
+priv fn list_ends(facts: Inference) -> ListEnds {
+    ListEnds {
+        tasks: facts.solver.tasks.len(),
+        calls: facts.call_checks.len(),
+        variables: facts.parameters.variables.len(),
+        demands: facts.parameters.demands.len(),
+        unions: facts.shape_unions.made.len(),
+        obligations: facts.obligations.len(),
+        returns: facts.return_checks.len(),
+        operators: facts.operators.len(),
+        casts: facts.casts.len(),
+        loops: facts.loops.len(),
+        accesses: facts.accesses.len(),
+        slots: facts.slots.len(),
+    }
+}
+
+priv fn order_lists(mut facts: Inference) {
+    let parts = std.mem.take(mut facts.walked.parts)
+    let ordered = true
+    for i in 1..parts.len() { ordered = ordered && part_key(parts[i - 1]) <= part_key(parts[i]) }
+    if ordered { return }
+    let last = list_ends(facts)
+    facts.walked.tasks = source_order(parts, last, { ends => ends.tasks })
+    facts.walked.calls = source_order(parts, last, { ends => ends.calls })
+    facts.walked.variables = source_order(parts, last, { ends => ends.variables })
+    arrange(mut facts.parameters.demands, source_order(parts, last, { ends => ends.demands }))
+    arrange(mut facts.shape_unions.made, source_order(parts, last, { ends => ends.unions }))
+    arrange(mut facts.obligations, source_order(parts, last, { ends => ends.obligations }))
+    arrange(mut facts.return_checks, source_order(parts, last, { ends => ends.returns }))
+    arrange(mut facts.operators, source_order(parts, last, { ends => ends.operators }))
+    arrange(mut facts.casts, source_order(parts, last, { ends => ends.casts }))
+    arrange(mut facts.loops, source_order(parts, last, { ends => ends.loops }))
+    arrange(mut facts.accesses, source_order(parts, last, { ends => ends.accesses }))
+    arrange(mut facts.slots, source_order(parts, last, { ends => ends.slots }))
+}
+
+/// Puts `call_checks` in the order of the source, once the solver no longer needs their indexes.
+priv fn order_calls(mut facts: Inference) {
+    if facts.walked.calls.is_empty() { return }
+    let order = std.mem.take(mut facts.walked.calls)
+    arrange(mut facts.call_checks, order)
+}
+
+priv fn part_key(part: WalkedPart) -> (u32, u32, u32) { (part.wave, part.depth, part.first) }
+
+/// The indexes of a list in the order of the source. `read` gives the length of that list.
+priv fn source_order(parts: [WalkedPart], last: ListEnds, read: (ListEnds) -> u64) -> Vec<u32> {
+    let order: Vec<u64> = []
+    for i in 0..parts.len() { order.push(i) }
+    std.slice.sort_by_key(mut order, { i => part_key(parts[i]) })
+    let found: Vec<u32> = Vec.with_capacity(read(last))
+    let first = if parts.is_empty() { read(last) } else { read(parts[0].starts) }
+    for i in 0..first { found.push(i.to_u32()) }
+    for i in order {
+        let end = if i + 1 < parts.len() { read(parts[i + 1].starts) } else { read(last) }
+        for at in read(parts[i].starts)..end { found.push(at.to_u32()) }
+    }
+    found
+}
+
+priv fn arrange<T: std.Storable + std.Clone>(mut list: Vec<T>, order: [u32]) {
+    let sorted: Vec<T> = Vec.with_capacity(order.len())
+    for i in order { sorted.push(list[i.to_u64()].clone()) }
+    list = move sorted
+}
+
+/// The index of what comes at place `i` in the order of the source.
+priv fn ordered_index(order: [u32], i: u64) -> u64 { if i < order.len() { order[i].to_u64() } else { i } }
