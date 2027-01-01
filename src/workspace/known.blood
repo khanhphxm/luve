@@ -23,11 +23,20 @@ priv struct KnownPath {
     placed: u64,
     /// The revision that last changed anything about `seen`.
     changed: u64,
-    /// The revision at which nothing was found here while the folder had long been as it was. Nothing is
-    /// here for as long as the folder does not change.
-    vouched: Option<u64> = .None,
+    vouched: Option<Vouch> = .None,
+    /// The epoch in which `next_looks` last asked to look here.
+    asked: u64 = 0,
     /// Whether `targets` has the path.
     is_link: bool = false,
+}
+
+/// Nothing was found at a path while its folder had long been as it was. Nothing is there for as long as the
+/// folder does not change.
+@derive(Copy)
+priv struct Vouch {
+    /// As an index in `ProjectMemory.paths`.
+    folder: u32,
+    revision: u64,
 }
 
 /// Where the links in a path lead.
@@ -172,16 +181,20 @@ priv fn is_still_missing(mut memory: ProjectMemory, path: str, folder: str) -> b
     let around: view KnownPath = memory.paths.values_view()[above]
     if around.epoch != memory.epoch { return false }
     let known: view KnownPath = memory.paths.values_view()[at]
-    let still = match around.seen {
-        .Ok(stat) => stat.kind == .Dir && known.vouched is .Some(revision) && around.changed <= revision,
-        .Err(kind) => kind == .NotFound,
-    }
-    if !still { return false }
+    if !vouches(around, known.vouched) { return false }
     let epoch = memory.epoch
     let paths = memory.paths.values_view_mut()
     paths[at].epoch = epoch
     log_input(mut memory, 2 * at.to_u32())
     true
+}
+
+/// Whether the folder that was seen like `around` shows that there is still nothing at a path in it.
+priv fn vouches(around: KnownPath, vouch: Option<Vouch>) -> bool {
+    match around.seen {
+        .Ok(stat) => stat.kind == .Dir && vouch is .Some(given) && around.changed <= given.revision,
+        .Err(kind) => kind == .NotFound,
+    }
 }
 
 /// Notes that nothing was found at `path` after its folder was looked at in the same epoch. A file system
@@ -195,7 +208,7 @@ priv fn vouch_missing(mut memory: ProjectMemory, path: str, folder: str) {
     if memory.paths.values_view()[at].seen != .Err(.NotFound) { return }
     let revision = memory.revision
     let paths = memory.paths.values_view_mut()
-    paths[at].vouched = .Some(revision)
+    paths[at].vouched = .Some(Vouch { folder: above.to_u32(), revision })
 }
 
 /// The epoch and the state of the open documents. What was found at one moment holds for as long as this
@@ -427,20 +440,49 @@ priv struct PathDoubt {
     is_missing: bool,
 }
 
-/// Those of `inputs`, which are in order, that were not looked at in this epoch.
-priv fn doubtful_inputs(memory: ProjectMemory, inputs: [u32]) -> Vec<PathDoubt> {
-    let found: Vec<PathDoubt> = []
+/// What to look at next so that all of `inputs`, which are in order, were looked at in this epoch. Nearly all of
+/// them are places where a module could be but is not, and one look at a folder settles all of those in it. So
+/// the folders come first, and what they do not settle only the next time.
+priv fn next_looks(mut memory: ProjectMemory, inputs: [u32]) -> Vec<PathDoubt> {
+    let looks: Vec<PathDoubt> = []
+    let epoch = memory.epoch
     let last = UNKNOWN_INPUT
     for input in inputs {
         // A path whose contents count is often in the list as a place too.
         if input == UNKNOWN_INPUT || input / 2 == last { continue }
         last = input / 2
-        let known: view KnownPath = memory.paths.values_view()[last.to_u64()]
-        if known.epoch == memory.epoch { continue }
-        let path = memory.paths.keys_view()[last.to_u64()].clone()
-        found.push(PathDoubt { is_link: known.is_link, is_missing: known.seen == .Err(.NotFound), path })
+        let at = last.to_u64()
+        let known: view KnownPath = memory.paths.values_view()[at]
+        if known.epoch == epoch { continue }
+        let is_missing = known.seen == .Err(.NotFound) && !known.is_link
+        if is_missing && known.vouched is .Some(vouch) {
+            let folder = vouch.folder.to_u64()
+            let around: view KnownPath = memory.paths.values_view()[folder]
+            if around.epoch != epoch {
+                if around.asked == epoch { continue }
+                looks.push(PathDoubt { path: memory.paths.keys_view()[folder].clone(), is_link: false, is_missing: false })
+                let paths = memory.paths.values_view_mut()
+                paths[folder].asked = epoch
+                continue
+            }
+            if vouches(around, known.vouched) {
+                let paths = memory.paths.values_view_mut()
+                paths[at].epoch = epoch
+                continue
+            }
+        }
+        looks.push(PathDoubt { path: memory.paths.keys_view()[at].clone(), is_link: known.is_link, is_missing })
     }
-    found
+    looks
+}
+
+/// Looks at all of `inputs` that were not looked at in this epoch. No result matters here: `Known` keeps them.
+priv fn look_again_at(memory: std.sync.Shared<std.sync.Mutex<ProjectMemory>>, inputs: [u32]) needs { std.sys.Fs } {
+    for _ in 0..2 {
+        let looks = memory.with_mutex() { mut state => next_looks(mut state, inputs) }
+        if looks.is_empty() { return }
+        for look in looks { look_at(memory, look) }
+    }
 }
 
 /// Whether all of `inputs`, each looked at in this epoch, are as they were at `revision`.
@@ -454,21 +496,18 @@ priv fn inputs_hold(memory: ProjectMemory, inputs: [u32], revision: u64) -> bool
     true
 }
 
-/// Looks again at each of `doubts`. No result matters here: `Known` keeps them.
-priv fn look_again_at(memory: std.sync.Shared<std.sync.Mutex<ProjectMemory>>, doubts: [PathDoubt]) needs { std.sys.Fs } {
-    for doubt in doubts {
-        if doubt.is_missing && !doubt.is_link {
-            let folder = std.path.parent(doubt.path) ?? "/"
-            let _ = (try std.sys.Fs.stat(folder)).is_ok()
-            let still = memory.with_mutex() { mut state => is_still_missing(mut state, doubt.path, folder) }
-            if still { continue }
-            let _ = (try std.sys.Fs.stat(doubt.path)).is_ok()
-            memory.with_mutex() { mut state => vouch_missing(mut state, doubt.path, folder) }
-            continue
-        }
+priv fn look_at(memory: std.sync.Shared<std.sync.Mutex<ProjectMemory>>, doubt: PathDoubt) needs { std.sys.Fs } {
+    if doubt.is_missing {
+        let folder = std.path.parent(doubt.path) ?? "/"
+        let _ = (try std.sys.Fs.stat(folder)).is_ok()
+        let still = memory.with_mutex() { mut state => is_still_missing(mut state, doubt.path, folder) }
+        if still { return }
         let _ = (try std.sys.Fs.stat(doubt.path)).is_ok()
-        if doubt.is_link { let _ = (try std.sys.Fs.resolve(doubt.path)).is_ok() }
+        memory.with_mutex() { mut state => vouch_missing(mut state, doubt.path, folder) }
+        return
     }
+    let _ = (try std.sys.Fs.stat(doubt.path)).is_ok()
+    if doubt.is_link { let _ = (try std.sys.Fs.resolve(doubt.path)).is_ok() }
 }
 
 /// What an answer came from, to tell later whether it still holds. Open documents are not part of it.
@@ -515,10 +554,7 @@ priv fn changed_files(documents: std.SecureMap<str, Document>, seen: SeenInputs)
     let .Some(memory) = ConfigFiles.memory() else { return .None }
     defer std.sync.Shared.release_mutex(move memory)
     let _ = opened_links(documents)
-    let doubts = memory.with_mutex() { mut state =>
-        if state.era == seen.era { doubtful_inputs(state, seen.inputs) } else { [] }
-    }
-    look_again_at(memory, doubts)
+    if memory.with_mutex({ mut state => state.era }) == seen.era { look_again_at(memory, seen.inputs) }
     memory.with_mutex() { mut state => if state.era == seen.era { changed_since(state, seen) } else { .None } }
 }
 
