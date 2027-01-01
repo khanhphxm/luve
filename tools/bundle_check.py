@@ -551,7 +551,8 @@ def reason_of(message):
     return re.sub(r"'[^'@]*[/.][^']*'", "'PATH'", message)[:100]
 
 
-def check_corpus(luve, luau, root, pool, limit):
+def check_corpus(luve, luau, root, pool, limit, external):
+    options = ('--root', '.', *(part for name in external for part in ('--external', name)))
     entries = []
     for directory, inner, files in os.walk(root):
         inner[:] = sorted(name for name in inner if name not in ('.git', 'node_modules', 'extern', 'templates'))
@@ -560,7 +561,7 @@ def check_corpus(luve, luau, root, pool, limit):
             if name.endswith(('.lua', '.luau')) and not name.startswith('.bundle-') and re.search(r'\brequire\b', open(path, errors='replace').read()):
                 entries.append(os.path.relpath(path, root))
     counts, reasons, different = collections.Counter(), collections.Counter(), []
-    results = pool.map(lambda entry: compare(luve, [luau], root, entry, ('--root', '.'), MODES[:limit], True), entries)
+    results = pool.map(lambda entry: compare(luve, [luau], root, entry, options, MODES[:limit], True), entries)
     for entry, result in zip(entries, results):
         kind = result.split(':')[0].split(' ')[0] if result != 'for another runtime' else result
         counts[kind] += 1
@@ -585,6 +586,7 @@ def main():
     parser.add_argument('--conformance')
     parser.add_argument('--corpus', action='append', default=[])
     parser.add_argument('--corpus-modes', type=int, default=len(MODES), help='how many of the combinations of options to try there')
+    parser.add_argument('--external', action='append', default=[], metavar='NAME', help='what to leave for the runtime there, as in luve bundle')
     parser.add_argument('--jobs', type=int, default=1)
     given = parser.parse_args()
     luve, luau = os.path.abspath(given.luve), os.path.abspath(given.luau)
@@ -616,7 +618,7 @@ def main():
                         print(f'{what} {item}: {result}')
             print(what, dict(counts), flush=True)
         for root in given.corpus:
-            different = check_corpus(luve, luau, root, pool, given.corpus_modes)
+            different = check_corpus(luve, luau, root, pool, given.corpus_modes, given.external)
             failed = failed or bool(different)
             for entry, result in different[:12]:
                 print(f'{entry}: {result}')
