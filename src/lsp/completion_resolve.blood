@@ -1,0 +1,130 @@
+namespace luve
+
+/// The longest type that a list shows to a client that can ask for the type of one item.
+priv const MAX_LISTED_DETAIL: u64 = 160
+
+/// Whether the client can ask for `property` of a completion item once it shows the item.
+priv fn offers_item_resolve(capabilities: std.json.Cursor, property: str) -> bool {
+    try {
+        let item = section(text_document_support(capabilities, "completion")?, "completionItem")?
+        let .Some(properties) = section(section(item, "resolveSupport")?, "properties")? else { return false }
+        while properties.next_elem()? is .Some(offered) {
+            if std.json.key_eq(offered.as_str_raw()?, property) { return true }
+        }
+        false
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Whether lists leave something out.
+priv fn resolves_items(client: Client) -> bool { client.resolve_docs || client.resolve_details }
+
+/// A number for the document at `uri` that is short, as each item of a list has it. JSON numbers are exact
+/// to 53 bits.
+priv fn place_key(uri: str) -> u64 { std.hash.xxh64(uri, 0) >> 11 }
+
+/// Writes where the list was asked for, which the client gives back with an item to resolve.
+priv fn write_item_place(mut w: std.json.Writer, uri: str, position: Position) {
+    w.key("data")
+    w.begin_array()
+    w.value(place_key(uri))
+    w.value(position.line)
+    w.value(position.character)
+    w.end_array()
+}
+
+/// Which item the client asks about, and where its list was asked for.
+priv struct ListedItem {
+    label: str,
+    kind: u64,
+    key: u64,
+    position: Position,
+}
+
+priv fn listed_item(item: std.json.Cursor) -> ListedItem fails { std.json.Bad } {
+    let place = item.field("data")?
+    ListedItem {
+        label: item.field("label")?.as_str()?,
+        kind: item.field("kind")?.as_u64()?,
+        key: place.index(0)?.as_u64()?,
+        position: Position { line: place.index(1)?.decode<u32>()?, character: place.index(2)?.decode<u32>()? },
+    }
+}
+
+/// What a list leaves out of an item.
+priv struct ItemRest {
+    detail: Option<str> = .None,
+    docs: SuggestionDocs = SuggestionDocs {},
+}
+
+/// Answers `completionItem/resolve` with the item as it came and what the list left out.
+priv fn respond_completion_item(
+    id: jsonrpc.Id, mut server: Server, params: [u8], mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    try {
+        let item = std.json.Cursor.new(params)
+        let asked = listed_item(item)?
+        let rest = item_rest(mut server, asked) catch { jsonrpc.RpcError { .. } => ItemRest {} }
+        let added = std.json.Writer.new()
+        added.begin_object()
+        if rest.detail is .Some(detail) && item.opt_field("detail")?.is_none() { added.field_str("detail", detail) }
+        if rest.docs.deprecated && item.opt_field("deprecated")?.is_none() && item.opt_field("tags")?.is_none() {
+            write_deprecated(mut added, server.client)
+        }
+        if item.opt_field("documentation")?.is_none() { write_markup(mut added, rest.docs.text, server.client.completion_format) }
+        added.end_object()
+        let given = std.text.from_utf8_slice(params)?.trim()
+        let more = added.view_of()
+        let whole = std.bytes.Bytes.with_capacity(given.len() + more.len())
+        if more.len() > 2 {
+            whole.push_str(given[..given.len() - 1])
+            whole.push_byte(',')
+            whole.push_bytes(more[1..])
+        } else { whole.push_str(given) }
+        let w = begin_result(id, std.mem.take(mut out))
+        w.raw(whole.to_str()?)?
+        w.end_object()
+        out = std.json.Writer.finish_bytes(move w)
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => {
+            out.clear()
+            jsonrpc.encode_error_into(id, jsonrpc.RpcError.invalid_params("invalid completion item"), mut out)
+        },
+    }
+}
+
+/// Finds the item again, as what it stands for can have changed since. Nothing if it is no longer offered.
+priv fn item_rest(mut server: Server, asked: ListedItem) -> ItemRest
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let .Some(uri) = document_of_key(server.project.documents, asked.key) else { return ItemRest {} }
+    // Unlike other requests, this one does not name its document in a way that `dispatch` can see.
+    focus_types(mut server, uri)
+    server.types.parked.asked = true
+    let document = requested_document(mut server.project.documents, uri)?
+    let offset = requested_offset(document, asked.position, server.project.encoding)?
+    let offered = suggestions_at(mut server, uri, offset, .Some(asked.label.clone()))?
+    if offered.path || offered.found.entries.is_empty() { return ItemRest {} }
+    let .Some(active) = server.types.active else { return ItemRest {} }
+    offered.found.entries.retain() { item => item.name == asked.label && item_kind(active.types, item) == asked.kind }
+    offered.found.entries.truncate(1)
+    let (symbols, sources) = item_docs(mut server, uri, offered, true)?
+    let document = requested_document(mut server.project.documents, uri)?
+    let .Some(active) = server.types.active else { return ItemRest {} }
+    let .Some(item) = offered.found.entries.get_view(0) else { return ItemRest {} }
+    let docs = profile_docs(server.types.solved.environments, server.types.active)
+    ItemRest {
+        detail: suggestion_detail(document, active.types, item.ty, MAX_DISPLAY_BYTES),
+        docs: suggestion_docs(active.types, offered.site, item, docs, symbols, sources, server.client.completion_format, true),
+    }
+}
+
+/// The URI of the open document with `key`.
+priv fn document_of_key(documents: std.SecureMap<str, Document>, key: u64) -> Option<str> {
+    for uri in documents.keys_view() {
+        if place_key(uri) == key { return .Some(uri.clone()) }
+    }
+    .None
+}
