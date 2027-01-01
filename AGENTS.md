@@ -77,6 +77,11 @@ Checks beyond the tests. Each takes a `luve` you built, and explains itself with
   ```sh
   python3 tools/mistakes.py path/to/luve path/to/project --luck path/to/luck
   ```
+- To see what `analyze` cannot check because a type got lost on the way, count it. Above all, a member of an object that
+  is known should have a type:
+  ```sh
+  python3 tools/unknowns.py path/to/luve path/to/project
+  ```
 - After changing what `lint --fix` does, check that programs still do the same:
   ```sh
   python3 tools/fix_check.py path/to/luve path/to/project
