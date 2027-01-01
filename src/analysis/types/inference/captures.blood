@@ -10,6 +10,10 @@ priv struct Captures {
     histories: Vec<CaptureHistory> = [],
     /// The variables of the functions being walked that a call can set.
     settable: Vec<SettableCapture> = [],
+    /// The `TypeNode.Late` of each type that has one.
+    late: Map<u32, TypeId> = [],
+    /// The captured variable that a local function returns which does nothing else, by the name in its declaration.
+    getters: Map<u32, syntax.BindingId> = [],
     /// The loops around what is being walked.
     loops: Vec<OpenLoop> = [],
 }
@@ -65,8 +69,51 @@ priv fn new_captures(document: project.Document) -> Captures {
             captures.histories[i].inner_count += 1
             captures.histories[i].first_inner = std.num.min(captures.histories[i].first_inner, reference.token)
         }
+        if reference.captured && reference.access == .Read && reference.target is .Bound(id) && getter_name(document.tokens, reference.token) is .Some(name) {
+            captures.getters.insert(name, id)
+        }
     }
     captures
+}
+
+/// The name of the local function whose whole body returns the variable at `token`.
+priv fn getter_name(tokens: [syntax.Token], token: u32) -> Option<u32> {
+    let at = token.to_u64()
+    if at < 6 || at + 1 >= tokens.len() || tokens[at - 1].kind != .ReservedReturn || tokens[at + 1].kind != .ReservedEnd || tokens[at - 2].kind != .RParen {
+        return .None
+    }
+    let open = at - 3
+    while open > 3 && tokens[open].kind is .Name | .Comma | .Dot3 { open -= 1 }
+    if open < 3 || tokens[open].kind != .LParen { return .None }
+    if tokens[open - 1].kind == .Name && tokens[open - 2].kind == .ReservedFunction && tokens[open - 3].kind == .ReservedLocal {
+        return .Some((open - 1).to_u32())
+    }
+    if open > 3 && tokens[open - 1].kind == .ReservedFunction && tokens[open - 2].kind == .Assign && tokens[open - 3].kind == .Name
+        && tokens[open - 4].kind == .ReservedLocal
+    {
+        return .Some((open - 3).to_u32())
+    }
+    .None
+}
+
+/// Whether `call` only returns a variable that is still nil here. Nothing can have set it, because every write is
+/// further on, and no function that sets it can have run.
+priv fn gives_unset(facts: Inference, document: project.Document, call: syntax.Node) -> bool {
+    let callee = syntax.first_child(document.tree, call)
+    if callee.kind != .Name || facts.captures.getters.len() == 0 { return false }
+    let .Some(reference) = syntax.reference_at(document.resolution, callee.first) else { return false }
+    let .Bound(function) = reference.target else { return false }
+    if reference.captured || facts.written[function.raw.to_u64()] { return false }
+    let .Some(id) = facts.captures.getters.lookup(document.resolution.bindings[function.raw.to_u64()].token) else { return false }
+    !facts.annotated[id.raw.to_u64()] && is_plain_nil(facts.types, flow_value(facts.flow, id)) && !sees_earlier_pass(facts, id)
+}
+
+/// `results`, of which the first can be nil for certain.
+priv fn with_nil(mut facts: Inference, document: project.Document, results: PackId) -> Option<PackId> {
+    let none = primitive_type(mut facts.types.store, .Nil)
+    let first = project_type(mut facts, results, 0)
+    let ty = flow_union(mut facts, document, .Some(none), first)?
+    .Some(add_pack(mut facts.types.store, TypePack { head: [PackItem { label: .None, ty }], tail: .Closed }))
 }
 
 priv fn capture_index(captures: Captures, id: syntax.BindingId) -> Option<u64> {
@@ -105,6 +152,27 @@ priv fn capture_inner_write(mut facts: Inference, id: syntax.BindingId, token: u
     facts.captures.histories[i].inner.insert(token, value)
     // Which other functions exist by now is not known here.
     if is_plain_nil(facts.types, value) { facts.captures.settable.push(SettableCapture { id, from: 0 }) }
+}
+
+/// The type of what was seen as `ty`, and may be nil as well. See `TypeNode.Late`.
+priv fn late_value(mut facts: Inference, ty: Option<TypeId>) -> Option<TypeId> {
+    let known = ty?
+    if blocked(facts.types.store, known).is_some() || !facts.parameters_settled && symbolic(facts.types.store, known) {
+        return .Some(pending_value(mut facts, .Late(known)))
+    }
+    if facts.types.store.nodes[known.raw.to_u64()] is .Late(_)
+        || facts.types.store.nodes[unaliased(facts.types, known).raw.to_u64()] is .Optional(_) | .Primitive(.Nil | .Any | .Unknown) | .Unavailable | .Suppressed(_)
+    {
+        return ty
+    }
+    if facts.captures.late.lookup(known.raw) is .Some(made) { return .Some(made) }
+    let made = add_type(mut facts.types.store, .Late(known))
+    facts.captures.late.insert(known.raw, made)
+    .Some(made)
+}
+
+priv fn settled_late(store: TypeStore, ty: TypeId) -> TypeId {
+    if store.nodes[ty.raw.to_u64()] is .Late(inner) { inner } else { ty }
 }
 
 priv fn is_plain_nil(types: LocalTypes, ty: Option<TypeId>) -> bool {
@@ -230,8 +298,8 @@ priv fn join_versions(
 ) -> Option<TypeId> {
     let at = id.raw.to_u64()
     if !facts.annotated[at] {
-        if is_plain_nil(facts.types, a) { return b }
-        if is_plain_nil(facts.types, b) { return a }
+        if is_plain_nil(facts.types, a) { return if is_plain_nil(facts.types, b) { b } else { late_value(mut facts, b) } }
+        if is_plain_nil(facts.types, b) { return late_value(mut facts, a) }
     }
     if facts.annotated[at] && document.resolution.bindings[at].kind is .Local | .Parameter
         && facts.types.bindings[at] is .Value(contract)
