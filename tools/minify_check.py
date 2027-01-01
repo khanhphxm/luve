@@ -132,7 +132,6 @@ class Program:
                          'not local_dev and MODE == "live"', '(DEV :: any)', 'say(n) > 0 and DEV', 'LEVEL < 3')
 
     def note(self):
-        """A comment, also inside types and branches that go."""
         return self.pick(' ', ' ', ' ', ' -- Copyright\n', ' --[[ Copyright ]] ')
 
     def cast(self, text):
@@ -158,7 +157,6 @@ class Program:
         return f'if {self.constant()} then {self.number(depth)}{middle} else {self.number(depth)}'
 
     def many(self, depth=0):
-        """What can be several values, with the last maybe cut down to one."""
         last = self.pick(f'two({self.number(depth + 1)})', '...', self.number(depth + 1), f'object:two<<number>>({self.number(3)})',
                          f'two<<{self.note()}number>>({self.number(3)})')
         return self.pick('', f'{self.number(depth + 1)}, ') + self.cast(last)
@@ -184,7 +182,6 @@ class Program:
         )()
 
     def grouped(self, depth=0):
-        """Numbers with parentheses, where each can change what is added up first."""
         if depth > 3:
             return self.pick(*self.names, '3', '(0.1)', '-2')
         inner = lambda: self.grouped(depth + 1)
@@ -276,7 +273,6 @@ class Program:
         return f'do\n{self.block(depth)}end{end}'
 
     def unused(self, depth):
-        """Declarations that nothing names, or only one of the others."""
         a, b, c = self.fresh(), self.fresh(), self.fresh()
         value = lambda: self.pick(self.literal(), self.spelled(depth), f'say({self.number()})', f'(two({self.number()}))', 'object.two', 'n', '{ n, k = n }',
                                   f'not {self.pick(*self.names)}', f'function(...) return {self.number()} end', 'missing_global', f'n == {self.literal()}')

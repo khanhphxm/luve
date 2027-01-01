@@ -105,7 +105,6 @@ class Program:
         return self.pick(*self.names, *self.names, 'outer', '1', '2', '"s"', 'nil', 'true', 'false', '...')
 
     def chain(self, base=None, depth=0):
-        """Something that starts with a name: a variable, a field, a call or a method."""
         text = base or self.pick(*self.names, 'outer', 'plain', 'change()', 'two(p)', 'shared', 'math_like.deep')
         for _ in range(self.r.randrange(0 if base else 1, 3)):
             text += self.pick(
@@ -143,7 +142,6 @@ class Program:
         return start
 
     def use(self, name):
-        """A statement that has the variable `name`."""
         v = self.using(name)
         new = self.fresh()
         options = [
@@ -165,7 +163,6 @@ class Program:
         return statement
 
     def once(self):
-        """A variable whose value the next statement uses."""
         out = []
         self.ended = False
         name = self.fresh()
@@ -191,7 +188,6 @@ class Program:
             lambda: f'local {self.fresh()} = {self.value(1)}')()
 
     def guard(self):
-        """Statements that leave a function or a loop early, and ones that need their variables after it."""
         out = []
         kept = list(self.names)
         for _ in range(self.r.randrange(1, 5)):
@@ -236,7 +232,6 @@ class Program:
         return '\n'.join([head.replace('%s', name), *body, tail.replace('%s', name)])
 
     def join(self, depth=0):
-        """Conditions in each other."""
         inner = self.join(depth + 1) if depth < 4 and self.often(.7) else [f'step({self.r.randrange(9)}, name({self.pick(*self.names)}))']
         if self.often(.15):
             inner = [f'local {self.fresh()} = {self.chain()}', *inner]
@@ -244,7 +239,6 @@ class Program:
         return [f'if {self.condition()} then', *inner, *rest, self.pick('end', 'end', 'end;')]
 
     def literal(self):
-        """Variables that hold a literal, in every place that reads one."""
         out = []
         held = []
         for _ in range(self.r.randrange(1, 4)):

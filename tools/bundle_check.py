@@ -145,7 +145,6 @@ def compare(luve, runtime, directory, entry, options=(), modes=MODES, in_corpus=
 
 
 def difference(mode, alone, bundled):
-    """The first lines that differ."""
     texts = [[str(result[0])] + [shown(line) for lines in lines_of(result) for line in lines[:5000]] for result in (alone, bundled)]
     lines = list(difflib.unified_diff(*texts, 'alone', 'bundled', lineterm='', n=1))
     return f'DIFFERENT {" ".join(mode)}\n' + '\n'.join(ascii(line[:300])[1:-1] for line in lines[:14])
@@ -337,7 +336,6 @@ end)
 while #ready > 0 do resume(table.remove(ready, 1)) end
 """
 
-# What Roblox does, by its documentation, and the output.
 ROBLOX_CASES = {
     'a module that waits': (
         {'main.luau': 'print(1) print(require("./a")) print(2)', 'a.luau': 'print("a") task.wait() return "waited"'}, '1\na\nwaited\n2\n'),
@@ -424,7 +422,6 @@ ANY_MODULES = {
     'finds.luau': 'return function(...) for _, name in { ... } do local ok, found = pcall(require, name) if ok then return name, type(found) end end return "none" end',
 }
 
-# What a program does that looks which runtime it is in. Each runtime must get what the files alone give it.
 ANY_CASES = {
     'chosen by pcall': 'local ok, task = pcall(require, "@lune/task") if not ok then ok, task = pcall(require, "@lute/task") end print(ok, type(task)) print(require("./plain").name)',
     'chosen by _VERSION': 'print(type(require("./by_version")), require("./by_version") == require("./by_version"))',
@@ -456,7 +453,6 @@ def check_any_case(luve, runtimes, name):
 
 
 class Graph:
-    """Random modules. Every one prints when it starts and ends, and what it gets from the others."""
 
     def __init__(self, seed, for_lune=False):
         self.r = random.Random(seed)
@@ -485,7 +481,6 @@ class Graph:
         self.files['main.luau'] = self.module(-1, 'main')
 
     def path_to(self, source, target):
-        """A path that Luau follows from one module to another."""
         if target.startswith('x/') and self.r.random() < 0.3:
             return '@far/' + target[2:]
         if self.r.random() < 0.2:
@@ -499,7 +494,6 @@ class Graph:
         return self.r.choice([f'require("{path}")', f"require '{path}'", f'(require)("{path}")', f'(require :: any)("{path}")'])
 
     def quiet(self, i, name):
-        """A module of statements that a bundler can follow, of which some fail."""
         r, known = self.r, ['t']
         lines = [f'print("> {name}")', 'local t = { n = 1, s = "s", inner = {} }']
         for _ in range(r.randrange(6)):
@@ -602,7 +596,6 @@ UNSTABLE = ('sort', 'errors', 'tmerror')
 
 
 def check_conformance(luve, luau, path):
-    """The test becomes modules that hand their locals on to the next one."""
     text = open(path, encoding='latin-1').read()
     with tempfile.TemporaryDirectory() as directory:
         files = split_program(text)
@@ -616,7 +609,6 @@ def split_program(text):
     """The whole test as a module of its own, and each function at its top level that stands alone as another."""
     files, kept, lines, count, i = {}, [], text.split('\n'), 0, 0
     while i < len(lines):
-        # A function of the file that starts and ends at the margin.
         head = re.match(r'(?:local )?function (\w+)\(', lines[i])
         end = next((j for j in range(i + 1, len(lines)) if lines[j] and not lines[j][0].isspace()), None) if head else None
         if end is None or lines[end] != 'end':
@@ -647,7 +639,6 @@ def uses_only_globals(body, text):
 
 
 def reason_of(message):
-    """A refusal without the names in it."""
     message = message.split('\n')[0]
     message = re.sub(r'^luve: Cannot bundle \S*?(?::\d+)?: ', '', message)
     message = re.sub(r"'@(\w+)[^']*'", r"'@\1'", message)

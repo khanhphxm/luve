@@ -61,7 +61,6 @@ EVERY, CHUNK = 10, 40
 
 
 class Build:
-    """A server that gets many requests at once. Its answers are kept as the bytes that came."""
     def __init__(self, binary, folder):
         self.folder, self.last = folder, 0
         self.server = subprocess.Popen([binary, 'lsp'], cwd=folder, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=1 << 20)
@@ -83,7 +82,6 @@ class Build:
         self.server.stdin.flush()
 
     def ask(self, requests, before=()):
-        """The body of each answer, in the order of the requests."""
         first = self.last + 1
         self.last += len(requests)
         messages = [*before, *({'id': first + i, 'method': method, 'params': params} for i, (method, params) in enumerate(requests))]
@@ -126,7 +124,6 @@ class Build:
 
 
 def projects(root):
-    """Each directory with a project, by its name from `root`."""
     marks = ('luve.jsonc', '.luaurc', '.git')
     for first in sorted(path for path in root.iterdir() if path.is_dir()):
         inner = [] if any((first / mark).exists() for mark in marks) else [path for path in first.iterdir() if path.is_dir()]
@@ -144,7 +141,6 @@ def sources(folder, every):
 
 
 def unpack(folder):
-    """The programs of tools/gate, each as a file."""
     for mode in 'strict', 'nonstrict':
         (folder / mode).mkdir()
         (folder / mode / '.luaurc').write_text(f'{{"languageMode": "{mode}"}}')
@@ -157,7 +153,6 @@ def unpack(folder):
 
 
 def places(text):
-    """Line, column and text of each name."""
     line, start, at = 0, 0, 0
     for found in NAMES.finditer(text):
         line += text.count(b'\n', at, found.start())
@@ -212,7 +207,6 @@ def result(body):
 
 
 def shown(body):
-    """What a hover says: the code in it, or all if it has none."""
     text = ((result(body) or {}).get('contents') or {}).get('value', '')
     return (FENCE.search(text) or [None, text])[1] if FENCE.search(text) else text
 
@@ -238,7 +232,6 @@ def kind(change):
 
 
 def report(found, show):
-    """Prints each distinct change, the worst first."""
     groups = collections.defaultdict(list)
     for project, changes in found.items():
         for change in changes:

@@ -57,7 +57,6 @@ class Messy(Program):
         return self.pick(f'({text})', f'(({text}))', f'( {text}{self.pick(" ", " -- why", "")}\n)', f'(\n\t{text}\n)', text)
 
     def unused_code(self):
-        """Statements with locals that nothing uses, or only each other."""
         a, b, c = self.fresh(), self.fresh(), self.fresh()
         end = self.pick('\n', '\n', ';', '; ', ' -- about it\n', ' --[[ it ]] ')
         before = self.pick('', '', '', '-- about it\n', '--[[ it ]] ')
@@ -73,13 +72,11 @@ class Messy(Program):
         )
 
     def binding(self, *values):
-        """A condition that declares a variable, and a statement that uses it or not."""
         name = self.fresh()
         condition = f'{self.pick("local", "const")} {name}{self.pick("", ": any")} = {self.pick(*values)}'
         return self.pick(condition, condition, f'{condition} --[[ it ]]'), self.pick('', f'print({name})\n', f'local function g{name}() return {name} end\n')
 
     def bound(self, depth, end):
-        """A statement with variables that are not declared by a statement of their own."""
         value = ('1', 'nil', '{}', 'DEV', '"text"', 'n + 1', 'say(n)', 'two(n)', 'function() return 1 end', '(...)')
         kind = self.r.randrange(7)
         if kind == 0:
@@ -146,7 +143,6 @@ def sources(root):
 
 
 def fix(luve, root, rules, known):
-    """The sources after the fixes, and what luve says of them."""
     with open(os.path.join(root, 'luve.jsonc'), 'w') as file:
         file.write(settings(rules, known))
     made = run(luve, 'lint', '--offline', '--fix', '--output-format', 'json', '--root', root, root)
@@ -276,7 +272,6 @@ def position(text, at):
 
 
 def edited(text, edits):
-    """The text, which is ASCII, after edits that do not overlap."""
     starts = [0] + [match.end() for match in re.finditer('\n', text)]
     places = [[starts[edit['range'][end]['line']] + edit['range'][end]['character'] for end in ('start', 'end')] for edit in edits]
     for (start, end), edit in sorted(zip(places, edits), key=lambda item: item[0], reverse=True):

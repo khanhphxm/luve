@@ -81,7 +81,6 @@ class Source:
         return found
 
     def is_call(self, i):
-        """Whether token i opens the arguments of a call by name, as in f(, a.f( or a:f(."""
         if self.at(i) != '(' or not is_name(self.at(i - 1)) or self.at(i - 1) in LEFT_OUT:
             return False
         j = i - 1
@@ -105,7 +104,6 @@ class Source:
 
 
 def wrong(r, old):
-    """A value of another kind than what `old` spells."""
     kinds = ['"text"', '12', '{}', 'true']
     if old[0] in '"\'`':
         kinds.remove('"text"')
@@ -253,7 +251,6 @@ class Checkers:
 
 
 def mistakes(r, project, files, each, parses):
-    """`each` mistakes of every kind, at random places in random files."""
     sources = {}
     for kind in KINDS:
         made, tries = set(), 0
@@ -311,7 +308,6 @@ def main():
             folders.put(Path(f'{place}/{i}'))
 
         def ask(file, text, *checks):
-            """What the checks say of the file with this text, in a copy that nobody else uses meanwhile."""
             folder = folders.get()
             try:
                 target = folder / file

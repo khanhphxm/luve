@@ -83,7 +83,6 @@ class Client:
         self._send(method=method, params=params)
 
     def request(self, method, params):
-        """The whole answer, which has 'result' or 'error'."""
         self.last += 1
         self._send(id=self.last, method=method, params=params)
         try:
@@ -112,7 +111,6 @@ class Client:
 
 
 def run(client, text):
-    """The answer to one REQUEST. A change has none."""
     method, _, rest = text.strip().partition(' ')
     target, brace, extra = rest.partition('{')
     if method == 'change':

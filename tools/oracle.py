@@ -60,7 +60,6 @@ CAPABILITIES = {**lsp.CAPABILITIES, 'general': {'positionEncodings': ['utf-16']}
 
 
 def common(a, b):
-    """The length of the start that two texts share."""
     return bisect.bisect_left(range(min(len(a), len(b))), True, key=lambda last: a[:last + 1] != b[:last + 1])
 
 
@@ -85,7 +84,6 @@ def after(state, steps):
 
 
 class Editor(lsp.Client):
-    """A new server, and an editor in front of it that takes steps."""
 
     def __init__(self, folder, state):
         super().__init__(BINARY, folder, CAPABILITIES, timeout=20)
@@ -146,7 +144,6 @@ class Editor(lsp.Client):
 
 
 def editor(copy, state):
-    """An editor in a copy of the project, where the files of `state` differ."""
     folder = Path(COPIES.name).resolve() / copy
     TOUCHED.update(state)
     for file in TOUCHED:
@@ -223,7 +220,6 @@ def git(*arguments):
 
 
 def scenario(seed, length):
-    """A state and the steps from it, each with the questions to ask after it."""
     r, planned, steps = random.Random(seed), [], []
     asked = ASKED if len(FILES) < 800 else {**ASKED, ALL: 0, 'references': .1, 'rename': .1}
     if COMMITS and r.random() < .5:
@@ -306,7 +302,6 @@ def shrink(failure):
     number = lambda lines: [(line, lines[:row].count(line)) for row, line in enumerate(lines)]  # Equal lines differ then.
 
     def built(pieces):
-        """The case with only those steps, files and lines."""
         keep = {*pieces, ask[1], (ask[3], 0)}
         less = lambda text: '\n'.join(line[0] for line in number(text.split('\n')) if line in keep)
         return ({file: [is_open, less(text)] for file, (is_open, text) in state.items() if file in keep},

@@ -130,7 +130,6 @@ run_tests() {
     local status=0 said=$logs/$1.out
     shift
     blood test --all-reaching --slowest 1 "$@" > "$said" 2>&1 || status=1
-    # Without the two lines of each test that passes.
     sed '/^slowest tests/,$d' "$said" | awk '/^  pass / { held = ""; next } { if (held != "") print held; held = $0 } END { print held }'
     if grep -q 'exited with status 0 before returning' "$said"; then
         temporary_room 2>&1 || echo "a test could not make a file in ${TMPDIR:-/tmp} when it ended: was that full for a moment?"

@@ -72,7 +72,7 @@ def checkout(out, source, submodules=False):
 
 
 def sources_below(root, directories):
-    """Relative paths of the Luau files, in a fixed order. Templates have placeholders and do not parse."""
+    """Templates have placeholders and do not parse."""
     found = []
     for directory in directories:
         for path, inner, files in os.walk(os.path.join(root, directory)):
@@ -86,7 +86,6 @@ def stem(path):
 
 
 def required_path(source, target):
-    """The require of file `target` in file `source`."""
     name = stem(target)
     if os.path.basename(name) == 'init':
         name = os.path.dirname(name)

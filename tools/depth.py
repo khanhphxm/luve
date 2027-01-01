@@ -76,7 +76,6 @@ def program(form, levels):
 
 
 def deepest(luve, form):
-    """How many levels of `form` the parser accepts."""
     few, many = 1, 1100
     while few + 1 < many:
         middle = (few + many) // 2
@@ -88,7 +87,6 @@ def deepest(luve, form):
 
 
 def ask_server(luve, folder, source, deep):
-    """Sends the requests for the innermost level and for the whole file."""
     def place(offset):
         line = source.count('\n', 0, offset)
         return {'line': line, 'character': offset - source.rfind('\n', 0, offset) - 1}

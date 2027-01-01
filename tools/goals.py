@@ -74,7 +74,6 @@ ZED = {
 
 
 class Case:
-    """`Binder.lua` with an unfinished `game:` above its last line, as somebody types it."""
     def __init__(self, project):
         self.project = Path(project).resolve()
         file = min((p for p in self.project.glob('src/**/Binder.lua')), key=lambda p: len(str(p)))
@@ -156,7 +155,6 @@ class Server:
         return end - start
 
     def type(self):
-        """Types the `:` of `game:` over itself."""
         self.version += 1
         place = [{'line': self.case.line, 'character': c} for c in (14, 15)]
         self.send(method='textDocument/didChange', params={
@@ -203,7 +201,6 @@ def offers_services(result):
 
 
 def each(count, work):
-    """Times of `count` runs of `work`, in order, each after a pause."""
     times = []
     for _ in range(count):
         time.sleep(PAUSE)

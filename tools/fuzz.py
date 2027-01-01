@@ -39,7 +39,6 @@ class Statement:
 
 
 class Library:
-    """Adds definitions to a module, and code that uses those of the modules before it."""
 
     def __init__(self, rnd):
         self.r = rnd
@@ -325,7 +324,6 @@ class Syntax:
 
 
 def make_layout(rnd):
-    """A list of texts that together are the program."""
     syntax = Syntax(rnd)
     noise = rnd.choice([0, 0.02, 0.08])
     pieces = []
@@ -496,7 +494,6 @@ def failures(check, batch):
 
 
 def shrink(pieces, still_fails, without):
-    """Drops ever smaller runs of pieces for as long as the failure stays."""
     size = max(len(pieces) // 2, 1)
     while True:
         at, dropped = 0, False
