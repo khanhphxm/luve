@@ -1,6 +1,6 @@
 namespace luve
 
-priv fn no_network(url: str) -> Result<std.bytes.Bytes, RemoteError> { .Err(.Transport) }
+priv fn no_network(url: str) -> Result<Download, RemoteError> { .Err(.Transport) }
 
 priv const TYPES_URL: str = "https://a.example/types.d.luau"
 priv const DOCS_URL: str = "https://b.example/docs.json"
@@ -8,9 +8,9 @@ priv const LISTS_REMOTES: str = r#"{"types":{"definitions":["https://a.example/t
 priv const DOCS_TEXT: str = r#"{"@luau/global/remote":{"documentation":"Words."}}"#
 
 /// A server with the types `types` and the documentation above.
-priv fn served_file(url: str, types: str) -> Result<std.bytes.Bytes, RemoteError> {
+priv fn served_file(url: str, types: str) -> Result<Download, RemoteError> {
     let text: str = if url == TYPES_URL { types.clone() } else { DOCS_TEXT.clone() }
-    .Ok(std.bytes.Bytes.from_vec(std.bytes.of_str(text)))
+    .Ok(Download { body: std.bytes.Bytes.from_vec(std.bytes.of_str(text)), host: if url == TYPES_URL { "a.example" } else { "b.example" } })
 }
 
 priv fn clear_output() needs { std.sys.Stdio.CaptureControl } {
@@ -65,7 +65,7 @@ test "without a network the missing files are named, and nothing is checked as i
 }
 
 test "lint downloads definitions, which decide the globals, but not documentation" {
-    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic, LinuxFiles, ConfigFiles.Host, std.sys.Stdio.Capture } {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic, std.sys.Clock.Live, LinuxFiles, ConfigFiles.Host, std.sys.Stdio.Capture } {
         in_remote_project() { root =>
             let asked: Vec<str> = []
             let _ = run_lint(root, LintRequest { paths: [], root: .None, json: false }, { url => asked.push(url.clone()); served_file(url, "declare remote: number") })?
@@ -76,7 +76,7 @@ test "lint downloads definitions, which decide the globals, but not documentatio
 }
 
 test "fetch updates all that is listed, says what changed, and keeps a copy that it cannot replace" {
-    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic, LinuxFiles, ConfigFiles.Host, std.sys.Stdio.Capture } {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic, std.sys.Clock.Live, LinuxFiles, ConfigFiles.Host, std.sys.Stdio.Capture } {
         in_remote_project() { root =>
             let all = FetchRequest {}
             let rounds: Vec<(str, u8, str)> = [
@@ -102,8 +102,97 @@ test "fetch updates all that is listed, says what changed, and keeps a copy that
     }
 }
 
+test "a file from another host names it, and a host that is not allowed is refused by name" {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic, std.sys.Clock.Live, LinuxFiles, ConfigFiles.Host, std.sys.Stdio.Capture } {
+        in_remote_project() { root =>
+            let request = FetchRequest { urls: [TYPES_URL.clone()] }
+            let rounds: [(str, str); 3] = [("one", "new      "), ("one", "unchanged"), ("two", "changed   (+1 -1 lines)")]
+            for (name, verdict) in rounds {
+                clear_output()
+                let body = std.bytes.Bytes.from_vec(std.bytes.of_str("declare $name: number"))
+                assert run_fetch(root, request, "", { _ => .Ok(Download { body: body.clone(), host: "cdn.example" }) })? == 0
+                assert std.sys.Stdio.Capture.stdout_text()? == "$verdict $TYPES_URL from cdn.example\n"
+            }
+            clear_output()
+            assert run_fetch(root, request, "", { _ => .Err(.OtherHost("cdn.example")) })? == 2
+            assert refused_hosts(std.sys.Stdio.Capture.stdout_text()?) == [RefusedHost { host: "cdn.example", url: TYPES_URL.clone() }]
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("it leads to cdn.example, which is not one of the hosts given with --host")
+        }?
+    }
+}
+
+test "fetch says what is wrong with a configuration instead of that none lists a URL" {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic, std.sys.Clock.Live, LinuxFiles, ConfigFiles.Host, std.sys.Stdio.Capture } {
+        in_remote_project() { root =>
+            let broken: Vec<(str, str)> = [
+                (r#"{"types":{"definitions":["https://localhost/a"]}}"#, "luve: luve.jsonc:1:26: `https://localhost/a` must be an HTTPS URL with a public DNS name"),
+                (r#"{"extends":"./base.jsonc"}"#, "luve: base.jsonc:1:2: expected"),
+                ("{", "luve: luve.jsonc:1:2: expected"),
+            ]
+            save_input(root, "base.jsonc", "{[")?
+            save_input(root, "pkg/luve.jsonc", r#"{"extends":"../base.jsonc"}"#)?
+            for (text, told) in broken {
+                save_input(root, "luve.jsonc", text)?
+                for is_named in [false, true] {
+                    let urls: Vec<str> = if is_named { [TYPES_URL.clone()] } else { [] }
+                    clear_output()
+                    assert run_fetch(root, FetchRequest { urls }, "", no_network)? == 2
+                    let lines = std.sys.Stdio.Capture.stderr_text()?
+                    assert lines.contains(told) && !lines.contains("no luve.jsonc in")
+                    assert lines.contains("$TYPES_URL: no luve.jsonc that can be used lists it") == is_named
+                }
+            }
+            std.sys.Fs.remove("$root/luve.jsonc")?
+            std.sys.Fs.remove("$root/pkg/luve.jsonc")?
+            std.sys.Fs.symlink("/etc/hostname", "$root/luve.jsonc")?
+            clear_output()
+            assert run_fetch(root, FetchRequest {}, "", no_network)? == 2
+            assert std.sys.Stdio.Capture.stderr_text()?.starts_with("luve: luve.jsonc:1:1: ")
+        }?
+    }
+}
+
+test "copies that the project brought along are held to what a download is" {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic, std.sys.Clock.Live, LinuxFiles, ConfigFiles.Host, std.sys.Stdio.Capture } {
+        in_remote_project() { root =>
+            let copies: [(str, str, str); 4] = [
+                ("", DOCS_TEXT, "luve.jsonc:1:26 error[invalid-config]"), ("<html>", DOCS_TEXT, ".blob:1:1 error[invalid-config]"),
+                ("declare remote: string", "{}", "warning[invalid-config] the cached copy of a remote file documents nothing"),
+                ("declare remote: string", "<html>", "warning[invalid-config] "),
+            ]
+            std.sys.Fs.make_dir_all("$root/.luve/cache")?
+            for (types, docs, complaint) in copies {
+                std.sys.write_text(remote_path(root, TYPES_URL), types)?
+                std.sys.write_text(remote_path(root, DOCS_URL), docs)?
+                clear_output()
+                let request = AnalyzeRequest { paths: [], root: .None, cache_dir: .None, json: false, watch: false }
+                let _ = run_analyze(root, request, no_network)?
+                let report = std.sys.Stdio.Capture.stdout_text()?
+                assert report.contains(complaint) && report.lines().len() == 1
+            }
+        }?
+    }
+}
+
+test "fetch removes what a killed one left, but nothing that another may be writing or that is not its own" {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic, std.sys.Clock.Live, LinuxFiles, ConfigFiles.Host, std.sys.Stdio.Capture } {
+        in_remote_project() { root =>
+            assert run_fetch(root, FetchRequest {}, "", { url => served_file(url, "declare remote: number") })? == 0
+            let copy = remote_path(root, TYPES_URL)
+            let hours_ago = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 7_200_000_000_000 }
+            for (path, is_old) in [("$copy.1.tmp", true), ("$copy.2.tmp", false), ("$root/.luve/cache/notes.tmp", true), (copy.clone(), true)] {
+                if path != copy { std.sys.write_text(path, "half")? }
+                if is_old { std.sys.Fs.set_times(path, .Omit, .At { value: hours_ago })? }
+            }
+            // Also when there is nothing to download.
+            assert run_fetch(root, FetchRequest { missing: true }, "", no_network)? == 0
+            assert [std.sys.Fs.exists(path)? for path in ["$copy.1.tmp", "$copy.2.tmp", "$root/.luve/cache/notes.tmp", copy]] == [false, true, true, true]
+        }?
+    }
+}
+
 test "fetch finds what configurations further down list, and what overrides and bases do" {
-    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic, LinuxFiles, ConfigFiles.Host, std.sys.Stdio.Capture } {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic, std.sys.Clock.Live, LinuxFiles, ConfigFiles.Host, std.sys.Stdio.Capture } {
         in_remote_project() { root =>
             save_input(root, "luve.jsonc", r#"{"extends":"./base.jsonc","overrides":[{"files":["x"],"types":{"definitions":["https://a.example/2.d.luau"]}}]}"#)?
             save_input(root, "base.jsonc", r#"{"types":{"definitions":["https://a.example/1.d.luau"]}}"#)?

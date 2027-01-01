@@ -10,13 +10,16 @@ priv fn write_remote(root: str, url: str, body: [u8])
     if body.len() > MAX_MODULE_BYTES {
         fail .TooLarge
     }
+    if body.is_empty() {
+        fail .InvalidData
+    }
     std.bytes.validate_utf8(body) catch {
         std.Malformed { .. } => fail .InvalidData,
     }
     let name = std.path.file_name(remote_path(root, url)) catch {
         std.NotFound {} => fail .Cache,
     }
-    let directory = open_cache(root)?
+    let directory = open_cache(root, true)?
     defer std.os.DirFd.close_quiet(move directory)
     publish_copy(directory, name, body)?
 }
@@ -31,7 +34,8 @@ priv fn remote_level(error: SettingsError) -> Severity {
 
 priv const NOT_DOWNLOADED: str = "not downloaded yet; run `luve fetch`"
 
-/// The cached copy of `url` in `root`. Its text is as untrusted as what was downloaded.
+/// The cached copy of `url` in `root`. The project may have brought it along, so its text is as untrusted
+/// as what was downloaded. Whoever parses it reports what else is wrong with it.
 priv fn read_remote(root: str, url: str) -> std.bytes.Bytes
     needs { std.sys.Fs, ConfigFiles }
     fails { SettingsError }
@@ -43,11 +47,13 @@ priv fn read_remote(root: str, url: str) -> std.bytes.Bytes
         fail invalid_setting(NOT_DOWNLOADED)
     }
     defer std.sys.Fs.close_quiet(move fd)
-    read_copy(fd) catch {
+    let text = read_copy(fd) catch {
         ModuleError.Unavailable => fail unusable_copy("cannot be read safely"),
         ModuleError.Limit => fail unusable_copy("is too large"),
         ModuleError.InvalidText => fail unusable_copy("is not valid UTF-8"),
     }
+    if text.is_empty() { fail unusable_copy("is empty") }
+    text
 }
 
 priv fn read_copy(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { ModuleError } {
@@ -65,8 +71,8 @@ priv fn unusable_copy(reason: str) -> SettingsError {
     invalid_setting("the cached copy of a remote file $reason; remove `.luve/cache` and run `luve fetch`")
 }
 
-/// Opens the directory that `remote_path` names, creating what is missing of it below `root`.
-priv fn open_cache(root: str) -> std.os.DirFd needs { std.sys.Fs, std.os.Libc } fails { RemoteError } {
+/// Opens the directory that `remote_path` names, and with `creating` makes what is missing of it below `root`.
+priv fn open_cache(root: str, creating: bool) -> std.os.DirFd needs { std.sys.Fs, std.os.Libc } fails { RemoteError } {
     let opened = std.sys.Fs.open(root, .ReadNonBlock) catch {
         std.sys.IoError { .. } => fail .Cache,
     }
@@ -76,20 +82,22 @@ priv fn open_cache(root: str) -> std.os.DirFd needs { std.sys.Fs, std.os.Libc } 
     }
     // Only lent: `into_raw` gives the descriptor up without closing it.
     let lent = std.os.DirFd.from_raw(opened.borrow().raw_fd())
-    let entered = try enter_directory(lent, ".luve")
+    let entered = try enter_directory(lent, ".luve", creating)
     let _ = std.os.DirFd.into_raw(move lent)
     let parent = move entered?
     defer std.os.DirFd.close_quiet(move parent)
-    enter_directory(parent, "cache")?
+    enter_directory(parent, "cache", creating)?
 }
 
-/// Opens `name` in `parent`, creating it if nothing is there. Fails if it is a link.
-priv fn enter_directory(parent: std.os.DirFd, name: str) -> std.os.DirFd
+/// Opens `name` in `parent`, and with `creating` makes it if nothing is there. Fails if it is a link.
+priv fn enter_directory(parent: std.os.DirFd, name: str, creating: bool) -> std.os.DirFd
     needs { std.os.Libc }
     fails { RemoteError }
 {
-    parent.mkdir_at_bytes(name, 493) catch { // 0o755, before the umask
-        std.os.Errno { code } => if code != std.os.EEXIST { fail .Cache },
+    if creating {
+        parent.mkdir_at_bytes(name, 493) catch { // 0o755, before the umask
+            std.os.Errno { code } => if code != std.os.EEXIST { fail .Cache },
+        }
     }
     parent.open_dir_at_nofollow(name) catch {
         std.os.Errno { .. } => fail .Cache,
@@ -121,10 +129,26 @@ priv fn publish_copy(directory: std.os.DirFd, name: str, body: [u8])
     }
 }
 
+/// A staged file is renamed moments after it was made. One this old is from a process that was killed.
+priv const STALE_STAGED_NS: i64 = 3_600_000_000_000
+
+/// Removes what killed processes left in the cache of `root`. Other processes may be writing to it: what
+/// they work on is never this old, and no two of them ever use the same name.
+priv fn sweep_cache(root: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let .Ok(directory) = move try open_cache(root, false) else { return }
+    defer std.os.DirFd.close_quiet(move directory)
+    let .Ok(entries) = try read_entries(directory, MAX_SOURCE_ENTRIES) else { return }
+    let oldest = std.sys.Clock.wall().ns - STALE_STAGED_NS
+    for entry in entries {
+        if entry.kind != .File || !entry.name.contains(".blob.") || !entry.name.ends_with(".tmp") { continue }
+        let stat = directory.fstatat_bytes(entry.name, std.os.AT_SYMLINK_NOFOLLOW) catch { std.os.Errno { .. } => continue }
+        if std.sys.stat_meta(stat).modified.ns < oldest { discard_staged(directory, entry.name) }
+    }
+}
+
 priv fn discard_staged(directory: std.os.DirFd, staged: str) needs { std.os.Libc } {
     directory.unlink_at(staged, 0) catch {
-        // The caller already reports a failed cache publication. The staging suffix is
-        // never accepted on the read path.
+        // Nothing ever reads a file with this suffix, and a later sweep finds it.
         std.os.Errno { .. } => return,
     }
 }

@@ -5,11 +5,20 @@ namespace luve
 priv struct DownloadJob {
     root: str,
     urls: Vec<str>,
+    /// The only hosts to contact.
+    hosts: Vec<str>,
 }
 
-/// What became of a job.
-@derive(Copy, Eq, Show)
-priv enum DownloadStep { Running, Done, Failed }
+/// A download that was not followed to `host`, as its job does not have that.
+@derive(Eq, Show)
+priv struct RefusedHost {
+    host: str,
+    url: str,
+}
+
+/// What became of a job. Of one that ended, the files that are there tell how well.
+@derive(Eq, Show)
+priv enum DownloadStep { Running, Ended(Vec<RefusedHost>) }
 
 /// The files that the settings of open files list and that are missing. A project cannot make the editor
 /// contact anyone: the user has to agree once for each project and host, and that is kept outside of it.
@@ -25,8 +34,9 @@ priv struct Downloads {
     serial: u64 = 0,
     /// What the user has agreed to and nobody has started.
     agreed: Option<DownloadJob> = .None,
-    /// What not to come back to in this session: refused, or failed.
-    settled: Vec<DownloadJob> = [],
+    started: Option<DownloadJob> = .None,
+    /// The roots and URLs not to come back to in this session: the user was asked, or they were started.
+    settled: Vec<(str, str)> = [],
 }
 
 // The capability only has optional fields, so an empty object offers it too.
@@ -45,7 +55,10 @@ priv fn next_download(mut server: Server, mut header: std.bytes.Bytes) -> Option
     needs { std.sys.Stdio, std.sys.Fs, ConfigFiles }
     fails { std.sys.IoError }
 {
-    if std.mem.take(mut server.downloads.agreed) is .Some(job) { return .Some(job) }
+    if std.mem.take(mut server.downloads.agreed) is .Some(job) {
+        server.downloads.started = .Some(job.clone())
+        return .Some(job)
+    }
     if !server.downloads.due || server.downloads.awaited.is_some() || server.phase != .Running { return .None }
     server.downloads.due = false
     for root in server.project.roots.clone() {
@@ -56,43 +69,65 @@ priv fn next_download(mut server: Server, mut header: std.bytes.Bytes) -> Option
             if rooted_path(server.project.roots, path) is .Some(at) && at.root == root { paths.push(at.path.clone()) }
         }
         let listed = listed_remotes(server.project.documents, root, nearest_configs(server.project.documents, root, paths))
-        let job = DownloadJob { root: root.clone(), urls: [file.url.clone() for file in missing_remotes(root, listed)] }
-        if job.urls.is_empty() || server.downloads.settled.contains(job) { continue }
-        let hosts = job_hosts(job)
-        if hosts.all({ host => is_allowed(server.downloads, root, host) }) {
-            // Even if it fails, once is enough until the settings list something else.
-            server.downloads.settled.push(job.clone())
+        let urls = [file.url.clone() for file in missing_remotes(root, listed) if !server.downloads.settled.contains((root.clone(), file.url.clone()))]
+        if urls.is_empty() { continue }
+        let hosts = expected_hosts(urls)
+        let job = DownloadJob { root: root.clone(), urls, hosts }
+        let is_agreed = is_job_allowed(server.downloads, job)
+        // Without a question, the report of the configuration says what to run.
+        if !is_agreed && !server.downloads.can_ask { continue }
+        // Even if it fails, once is enough.
+        for url in job.urls { server.downloads.settled.push((root.clone(), url.clone())) }
+        if is_agreed {
+            server.downloads.started = .Some(job.clone())
             return .Some(job)
         }
-        // Without a question, the report of the configuration says what to run.
-        if !server.downloads.can_ask { continue }
-        ask_download(mut server, job, hosts)
+        let count = job.urls.len()
+        let what = if count == 1 { "a file with types or documentation" } else { "$count files with types or documentation" }
+        ask_download(mut server, job, "The settings of ${project_name(root)} list $what from ${std.text.join(job.hosts, ", ")}. Download?")
         write_frame(mut header, mut server.outbox.publication)?
         return .None
     }
     .None
 }
 
-priv fn job_hosts(job: DownloadJob) -> Vec<str> {
+priv fn project_name(root: str) -> str { std.path.file_name(root) ?? root.clone() }
+
+/// The hosts of `urls`, and those that they are known to lead to.
+priv fn expected_hosts(urls: [str]) -> Vec<str> {
     let hosts: Vec<str> = []
-    for url in job.urls {
+    for url in urls {
         let .Ok(host) = try remote_host(url) else { continue }
+        let next = github_redirect(host, url)
         if !hosts.contains(host) { hosts.push(host) }
+        if next is .Some(other) && !hosts.contains(other) { hosts.push(other) }
     }
     hosts
 }
 
+/// Where GitHub sends a download of a release or a file, so that one question can name both hosts. If that
+/// ever changes, the new host is asked about like any other.
+priv fn github_redirect(host: str, url: str) -> Option<str> {
+    if host != "github.com" { return .None }
+    // https://github.com/OWNER/REPOSITORY/KIND/...
+    let parts = url.split("/")
+    if parts.len() < 7 { return .None }
+    match parts[5] {
+        "releases" => .Some("release-assets.githubusercontent.com"),
+        "raw" => .Some("raw.githubusercontent.com"),
+        _ => .None,
+    }
+}
+
 priv const ALLOW: str = "Allow"
 
-priv fn ask_download(mut server: Server, job: DownloadJob, hosts: [str]) {
+priv fn ask_download(mut server: Server, job: DownloadJob, question: str) {
     server.downloads.serial += 1
     let id = "luve:download:${server.downloads.serial}"
     let w = begin_notification("window/showMessageRequest", std.mem.take(mut server.outbox.publication))
     w.begin_object()
     w.field_u64("type", MESSAGE_INFO)
-    let count = job.urls.len()
-    let what = if count == 1 { "a file with types or documentation" } else { "$count files with types or documentation" }
-    w.field_str("message", "The settings of ${std.path.file_name(job.root) ?? job.root} list $what from ${std.text.join(hosts.to_vec(), ", ")}. Download?")
+    w.field_str("message", question)
     w.key("actions")
     w.begin_array()
     for title in [ALLOW, "Not now"] {
@@ -117,12 +152,11 @@ priv fn download_answered(mut server: Server, id: jsonrpc.Id, result: Option<[u8
     server.downloads.awaited = .None
     // A project that changed its mind meanwhile is looked at again.
     server.downloads.due = true
-    server.downloads.settled.push(job.clone())
     let is_allow = if result is .Some(answer) {
         try { std.json.Cursor.new(answer).opt_str("title")? == .Some(ALLOW) } catch { std.json.Bad { .. } => false }
     } else { false }
     if !is_allow { return true }
-    for host in job_hosts(job) { let _ = remember_allowed(server.downloads, job.root, host) }
+    for host in job.hosts { let _ = remember_allowed(server.downloads, job.root, host) }
     server.downloads.agreed = .Some(job)
     true
 }
@@ -139,6 +173,10 @@ priv fn is_allowed(downloads: Downloads, root: str, host: str) -> bool needs { s
     text.view_of() == std.bytes.of_str("$root\n$host\n")
 }
 
+priv fn is_job_allowed(downloads: Downloads, job: DownloadJob) -> bool needs { std.sys.Fs } {
+    job.hosts.all({ host => is_allowed(downloads, job.root, host) })
+}
+
 /// Whether the answer is kept. If not, the user is asked again in the next session.
 priv fn remember_allowed(downloads: Downloads, root: str, host: str) -> bool needs { std.sys.Fs } {
     if downloads.state.is_empty() { return false }
@@ -152,9 +190,9 @@ priv fn remember_allowed(downloads: Downloads, root: str, host: str) -> bool nee
     }
 }
 
-/// Puts what was downloaded to use, or says that it was not.
-priv fn download_ended(mut server: Server, mut header: std.bytes.Bytes, step: DownloadStep)
-    needs { std.sys.Stdio, std.sys.Clock, ConfigFiles }
+/// Puts what was downloaded to use, or says that it was not. Asks about the hosts in `refused`.
+priv fn download_ended(mut server: Server, mut header: std.bytes.Bytes, refused: [RefusedHost])
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ConfigFiles }
     fails { std.sys.IoError }
 {
     // What was looked up since the last message does not know of the new files. Some may be there even
@@ -162,7 +200,31 @@ priv fn download_ended(mut server: Server, mut header: std.bytes.Bytes, step: Do
     start_timed_epoch()
     server.reports.compared = false
     project_changed(mut server)
-    if step != .Failed { return }
+    let .Some(job) = std.mem.take(mut server.downloads.started) else { return }
+    let wider = DownloadJob { root: job.root.clone(), urls: [], hosts: job.hosts.clone() }
+    let moves: Vec<str> = []
+    let has_failed = false
+    for url in job.urls {
+        if has_copy(job.root, url) { continue }
+        let at = std.slice.find_index(refused, { one => one.url == url && !job.hosts.contains(one.host) })
+        if at is .Some(index) && server.downloads.can_ask {
+            let host: view str = refused[index].host
+            let .Ok(from) = try remote_host(url) else { continue }
+            let sends = "$from sends this download to $host"
+            if !moves.contains(sends) { moves.push(sends) }
+            if !wider.hosts.contains(host) { wider.hosts.push(host.to_owned()) }
+            wider.urls.push(url.clone())
+        } else { has_failed = true }
+    }
+    if !wider.urls.is_empty() {
+        if is_job_allowed(server.downloads, wider) {
+            server.downloads.agreed = .Some(wider)
+        } else {
+            ask_download(mut server, wider, "${std.text.join(moves, ", and ")}. Allow that for ${project_name(job.root)}?")
+            write_frame(mut header, mut server.outbox.publication)?
+        }
+    }
+    if !has_failed { return }
     let w = begin_notification("window/showMessage", std.mem.take(mut server.outbox.publication))
     w.begin_object()
     w.field_u64("type", MESSAGE_WARNING)
@@ -183,10 +245,20 @@ priv fn state_directory(given: Option<str>, home: str) -> str {
 priv fn start_download(job: DownloadJob) -> Option<std.sys.IoChild> needs { std.sys.Process } {
     let .Ok(program) = try std.sys.Process.self_path() else { return .None }
     let command = std.sys.command(program)
-    command.args = ["fetch", "--missing", "--root", job.root.clone(), "--"]
-    for url in job.urls { command.args.push(url.clone()) }
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    command.args = fetch_words(job)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
     (try std.sys.spawn_io(command, options)).ok()
+}
+
+priv fn fetch_words(job: DownloadJob) -> Vec<str> {
+    let words: Vec<str> = ["fetch", "--missing", "--root", job.root.clone()]
+    for host in job.hosts {
+        words.push("--host")
+        words.push(host.clone())
+    }
+    words.push("--")
+    for url in job.urls { words.push(url.clone()) }
+    words
 }
 
 /// How long a message may have to wait while a download is looked after.
@@ -195,20 +267,33 @@ priv const DOWNLOAD_POLL_NS: u64 = 20_000_000
 /// Starts `job` in place of `child`, or else looks after that for a moment.
 priv fn step_download(mut child: Option<std.sys.IoChild>, job: Option<DownloadJob>) -> DownloadStep needs { std.sys.Process } {
     if job is .Some(started) { replace_child(mut child, start_download(started)) }
-    let .Some(running) = std.mem.take(mut child) else { return .Failed }
+    let .Some(running) = std.mem.take(mut child) else { return .Ended([]) }
     match try running.wait_within(DOWNLOAD_POLL_NS) {
         .Ok(.None) => {
             replace_child(mut child, .Some(move running))
             .Running
         },
         .Ok(.Some(_)) => {
-            if (try std.sys.IoChild.close_exit(move running)) is .Ok(.Code(0)) { .Done } else { .Failed }
+            let output = std.sys.IoChild.close(move running) catch { std.sys.IoError { .. } => return .Ended([]) }
+            .Ended(refused_hosts(output.stdout))
         },
         .Err(_) => {
             std.sys.IoChild.abort(move running)
-            .Failed
+            .Ended([])
         },
     }
+}
+
+/// What `text`, the output of `luve fetch`, says about hosts that it was not given.
+priv fn refused_hosts(text: str) -> Vec<RefusedHost> {
+    let found: Vec<RefusedHost> = []
+    for line in text.lines() {
+        if !line.starts_with("$REFUSED_LINE ") { continue }
+        let from = REFUSED_LINE.len() + 1
+        let space = line.find_from(" ", from) catch { NotFound => continue }
+        found.push(RefusedHost { host: line[from..space].clone(), url: line[space + 1..].clone() })
+    }
+    found
 }
 
 priv fn replace_child(mut child: Option<std.sys.IoChild>, move next: Option<std.sys.IoChild>) needs { std.sys.Process } {
