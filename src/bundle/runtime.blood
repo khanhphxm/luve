@@ -41,6 +41,63 @@ priv const LUAU_EXPORTS: str = """
 
 priv const LUAU_LOADED: str = "	local loaded = {}\n"
 
+/// Follows the name of the loader, as `LUAU_RUN` follows its start.
+/// Lute has no 'getfenv'. There a module may yield, and its error has the calls that led to it.
+priv const IN_LUTE: str = """
+if not getfenv then
+	local defer = require("@lute/task").defer
+	local create, resume, running, yield = coroutine.create, coroutine.resume, coroutine.running, coroutine.yield
+	local error, freeze, info, pack, type, xpcall = error, table.freeze, debug.info, table.pack, type, xpcall
+	local function described(run, reason)
+		local text, level = if type(reason) == "string" or type(reason) == "number" then reason else "unknown error while running module", 3
+		repeat
+			local called, source, line, name = info(level, "fsln")
+			if called then
+				text ..= if line > 0 then `\\n{source}:{line}` else `\\n{source}`
+				if name ~= "" then
+					text ..= ` function {name}`
+				end
+			end
+			level += 1
+		until not called or called == run
+		return text .. "\\n"
+	end
+
+"""
+
+/// Lute resumes whoever waits for a module a turn after that ends, so this defers.
+priv const LUTE_RUN: str = """
+			local run, thread, is_waiting, results = modules[id], running(), false, nil
+			local has_room, reason = resume(create(function()
+				results = pack(xpcall(run, function(reason)
+					return described(run, reason)
+				end))
+				if is_waiting then
+					defer(thread)
+				end
+			end))
+			if not has_room then
+				error(`{reason}\\n`, 0)
+			elseif not results then
+				is_waiting = true
+				yield()
+			end
+			value = results[2]
+			if not results[1] then
+				error(value, 0)
+			elseif results.n ~= 2 then
+				error("module must return a single value, if it has no return value, you should explicitly return `nil`\\n", 0)
+			end
+
+"""
+
+priv const LUTE_EXPORTED: str = """
+			if exporting[id] then
+				freeze(value)
+			end
+
+"""
+
 priv const LUAU_START: str = """
 (id)
 		local value = loaded[id]
@@ -142,12 +199,14 @@ priv const HOST_LOADER: str = """
 """
 
 /// Lune itself gives the result to two of the threads that wait and an error to the others. Here all get the result.
+/// It reads the files of all modules that are required in one round of its scheduler together. So they must run in one
+/// round, and before the threads that wait for them go on.
 priv const LUNE_LOADER: str = """
 	local task = require("@lune/task")
 	local defer, spawn, wait, load = task.defer, task.spawn, task.wait, require("@lune/luau").load
 	local error, freeze, gsub, insert, next = error, table.freeze, string.gsub, table.insert, next
 	local setmetatable, traceback, type, xpcall = setmetatable, debug.traceback, type, xpcall
-	local running, yield = coroutine.running, coroutine.yield
+	local running, status, yield = coroutine.running, coroutine.status, coroutine.yield
 	local loaded, waiting, held = {}, {}, false
 	local function hold()
 		while next(waiting) do
@@ -179,42 +238,58 @@ priv const LUNE_TYPES: str = """
 """
 
 priv const LUNE_RUN: str = """
-	-- A thread that goes on can end the module that another one waits for. That one is next in the list.
-	local ready, is_busy = {}, false
-	local function go_on(threads, ok, value)
-		for _, thread in threads do
-			insert(ready, { thread = thread, ok = ok, value = value })
-		end
+	local queue, wakes, is_awake, is_busy = {}, {}, false, false
+	local function go_on()
 		if is_busy then
 			return
 		end
 		is_busy = true
 		local i = 1
-		while ready[i] do
-			spawn(ready[i].thread, ready[i].ok, ready[i].value)
+		while wakes[i] do
+			local wake = wakes[i]
+			local id, ok, value = wake.id, wake.ok, wake.value
+			if id then
+				if ok then
+					loaded[id] = value
+				end
+				waiting[id] = nil
+				for k = 2, #wake do
+					if wake.started[wake[k]] then
+						defer(wake[k], ok, value)
+					else
+						insert(wakes, { wake[k], ok = ok, value = value })
+					end
+				end
+			end
+			spawn(wake[1], ok, value)
 			i += 1
 		end
-		ready, is_busy = {}, false
+		wakes, is_busy = {}, false
 	end
-	local function run(id, threads)
-		local ok, value
-		local has_ended, is_later = false, false
-		defer(function()
-			is_later = true
-			if has_ended then
-				go_on(threads, ok, value)
-			end
-		end)
-		ok, value = xpcall(modules[id], report)
+	local function run(threads)
+		local id = threads.id
+		threads.runner = running()
+		local ok, value = xpcall(modules[id], report)
 		if ok then
 			value = if value == nil then true elseif exporting[id] then freeze(value) else value
-			loaded[id] = value
 		end
-		waiting[id] = nil
-		has_ended = true
-		if is_later then
-			go_on(threads, ok, value)
+		threads.ok, threads.value = ok, value
+		insert(wakes, threads)
+		go_on()
+	end
+	local function start()
+		if not queue[1] then
+			is_awake = false
+			return
 		end
+		local batch = queue
+		queue, is_busy = {}, true
+		for _, threads in batch do
+			spawn(run, threads)
+		end
+		is_busy = false
+		go_on()
+		defer(start)
 	end
 
 """
@@ -227,15 +302,27 @@ priv const LUNE_END: str = """
 		end
 		local threads = waiting[id]
 		if not threads then
-			threads = {}
+			threads = { id = id, started = {} }
 			waiting[id] = threads
-			defer(run, id, threads)
+			insert(queue, threads)
+			if not is_awake then
+				is_awake = true
+				defer(start)
+			end
 			if not held then
 				held = true
 				defer(hold)
 			end
 		end
-		insert(threads, running())
+		local thread = running()
+		insert(threads, thread)
+		if threads.runner and status(threads.runner) == "normal" then
+			-- The module just started this thread, which Lune's scheduler only knows from the next round on.
+			threads.started[thread] = true
+			defer(function()
+				threads.started[thread] = nil
+			end)
+		end
 		local ok, result = yield(nil)
 		if not ok then
 			raise(result)
