@@ -212,6 +212,8 @@ CASES = {
     'names of the bundle': {
         'main.luau': 'local __bundle_require, modules, loaded = 1, 2, 3 print(require("./a"), __bundle_require, modules, loaded, __bundle_exports)',
         'a.luau': 'return tostring(__bundle_outside) .. tostring(loaded) .. tostring(create)'},
+    'a line for the shell': {'main.luau': '#!/usr/bin/env luau\nprint(require("./a"))', 'a.luau': '#!/usr/bin/env luau\nreturn 1'},
+    'a line for the shell alone': {'main.luau': '#!/usr/bin/env luau\nprint(1)'},
     'a line comment at the end': {'main.luau': 'print(require("./a")) -- end', 'a.luau': 'return 1 -- end'},
     'an entry that starts with a parenthesis': {'main.luau': '(require("./a"))()', 'a.luau': 'return function() print("called") end'},
     'an entry that returns': {'main.luau': 'print(require("./a")) return 1, 2', 'a.luau': 'return 1'},
