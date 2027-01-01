@@ -24,24 +24,29 @@ priv struct DefinitionLayer {
 /// globals of the files before it, the last declaration of a name wins, and a file with an error
 /// declares nothing. `issue` is the first such error.
 priv fn definitions(move sources: Vec<DefinitionSource>) -> DefinitionBundle needs { std.sys.Random } {
-    profile_definitions(move sources, .None, 0)
+    profile_definitions(move sources, .None, .None, 0)
 }
 
-/// `definitions` for `profile`, after what the host declares.
-priv fn profile_definitions(move sources: Vec<DefinitionSource>, host: Option<Host>, profile: u64) -> DefinitionBundle
+/// `definitions` for `profile`, after what Luau and the host declare.
+priv fn profile_definitions(
+    move sources: Vec<DefinitionSource>,
+    standard: Option<DefinitionBundle>,
+    host: Option<Host>,
+    profile: u64,
+) -> DefinitionBundle
     needs { std.sys.Random }
 {
     let layer = DefinitionLayer { types: empty_interface().types, profile }
     layer.types.store.host = host.clone()
     let issue: Option<DefinitionIssue> = if host is .Some(given) {
         let text = std.bytes.Bytes.from_vec(std.bytes.of_str(given.declarations))
-        declare_source(mut layer, DefinitionSource { path: "<host>", text }, .None)
+        declare_source(mut layer, DefinitionSource { path: "<host>", text }, standard, .None)
     } else { .None }
     let files = [definition_file(sources, source.path) for source in sources]
     let paths = [source.path.clone() for source in sources]
     let at: u64 = 0
     for source in move sources {
-        let problem = declare_source(mut layer, move source, files[at])
+        let problem = declare_source(mut layer, move source, standard, files[at])
         if issue.is_none() { issue = problem }
         at += 1
     }
@@ -60,7 +65,14 @@ priv fn definition_file(sources: [DefinitionSource], path: str) -> Option<u32> {
 }
 
 /// Returns why `source`, which is `file` of its profile, was left out, if it was.
-priv fn declare_source(mut layer: DefinitionLayer, move source: DefinitionSource, file: Option<u32>) -> Option<DefinitionIssue> needs { std.sys.Random } {
+priv fn declare_source(
+    mut layer: DefinitionLayer,
+    move source: DefinitionSource,
+    standard: Option<DefinitionBundle>,
+    file: Option<u32>,
+) -> Option<DefinitionIssue>
+    needs { std.sys.Random }
+{
     let path = move source.path
     let document = closed_document(move source.text)
     try {
@@ -77,7 +89,7 @@ priv fn declare_source(mut layer: DefinitionLayer, move source: DefinitionSource
     types.store.module = source_key(path)
     types.store.class_file = .Some(class_file(mut types.store, path, layer.profile))
     types.store.host = layer.types.store.host.clone()
-    if !use_earlier(mut types, layer, document) { return .Some(DefinitionIssue { path, place: .None, message: "definitions are too large" }) }
+    if !use_earlier(mut types, layer, standard, document) { return .Some(DefinitionIssue { path, place: .None, message: "definitions are too large" }) }
     types = infer_types(document, move types)
     if !publish_definitions(mut layer, document, types, file) { return .Some(DefinitionIssue { path, place: .None, message: "definitions are too large" }) }
     .None
@@ -134,20 +146,32 @@ priv fn names_type(layer: DefinitionLayer, name: str) -> bool {
     false
 }
 
-/// Copies what `document` uses of `layer` into `types`. Returns false if that passes the limits.
-priv fn use_earlier(mut types: LocalTypes, layer: DefinitionLayer, document: Document) -> bool {
-    if layer.aliases.is_empty() && layer.values.is_empty() { return true }
+/// Copies what `document` uses of `layer` and the built-in globals into `types`. Returns false if that
+/// passes the limits. A name that `document` declares itself stands for the global before it up to the
+/// end of that declaration, as in `declare game: typeof(game) & Extra`.
+priv fn use_earlier(mut types: LocalTypes, layer: DefinitionLayer, standard: Option<DefinitionBundle>, document: Document) -> bool {
     let file = parsed_file(document)
     let origin = closed_document(std.bytes.Bytes.new())
     let work = declaration_transfer(document.tokens.len().to_u32(), document.resolution.bindings.len().to_u32())
+    let builtin = declaration_transfer(document.tokens.len().to_u32(), document.resolution.bindings.len().to_u32())
+    let ends: Map<u32, u32> = []
+    for node in document.tree.nodes {
+        if node.kind is .DeclareGlobal | .DeclareFunction { ends.insert(declared_name(document.tree, node).first, node.end) }
+    }
     for reference in document.resolution.references {
-        if !(reference.target is .UnresolvedType | .Global) { continue }
+        let replaced = if reference.target is .Bound(id) {
+            ends.lookup(document.resolution.bindings[id.raw.to_u64()].token) is .Some(end) && reference.token < end
+        } else { false }
+        if !replaced && !(reference.target is .UnresolvedType | .Global) { continue }
         let name = token_str(file, file.tokens[reference.token.to_u64()])
-        if reference.target == .Global {
-            if types.environment.values.contains(name) { continue }
-            let .Some(value) = layer.values.lookup(name) else { continue }
-            let copy = transfer_type(mut work, layer.types, origin, mut types, value)
-            types.environment.values.insert(move name, copy)
+        if replaced || reference.target == .Global {
+            let known = types.environment.values.lookup(name)
+            let found: Option<TypeId> = if known.is_some() { known } else if layer.values.lookup(name) is .Some(value) {
+                .Some(transfer_type(mut work, layer.types, origin, mut types, value))
+            } else { builtin_global(mut types, mut builtin, standard, document, name) }
+            let .Some(ty) = found else { continue }
+            if replaced { types.environment.earlier.insert(reference.token, ty) }
+            if known.is_none() { types.environment.values.insert(move name, ty) }
         } else {
             if types.store.ambient_types.contains(name) { continue }
             let .Some(alias) = layer.aliases.lookup(name) else { continue }
@@ -155,7 +179,37 @@ priv fn use_earlier(mut types: LocalTypes, layer: DefinitionLayer, document: Doc
             types.store.ambient_types.insert(move name, copy)
         }
     }
-    work.complete
+    work.complete && builtin.complete
+}
+
+/// The type that Luau or the host gives the global `name`.
+priv fn builtin_global(
+    mut types: LocalTypes,
+    mut work: TypeTransfer,
+    standard: Option<DefinitionBundle>,
+    document: Document,
+    name: str,
+) -> Option<TypeId> {
+    if standard is .Some(bundle) && bundle.public.result is .Some(result)
+        && bundle.public.types.store.nodes[result.raw.to_u64()] is .Table(index)
+    {
+        let origin = closed_document(std.bytes.Bytes.new())
+        for field in bundle.public.types.store.tables.at(index.to_u64()) {
+            if field_text(bundle.public.types.store, origin, field) is .Some(found) && found == name {
+                return .Some(transfer_type(mut work, bundle.public.types, origin, mut types, field.value))
+            }
+        }
+    }
+    let host = types.store.host.clone()?
+    let at: u64 = 0
+    while at < host.globals.text.len() {
+        let row = next_row(host.globals, mut at)
+        let cell: u64 = 0
+        if next_cell(row, mut cell) == name {
+            return .Some(spelled_type(mut types.store, document, next_cell(row, mut cell).to_owned()))
+        }
+    }
+    .None
 }
 
 /// Adds the globals, classes and exported types of `document` to `layer`, or none of them if they
