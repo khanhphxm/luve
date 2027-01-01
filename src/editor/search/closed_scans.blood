@@ -18,6 +18,8 @@ priv const LOOKS_PER_STEP: u64 = 1_024
 priv shareable service FileWorkers {
     /// `scan_closed` for each of `uris`.
     fn scan(roots: [str], encoding: syntax.Encoding, query: UseQuery, uris: [str]) -> Vec<Option<ScannedFile>>;
+    /// `scan`, while the thread that asks does `work`.
+    fn scan_beside(roots: [str], encoding: syntax.Encoding, query: UseQuery, uris: [str], work: || -> ()) -> Vec<Option<ScannedFile>>;
     /// `list_pending` for every directory that is pending in `search`.
     fn list(search: project.SourceSearch) -> Vec<Result<Option<project.ListedDirectory>, project.ConfigError>>;
     /// `look_at` for each of `doubts`.
@@ -31,13 +33,14 @@ priv shareable service FileWorkers {
 // `pub` because a `priv` layer can only be provided in the file that declares it.
 pub layer FileWorkers.Pool: FileWorkers needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, std.os.Libc, project.ConfigFiles } {
     fn scan(roots: [str], encoding: syntax.Encoding, query: UseQuery, uris: [str]) -> Vec<Option<ScannedFile>> {
-        if uris.is_empty() { return [] }
-        // They are in order, so nearly all are in the root of the first.
-        let root = project.enclosing_root(roots, project.file_path(uris[0]) ?? "")
-        let base = project.open_base(if root is .Some(index) { roots[index] } else { "" })
-        defer project.close_base(base)
-        let batches = project.new_batches(uris.len())
-        project.batched_results(std.tasks.for_n_bounded(SCAN_THREADS, SCAN_THREADS) { _ => scan_share(batches, base, roots, encoding, query, uris) })
+        scan_on_threads(roots, encoding, query, uris)
+    }
+    fn scan_beside(roots: [str], encoding: syntax.Encoding, query: UseQuery, uris: [str], work: || -> ()) -> Vec<Option<ScannedFile>> {
+        scope {
+            let reading = fork { scan_on_threads(roots, encoding, query, uris) }
+            work()
+            std.tasks.Task.join_ok(move reading)
+        }
     }
     fn list(search: project.SourceSearch) -> Vec<Result<Option<project.ListedDirectory>, project.ConfigError>> {
         if search.pending.is_empty() { return [] }
@@ -59,6 +62,18 @@ pub layer FileWorkers.Pool: FileWorkers needs { std.sys.Random, std.sys.Fs, std.
     }
 }
 
+priv fn scan_on_threads(roots: [str], encoding: syntax.Encoding, query: UseQuery, uris: [str]) -> Vec<Option<ScannedFile>>
+    needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, project.ConfigFiles }
+{
+    if uris.is_empty() { return [] }
+    // They are in order, so nearly all are in the root of the first.
+    let root = project.enclosing_root(roots, project.file_path(uris[0]) ?? "")
+    let base = project.open_base(if root is .Some(index) { roots[index] } else { "" })
+    defer project.close_base(base)
+    let batches = project.new_batches(uris.len())
+    project.batched_results(std.tasks.for_n_bounded(SCAN_THREADS, SCAN_THREADS) { _ => scan_share(batches, base, roots, encoding, query, uris) })
+}
+
 /// What one thread does of `uris`. It opens each file from the folders around the last one, all below `base`.
 priv fn scan_share(
     batches: project.Batches, base: project.TrailBase, roots: [str], encoding: syntax.Encoding, query: UseQuery, uris: [str],
@@ -77,6 +92,10 @@ priv fn scan_share(
 /// Does all of it on the thread that asks.
 pub layer FileWorkers.Inline: FileWorkers needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
     fn scan(roots: [str], encoding: syntax.Encoding, query: UseQuery, uris: [str]) -> Vec<Option<ScannedFile>> {
+        [scan_closed(roots, encoding, query, uri) for uri in uris]
+    }
+    fn scan_beside(roots: [str], encoding: syntax.Encoding, query: UseQuery, uris: [str], work: || -> ()) -> Vec<Option<ScannedFile>> {
+        work()
         [scan_closed(roots, encoding, query, uri) for uri in uris]
     }
     fn list(search: project.SourceSearch) -> Vec<Result<Option<project.ListedDirectory>, project.ConfigError>> {
@@ -113,18 +132,22 @@ priv struct ScannedFile {
     bytes: u64,
 }
 
-/// Finds what is in the next files of `search` that no client has open and whose uses are not known, on several
-/// threads, and keeps it in `project`. Returns up to where nothing is left to be read, at most `end`. What goes wrong
-/// is found again when it is the turn of the file.
-priv fn scan_closed_files(mut search: WorkspaceSearch, mut project_settings: Project, end: u64) -> u64
-    needs { std.sys.Fs, FileWorkers, project.ConfigFiles }
-    fails { jsonrpc.RpcError }
+/// Files of a search to read at the same time.
+priv struct ScanBatch {
+    uris: Vec<str> = [],
+    /// Up to where nothing is left to be read in the search after these.
+    end: u64 = 0,
+}
+
+/// The next files of `search`, from `start` and at most to `end`, that no client has open and whose uses are not known.
+priv fn choose_scans(search: WorkspaceSearch, mut project_settings: Project, start: u64, end: u64) -> ScanBatch
+    needs { std.sys.Fs, project.ConfigFiles }
 {
     let query = use_query(search)
     let pending: Vec<str> = []
     let bytes: u64 = 0
     let reached = end
-    for at in search.next..end {
+    for at in start..end {
         if search.answers[at].is_some() { continue }
         let uri = search.uris[at].clone()
         if project_settings.documents.index_of_str_opt(uri).is_some() || !may_use(project_settings, query, uri) || knows_found(mut project_settings, query, uri) { continue }
@@ -136,9 +159,16 @@ priv fn scan_closed_files(mut search: WorkspaceSearch, mut project_settings: Pro
         pending.push(uri)
     }
     // One file is read as fast when its turn comes.
-    if pending.len() < 2 { return reached }
-    let (roots, encoding) = (project_settings.roots.clone(), project_settings.encoding)
-    let scanned = FileWorkers.scan(roots, encoding, query, pending)
+    if pending.len() < 2 { pending.clear() }
+    ScanBatch { uris: pending, end: reached }
+}
+
+/// Keeps what was found in the files at `pending`. What went wrong is found again when it is the turn of the file.
+priv fn keep_scans(mut search: WorkspaceSearch, mut project_settings: Project, pending: [str], move scanned: Vec<Option<ScannedFile>>)
+    needs { std.sys.Fs, project.ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let query = use_query(search)
     let at: u64 = 0
     for file in move scanned {
         let uri = pending[at].clone()
@@ -156,7 +186,6 @@ priv fn scan_closed_files(mut search: WorkspaceSearch, mut project_settings: Pro
         let run = files[place.file].run
         files[place.file] = FileUses { run, ..uses }
     }
-    reached
 }
 
 /// What is in the file at `uri`, which no client has open and which does not declare what `query` is for. That needs
