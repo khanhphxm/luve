@@ -23,6 +23,7 @@ priv struct WorkspacePull {
     ahead: Vec<AheadFile> = [],
     room: u64 = MAX_AHEAD_FILES,
     reach: u64 = 0,
+    ready_to: u64 = 0,
     needed_from: u64 = 0,
     told: Set<str> = Set.new(),
     alone: Set<str> = Set.new(),
@@ -141,6 +142,7 @@ priv fn step_pull(mut pull: WorkspacePull, mut server: Server, input_ready: () -
         pull.stage = .Checking
         pull.next = 0
         pull.reach = 0
+        pull.ready_to = 0
         pull.ahead = []
         pull.told = Set.new()
         pull.alone = Set.new()
@@ -257,7 +259,7 @@ priv fn tell_report(mut pull: WorkspacePull, mut server: Server, uri: str, move 
     }
     let clean = problems.diagnostics.is_empty()
     server.reports.files.insert(uri.clone(), KnownReport {
-        id: .Some(id), clean, seen, imports: move problems.imports,
+        id: .Some(id), clean, seen: project.keep_inputs(seen), imports: move problems.imports,
     })
 }
 
@@ -271,14 +273,16 @@ priv fn advance_ahead(mut pull: WorkspacePull, mut server: Server, input_ready: 
     needs { std.sys.Random, std.sys.Fs, FileWorkers, project.ConfigFiles }
     fails { jsonrpc.RpcError }
 {
+    if pull.ahead.is_empty() && pull.room > 1 && pull.reach >= pull.ready_to {
+        ready_ahead(mut pull, mut server, input_ready)
+        return
+    }
     let bytes: u64 = 0
     for file in pull.ahead { bytes += file.spent }
     while pull.ahead.len() < pull.room && bytes < MAX_AHEAD_BYTES && pull.reach < server.reports.uris.len() {
         let uri = server.reports.uris[pull.reach].clone()
         // The file whose turn it is found that the client needs another report, and the pass cannot go on without it.
-        let waits = pull.alone.contains(uri) || pull.told.contains(uri) || server.project.documents.index_of_str_opt(uri).is_some()
-            || (server.reports.files.get_view_str(uri) is .Some(known) && !must_tell(pull, uri, known))
-        if pull.reach != pull.next && waits {
+        if pull.reach != pull.next && waits_for_turn(pull, server, uri) {
             pull.reach += 1
             continue
         }
@@ -298,6 +302,31 @@ priv fn advance_ahead(mut pull: WorkspacePull, mut server: Server, input_ready: 
         return
     }
     finish_ahead(mut pull, mut server)?
+}
+
+priv fn waits_for_turn(pull: WorkspacePull, server: Server, uri: str) -> bool {
+    pull.alone.contains(uri) || pull.told.contains(uri) || server.project.documents.index_of_str_opt(uri).is_some()
+        || (server.reports.files.get_view_str(uri) is .Some(known) && !must_tell(pull, uri, known))
+}
+
+/// Reads the next files and solves what they import, on several threads.
+priv fn ready_ahead(mut pull: WorkspacePull, mut server: Server, input_ready: () -> bool) needs { std.sys.Random, std.sys.Fs, FileWorkers, project.ConfigFiles } {
+    let paths: Vec<str> = []
+    let at = pull.reach
+    while at < server.reports.uris.len() && paths.len() < pull.room {
+        let uri = server.reports.uris[at]
+        if at == pull.next || !waits_for_turn(pull, server, uri) {
+            if project.file_path(uri) is .Some(path) { paths.push(path) }
+        }
+        at += 1
+    }
+    pull.ready_to = at
+    // Links that were found without this do not count for a file whose inputs are collected.
+    let mark = project.mark_inputs()
+    provide { ModuleThreads } {
+        analysis.ready_modules(mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, paths, true, input_ready)
+    }
+    let _ = project.seen_since(mark)
 }
 
 priv enum AheadStep {
@@ -344,6 +373,7 @@ priv fn finish_ahead(mut pull: WorkspacePull, mut server: Server)
     fails { jsonrpc.RpcError }
 {
     let files = std.mem.take(mut pull.ahead)
+    if pull.reach >= server.reports.uris.len() { analysis.forget_ready(mut server.types.solved) }
     let mark = project.mark_inputs()
     let now = project.link_moment(server.types.solved.told)
     let _ = project.seen_since(mark)
@@ -480,6 +510,18 @@ pub struct SolvedFile {
     inputs: analysis.DocumentInputs,
 }
 
+priv fn ready_document(server: Server, path: str) -> Option<project.Document> needs { std.sys.Fs, project.ConfigFiles } {
+    if !server.types.solved.ready.contains(path) { return .None }
+    let root = project.enclosing_root(server.project.roots, path)?
+    let stamp = project.lasting_stamp(path)
+    let .Ok(.Some(entry)) = try project.find_contained(server.project.roots[root], path) else { return .None }
+    let document = analysis.ready_source(server.types.solved, path, entry.stat)?
+    project.use_contents(entry.target ?? path)
+    document.path = .Some(path.clone())
+    if stamp is .Some((before, _)) { document.stamp = .Some(before) }
+    .Some(move document)
+}
+
 pub fn prepare_problems(mut server: Server, path: str, uri: str, mut remaining: u64, stop: () -> bool) -> PreparedProblems
     needs { std.sys.Random, std.sys.Fs, project.ConfigFiles }
     fails { jsonrpc.RpcError, project.ModuleError }
@@ -489,7 +531,9 @@ pub fn prepare_problems(mut server: Server, path: str, uri: str, mut remaining: 
     }
     policy.limit = server.types.solved.limit
     if policy.file.ignored { return .Found(Problems { version: .None, diagnostics: [], positions: [] }, .None) }
-    let .Some(closed) = listed_document(server.project.roots, path)? else { return .Missing }
+    let ready = ready_document(server, path)
+    if ready.is_none() { ready = listed_document(server.project.roots, path)? }
+    let .Some(closed) = move ready else { return .Missing }
     spend_job(mut remaining, closed.text.len())?
     let known = project.cached_resolution(mut closed, syntax.parse_mode(uri), false) catch {
         std.sys.IoError { .. } => fail random_error(),

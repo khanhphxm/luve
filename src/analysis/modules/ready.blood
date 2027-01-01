@@ -1,0 +1,174 @@
+namespace analysis
+
+/// Text that one batch may read ahead.
+priv const MAX_READY_BYTES: u64 = 1024 * 1024
+
+pub struct ReadySource {
+    stat: std.sys.Stat,
+    document: project.Document,
+}
+
+pub struct ModuleJob {
+    index: u32,
+    document: project.Document,
+    deps: Vec<Option<u32>>,
+    stamp: ModuleStamp,
+    inputs: Vec<u64>,
+}
+
+/// With `may_stop`, what is not done once a message waits is `.None`.
+pub service ModuleWorkers {
+    fn read(roots: [str], documents: std.SecureMap<str, project.Document>, paths: [str], may_stop: bool) -> Vec<Option<ReadySource>>;
+    fn solve(typed: TypedWorkspace, maps: project.SourcemapCache, jobs: [ModuleJob], may_stop: bool) -> Vec<Option<ModuleInterface>>;
+}
+
+pub layer ModuleWorkers.Inline: ModuleWorkers needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
+    fn read(roots: [str], documents: std.SecureMap<str, project.Document>, paths: [str], may_stop: bool) -> Vec<Option<ReadySource>> { [read_ready(roots, documents, path) for path in paths] }
+    fn solve(typed: TypedWorkspace, maps: project.SourcemapCache, jobs: [ModuleJob], may_stop: bool) -> Vec<Option<ModuleInterface>> {
+        [.Some(solve_job(typed, maps, job)) for job in jobs]
+    }
+}
+
+pub fn read_ready(roots: [str], documents: std.SecureMap<str, project.Document>, path: str) -> Option<ReadySource> needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
+    if project.data_module_path(path) { return .None }
+    let remaining: u64 = project.MAX_MODULE_BYTES
+    let uri = project.file_uri(path)
+    let .Ok((.Disk(stat), .Some(text))) = try read_source(roots, documents, uri, path, mut remaining, { _ => true }) else { return .None }
+    let .Ok(document) = try parsed_source(uri, path, move text, mut remaining) else { return .None }
+    .Some(ReadySource { stat, document })
+}
+
+pub fn solve_job(typed: TypedWorkspace, maps: project.SourcemapCache, job: ModuleJob) -> ModuleInterface {
+    solve_with(job.document, typed, maps, job.index, job.deps, true)
+}
+
+pub fn ready_source(typed: TypedWorkspace, path: str, stat: std.sys.Stat) -> Option<project.Document> {
+    let known = typed.ready.get_view(path)?
+    if known.stat == stat { .Some(known.document.clone()) } else { .None }
+}
+
+pub fn forget_ready(mut typed: TypedWorkspace) { typed.ready = [] }
+
+/// Fills `typed` with what the files at `paths` import, on several threads. This decides nothing: each file looks at
+/// all of it again when it is prepared.
+pub fn ready_modules(
+    mut typed: TypedWorkspace, mut maps: project.SourcemapCache, roots: [str], documents: std.SecureMap<str, project.Document>, paths: [str],
+    may_stop: bool, stop: () -> bool,
+) needs { std.sys.Random, std.sys.Fs, project.ConfigFiles, ModuleWorkers } {
+    forget_ready(mut typed)
+    let room = MAX_READY_BYTES
+    if !read_all(mut typed, roots, documents, paths, mut room, may_stop) { return }
+    typed.request += 1
+    typed.moment = project.link_moment(typed.told)
+    let graph = InputGraph {}
+    for path in paths {
+        if stop() { return }
+        let .Some(source) = typed.ready.get_view(path) else { continue }
+        let sites = typed_sites(source.document)
+        let refused: Vec<project.ModuleFault> = []
+        let _ = link_sites(mut graph, mut typed, mut maps, roots, documents, project.file_uri(path), sites, mut refused)
+    }
+    let work = ImportWork {}
+    let next: u64 = 0
+    while next < graph.nodes.len() {
+        let end = graph.nodes.len()
+        let wanted: Vec<str> = []
+        for index in graph.nodes.keys_view()[next..end] {
+            let entry: view TypedModule = typed.entries[index.to_u64()]
+            if entry.stamp.is_none() && !typed.ready.contains(entry.path) { wanted.push(entry.path.clone()) }
+        }
+        room = MAX_READY_BYTES
+        if !read_all(mut typed, roots, documents, wanted, mut room, may_stop) { return }
+        while next < end {
+            if stop() { return }
+            let part = std.num.min(next + 4, end)
+            follow_some(mut graph, mut typed, mut maps, roots, documents, mut work, mut next, part)
+        }
+        // The graph has them now. Trees take ten times as much as their text.
+        for path in wanted { let _ = typed.ready.remove(path) }
+    }
+    settle_profiles(mut graph, mut typed, mut maps, roots, documents)
+    for level in component_levels(graph) {
+        if stop() { return }
+        let jobs: Vec<ModuleJob> = []
+        for component in level {
+            if component.cyclic {
+                solve_members(mut graph, mut typed, maps, roots, documents, component.members)
+            } else if module_job(mut graph, typed, roots, documents, component.members[0]) is .Some(job) {
+                jobs.push(move job)
+            }
+        }
+        let count = jobs.len()
+        let solved = ModuleWorkers.solve(typed, maps, jobs, may_stop)
+        let at: u64 = 0
+        let done: u64 = 0
+        for job in move jobs {
+            let result = std.mem.take(mut solved[at])
+            at += 1
+            let .Some(public) = move result else { continue }
+            done += 1
+            // There is no more room, which a file that needs the module finds out itself.
+            let stored = try store_solution(mut typed, job.index, job.stamp.clone(), move public, job.inputs.clone(), 0)
+            if stored is .Err(_) { return }
+        }
+        typed.inferences += done
+        if done != count { return }
+    }
+    settle_links(mut typed, graph)
+}
+
+/// Returns false if a message waits.
+priv fn read_all(
+    mut typed: TypedWorkspace, roots: [str], documents: std.SecureMap<str, project.Document>, paths: [str], mut room: u64, may_stop: bool,
+) -> bool needs { ModuleWorkers } {
+    let closed: Vec<str> = [path.clone() for path in paths if documents.index_of_str_opt(project.file_uri(path)).is_none()]
+    if closed.is_empty() || room == 0 { return true }
+    let found = ModuleWorkers.read(roots, documents, closed, may_stop)
+    let at: u64 = 0
+    let some = false
+    for source in move found {
+        if move source is .Some(known) {
+            some = true
+            let size = known.document.text.len()
+            if size <= room {
+                room -= size
+                typed.ready.insert(closed[at].clone(), move known)
+            }
+        }
+        at += 1
+    }
+    some || !may_stop
+}
+
+priv fn module_job(
+    mut graph: InputGraph, typed: TypedWorkspace, roots: [str], documents: std.SecureMap<str, project.Document>, index: u32,
+) -> Option<ModuleJob> needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
+    let node = graph.nodes.get_view(index)?
+    let stamp = node.stamp.clone()?
+    let deps = node.deps.clone()
+    let inputs = input_generations(typed, deps)
+    let entry: view TypedModule = typed.entries[index.to_u64()]
+    if entry.cycle == 0 && unchanged_source(typed, .Some(index), stamp) && entry.inputs == inputs { return .None }
+    let .Ok(document) = try take_source(mut graph, index, typed, roots, documents) else { return .None }
+    .Some(ModuleJob { index, document, deps, stamp, inputs })
+}
+
+/// The modules of one level import none of each other.
+priv fn component_levels(graph: InputGraph) -> Vec<Vec<InputComponent>> {
+    let levels: Vec<Vec<InputComponent>> = []
+    let places: Map<u32, u64> = []
+    let components = input_components(graph)
+    for component in move components {
+        let level: u64 = 0
+        for member in component.members {
+            let .Some(node) = graph.nodes.get_view(member) else { assert false }
+            for dep in node.deps {
+                if dep is .Some(target) && places.lookup(target) is .Some(below) { level = std.num.max(level, below + 1) }
+            }
+        }
+        for member in component.members { places.insert(member, level) }
+        if level == levels.len() { levels.push([]) }
+        levels[level].push(move component)
+    }
+    levels
+}
