@@ -101,12 +101,27 @@ Do not edit them by hand.
 - Reuse existing functionality before writing your own.
 - Remove dead code and obsolete implementations when replacing them.
 - Avoid unnecessary allocations, copies, and repeated work.
-- Comment only to explain non-obvious decisions, constraints, or invariants.
-- No section banners, code narration, commented-out code, or change history.
+
+## Comments
+
+Almost no code needs a comment. Write it without one. Add one only if the next person
+would break something without it:
+
+- The code looks wrong, redundant or oddly ordered, but has to be that way. Say what breaks.
+- It depends on a rule you can't see in the code, like something odd that Luau does.
+
+Put it on the line it protects, in one or two lines.
+
+Never say what the code does, what a name means or what changed. No section banners, no
+commented-out code, and no `///` just because something is public. If code needs explaining,
+rename it, split it or add an assertion.
+
+Bad:  `/// Whether all that a block does is leave the function or the loop.` above `is_jump`
+Good: `// tostring(nil) works, but tostring() fails.`
 
 ## Writing
 
-For help, settings, messages, docs and comments:
+For help, settings, messages and docs:
 
 - First ask who needs this. If nobody does, leave it out.
 - Ask of every sentence: what would go wrong without it? If nothing, delete it.
@@ -117,7 +132,6 @@ For help, settings, messages, docs and comments:
 - Use words you'd say out loud.
 - Show an example instead of explaining.
 - Edge cases go in the docs, never in help or a setting's description.
-- Comment only what would surprise a good programmer, in a line or two.
 
 Bad: How names that are no paths, as in require("Maid"), lead to modules.
 Good: How to find modules required by name, like `require("Maid")`.
