@@ -225,6 +225,9 @@ use_release() {
     wait
 }
 
+# GitHub then shows what fails at its line in the source.
+[ -z "${GITHUB_ACTIONS:-}" ] || echo '::add-matcher::.github/problems.json'
+
 began=$SECONDS
 # One after another without this memory.
 if [ "$(free_gigabytes)" -ge 12 ]; then side_by_side=1; else side_by_side=''; fi
