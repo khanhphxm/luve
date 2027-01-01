@@ -1,0 +1,133 @@
+namespace luve
+
+priv struct FetchRequest {
+    /// What to download. Empty for all that the settings list.
+    urls: Vec<str> = [],
+    /// `.None` is the project of the working directory.
+    root: Option<str> = .None,
+    /// Leave alone what is there.
+    missing: bool = false,
+}
+
+/// Carries out `luve fetch` in `cwd`, which is absolute, and gives the exit status. Only what a
+/// configuration in the project lists is downloaded, whoever asks. A copy stays if its download fails.
+priv fn run_fetch(cwd: str, request: FetchRequest, home: str, fetch: (str) -> Result<std.bytes.Bytes, RemoteError>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, ConfigFiles, std.os.Libc, std.tasks.Tasks }
+    fails { CommandError }
+{
+    let root = select_in_project(cwd, request.root, [], home)?.root
+    let listed = project_remotes(root)?
+    let files: Vec<RemoteFile> = []
+    let failed: u64 = 0
+    for url in request.urls {
+        let _ = remote_host(url) catch {
+            _ => {
+                std.sys.Stdio.eprintln("luve: $url: expected an HTTPS URL with a public DNS name and no credentials, port, query or fragment")
+                failed += 1
+                continue
+            },
+        }
+        if std.slice.find_index(listed.view_of(), { file => file.url == url }) is .Some(at) {
+            files.push(listed[at].clone())
+        } else {
+            std.sys.Stdio.eprintln("luve: $url: ${remote_message(.NotConfigured)}")
+            failed += 1
+        }
+    }
+    if request.urls.is_empty() {
+        if listed.is_empty() { std.sys.Stdio.eprintln("luve: no luve.jsonc in $root lists an https:// file") }
+        files = listed
+    }
+    if request.missing { files = missing_remotes(root, files) }
+    for file in files {
+        let told = try { refreshed(root, file, fetch)? } catch {
+            error => {
+                let kept = if (try std.sys.Fs.lstat(remote_path(root, file.url))).is_ok() { " The copy from before stays." } else { "" }
+                std.sys.Stdio.eprintln("luve: could not download ${file.url}: ${remote_message(error)}.$kept")
+                failed += 1
+                continue
+            },
+        }
+        print_result(std.bytes.Bytes.from_vec(std.bytes.of_str("$told ${file.url}\n")))?
+    }
+    if failed == 0 { 0 } else { 2 }
+}
+
+/// What the configurations of the files in `root` list, and that of `root` itself.
+priv fn project_remotes(root: str) -> Vec<RemoteFile>
+    needs { std.sys.Fs, std.sys.Random, ConfigFiles, std.os.Libc, std.tasks.Tasks }
+    fails { CommandError }
+{
+    let documents = nothing_open() catch { AnalysisError { message } => fail CommandError { message: visible(message) } }
+    let paths = (select_sources(documents, root, [], file_worker_count()) catch {
+        AnalysisError { message } => fail CommandError { message: visible(message) },
+    }).paths
+    paths.push(root.clone())
+    listed_remotes(documents, root, nearest_configs(documents, root, paths))
+}
+
+/// Downloads `file` and says what became of its copy.
+priv fn refreshed(root: str, file: RemoteFile, fetch: (str) -> Result<std.bytes.Bytes, RemoteError>) -> str
+    needs { std.sys.Fs, std.sys.Random, ConfigFiles, std.os.Libc }
+    fails { RemoteError }
+{
+    let body = fetch(file.url)?
+    let old = try read_remote(root, file.url)
+    if old is .Ok(text) && text.view_of() == body.view_of() { return "unchanged" }
+    keep_remote(root, file, body)?
+    let .Ok(before) = old else { return "new      " }
+    let (added, removed) = line_changes(before, body)
+    "changed   (+$added -$removed lines)"
+}
+
+/// How many lines `after` has that `before` does not, and the other way around.
+priv fn line_changes(before: std.bytes.Bytes, after: std.bytes.Bytes) -> (u64, u64) {
+    let left: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let removed: u64 = 0
+    for line in std.text.from_utf8_lossy(before).lines() {
+        left.insert(line.clone(), line_count(left, line) + 1)
+        removed += 1
+    }
+    let added: u64 = 0
+    for line in std.text.from_utf8_lossy(after).lines() {
+        let count = line_count(left, line)
+        if count == 0 {
+            added += 1
+            continue
+        }
+        left.insert(line.clone(), count - 1)
+        removed -= 1
+    }
+    (added, removed)
+}
+
+priv fn line_count(counts: std.BTreeMap<str, u64>, line: str) -> u64 {
+    if counts.get_view(line) is .Some(count) { count } else { 0 }
+}
+
+/// Downloads what the settings of the files in `reports` list and the project lacks. Gives whether there is
+/// anything new, so that the files have to be checked again. `tried` has what was asked for before.
+priv fn download_missing(
+    project: ProjectSelection, reports: [FileReport], definitions_only: bool, mut tried: Vec<str>,
+    fetch: (str) -> Result<std.bytes.Bytes, RemoteError>,
+) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, ConfigFiles, std.os.Libc }
+    fails { CommandError }
+{
+    // Whatever is missing has made a report, so most runs end here.
+    let invalid = std.bytes.of_str("\"invalid-config\"")
+    if !reports.any({ report => count_text(report.diagnostics, invalid) != 0 }) { return false }
+    let paths: Vec<str> = [project.root.clone()]
+    for report in reports {
+        paths.push(std.path.normalize(std.path.join(project.base, report.path)))
+        for name in report.unchecked { paths.push(std.path.normalize(std.path.join(project.base, name))) }
+    }
+    let documents = nothing_open() catch { AnalysisError { message } => fail CommandError { message: visible(message) } }
+    let missing: Vec<RemoteFile> = []
+    for file in missing_remotes(project.root, listed_remotes(documents, project.root, nearest_configs(documents, project.root, paths))) {
+        if definitions_only && file.kind != .Definitions || tried.contains(file.url) { continue }
+        tried.push(file.url.clone())
+        missing.push(file.clone())
+    }
+    download_files(project.root, missing, fetch) != 0
+}

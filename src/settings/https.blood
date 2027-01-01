@@ -79,6 +79,21 @@ priv fn public_address(host: str) -> std.sys.Ipv4Addr needs { std.sys.Dns } fail
     ip
 }
 
+/// How many addresses one download may go through.
+priv const MAX_REDIRECTS: u64 = 4
+
+/// The host of a URL that a server sends a download on to. Unlike one in the settings, it may have a query.
+priv fn redirect_host(url: str) -> str fails { RemoteError } {
+    let query = url.find("?") catch { NotFound => url.len() }
+    let host = remote_host(url[..query])?
+    // A query has the characters of a path and `?`.
+    for at in query..url.len() {
+        if url.byte(at) != '?' && !is_plain_path(url[at..at + 1]) && url.byte(at) != '%' { fail .InvalidURL }
+    }
+    if url.len() > MAX_URL_BYTES { fail .InvalidURL }
+    host
+}
+
 /// `-q` must come first, or curl reads the user's configuration file.
 priv fn curl_command(url: str, host: str, ip: std.sys.Ipv4Addr) -> std.sys.Command {
     let path = url[HTTPS_PREFIX.len() + host.len()..url.len()]
@@ -88,7 +103,7 @@ priv fn curl_command(url: str, host: str, ip: std.sys.Ipv4Addr) -> std.sys.Comma
         "--proto", "=https", "--proto-redir", "=https",
         "--noproxy", "*", "--globoff", "--tlsv1.2", "--disallow-username-in-url", "--ipv4",
         "--connect-timeout", "10", "--max-time", "25", "--max-filesize", "$MAX_MODULE_BYTES",
-        "--write-out", "%{stderr}%{http_code}",
+        "--write-out", "%{stderr}%{http_code} %{redirect_url}",
         "--resolve", "$host:443:${ip.text()}",
         "--url", "$HTTPS_PREFIX$host$path",
     ]
@@ -97,19 +112,51 @@ priv fn curl_command(url: str, host: str, ip: std.sys.Ipv4Addr) -> std.sys.Comma
     command
 }
 
-/// The body of a complete 200 response. A redirect also exits 0 and has a body, so the status that
-/// `--write-out` puts on stderr decides.
-priv fn response_body(move output: std.sys.BytesOutput) -> std.bytes.Bytes fails { RemoteError } {
-    if output.truncated || output.status == .Code(CURL_TOO_LARGE) { fail .TooLarge }
-    if output.timed_out || output.status != .Code(0) || output.stderr != b"200" { fail .Transport }
-    std.bytes.Bytes.from_vec(move output.stdout)
+priv enum Response {
+    /// The body of a complete 200 response.
+    Body(std.bytes.Bytes),
+    /// Where to go on.
+    Redirect(str),
 }
 
-/// Fetches `url` once, from a public IPv4 address checked beforehand. Call it only for a URL the
-/// user named in an explicit command.
+/// A redirect also exits 0 and has a body, so what `--write-out` puts on stderr decides.
+priv fn read_response(move output: std.sys.BytesOutput) -> Response fails { RemoteError } {
+    if output.truncated || output.status == .Code(CURL_TOO_LARGE) { fail .TooLarge }
+    if output.timed_out || output.status != .Code(0) { fail .Transport }
+    if output.stderr.view_of() == b"200 " { return .Body(std.bytes.Bytes.from_vec(move output.stdout)) }
+    let told = std.text.from_utf8_lossy(output.stderr)
+    for code in ["301 ", "302 ", "303 ", "307 ", "308 "] {
+        if told.starts_with(code) && told.len() > code.len() { return .Redirect(told[code.len()..].clone()) }
+    }
+    fail .Transport
+}
+
+/// Fetches `url`, which the user agreed to. Curl connects to no address but the checked ones.
 priv fn download(url: str) -> std.bytes.Bytes needs { std.sys.Dns, std.sys.Process } fails { RemoteError } {
+    follow_redirects(url) { current, host, ip =>
+        try {
+            let output = std.sys.run_bytes(curl_command(current, host, ip), MAX_MODULE_BYTES) catch { _ => fail RemoteError.Transport }
+            read_response(move output)?
+        }
+    }?
+}
+
+/// The body that `url` leads to. `ask` gets each URL on the way with its host and the one address to
+/// connect to, once that is known to be public.
+priv fn follow_redirects(url: str, ask: (str, str, std.sys.Ipv4Addr) -> Result<Response, RemoteError>) -> std.bytes.Bytes
+    needs { std.sys.Dns }
+    fails { RemoteError }
+{
     let host = remote_host(url)?
-    let ip = public_address(host)?
-    let output = std.sys.run_bytes(curl_command(url, host, ip), MAX_MODULE_BYTES) catch { _ => fail .Transport }
-    response_body(move output)?
+    let current = url.clone()
+    for _ in 0..=MAX_REDIRECTS {
+        match move ask(current, host, public_address(host)?)? {
+            .Body(body) => return body,
+            .Redirect(next) => {
+                host = redirect_host(next)?
+                current = next
+            },
+        }
+    }
+    fail .Transport
 }

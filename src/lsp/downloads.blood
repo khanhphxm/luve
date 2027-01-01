@@ -1,0 +1,216 @@
+namespace luve
+
+/// Files to download into the project in `root`.
+@derive(Eq, Show)
+priv struct DownloadJob {
+    root: str,
+    urls: Vec<str>,
+}
+
+/// What became of a job.
+@derive(Copy, Eq, Show)
+priv enum DownloadStep { Running, Done, Failed }
+
+/// The files that the settings of open files list and that are missing. A project cannot make the editor
+/// contact anyone: the user has to agree once for each project and host, and that is kept outside of it.
+priv struct Downloads {
+    /// Whether the client can show a question.
+    can_ask: bool = false,
+    /// Where the answers are kept. Empty if there is no such place, and then they only hold for this session.
+    state: str = "",
+    /// Whether the settings may list something new.
+    due: bool = false,
+    /// The id of the question that is open, and what it is about.
+    awaited: Option<(str, DownloadJob)> = .None,
+    serial: u64 = 0,
+    /// What the user has agreed to and nobody has started.
+    agreed: Option<DownloadJob> = .None,
+    /// What not to come back to in this session: refused, or failed.
+    settled: Vec<DownloadJob> = [],
+}
+
+// The capability only has optional fields, so an empty object offers it too.
+priv fn offers_questions(capabilities: std.json.Cursor) -> bool {
+    try {
+        let .Some(window) = capabilities.opt_field("window")? else { return false }
+        let .Some(support) = window.opt_field("showMessage")? else { return false }
+        support.kind()? == .Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// The next job that the user agrees to, if there is one. Asks about one that is not settled.
+priv fn next_download(mut server: Server, mut header: std.bytes.Bytes) -> Option<DownloadJob>
+    needs { std.sys.Stdio, std.sys.Fs, ConfigFiles }
+    fails { std.sys.IoError }
+{
+    if std.mem.take(mut server.downloads.agreed) is .Some(job) { return .Some(job) }
+    if !server.downloads.due || server.downloads.awaited.is_some() || server.phase != .Running { return .None }
+    server.downloads.due = false
+    for root in server.project.roots.clone() {
+        let paths: Vec<str> = []
+        for document in server.project.documents.values_view() {
+            let .Some(path) = document.path else { continue }
+            if !source_file_name(path) { continue }
+            if rooted_path(server.project.roots, path) is .Some(at) && at.root == root { paths.push(at.path.clone()) }
+        }
+        let listed = listed_remotes(server.project.documents, root, nearest_configs(server.project.documents, root, paths))
+        let job = DownloadJob { root: root.clone(), urls: [file.url.clone() for file in missing_remotes(root, listed)] }
+        if job.urls.is_empty() || server.downloads.settled.contains(job) { continue }
+        let hosts = job_hosts(job)
+        if hosts.all({ host => is_allowed(server.downloads, root, host) }) {
+            // Even if it fails, once is enough until the settings list something else.
+            server.downloads.settled.push(job.clone())
+            return .Some(job)
+        }
+        // Without a question, the report of the configuration says what to run.
+        if !server.downloads.can_ask { continue }
+        ask_download(mut server, job, hosts)
+        write_frame(mut header, mut server.outbox.publication)?
+        return .None
+    }
+    .None
+}
+
+priv fn job_hosts(job: DownloadJob) -> Vec<str> {
+    let hosts: Vec<str> = []
+    for url in job.urls {
+        let .Ok(host) = try remote_host(url) else { continue }
+        if !hosts.contains(host) { hosts.push(host) }
+    }
+    hosts
+}
+
+priv const ALLOW: str = "Allow"
+
+priv fn ask_download(mut server: Server, job: DownloadJob, hosts: [str]) {
+    server.downloads.serial += 1
+    let id = "luve:download:${server.downloads.serial}"
+    let w = begin_notification("window/showMessageRequest", std.mem.take(mut server.outbox.publication))
+    w.begin_object()
+    w.field_u64("type", MESSAGE_INFO)
+    let count = job.urls.len()
+    let what = if count == 1 { "a file with types or documentation" } else { "$count files with types or documentation" }
+    w.field_str("message", "The settings of ${std.path.file_name(job.root) ?? job.root} list $what from ${std.text.join(hosts.to_vec(), ", ")}. Download?")
+    w.key("actions")
+    w.begin_array()
+    for title in [ALLOW, "Not now"] {
+        w.begin_object()
+        w.field_str("title", title)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.field_str("id", id)
+    w.end_object()
+    server.outbox.publication = std.json.Writer.finish_bytes(move w)
+    server.downloads.awaited = .Some((id, job.clone()))
+}
+
+priv const MESSAGE_INFO: u64 = 3
+
+/// Takes the client's answer if it is to the open question, and gives whether it was.
+priv fn download_answered(mut server: Server, id: jsonrpc.Id, result: Option<[u8]>) -> bool needs { std.sys.Fs } {
+    let .Some((awaited, job)) = server.downloads.awaited.clone() else { return false }
+    if !(id is .Str { value } && value == awaited) { return false }
+    server.downloads.awaited = .None
+    // A project that changed its mind meanwhile is looked at again.
+    server.downloads.due = true
+    server.downloads.settled.push(job.clone())
+    let is_allow = if result is .Some(answer) {
+        try { std.json.Cursor.new(answer).opt_str("title")? == .Some(ALLOW) } catch { std.json.Bad { .. } => false }
+    } else { false }
+    if !is_allow { return true }
+    for host in job_hosts(job) { let _ = remember_allowed(server.downloads, job.root, host) }
+    server.downloads.agreed = .Some(job)
+    true
+}
+
+/// Each answer is a file of its own, so that several editors can write at once. Its name is that of the
+/// project and the host, whatever they contain.
+priv fn permission_path(downloads: Downloads, root: str, host: str) -> str {
+    std.path.join(downloads.state, "downloads/${std.enc.hex_32(std.hash.blake3("$root\n$host"))}")
+}
+
+priv fn is_allowed(downloads: Downloads, root: str, host: str) -> bool needs { std.sys.Fs } {
+    if downloads.state.is_empty() { return false }
+    let .Ok(text) = try std.sys.Fs.read(permission_path(downloads, root, host)) else { return false }
+    text.view_of() == std.bytes.of_str("$root\n$host\n")
+}
+
+/// Whether the answer is kept. If not, the user is asked again in the next session.
+priv fn remember_allowed(downloads: Downloads, root: str, host: str) -> bool needs { std.sys.Fs } {
+    if downloads.state.is_empty() { return false }
+    let path = permission_path(downloads, root, host)
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.Fs.write(path, std.bytes.of_str("$root\n$host\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Puts what was downloaded to use, or says that it was not.
+priv fn download_ended(mut server: Server, mut header: std.bytes.Bytes, step: DownloadStep)
+    needs { std.sys.Stdio, std.sys.Clock, ConfigFiles }
+    fails { std.sys.IoError }
+{
+    // What was looked up since the last message does not know of the new files. Some may be there even
+    // after a failure.
+    start_timed_epoch()
+    server.reports.compared = false
+    project_changed(mut server)
+    if step != .Failed { return }
+    let w = begin_notification("window/showMessage", std.mem.take(mut server.outbox.publication))
+    w.begin_object()
+    w.field_u64("type", MESSAGE_WARNING)
+    w.field_str("message", "Not every file that luve.jsonc lists could be downloaded. Run `luve fetch` in the project to see why.")
+    w.end_object()
+    w.end_object()
+    server.outbox.publication = std.json.Writer.finish_bytes(move w)
+    write_frame(mut header, mut server.outbox.publication)?
+}
+
+/// The directory for what the program remembers about its user, outside of every project.
+priv fn state_directory(given: Option<str>, home: str) -> str {
+    if given is .Some(path) && path.starts_with("/") { return std.path.join(path, "luve") }
+    if home.starts_with("/") { std.path.join(home, ".local/state/luve") } else { "" }
+}
+
+/// Starts this program as `luve fetch` for `job`, apart from the server, which goes on answering.
+priv fn start_download(job: DownloadJob) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let .Ok(program) = try std.sys.Process.self_path() else { return .None }
+    let command = std.sys.command(program)
+    command.args = ["fetch", "--missing", "--root", job.root.clone(), "--"]
+    for url in job.urls { command.args.push(url.clone()) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    (try std.sys.spawn_io(command, options)).ok()
+}
+
+/// How long a message may have to wait while a download is looked after.
+priv const DOWNLOAD_POLL_NS: u64 = 20_000_000
+
+/// Starts `job` in place of `child`, or else looks after that for a moment.
+priv fn step_download(mut child: Option<std.sys.IoChild>, job: Option<DownloadJob>) -> DownloadStep needs { std.sys.Process } {
+    if job is .Some(started) { replace_child(mut child, start_download(started)) }
+    let .Some(running) = std.mem.take(mut child) else { return .Failed }
+    match try running.wait_within(DOWNLOAD_POLL_NS) {
+        .Ok(.None) => {
+            replace_child(mut child, .Some(move running))
+            .Running
+        },
+        .Ok(.Some(_)) => {
+            if (try std.sys.IoChild.close_exit(move running)) is .Ok(.Code(0)) { .Done } else { .Failed }
+        },
+        .Err(_) => {
+            std.sys.IoChild.abort(move running)
+            .Failed
+        },
+    }
+}
+
+priv fn replace_child(mut child: Option<std.sys.IoChild>, move next: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if std.mem.replace(mut child, move next) is .Some(last) { std.sys.IoChild.abort(move last) }
+}
