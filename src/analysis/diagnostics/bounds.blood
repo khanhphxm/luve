@@ -14,15 +14,16 @@ priv struct FieldCheck {
     fits: Relation = .Undetermined,
 }
 
-/// The names of the fields that a file sets, and whether it sets some by a name that is not written there.
-priv struct WrittenFields {
-    any: bool = false,
-    names: Set<Vec<u8>> = [],
+priv struct FieldWrites {
+    all: Vec<CheckedAccess> = [],
+    sorted: bool = false,
+    named: Map<Vec<u8>, Vec<u64>> = [],
+    computed: Vec<u64> = [],
 }
 
 priv struct FieldChecks {
     items: Vec<FieldCheck> = [],
-    writes: Vec<CheckedAccess> = [],
+    writes: FieldWrites = FieldWrites {},
 }
 
 /// Reports each parameter that no value fits, at its declaration. Luau says this there and not at
@@ -105,7 +106,7 @@ priv fn find_field_checks(mut facts: Inference, document: project.Document) -> F
         checks.items[i].fits = if refuses_argument(mut facts, document, item.function, item.index, item.actual) { .No } else { .Yes }
     }
     for access in facts.accesses {
-        if access.write { checks.writes.push(access) }
+        if access.write { checks.writes.all.push(access) }
     }
     checks
 }
@@ -116,21 +117,22 @@ priv fn find_field_checks(mut facts: Inference, document: project.Document) -> F
 /// cannot fit if this one field does not.
 /// Call this after `generalize_functions`, so that the message does not name variables that no
 /// result has.
-priv fn check_fields(mut facts: Inference, document: project.Document, checks: FieldChecks) {
-    if checks.items.is_empty() { return }
+priv fn check_fields(mut facts: Inference, document: project.Document, mut checks: FieldChecks) {
+    let items = std.mem.take(mut checks.items)
+    if items.is_empty() { return }
     // Exports come later, so what this spends must not count against them.
     let context = facts.context_left
     let members = facts.member_left
     let meta = facts.meta_left
     let budget = facts.budget
     facts.member_left = 262_144
-    let start = checks.items[0]
+    let start = items[0]
     let work = AccessWork {
         access: CheckedAccess { node: start.value, owner: start.actual, key: .Array, write: false },
         name: [],
     }
     let noted = false
-    for item in checks.items {
+    for item in items {
         let .Some(open) = opened_member(mut facts, document, item.actual) else { continue }
         if !(facts.types.store.nodes[open.raw.to_u64()] is .Table(_) | .Metatable(_)) { continue }
         let .Table(contract) = facts.types.store.nodes[item.expected.raw.to_u64()] else { continue }
@@ -139,13 +141,13 @@ priv fn check_fields(mut facts: Inference, document: project.Document, checks: F
             let .Name(token) = field.key else { continue }
             if field.access == .Read && reads_anything(facts.types, field.value) { continue }
             let .Some(name) = type_field_name(facts.types.store, document, token) else { continue }
-            if field.access != .Read && is_own_table(facts, open) && may_be_set(mut facts, document, name) { continue }
+            if field.access != .Read && own_table(facts, open) is .Some(own) && may_be_set(mut facts, document, mut checks.writes, own, name) { continue }
             work.name = name
             work.access = CheckedAccess { node: item.value, owner: item.actual, key: field.key, write: false }
             let lacking = lacks_field(mut facts, document, mut work, item.actual)
             if lacking && !noted {
                 noted = true
-                note_lost_writes(mut facts, document, mut work, checks.writes)
+                note_lost_writes(mut facts, document, mut work, checks.writes.all)
                 lacking = lacks_field(mut facts, document, mut work, item.actual)
             }
             if !lacking && !(field.access == .Read && refuses_field(mut facts, document, item.actual, work.name, field.value)
@@ -165,55 +167,78 @@ priv fn check_fields(mut facts: Inference, document: project.Document, checks: F
     facts.budget = budget
 }
 
-/// Whether the file makes the table, so that a function which writes a field of it adds the field.
-priv fn is_own_table(facts: Inference, ty: TypeId) -> bool {
+priv fn own_table(facts: Inference, ty: TypeId) -> Option<u32> {
     let base = unaliased(facts.types, meta_base(facts.types, ty))
-    facts.types.store.nodes[base.raw.to_u64()] is .Table(table) && facts.shapes.contains(table)
+    if facts.types.store.nodes[base.raw.to_u64()] is .Table(table) && facts.shapes.contains(table) { .Some(table) } else { .None }
 }
 
-/// Whether the file sets a field called `name` other than from the value that the field already has, as in
-/// `t.n = t.n + 1`. Without that, whatever reads it finds nil.
-priv fn may_be_set(mut facts: Inference, document: project.Document, name: Vec<u8>) -> bool {
-    if facts.set_fields.is_none() { facts.set_fields = .Some(written_fields(document)) }
-    let .Some(known) = facts.set_fields else { assert false }
-    known.any || known.names.contains(name)
+priv fn may_be_set(mut facts: Inference, document: project.Document, mut writes: FieldWrites, table: u32, name: Vec<u8>) -> bool {
+    if !writes.sorted { sort_writes(mut facts, document, mut writes) }
+    for i in writes.computed {
+        if can_reach(facts, writes.all[i].owner, table, 0) { return true }
+    }
+    let .Some(named) = writes.named.get_view(name) else { return false }
+    named.any({ i => can_reach(facts, writes.all[i].owner, table, 0) })
 }
 
-priv fn written_fields(document: project.Document) -> WrittenFields {
-    let file = project.parsed_file(document)
-    let fields = WrittenFields {}
-    for node in file.tree.nodes {
+priv fn sort_writes(mut facts: Inference, document: project.Document, mut writes: FieldWrites) {
+    writes.sorted = true
+    let tree = document.tree
+    for node in tree.nodes {
+        if node.kind != .Function { continue }
+        let target = syntax.declared_name(tree, node)
+        if !(target.kind is .Member | .Method) { continue }
+        let separator = syntax.skip_comments(document.tokens, syntax.first_child(tree, target).end.to_u64()).to_u32()
+        let .Some(owner) = facts.types.receivers.lookup(separator) else { continue }
+        writes.all.push(CheckedAccess { node: target, owner, key: .Name(syntax.last_child(tree, target).first), write: true })
+    }
+    for i in 0..writes.all.len() {
+        let access = writes.all[i]
+        match access.key {
+            .Name(token) => {
+                let .Some(name) = type_field_name(facts.types.store, document, token) else { continue }
+                if needs_field(document, access.node, name) { continue }
+                if !writes.named.contains(name) { writes.named.insert(name.clone(), []) }
+                let _ = writes.named.modify(name, { list => list.push(i) })
+            }
+            .Index(key) => if facts.types.store.nodes[key.raw.to_u64()] != .Primitive(.Number) { writes.computed.push(i) },
+            .Array => {}
+        }
+    }
+}
+
+priv fn can_reach(facts: Inference, owner: TypeId, table: u32, depth: u64) -> bool {
+    if depth == MAX_TYPE_DEPTH { return true }
+    let store: view TypeStore = facts.types.store
+    match store.nodes[unaliased(facts.types, meta_base(facts.types, owner)).raw.to_u64()] {
+        // Only a table that the file makes is known to be another one. A check gives a parameter a new type.
+        .Table(index) => index == table || !facts.shapes.contains(index) || facts.contract_tables.contains(index),
+        .Optional(inner) => can_reach(facts, inner, table, depth + 1),
+        .Union(join) | .Intersection(join) => {
+            for part in store.joins.at(join.to_u64()) {
+                if can_reach(facts, part, table, depth + 1) { return true }
+            }
+            false
+        }
+        .Primitive(kind) => kind is .Any | .Unknown,
+        .Extern(_) | .Function(_) | .StringLiteral(_) | .BooleanLiteral(_) => false,
+        _ => true,
+    }
+}
+
+priv fn needs_field(document: project.Document, target: syntax.Node, name: Vec<u8>) -> bool {
+    let tree = document.tree
+    let path = syntax.nodes_over(tree, target.first)
+    while path.try_pop() is .Some(at) {
+        let node = tree.nodes[at.to_u64()]
         match node.kind {
-            .Assign => {
-                let targets = syntax.first_child(file.tree, node)
-                for i in 0..targets.child_count {
-                    let target = syntax.child_at(file, targets, i)
-                    if !(target.kind is .Member | .Index) { continue }
-                    let key = syntax.last_child(file.tree, target)
-                    let .Some(name) = field_name(document, key.first) else {
-                        if key.kind != .Number { fields.any = true }
-                        continue
-                    }
-                    if targets.child_count > 1 || !needs_own_value(document, syntax.last_child(file.tree, node), name) {
-                        let _ = fields.names.insert(name)
-                    }
-                }
-            }
-            .Function => {
-                let named = syntax.first_child(file.tree, node)
-                if named.kind == .AttributeList { named = syntax.child_at(file, node, 1) }
-                if named.kind is .Member | .Method && field_name(document, syntax.last_child(file.tree, named).first) is .Some(name) {
-                    let _ = fields.names.insert(name)
-                }
-            }
-            .Field if node.child_count == 2 => {
-                if field_name(document, syntax.first_child(file.tree, node).first) is .Some(name) { let _ = fields.names.insert(name) } else { fields.any = true }
-            }
-            .Name if syntax.name_text(file, node.first) == b"rawset" => fields.any = true,
+            .CompoundAssign => return true,
+            .Assign => return syntax.first_child(tree, node).child_count == 1 && needs_own_value(document, syntax.last_child(tree, node), name),
+            .Block => return false,
             _ => {}
         }
     }
-    fields
+    false
 }
 
 /// More tokens than this are not looked through for a read of the field.
