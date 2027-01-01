@@ -203,6 +203,8 @@ def react_lua(out, definitions):
             return match[1] + required_path(path, target + '/init') + ')'
         # A require may not end in the extension of the file.
         files[path] = FILE_REQUIRE.sub(r'\1")', PACKAGE_REQUIRE.sub(resolve, read(root, path)))
+    # It decides what './' means in an init file.
+    files['.darklua.json'] = read(root, '.darklua.json')
     write_corpus(out, 'react-lua', files, definitions)
     write_report(out, 'react-lua', counts, [])
 
