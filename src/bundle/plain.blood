@@ -1,0 +1,252 @@
+namespace luve
+
+/// What `plain_value` knows of a value.
+@derive(Copy, Eq)
+priv enum PlainValue {
+    /// Nothing.
+    Any,
+    /// That it is not `nil`.
+    Some,
+    Nil,
+    Boolean,
+    Number,
+    String,
+    Function,
+    /// A table that the module made, by its index in `PlainScan.tables`.
+    Table(u64),
+}
+
+priv struct PlainTable {
+    fields: Map<str, PlainValue> = [],
+    is_frozen: bool = false,
+    has_metatable: bool = false,
+}
+
+priv struct PlainScan {
+    /// The callees of the `require`s that load a module of the bundle.
+    loads: Set<u32>,
+    uses: Vec<TokenUse>,
+    written: Vec<bool>,
+    /// Those of the locals that are never assigned.
+    values: Map<u32, PlainValue> = [],
+    tables: Vec<PlainTable> = [],
+}
+
+/// The globals of Luau that are tables, and never change.
+priv fn is_plain_library(name: [u8]) -> bool {
+    name == b"math" || name == b"string" || name == b"table" || name == b"bit32" || name == b"coroutine"
+        || name == b"utf8" || name == b"os" || name == b"debug" || name == b"buffer"
+}
+
+/// Whether `is_plain_module` takes a global of this name for that of Luau.
+priv fn is_plain_global(name: str) -> bool {
+    name == "print" || name == "setmetatable" || is_plain_library(name)
+}
+
+/// Whether the module certainly ends with one value that is not `nil`, and cannot fail or yield, if that is so
+/// for the modules it requires and no global of `is_plain_global` is replaced. Code cannot tell how such a
+/// module was run. This follows the statements of common modules, and knows no others.
+priv fn is_plain_module(document: Document, found: RequireUses, targets: [SiteTarget], uses: [TokenUse], result: ModuleResult) -> bool {
+    let file = parsed_file(document)
+    let .Some(written) = written_bindings(document) else { return false }
+    let loads: Set<u32> = []
+    for i in 0..targets.len() {
+        if targets[i] is .Bundled(_) && !found.sites[i].is_protected { loads.insert(found.sites[i].callee) }
+    }
+    let scan = PlainScan { loads: move loads, uses: uses.to_vec(), written: move written }
+    let root = file.tree.nodes[file.tree.root.to_u64()]
+    let returned: Option<PlainValue> = .None
+    for id in children_of(file.tree, root) {
+        let statement = file.tree.nodes[id.to_u64()]
+        if statement.kind == .Return {
+            if statement.child_count != 1 { return false }
+            let values = last_child(file.tree, statement)
+            if values.child_count != 1 { return false }
+            returned = plain_value(mut scan, document, first_child(file.tree, values))
+            if returned.is_none() { return false }
+        } else if !is_plain_statement(mut scan, document, statement) {
+            return false
+        }
+    }
+    match result {
+        .Types => true,
+        .Returned => returned is .Some(value) && value != .Any && value != .Nil,
+        .Exports | .Nothing => false,
+    }
+}
+
+priv fn is_plain_statement(mut scan: PlainScan, document: Document, statement: Node) -> bool {
+    let file = parsed_file(document)
+    match statement.kind {
+        .TypeAlias | .TypeFunction => true,
+        .LocalFunction => {
+            if binding_at(document.resolution, declared_name(file.tree, statement).first) is .Some(id) && !scan.written[id.raw.to_u64()] {
+                scan.values.insert(id.raw, .Function)
+            }
+            true
+        }
+        .Export => last_child(file.tree, statement).kind is .TypeAlias | .TypeFunction,
+        .CallStatement => plain_value(mut scan, document, first_child(file.tree, statement)).is_some(),
+        .Local => {
+            let values: Vec<PlainValue> = []
+            if find_child(file.tree, statement, .Values) is .Some(list) {
+                for id in children_of(file.tree, list) {
+                    let .Some(value) = plain_value(mut scan, document, file.tree.nodes[id.to_u64()]) else { return false }
+                    values.push(value)
+                }
+            }
+            let .Some(bindings) = find_child(file.tree, statement, .Bindings) else { return false }
+            for i in 0..bindings.child_count {
+                let .Some(id) = binding_at(document.resolution, child_at(file, bindings, i).first) else { return false }
+                if !scan.written[id.raw.to_u64()] {
+                    // The last value can be a call that gives more.
+                    scan.values.insert(id.raw, values.get_cloned(i.to_u64()) ?? .Any)
+                }
+            }
+            true
+        }
+        .Function => is_plain_target(mut scan, document, declared_name(file.tree, statement), .Function),
+        .Assign => {
+            let (targets, values) = (first_child(file.tree, statement), last_child(file.tree, statement))
+            if targets.child_count != 1 || values.child_count != 1 { return false }
+            let .Some(value) = plain_value(mut scan, document, first_child(file.tree, values)) else { return false }
+            is_plain_target(mut scan, document, first_child(file.tree, targets), value)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `value` can be assigned to `target`, which is done.
+priv fn is_plain_target(mut scan: PlainScan, document: Document, target: Node, value: PlainValue) -> bool {
+    let file = parsed_file(document)
+    if target.kind == .Name { return true }
+    if !(target.kind is .Member | .Index | .Method) { return false }
+    let .Some(.Table(owner)) = plain_value(mut scan, document, first_child(file.tree, target)) else { return false }
+    let key = last_child(file.tree, target)
+    if scan.tables[owner].is_frozen || scan.tables[owner].has_metatable { return false }
+    if static_key(file, key, target.kind != .Index) is .Some(name) {
+        scan.tables[owner].fields.insert(name, value)
+        return true
+    }
+    let .Some(kind) = plain_value(mut scan, document, key) else { return false }
+    scan.tables[owner].fields.clear()
+    is_plain_key(file, key, kind)
+}
+
+/// Whether a table can have the key. A number that is computed can be none.
+priv fn is_plain_key(file: ParsedFile, key: Node, kind: PlainValue) -> bool {
+    kind is .Boolean | .String | .Function | .Table(_) || bare_value(file.tree, key).kind == .Number
+}
+
+/// What the expression `node` gives, or `.None` if getting it could fail, yield or run code of the module.
+priv fn plain_value(mut scan: PlainScan, document: Document, node: Node) -> Option<PlainValue> {
+    let file = parsed_file(document)
+    match node.kind {
+        .Nil => .Some(.Nil),
+        .Boolean => .Some(.Boolean),
+        .Number => .Some(.Number),
+        .String => .Some(.String),
+        .FunctionExpr => .Some(.Function),
+        .Group | .Cast => plain_value(mut scan, document, first_child(file.tree, node)),
+        .Name => {
+            if target_at(document, node.first)? is .Bound(id) {
+                return .Some(scan.values.lookup(id.raw) ?? .Any)
+            }
+            .Some(if is_plain_library(name_text(file, node.first)) { .Some } else { .Any })
+        }
+        .Member | .Index => {
+            let owner = first_child(file.tree, node)
+            let bare = bare_value(file.tree, owner)
+            if bare.kind == .Name && target_at(document, bare.first) == .Some(.Global) && is_plain_library(name_text(file, bare.first)) {
+                return if node.kind == .Member { .Some(.Any) } else { .None }
+            }
+            let .Table(index) = plain_value(mut scan, document, owner)? else { return .None }
+            if scan.tables[index].has_metatable { return .None }
+            let key = last_child(file.tree, node)
+            if static_key(file, key, node.kind == .Member) is .Some(name) {
+                return .Some(scan.tables[index].fields.lookup(name) ?? .Any)
+            }
+            let _ = plain_value(mut scan, document, key)?
+            .Some(.Any)
+        }
+        .Table => plain_table(mut scan, document, node),
+        .Unary => {
+            let value = plain_value(mut scan, document, first_child(file.tree, node))?
+            match file.tokens[node.first.to_u64()].kind {
+                .ReservedNot => .Some(.Boolean),
+                .Minus if value == .Number => .Some(.Number),
+                .Hash if value == .String => .Some(.Number),
+                _ => .None,
+            }
+        }
+        .Binary => {
+            let left = plain_value(mut scan, document, first_child(file.tree, node))?
+            let right = plain_value(mut scan, document, last_child(file.tree, node))?
+            let both_numbers = left == .Number && right == .Number
+            match operator_of(file, node) {
+                .ReservedAnd | .ReservedOr => .Some(.Any),
+                .Equal | .NotEqual if is_simple(left) || is_simple(right) => .Some(.Boolean),
+                .Less | .Greater | .LessEqual | .GreaterEqual if both_numbers => .Some(.Boolean),
+                .Plus | .Minus | .Star | .Slash | .FloorDiv | .Percent | .Caret if both_numbers => .Some(.Number),
+                .Dot2 if left is .String | .Number && right is .String | .Number => .Some(.String),
+                _ => .None,
+            }
+        }
+        .Call => plain_call(mut scan, document, node),
+        _ => .None,
+    }
+}
+
+/// Whether no operator looks for a metatable.
+priv fn is_simple(value: PlainValue) -> bool {
+    value is .Nil | .Boolean | .Number | .String | .Function
+}
+
+priv fn plain_table(mut scan: PlainScan, document: Document, node: Node) -> Option<PlainValue> {
+    let file = parsed_file(document)
+    let made = PlainTable {}
+    for id in children_of(file.tree, node) {
+        let field = file.tree.nodes[id.to_u64()]
+        let value = plain_value(mut scan, document, last_child(file.tree, field))?
+        if field.child_count != 2 { continue }
+        let key = first_child(file.tree, field)
+        let is_label = file.tokens[field.first.to_u64()].kind != .LBracket
+        if static_key(file, key, is_label) is .Some(name) {
+            made.fields.insert(name, value)
+        } else {
+            let kind = plain_value(mut scan, document, key)?
+            if !is_plain_key(file, key, kind) { return .None }
+            made.fields.clear()
+        }
+    }
+    scan.tables.push(move made)
+    .Some(.Table(scan.tables.len() - 1))
+}
+
+priv fn plain_call(mut scan: PlainScan, document: Document, node: Node) -> Option<PlainValue> {
+    let file = parsed_file(document)
+    let callee = bare_value(file.tree, first_child(file.tree, node))
+    let arguments = last_child(file.tree, node)
+    if callee.kind == .Name && scan.loads.contains(callee.first) {
+        return if arguments.child_count == 1 { .Some(.Some) } else { .None }
+    }
+    if scan.uses[callee.first.to_u64()] != .Runs { return .None }
+    let given: Vec<PlainValue> = []
+    for id in children_of(file.tree, arguments) {
+        given.push(plain_value(mut scan, document, file.tree.nodes[id.to_u64()])?)
+    }
+    if names_global(document, callee, b"print") {
+        return if given.all(is_simple) { .Some(.Any) } else { .None }
+    }
+    let .Table(index) = given.get_cloned(0)? else { return .None }
+    if scan.tables[index].is_frozen || scan.tables[index].has_metatable { return .None }
+    if names_global(document, callee, b"setmetatable") && given.len() == 2 && given[1] is .Table(_) {
+        scan.tables[index].has_metatable = true
+        return .Some(given[0])
+    }
+    let is_freeze = callee.kind == .Member && name_text(file, last_child(file.tree, callee).first) == b"freeze"
+        && names_global(document, first_child(file.tree, callee), b"table")
+    if !is_freeze { return .None }
+    scan.tables[index].is_frozen = true
+    .Some(given[0])
+}

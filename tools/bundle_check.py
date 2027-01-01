@@ -255,6 +255,22 @@ CASES = {
         'b.luau': 'value = 4 return function() return value end'},
     'loadstring': {
         'main.luau': 'value = 1 print(loadstring("return value")(), require("./a"))', 'a.luau': 'return tostring(loadstring("return value")())'},
+    'loadstring that sets globals': {
+        'main.luau': 'print(require("./a"), require("./b"), x)', 'a.luau': 'loadstring("x = 1; print = nil")() return x', 'b.luau': 'return tostring(x) .. tostring(print ~= nil)'},
+    'modules that cannot fail': {
+        'main.luau': 'local first = require("./a").b local count = 0\nprint(first.name, require("./c")) for _ = 1, 2 do count += require("./number") end print(count, require("./number"))\nprint(require("./types"), table.isfrozen(require("./types")), require("./last")()) error("here")',
+        'a.luau': 'print("a") local b = require("./b") b.inner = {} function b.inner.f() return 1 end local t = setmetatable({ b = b }, { __call = print }) return t',
+        'b.luau': 'print("b", 1, nil) local m = { name = "b" .. 1 } m["x"] = not m.name return m',
+        'c.luau': 'local first = { 1, [2] = 2, x = { y = {} } } first.x.y.z = -1 return first.x.y.z', 'number.luau': 'print("number") return 2', 'types.luau': 'print("types") export type T = number',
+        'last.luau': 'local function f() return count, first end return f'},
+    'modules that look like they cannot fail': {
+        'main.luau': 'for _, name in { "e" } do ' + ' '.join(f'print(pcall(function() return require("./{n}") end)) print(pcall(function() return require("./{n}") end))' for n in 'abcdefghijk') + ' end',
+        'a.luau': 'local t = table.freeze({}) t.x = 1 return t', 'b.luau': 'local t = {} t.x.y = 1 return t', 'c.luau': 'local t = { x = 1 } local u = t u.x = nil return -t.x',
+        'd.luau': 'local t = setmetatable({}, { __index = function() error("index") end }) local x = t.x return 1', 'e.luau': 'local x return x', 'f.luau': 'local t = { f = nil } return t.f',
+        'g.luau': 'return 1, 2', 'h.luau': 'return nil', 'i.luau': 'local t = {} t[0 / 0] = 1 return t', 'j.luau': 'local t = setmetatable({}, { __newindex = error }) t.x = 1 return t', 'k.luau': 'return table.freeze(table.freeze({}))'},
+    'modules that can only run where they are': {
+        'main.luau': 'local seen = "main" local function f() return require("./a") end print(f() == f()) local t repeat local n = require("./b") print(n == t) t = n until t print(require("./c")())\nlocal x = print\nrequire("./d").f()\nprint(require("./e").name)',
+        'a.luau': 'return {}', 'b.luau': 'return {}', 'c.luau': 'return function() return seen end', 'd.luau': 'return { f = function() print("f") end }', 'e.luau': 'return { name = require("./g") }', 'g.luau': 'return "g"'},
     '200 locals in a module': {'main.luau': 'print(require("./a"))', 'a.luau': ''.join(f'local n{i} = {i} ' for i in range(199)) + 'return require("./b") + n198', 'b.luau': 'return 1'},
     '260 modules in a row': {'main.luau': 'print(pcall(require, "./m0"))', **{f'm{i}.luau': f'return require("./m{i + 1}") + 1' for i in range(260)}, 'm260.luau': 'return 0'},
     '150 modules in a row': {'main.luau': 'print(require("./m0"))', **{f'm{i}.luau': f'return require("./m{i + 1}") + 1' for i in range(150)}, 'm150.luau': 'return 0'},
@@ -421,8 +437,30 @@ class Graph:
         path = self.path_to(source, target)
         return self.r.choice([f'require("{path}")', f"require '{path}'", f'(require)("{path}")', f'(require :: any)("{path}")'])
 
+    def quiet(self, i, name):
+        """A module of statements that a bundler can follow, of which some fail."""
+        r, known = self.r, ['t']
+        lines = [f'print("> {name}")', 'local t = { n = 1, s = "s", inner = {} }']
+        for _ in range(r.randrange(6)):
+            new, old, key = f'q{len(lines)}', r.choice(known), r.choice(['n', 's', 'inner', 'f', 'gone'])
+            kind = r.randrange(12)
+            if kind < 3 and self.names[i + 1:]:
+                lines.append(f'local {new} = {self.call(name, r.choice(self.names[i + 1:]))}')
+            elif kind < 6:
+                lines.append(r.choice([f'{old}.{key} = {{ n = 2 }}', f'function {old}.{key}() return {old} end', f'{old}["{key}"] = nil', f'{old}.inner.{key} = {old}.{key}', f'{old}[{old}.{key}] = 1']))
+                continue
+            else:
+                lines.append(f'local {new} = ' + r.choice([
+                    f'{old}', f'{old}.{key}', f'{old}.inner', f'setmetatable({{ n = 3 }}, {old})', f'table.freeze({old})', f'{old}.n + 1', f'-{old}.{key}', f'{old}.s .. {old}.{key}',
+                    f'{{ {old}, n = {old}.{key}, inner = {{}} }}', f'not {old}', f'{old}.{key} == nil', f'#{old}.s', f'{old}.{key} or {old}', f'{old}.n < {old}.{key}']))
+            known.append(new)
+        lines.append(f'return {r.choice(known)}' + r.choice(['', '', '', '.n', '.inner', f', {i}']))
+        return '\n'.join(lines) + '\n'
+
     def module(self, i, name):
         r = self.r
+        if i >= 0 and name not in self.exports and r.random() < 0.4:
+            return self.quiet(i, name)
         lines = [f'print("> {name}")']
         exports = name in self.exports
         later = self.names if self.cyclic and r.random() < 0.5 else self.names[i + 1:]

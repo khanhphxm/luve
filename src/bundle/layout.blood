@@ -1,0 +1,139 @@
+namespace luve
+
+/// The most modules in a row whose `require`s are all outside functions for which Luau surely has room, and how
+/// deep modules can be inside each other. Luau has room for about 200 C calls, and its parser for less than that
+/// many functions.
+priv const MAX_PLAIN_DEPTH: u64 = 100
+priv const MAX_INLINE_DEPTH: u64 = 20
+
+/// What the bundle does with each module, and what its loader has to do.
+priv struct BundleLayout {
+    /// What the loader knows each module by, or 0 for those that it does not have.
+    numbers: Vec<u64>,
+    /// The modules that the loader has, by number.
+    listed: Vec<u64> = [],
+    /// Whether a module that the loader has could fail, yield, give no value or need itself.
+    checks: bool = false,
+    /// Whether one could give more or less than one value.
+    counts: bool = false,
+    isolates: bool = false,
+    exports: bool = false,
+    /// Whether code could replace the globals that the loader uses.
+    captures: bool = false,
+    /// Whether code could ask how a module was made.
+    inspects: bool = false,
+}
+
+/// Also replaces the `require`s of the modules that are inlined.
+priv fn plan_bundle(mut modules: Vec<BundledModule>, entry: EntryUse, runtime: BundleRuntime) -> BundleLayout {
+    if runtime == .Lune || !settle_plain(mut modules) {
+        // In Lune other threads go on while a module loads.
+        for i in 0..modules.len() { modules[i].scan.is_plain = false }
+    }
+    let inlined = inline_modules(mut modules, entry)
+    let layout = BundleLayout { numbers: Vec.filled<u64>(modules.len(), 0) }
+    for i in 1..=modules.len() {
+        let index = i % modules.len()
+        if inlined[index] || index == 0 && entry == .Main { continue }
+        layout.listed.push(index)
+        layout.numbers[index] = layout.listed.len()
+        let scan: view BundleScan = modules[index].scan
+        layout.checks = layout.checks || !scan.is_plain
+        layout.counts = layout.counts || !scan.is_plain && !scan.gives_one
+        layout.exports = layout.exports || needs_freeze(scan)
+    }
+    for module in modules {
+        // The modules run from the entry, and would start with its globals.
+        layout.isolates = layout.isolates || module.is_isolated
+        layout.captures = layout.captures || module.scan.globals.takes_environments || module.scan.globals.loads_strings
+            || module.scan.globals.written.any(is_loader_global)
+        layout.inspects = layout.inspects || module.scan.globals.used.contains("debug")
+    }
+    layout
+}
+
+/// Whether the loader has to freeze what the module exports.
+priv fn needs_freeze(scan: BundleScan) -> bool {
+    scan.result == .Exports || scan.result == .Types && !scan.is_plain
+}
+
+priv fn is_loader_global(name: str) -> bool {
+    name is "coroutine" | "error" | "string" | "table" | "type"
+}
+
+/// Leaves only those modules plain that require no others when they run. Returns whether no module needs itself
+/// and none is too deep.
+priv fn settle_plain(mut modules: Vec<BundledModule>) -> bool {
+    if modules.any({ module => module.is_isolated || module.scan.globals.takes_environments || module.scan.globals.loads_strings || module.scan.globals.written.any(is_plain_global) }) {
+        return false
+    }
+    let settled = Vec.filled<bool>(modules.len(), false)
+    let left = modules.len()
+    for _ in 0..MAX_PLAIN_DEPTH {
+        let next: Vec<u64> = []
+        for i in 0..modules.len() {
+            if !settled[i] && !modules[i].scan.sites.any({ site => site.is_eager && !settled[site.target] }) { next.push(i) }
+        }
+        for i in next {
+            settled[i] = true
+            modules[i].scan.is_plain = modules[i].scan.is_plain
+                && !modules[i].scan.sites.any({ site => site.is_eager && !modules[site.target].scan.is_plain })
+        }
+        left -= next.len()
+        if left == 0 { return true }
+    }
+    false
+}
+
+/// The only `require` that loads a module, and the module that has it.
+@derive(Copy)
+priv struct LoneSite {
+    owner: u64,
+    site: BundledSite,
+}
+
+priv fn lone_sites(modules: [BundledModule]) -> Vec<Option<LoneSite>> {
+    let counts = Vec.filled<u64>(modules.len(), 0)
+    let lone: Vec<Option<LoneSite>> = Vec.filled<Option<LoneSite>>(modules.len(), .None)
+    for owner in 0..modules.len() {
+        for site in modules[owner].scan.sites {
+            counts[site.target] += 1
+            lone[site.target] = if counts[site.target] == 1 { .Some(LoneSite { owner, site }) } else { .None }
+        }
+    }
+    lone
+}
+
+/// Puts each plain module that only one `require` loads, and at most once, there. Returns which these are.
+priv fn inline_modules(mut modules: Vec<BundledModule>, entry: EntryUse) -> Vec<bool> {
+    let sites = lone_sites(modules)
+    let inlined = Vec.filled<bool>(modules.len(), false)
+    for i in 1..modules.len() {
+        let .Some(LoneSite { owner, site }) = sites[i] else { continue }
+        // A module that can fail can run again.
+        let runs_once = if owner == 0 { entry == .Main && !modules[0].is_isolated } else { modules[owner].scan.is_plain }
+        if !modules[i].scan.is_plain || !site.is_single || !runs_once || modules[i].label.contains("]") { continue }
+        let (around, depth): (u64, u64) = (owner, 1)
+        let is_free = !takes_names(modules[around], modules[i])
+        // The module that requires another was found before it.
+        while is_free && inlined[around] {
+            let .Some(outer) = sites[around] else { break }
+            around = outer.owner
+            depth += 1
+            is_free = !takes_names(modules[around], modules[i])
+        }
+        if !is_free || depth > MAX_INLINE_DEPTH { continue }
+        inlined[i] = true
+        let edits = std.mem.take(mut modules[owner].scan.edits)
+        edits.retain({ edit => edit.start < site.start || edit.start >= site.end })
+        edits.push(BundleEdit { start: site.start, end: site.end, change: .Inline(i) })
+        edits.sort_by({ a, b => a.start.cmp(b.start) })
+        modules[owner].scan.edits = move edits
+    }
+    inlined
+}
+
+/// Whether a local of `around` has the name of a global that `inner` uses.
+priv fn takes_names(around: BundledModule, inner: BundledModule) -> bool {
+    inner.scan.globals.used.any({ name => around.scan.locals_named.contains(name) })
+}
