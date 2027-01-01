@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Moves random files and folders of a project the way an editor does, and checks that nothing breaks.
 
-usage: moves.py LUVE PROJECT [--moves N] [--seed N] [--rojo ROJO] [--keep]
+usage: moves.py LUVE PROJECT [--moves N] [--seed N] [--rojo ROJO] [--tree PATH] [--keep]
 
 Each round asks the language server what to change, changes that, moves the files and runs 'analyze'. It must find the
 same problems as before, apart from paths. Then the files move back, which must restore every byte. With --rojo, the
-sourcemap is made again after each move. PROJECT itself stays as it is: the work is done on a copy.
+sourcemap is made again after each move. With --tree, the project gets a 'default.project.json' whose tree is PATH.
+PROJECT itself stays as it is: the work is done on a copy.
 Prints each round that differs, and what the server said that it could not do. Exits with 1 if a round differs without
 a word about it.
 """
 import argparse
 import collections
+import json
 import os
 import random
 import re
@@ -149,11 +151,14 @@ def make_moves(root, moves):
 
 
 class Project:
-    def __init__(self, luve, source, rojo):
+    def __init__(self, luve, source, rojo, tree):
         self.luve, self.rojo = luve, rojo
         self.work = os.path.realpath(tempfile.mkdtemp(prefix='luve-moves-'))
         self.root = os.path.join(self.work, 'project')
         shutil.copytree(source, self.root, symlinks=True, ignore=shutil.ignore_patterns('.git'))
+        if tree:
+            with open(os.path.join(self.root, 'default.project.json'), 'w') as file:
+                json.dump({'name': 'moves', 'tree': {'$path': tree}}, file)
         self.map()
         self.notes = []
         self.client = Client(luve, self.root, notified=self.hear)
@@ -223,10 +228,11 @@ def main():
     parser.add_argument('--moves', type=int, default=100)
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--rojo')
+    parser.add_argument('--tree')
     parser.add_argument('--keep', action='store_true')
     options = parser.parse_args()
     random_ = random.Random(options.seed)
-    project = Project(os.path.abspath(options.luve), options.project, options.rojo and os.path.abspath(options.rojo))
+    project = Project(os.path.abspath(options.luve), options.project, options.rojo and os.path.abspath(options.rojo), options.tree)
     root = project.root
     before, first = project.analyze(), snapshot(root)
     refused = 0
