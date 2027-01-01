@@ -250,11 +250,16 @@ priv fn find_sources(mut search: SourceSearch, documents: std.SecureMap<str, Doc
     }
 }
 
+/// How many directories a thread lists at a time. One can be near the top, and then the others have to wait for it.
+priv const LISTED_TOGETHER: u64 = 32
+
 priv struct ListedDirectory {
     listing: KnownListing,
     unnamed: Vec<std.sys.DirEntry>,
     /// `.None` if nothing asks for it either.
     id: Option<std.sys.FileId>,
+    /// The first of the directories in it, by name, as far as they were listed with it.
+    below: Vec<(str, Result<Option<ListedDirectory>, ConfigError>)> = [],
 }
 
 /// What the directory at `index` of `search.pending` holds. `.None` if there is none, as when it was deleted
@@ -263,17 +268,45 @@ priv fn list_pending(search: SourceSearch, mut trail: Trail, index: u64) -> Opti
     needs { std.sys.Fs, ConfigFiles }
     fails { ConfigError }
 {
-    let pending: view PendingDirectory = search.pending[index]
-    let root = search.policies[pending.policy].root.clone()
+    let room = LISTED_TOGETHER
+    list_tree(search, mut trail, search.policies[search.pending[index].policy], search.pending[index], mut room)?
+}
+
+/// `list_pending` for `pending`, and for up to `room` directories in all, those below it. `policy` is that of the
+/// directory above.
+priv fn list_tree(search: SourceSearch, mut trail: Trail, policy: SourcePolicy, pending: PendingDirectory, mut room: u64) -> Option<ListedDirectory>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    room -= 1
+    let root = policy.root.clone()
     let opened = if pending.is_start { open_directory(root, pending.path)? } else { open_on_trail(mut trail, root, pending.path, true)? }
     let .Some(directory) = move opened else { return .None }
-    defer std.sys.Fs.close_quiet(move directory)
+    errdefer std.sys.Fs.close_quiet(move directory)
     let listing = list_directory(directory, pending.path, MAX_SOURCE_ENTRIES - search.entries)?
     let id: Option<std.sys.FileId> = if !search.open_projects.is_empty() && (try std.sys.Fs.stat_fd(directory)) is .Ok(stat) {
         stat.file_id()
     } else { .None }
     let unnamed = listing.unnamed.clone()
-    .Some(ListedDirectory { listing: known_listing(move listing), unnamed, id })
+    let listed = ListedDirectory { listing: known_listing(move listing), unnamed, id }
+    let entries = listed.listing.entries.view_of()
+    // Settings in the directory itself can leave out some of those below.
+    if pending.depth == MAX_SOURCE_DEPTH || room == 0 || search.heeds_settings && may_hold_settings(search.open_projects, id, entries) {
+        std.sys.Fs.close_quiet(move directory)
+        return .Some(move listed)
+    }
+    if pending.is_start { std.sys.Fs.close_quiet(move directory) } else { stay_on_trail(mut trail, pending.path, move directory) }
+    let below: Vec<(str, Result<Option<ListedDirectory>, ConfigError>)> = []
+    for entry in entries {
+        if room == 0 { break }
+        if entry.kind != .Dir || entry.name == ".git" { continue }
+        let path = child_path(pending.path, entry.name)
+        if excludes_directory(policy.project, path) { continue }
+        let next = PendingDirectory { path, policy: pending.policy, depth: pending.depth + 1, is_start: false }
+        below.push((entry.name.clone(), try list_tree(search, mut trail, policy, next, mut room)))
+    }
+    listed.below = move below
+    .Some(move listed)
 }
 
 /// Adds the files in the pending directories, for each of which `level` has the answer of `list_pending`, and
@@ -287,16 +320,25 @@ priv fn add_level(
     let directories = std.mem.take(mut search.pending)
     let at: u64 = 0
     for answer in move level {
-        let pending: view PendingDirectory = directories[at]
+        add_answer(mut search, documents, roots, directories[at], move answer)?
         at += 1
-        match move answer {
-            .Ok(.Some(listed)) => add_listed(mut search, documents, roots, pending, move listed)?,
-            .Ok(.None) => {},
-            .Err(error) => {
-                let goes_on = search.is_lenient || search.keeps_unread && !pending.is_start
-                if !goes_on || error != .Unavailable { fail error }
-                search.unread.push(UnreadPath { path: pending.path.clone(), is_directory: true })
-            }
+    }
+}
+
+priv fn add_answer(
+    mut search: SourceSearch,
+    documents: std.SecureMap<str, Document>,
+    roots: [str],
+    pending: PendingDirectory,
+    move answer: Result<Option<ListedDirectory>, ConfigError>,
+) needs { std.sys.Fs, ConfigFiles } fails { ConfigError, SettingsError } {
+    match move answer {
+        .Ok(.Some(listed)) => add_listed(mut search, documents, roots, pending, move listed)?,
+        .Ok(.None) => {},
+        .Err(error) => {
+            let goes_on = search.is_lenient || search.keeps_unread && !pending.is_start
+            if !goes_on || error != .Unavailable { fail error }
+            search.unread.push(UnreadPath { path: pending.path.clone(), is_directory: true })
         }
     }
 }
@@ -316,13 +358,15 @@ priv fn add_listed(
             is_root = true
         }
     }
-    let entries = listed.listing.entries.view_of()
-    let count = entries.len() + listed.unnamed.len()
+    let ListedDirectory { listing, unnamed, id, below: known } = move listed
+    known.reverse()
+    let entries = listing.entries.view_of()
+    let count = entries.len() + unnamed.len()
     if count > MAX_SOURCE_ENTRIES - search.entries { fail ConfigError.Limit }
     search.entries += count
     let at = pending.policy
     if search.heeds_settings
-        && policy_at(documents, search.open_projects, search.is_lenient, search.policies[at], is_root, listed.id, path, entries)?
+        && policy_at(documents, search.open_projects, search.is_lenient, search.policies[at], is_root, id, path, entries)?
             is .Some(started)
     {
         at = search.policies.len()
@@ -330,7 +374,7 @@ priv fn add_listed(
     }
     note_configured(mut search, path, entries)
     let prefix: view str = if path == "/" { "" } else { path }
-    for entry in listed.unnamed {
+    for entry in unnamed {
         let shown = "$prefix/${entry.name}"
         let is_directory = entry.kind == .Dir
         let policy: view SourcePolicy = search.policies[at]
@@ -363,7 +407,13 @@ priv fn add_listed(
                 fail ConfigError.Limit
             }
             count_path(mut search, below)?
-            search.pending.push(PendingDirectory { path: move below, policy: at, depth: pending.depth + 1, is_start: false })
+            let next = PendingDirectory { path: move below, policy: at, depth: pending.depth + 1, is_start: false }
+            if !known.is_empty() && known[known.len() - 1].0 == entry.name {
+                let .Some((_, answer)) = known.try_pop() else { assert false }
+                add_answer(mut search, documents, roots, next, move answer)?
+            } else {
+                search.pending.push(move next)
+            }
         } else if entry.kind != .Dir {
             search.passed_over += 1
             if entry.kind == .Symlink {
@@ -374,5 +424,5 @@ priv fn add_listed(
             }
         }
     }
-    keep_listing(path, move listed.listing)
+    keep_listing(path, move listing)
 }
