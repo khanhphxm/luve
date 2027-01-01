@@ -36,6 +36,11 @@ Checks beyond the tests. Each takes a `luve` you built, and explains itself with
   ```sh
   python3 tools/moves.py path/to/luve path/to/project
   ```
+- After changing what the language server remembers between requests, edit real projects and compare
+  every answer with a new server and with `luve analyze`. `--latency` measures completion after a keystroke:
+  ```sh
+  python3 tools/oracle.py path/to/luve path/to/project --seeds 200
+  ```
 - After a refactor or merge, also run `tools/check.sh --against OLD_LUVE --projects DIR` on the
   real projects that `tools/corpora.py` builds. Diagnostics have been lost with every test
   passing.

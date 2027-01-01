@@ -26,6 +26,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 PLACE = re.compile(r'(.+?)(?::(\d+):(\d+)(?:-(\d+):(\d+))?)?')
@@ -44,6 +45,7 @@ class Client:
     def __init__(self, binary, folder, capabilities=CAPABILITIES, timeout=60, notified=lambda method, params: None):
         self.folder, self.timeout, self.notified = Path(folder).resolve(), timeout, notified
         self.versions, self.last, self.answers, self.writing = {}, 0, queue.Queue(), threading.Lock()
+        self.sent, self.arrived = [], 0
         self.server = subprocess.Popen([os.path.abspath(binary), 'lsp'], cwd=self.folder, bufsize=0,
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         threading.Thread(target=self._read, daemon=True).start()
@@ -55,7 +57,12 @@ class Client:
         stream = io.BufferedReader(self.server.stdout)
         while header := stream.readline():
             stream.readline()
-            message = json.loads(stream.read(int(header.split(b':')[1])))
+            length = int(header.split(b':')[1])
+            body = stream.read(length)
+            self.arrived = time.perf_counter()
+            if len(body) < length:
+                break
+            message = json.loads(body)
             if 'method' not in message:
                 self.answers.put(message)
                 continue
@@ -69,6 +76,7 @@ class Client:
         body = json.dumps({'jsonrpc': '2.0', **message}).encode()
         # The reader notices as well when the server has ended, and then `request` reports it.
         with self.writing, contextlib.suppress(BrokenPipeError):
+            self.sent.append(time.perf_counter())
             self.server.stdin.write(b'Content-Length: %d\r\n\r\n' % len(body) + body)
 
     def notify(self, method, params):
