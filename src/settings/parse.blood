@@ -22,8 +22,8 @@ priv struct SettingsReader {
 }
 
 /// Reads one settings file. Paths and globs come back as written. Fails with all that is wrong with it.
-priv fn parse_settings(text: [u8], jsonc: bool) -> ProjectFile fails { SettingsError } {
-    let r = SettingsReader { text: std.bytes.Bytes.from_vec(text.to_vec()), json: settings_json(text, jsonc)?, line_starts: [] }
+priv fn parse_settings(text: [u8]) -> ProjectFile fails { SettingsError } {
+    let r = SettingsReader { text: std.bytes.Bytes.from_vec(text.to_vec()), json: settings_json(text)?, line_starts: [] }
     ensure_line_starts(text, mut r.line_starts)
     let p = std.json.Pull.with_surrogates(r.json.clone(), .Reject)
     // `settings_json` has read all of it before.
@@ -47,6 +47,9 @@ priv fn read_document(mut r: SettingsReader, mut p: std.json.Pull) -> ProjectFil
             "extends" => {
                 file.inherits_at = given_place(r, p)
                 file.inherits = read_text(mut r, mut p, key)?
+                if file.inherits is .Some(target) && !target.ends_with(".jsonc") {
+                    complain(mut r, file.inherits_at, "`extends` must be a relative path to a .jsonc file")
+                }
             },
             "overrides" => read_overrides(mut r, mut p, mut file.overrides)?,
             _ => read_key(mut r, mut p, mut file.settings, key, "", "", at, ["extends", "overrides"])?,
@@ -124,24 +127,33 @@ priv fn read_key(
 ) fails { std.json.Bad } {
     let path = joined_key(group, key)
     if setting_index(path) is .Some(index) {
+        if SETTINGS[index].is_global && !at.is_empty() {
+            complain(mut r, place, "`$path` is for the whole project and cannot be in `overrides`; put it at the top level")
+            p.skip_value()?
+            return
+        }
         let where = given_place(r, p)
         let value = read_setting(mut r, mut p, mut patch.places, index, at)?
         patch.places.insert(path.clone(), where)
-        if value is .Some(given) {
-            if SETTINGS[index].is_planned && !is_usual(SETTINGS[index], given) {
-                warn(mut r, where, "`$at$path` is not supported yet and does nothing; the only value that holds is ${SETTINGS[index].usual}")
-            }
-            apply_setting(mut patch, path, given)
-        }
+        if value is .Some(given) { apply_setting(mut patch, path, given) }
         return
     }
     let known = keys_of(path)
     if key.is_empty() || key.contains(".") || known.is_empty() {
         let names = keys_of(group)
         for other in others { names.push(other.clone()) }
-        let likely = likely_name(key, names) ?? setting_elsewhere(key) ?? ""
-        let hint = if likely.is_empty() { "" } else { "; did you mean `$likely`?" }
-        complain(mut r, place, "unknown setting `$key`$hint")
+        complain(mut r, place, if likely_name(key, names) is .Some(near) {
+            "unknown setting `$key`; did you mean `$near`?"
+        } else if group == "lint" && (lint_named(key).is_some() || rule_from_source(key).is_some()) {
+            "`$key` has no options; its severity goes in `diagnostics.severity`"
+        } else if setting_elsewhere(key) is .Some(elsewhere) {
+            "unknown setting `$path`; did you mean `$elsewhere`?"
+        } else { "unknown setting `$key`" })
+        p.skip_value()?
+        return
+    }
+    if group == "lint" && p.peek_kind()? == .Str {
+        complain(mut r, given_place(r, p), "expected an object in `$key`; its severity goes in `diagnostics.severity`")
         p.skip_value()?
         return
     }
@@ -248,7 +260,8 @@ priv fn read_setting(
                 if code.trim().is_empty() {
                     complain(mut r, code_at, "`$name` has an empty diagnostic name")
                 } else if !diagnostic_codes().contains(code) {
-                    let likely = likely_name(code, diagnostic_codes())
+                    let renamed = code_for_source(code)
+                    let likely = if renamed.is_some() { renamed } else { likely_name(code, diagnostic_codes()) }
                     let hint = if likely is .Some(near) { "; did you mean `$near`?" } else { "" }
                     warn(mut r, code_at, "`$code` is not a diagnostic$hint")
                 }
@@ -358,21 +371,17 @@ priv fn stars_in(text: str) -> u64 { text.split("*").len() - 1 }
 priv fn apply_setting(mut patch: SettingsPatch, path: str, value: SettingValue) {
     match value {
         .Text(text) => match path {
-            "roblox.apiVersion" => patch.api_version = .Some(text.clone()),
             "roblox.sourcemap.project" => patch.project = .Some(text.clone()),
-            "roblox.sourcemap.output" => patch.output = .Some(text.clone()),
+            "roblox.sourcemap.path" => patch.output = .Some(text.clone()),
             _ => apply_lint(mut patch, path, value),
         },
         .Choice(index) => match path {
             "environment" => patch.environment = .Some(Environment.of(index)),
             "roblox.securityLevel" => patch.security_level = .Some(SecurityLevel.of(index)),
-            "index.scope" => patch.scope = .Some(IndexScope.of(index)),
             _ => apply_lint(mut patch, path, value),
         },
         .Flag(on) => match path {
             "roblox.strictDataModelTypes" => patch.strict_data_model_types = .Some(on),
-            "roblox.sourcemap.autoGenerate" => patch.auto_generate = .Some(on),
-            "roblox.sourcemap.includeNonScripts" => patch.include_non_scripts = .Some(on),
             _ => apply_lint(mut patch, path, value),
         },
         .Count(count) => match path {
@@ -400,46 +409,37 @@ priv fn apply_lint(mut patch: SettingsPatch, path: str, value: SettingValue) {
     let lint = std.mem.take(mut patch.lint) ?? LintPatch {}
     match value {
         .Text(text) => match path {
-            "diagnostics.lint.unused-variable.ignorePattern" => lint.unused_ignore = .Some(text.clone()),
-            "diagnostics.lint.shadowing.ignorePattern" => lint.shadow_ignore = .Some(text.clone()),
-            "diagnostics.lint.global-usage.ignorePattern" => lint.global_ignore = .Some(text.clone()),
-            "diagnostics.lint.unscoped-variables.ignorePattern" => lint.unscoped_ignore = .Some(text.clone()),
+            "lint.unused-variable.ignorePattern" => lint.unused_ignore = .Some(text.clone()),
+            "lint.shadowing.ignorePattern" => lint.shadow_ignore = .Some(text.clone()),
+            "lint.global-usage.ignorePattern" => lint.global_ignore = .Some(text.clone()),
+            "lint.unscoped-variables.ignorePattern" => lint.unscoped_ignore = .Some(text.clone()),
             _ => assert false,
         },
         .Flag(on) => match path {
-            "diagnostics.lint.empty-if.commentsCount" => lint.empty_if_comments = .Some(on),
-            "diagnostics.lint.empty-loop.commentsCount" => lint.empty_loop_comments = .Some(on),
-            "diagnostics.lint.unused-variable.allowUnusedSelf" => lint.allow_unused_self = .Some(on),
+            "lint.empty-if.commentsCount" => lint.empty_if_comments = .Some(on),
+            "lint.empty-loop.commentsCount" => lint.empty_loop_comments = .Some(on),
+            "lint.unused-parameter.allowUnusedSelf" => lint.allow_unused_self = .Some(on),
             _ => assert false,
         },
         .Choice(index) => {
-            assert path == "diagnostics.lint.multiple-statements.oneLineIf"
+            assert path == "lint.multiple-statements.oneLineIf"
             lint.one_line_if = .Some(OneLineIf.of(index))
         },
         .Count(count) => {
-            assert path == "diagnostics.lint.high-cyclomatic-complexity.maximumComplexity"
+            assert path == "lint.high-cyclomatic-complexity.maximumComplexity"
             lint.max_complexity = .Some(count)
         },
         .List(names) => {
-            assert path == "diagnostics.lint.deprecated.allow"
+            assert path == "lint.deprecated.allow"
             lint.deprecated_allow = .Some(names.clone())
         },
         .Messages(messages) => {
-            assert path == "diagnostics.lint.restricted-module-paths.restrictedPaths"
+            assert path == "lint.restricted-module-paths.restrictedPaths"
             lint.restricted_paths = .Some(messages.clone())
         },
         .Indent(_) | .Levels(_) | .Resolvers(_) => assert false,
     }
     patch.lint = .Some(lint)
-}
-
-/// Whether `value`, one for a setting that is planned, is what holds without it.
-priv fn is_usual(setting: Setting, value: SettingValue) -> bool {
-    match value {
-        .Flag(on) => setting.usual == (if on { "true" } else { "false" }),
-        .Choice(index) => setting.usual == "\"${setting.choices.split("|")[index]}\"",
-        _ => assert false,
-    }
 }
 
 /// The strings of a list, or `.None` if it is not a list. Those with a problem are left out.
