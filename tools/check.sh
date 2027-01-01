@@ -10,13 +10,14 @@ Lune and Lute if they are on the PATH, and the VS Code extension. CI runs this s
 the host can fail there alone. Prints one line for each, and more only
 for what fails.
 
-Usage: tools/check.sh [--only STEPS] [--release BINARY] [--out DIR] [--edit PROJECT]
+Usage: tools/check.sh [--only STEPS] [--release BINARY] [--quick] [--out DIR] [--edit PROJECT]
                       [--against BINARY --projects DIR [--accept CODE]]
 
   --only STEPS      Only run these of: check lint tests tools dev release schema gate depth fuzz bundle extension. CI divides
                     the tests into tests-editor, tests-editor-rest, tests-cli and tests-core. schema and what follows it
                     need 'release' as well, or --release
   --release BINARY  Check this release build, and do not make one
+  --quick           Make the release build without --lto full, which takes about half as long
   --out DIR         Keep the builds 'luve-dev' and 'luve-release', and the output of each step, in DIR
   --edit PROJECT    Also edit this project with tools/oracle.py, and compare what the language server answers
                     with a new one and with analyze. About a minute if it has some hundred files
@@ -33,10 +34,11 @@ END
 
 stop() { echo "check.sh: $1" >&2; exit 2; }
 
-only='check lint tests tools dev release schema gate depth fuzz bundle extension' release='' out='' edit='' against='' projects='' accept=''
+only='check lint tests tools dev release schema gate depth fuzz bundle extension' release='' out='' edit='' against='' projects='' accept='' lto='--lto full'
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) usage; exit 0 ;;
+        --quick) lto=''; shift; continue ;;
         --only | --release | --out | --edit | --against | --projects | --accept) [ $# -gt 1 ] || stop "$1 needs a value" ;;
         *) stop "unknown argument '$1', see --help" ;;
     esac
@@ -175,7 +177,8 @@ build_dev() {
 
 build_release() {
     # With the relative relocations of today's linkers it needs glibc 2.36, and does not start on Ubuntu 22.04 or RHEL 9.
-    BLOOD_NO_RELR=1 BLOOD_CPU=$cpu blood build luve.main --release --lto full -o "$release" && "$release" --version
+    # shellcheck disable=SC2086
+    BLOOD_NO_RELR=1 BLOOD_CPU=$cpu blood build luve.main --release $lto -o "$release" && "$release" --version
 }
 
 run_schema() {
