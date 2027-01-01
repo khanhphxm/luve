@@ -16,6 +16,10 @@ priv struct ShapeGrowth {
     grown: Set<u32> = [],
     /// Tables with writes that the limits left out.
     partial: Set<u32> = [],
+    /// Fields that the source first gives nil, by table and name. Without a name, this is for computed keys.
+    emptied: Set<(u32, Vec<u8>)> = [],
+    /// Whether all other writes are done, so that nil is all that a field gets.
+    last: bool = false,
 }
 
 /// Gives open tables the fields that assignments create. The first write in source order sets the
@@ -29,6 +33,11 @@ priv fn finish_writes(mut facts: Inference, document: project.Document) {
         while work.ready.pop() is .Some(earlier) {
             apply_write(mut facts, document, mut work, earlier.value)
         }
+    }
+    // A nil only says that a field is empty so far, so it gives a type to those that get nothing else.
+    work.last = true
+    for i in 0..facts.writes.len() {
+        if facts.types.store.nodes[facts.writes[i].value.raw.to_u64()] == .Primitive(.Nil) { apply_write(mut facts, document, mut work, i.to_u32()) }
     }
     // A computed read constrains the key even if no write constrains the value. An actual
     // indexed write supplies both, regardless of whether it preceded or followed that read.
@@ -96,7 +105,10 @@ priv fn index_shape(mut facts: Inference, document: project.Document, table: u32
 priv fn add_name(mut facts: Inference, document: project.Document, mut work: ShapeGrowth, table: u32, move name: Vec<u8>, write: ShapeWrite) {
     let value = write.value
     match table_member(mut facts, document, table, name) {
-        .Found(_) => return,
+        .Found(held) => {
+            if !is_prototype(mut facts, document, table) && kinds_differ(mut facts, document, held, value) { open_field(mut facts, document, table, name, held) }
+            return
+        }
         .Waiting(key) => {
             let taken = takes_name(mut facts, document, key, name)
             if taken is .Some(true) { return }
@@ -105,6 +117,8 @@ priv fn add_name(mut facts: Inference, document: project.Document, mut work: Sha
         }
         _ => {}
     }
+    let .Some(held) = later_value(mut facts, document, mut work, table, name, value) else { return }
+    value = held
     let _ = facts.added_names.insert(write.token)
     facts.types.store.tables.append(table.to_u64(), TypeField { key: .Name(write.token), access: .Both, value })
     let slot = MemberSlot { token: write.token, value }
@@ -117,7 +131,18 @@ priv fn add_name(mut facts: Inference, document: project.Document, mut work: Sha
 
 /// Like Luau, only the first key creates an indexer.
 priv fn add_indexer(mut facts: Inference, document: project.Document, mut work: ShapeGrowth, table: u32, key: TypeId, value: TypeId) {
-    if facts.members.tables.get_view(table) is .Some(known) && known.indexer.is_some() { return }
+    let taken: Option<TypeId> = .None
+    if facts.members.tables.get_view(table) is .Some(known) && known.indexer is .Some(indexer) {
+        if indexer.pending.is_some() { return }
+        taken = .Some(indexer.value)
+    }
+    if taken is .Some(first) {
+        if !is_prototype(mut facts, document, table) && kinds_differ(mut facts, document, first, value) { open_indexer(mut facts, table, first) }
+        return
+    }
+    let .Some(held) = later_value(mut facts, document, mut work, table, [], value) else { return }
+    // Removing entries does not say what the others are.
+    let value = if facts.types.store.nodes[held.raw.to_u64()] == .Primitive(.Nil) { primitive_type(mut facts.types.store, .Any) } else { held }
     let source = known_source(mut facts, document, key)
     let number = facts.types.store.nodes[source.raw.to_u64()] == TypeNode.Primitive(.Number)
     let taken = if number { source } else { key }
@@ -128,6 +153,52 @@ priv fn add_indexer(mut facts: Inference, document: project.Document, mut work: 
     if work.indexed.remove(table) is .Some(waiting) {
         for at in waiting { work.ready.push(std.Reverse { value: at }) }
     }
+}
+
+/// Whether `table` is what objects look up names in. A class says what its fields are.
+priv fn is_prototype(mut facts: Inference, document: project.Document, table: u32) -> bool {
+    !(table_member(mut facts, document, table, b"__index") is .Absent)
+}
+
+/// The type for a field that gets `value` and has no type yet, or `.None` while nil is all that it got.
+priv fn later_value(mut facts: Inference, document: project.Document, mut work: ShapeGrowth, table: u32, name: [u8], value: TypeId) -> Option<TypeId> {
+    if work.last { return .Some(value) }
+    if facts.types.store.nodes[value.raw.to_u64()] == .Primitive(.Nil) {
+        let _ = work.emptied.insert((table, name.to_vec()))
+        return .None
+    }
+    if work.emptied.is_empty() || !work.emptied.contains((table, name.to_vec())) { return .Some(value) }
+    // Code that starts with nil often checks the field in ways that inference does not follow, or lets other
+    // functions add to the table that is in it. So only a type that is complete says more than nothing.
+    let source = known_source(mut facts, document, value)
+    match facts.types.store.nodes[source.raw.to_u64()] {
+        .Primitive(.String | .Number | .Boolean | .Thread | .Buffer) | .StringLiteral(_) | .BooleanLiteral(_) | .Extern(_) | .Named(_) => .Some(value),
+        _ => .Some(primitive_type(mut facts.types.store, .Any)),
+    }
+}
+
+/// Lets a field hold anything, as the file gives it two kinds of value.
+priv fn open_field(mut facts: Inference, document: project.Document, table: u32, name: [u8], first: TypeId) {
+    facts.first_types.insert((table, name.to_vec()), first)
+    let fields = facts.types.store.tables.at(table.to_u64()).to_vec()
+    for i in 0..fields.len() {
+        if fields[i].key is .Name(token) && field_name(document, token) is .Some(own) && own.view_of() == name {
+            replace_value(mut facts, table, i, fields[i])
+        }
+    }
+}
+
+priv fn open_indexer(mut facts: Inference, table: u32, first: TypeId) {
+    facts.first_types.insert((table, []), first)
+    let fields = facts.types.store.tables.at(table.to_u64()).to_vec()
+    for i in 0..fields.len() { if fields[i].key is .Index(_) { replace_value(mut facts, table, i, fields[i]) } }
+}
+
+priv fn replace_value(mut facts: Inference, table: u32, slot: u64, field: TypeField) {
+    let any = primitive_type(mut facts.types.store, .Any)
+    facts.types.store.tables.set_item(table.to_u64(), slot, TypeField { key: field.key, access: field.access, value: any })
+    // The next read finds the new value.
+    let _ = facts.members.tables.remove(table)
 }
 
 priv fn note_growth(mut facts: Inference, mut work: ShapeGrowth, table: u32) {
