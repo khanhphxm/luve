@@ -19,10 +19,11 @@ priv struct KnownPath {
     seen: Result<std.sys.Stat, std.sys.IoKind>,
     /// The epoch that `seen` is from.
     epoch: u64,
-    /// The revision that brought what is at the path into being, took it away, or changed its kind.
-    placed: u64,
-    /// The revision that last changed anything about `seen`.
-    changed: u64,
+    /// The revision that brought what is at the path into being, took it away, or changed its kind. 0 if it was
+    /// always as it is, as far as anyone looked.
+    placed: u64 = 0,
+    /// The revision that last changed anything about `seen`, or 0.
+    changed: u64 = 0,
     vouched: Option<Vouch> = .None,
     /// The epoch in which `next_looks` last asked to look here.
     asked: u64 = 0,
@@ -63,6 +64,8 @@ priv struct ProjectMemory {
     era: u64 = 0,
     /// Moves whenever an open document may answer differently for the disk.
     buffers: u64 = 0,
+    /// Moves whenever an open document that may configure something does.
+    settings: u64 = 0,
     /// Whether anything was found by its name alone, which `log` does not tell. See `named_files_changed`.
     named: bool = false,
     /// See `opened_links`. They are from `links_epoch` and `links_buffers`.
@@ -78,10 +81,11 @@ priv struct ProjectMemory {
     limit: u64 = MAX_FACT_BYTES,
     path_limit: u64 = MIN_PATH_LIMIT,
     used: u64 = 0,
-    /// By path, for the files that no client has open. See `learn_symbols`.
-    symbols: Map<str, KnownSymbols> = [],
-    /// How many all of them hold together.
+    /// By path, for the files that no client has open.
+    texts: Map<str, KnownText> = [],
+    /// How many symbols and words all of `texts` have together.
     symbol_count: u64 = 0,
+    word_count: u64 = 0,
 }
 
 /// Answers from `kept` what was asked before in the same epoch, and logs what is asked. It cannot tell
@@ -199,15 +203,16 @@ priv fn vouches(around: KnownPath, vouch: Option<Vouch>) -> bool {
     }
 }
 
-/// Notes that nothing was found at `path` after its folder was looked at in the same epoch. A file system
-/// can keep time so coarsely that a folder changes twice at one time, so it must not have changed lately.
-priv fn vouch_missing(mut memory: ProjectMemory, path: str, folder: str) {
-    let .Some(at) = memory.paths.index_of_opt(path) else { return }
+/// Notes that nothing was found at the path with the index `at` if its folder was looked at before in this epoch. A
+/// file system can keep time so coarsely that a folder changes twice at one time, so it must not have changed lately.
+priv fn vouch_missing(mut memory: ProjectMemory, at: u64) {
+    if memory.began == 0 { return }
+    let folder = std.path.parent(memory.paths.keys_view()[at]) ?? return
     let .Some(above) = memory.paths.index_of_opt(folder) else { return }
-    let .Ok(stat) = memory.paths.values_view()[above].seen else { return }
-    let latest = std.num.max(stat.modified.ns, stat.changed.ns)
-    if memory.began == 0 || latest + QUIET_FOLDER_NS > memory.began { return }
-    if memory.paths.values_view()[at].seen != .Err(.NotFound) { return }
+    let around: view KnownPath = memory.paths.values_view()[above]
+    let .Ok(stat) = around.seen else { return }
+    if around.epoch != memory.epoch || stat.kind != .Dir { return }
+    if std.num.max(stat.modified.ns, stat.changed.ns) + QUIET_FOLDER_NS > memory.began { return }
     let revision = memory.revision
     let paths = memory.paths.values_view_mut()
     paths[at].vouched = .Some(Vouch { folder: above.to_u32(), revision })
@@ -219,6 +224,14 @@ priv fn project_moment() -> Option<(u64, u64)> needs { ConfigFiles } {
     let .Some(memory) = ConfigFiles.memory() else { return .None }
     defer std.sync.Shared.release_mutex(move memory)
     .Some(memory.with_mutex() { mut state => (state[0].epoch, state[0].buffers) })
+}
+
+/// Stays the same for as long as no open document that configures something changes. `.None` if nothing is
+/// remembered.
+priv fn settings_moment() -> Option<u64> needs { ConfigFiles } {
+    let .Some(memory) = ConfigFiles.memory() else { return .None }
+    defer std.sync.Shared.release_mutex(move memory)
+    .Some(memory.with_mutex() { mut state => state[0].settings })
 }
 
 /// A moment in which no file, setting or open document changes, as far as anyone looks. Where imports lead
@@ -270,11 +283,14 @@ priv fn logs_inputs() -> bool needs { ConfigFiles } {
 }
 
 /// To be called when an open document may have come to stand for another file, or for none, and when
-/// one that configures something was edited.
-priv fn buffers_changed() needs { ConfigFiles } {
+/// one that `configures` something was edited.
+priv fn buffers_changed(configures: bool) needs { ConfigFiles } {
     let .Some(memory) = ConfigFiles.memory() else { return }
     defer std.sync.Shared.release_mutex(move memory)
-    memory.with_mutex() { mut state => state[0].buffers += 1 }
+    memory.with_mutex() { mut state =>
+        state[0].buffers += 1
+        if configures { state[0].settings += 1 }
+    }
 }
 
 /// Starts to collect what is looked at, for `end_watch`. `.None` if nobody wants to know.
@@ -339,12 +355,15 @@ priv fn learn_path(mut memory: ProjectMemory, path: str, seen: Result<std.sys.St
         paths[at].epoch = epoch
         if !same { paths[at].changed = revision }
         if !same_kind { paths[at].placed = revision }
+        if !same { paths[at].vouched = .None }
     } else {
         memory.paths.insert(path.clone(), KnownPath {
-            seen, epoch: memory.epoch, placed: memory.revision, changed: memory.revision, is_link: memory.targets.contains(path),
+            seen, epoch: memory.epoch, is_link: memory.targets.contains(path),
         })
     }
-    log_input(mut memory, 2 * (index ?? memory.paths.len() - 1).to_u32())
+    let at = index ?? memory.paths.len() - 1
+    log_input(mut memory, 2 * at.to_u32())
+    if seen == .Err(.NotFound) { vouch_missing(mut memory, at) }
 }
 
 priv fn recall_target(mut memory: ProjectMemory, path: str) -> Option<Result<str, std.sys.IoKind>> {
@@ -444,12 +463,13 @@ priv struct PathDoubt {
 
 /// What to look at next so that all of `inputs`, which are in order, were looked at in this epoch. Nearly all of
 /// them are places where a module could be but is not, and one look at a folder settles all of those in it. So
-/// the folders come first, and what they do not settle only the next time.
-priv fn next_looks(mut memory: ProjectMemory, inputs: [u32]) -> Vec<PathDoubt> {
+/// the folders come first, and what they do not settle only the next time. Gives at most `limit`.
+priv fn next_looks(mut memory: ProjectMemory, inputs: [u32], limit: u64) -> Vec<PathDoubt> {
     let looks: Vec<PathDoubt> = []
     let epoch = memory.epoch
     let last = UNKNOWN_INPUT
     for input in inputs {
+        if looks.len() == limit { break }
         // A path whose contents count is often in the list as a place too.
         if input == UNKNOWN_INPUT || input / 2 == last { continue }
         last = input / 2
@@ -481,7 +501,7 @@ priv fn next_looks(mut memory: ProjectMemory, inputs: [u32]) -> Vec<PathDoubt> {
 /// Looks at all of `inputs` that were not looked at in this epoch. No result matters here: `Known` keeps them.
 priv fn look_again_at(memory: std.sync.Shared<std.sync.Mutex<Vec<ProjectMemory>>>, inputs: [u32]) needs { std.sys.Fs } {
     for _ in 0..2 {
-        let looks = memory.with_mutex() { mut state => next_looks(mut state[0], inputs) }
+        let looks = memory.with_mutex() { mut state => next_looks(mut state[0], inputs, std.u64.MAX) }
         if looks.is_empty() { return }
         for look in looks { look_at(memory, look) }
     }
@@ -505,7 +525,6 @@ priv fn look_at(memory: std.sync.Shared<std.sync.Mutex<Vec<ProjectMemory>>>, dou
         let still = memory.with_mutex() { mut state => is_still_missing(mut state[0], doubt.path, folder) }
         if still { return }
         let _ = (try std.sys.Fs.stat(doubt.path)).is_ok()
-        memory.with_mutex() { mut state => vouch_missing(mut state[0], doubt.path, folder) }
         return
     }
     let _ = (try std.sys.Fs.stat(doubt.path)).is_ok()
@@ -547,6 +566,14 @@ priv fn seen_since(mark: InputMark) -> SeenInputs needs { ConfigFiles } {
     SeenInputs { inputs, revision: mark.revision, era: mark.era, known: true }
 }
 
+/// Adds what the next part of an answer came from to `seen`.
+priv fn add_seen(mut seen: SeenInputs, move more: SeenInputs) {
+    if seen.known { seen.inputs.append_move(move more.inputs) } else { seen = move more }
+}
+
+/// `seen_since` for an answer that failed.
+priv fn unmark_inputs(mark: InputMark) needs { ConfigFiles } { let _ = seen_since(mark) }
+
 /// The files whose contents changed since the answer that came from `seen`. `.None` if anything else
 /// did, or if that cannot be told.
 priv fn changed_files(documents: std.SecureMap<str, Document>, seen: SeenInputs) -> Option<Vec<str>>
@@ -556,8 +583,14 @@ priv fn changed_files(documents: std.SecureMap<str, Document>, seen: SeenInputs)
     let .Some(memory) = ConfigFiles.memory() else { return .None }
     defer std.sync.Shared.release_mutex(move memory)
     let _ = opened_links(documents)
-    if memory.with_mutex({ mut state => state[0].era }) == seen.era { look_again_at(memory, seen.inputs) }
+    if memory.with_mutex({ mut state => state[0].era }) != seen.era { return .None }
+    look_again_at(memory, seen.inputs)
     memory.with_mutex() { mut state => if state[0].era == seen.era { changed_since(state[0], seen) } else { .None } }
+}
+
+/// Whether what was seen is a folder of a file system that does not say when one changed.
+priv fn is_timeless(seen: Result<std.sys.Stat, std.sys.IoKind>) -> bool {
+    seen is .Ok(stat) && stat.kind == .Dir && stat.modified.ns == 0
 }
 
 priv fn changed_since(memory: ProjectMemory, seen: SeenInputs) -> Option<Vec<str>> {
@@ -567,7 +600,7 @@ priv fn changed_since(memory: ProjectMemory, seen: SeenInputs) -> Option<Vec<str
         let at = (input / 2).to_u64()
         let known: view KnownPath = memory.paths.values_view()[at]
         if known.epoch != memory.epoch || known.placed > seen.revision { return .None }
-        if input % 2 == 1 && known.changed > seen.revision { changed.push(memory.paths.keys_view()[at].clone()) }
+        if input % 2 == 1 && (known.changed > seen.revision || is_timeless(known.seen)) { changed.push(memory.paths.keys_view()[at].clone()) }
     }
     .Some(changed)
 }

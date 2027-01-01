@@ -1,0 +1,105 @@
+namespace luve
+
+/// How many messages are handled in a row before something else gets a turn.
+priv const MESSAGES_IN_A_ROW: u64 = 64
+
+/// How often a turn that a message waits for asks for one before it gives way.
+priv const LOOKS_IN_A_TURN: u64 = 32
+
+/// How many turns in a row can go to what matters more.
+priv const TURNS_IN_A_ROW: u64 = 16
+
+/// How many turns went to others since these had one, while they had something to do.
+@derive(Copy)
+priv struct PassedTurns {
+    searches: u64 = 0,
+    project: u64 = 0,
+}
+
+/// Counts a turn for what `waits`, and returns whether it is time that it had its own.
+priv fn is_overdue(mut passed: u64, waits: bool) -> bool {
+    passed = if waits { passed + 1 } else { 0 }
+    passed > TURNS_IN_A_ROW
+}
+
+/// Does one piece of what is left to do, and returns whether there is more to do now. This is the order of what matters:
+/// 1. Messages, as `serve_polling` only calls this when there are none: edits, and what the editor waits for.
+/// 2. Diagnostics of single documents, those that were asked for first.
+/// 3. Searches, the oldest first.
+/// 4. The diagnostics of the whole project.
+/// What comes later still gets one turn in so many. `input_ready` tells whether a message waits for this to end.
+priv fn background_step(
+    mut server: Server, mut header: std.bytes.Bytes, mut out: std.bytes.Bytes, input_ready: () -> bool,
+) -> bool
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, FileWorkers, std.sys.Clock, ConfigFiles }
+    fails { std.sys.IoError }
+{
+    if server.phase != .Running { return false }
+    let is_search_due = is_overdue(mut server.passed.searches, !server.searches.is_empty())
+    let is_project_due = is_overdue(mut server.passed.project, pull_due(server) == .Some(0))
+    let is_any_due = is_search_due || is_project_due
+    if !is_any_due && !server.reports.asked.is_empty() {
+        answer_asked(mut server, mut out, input_ready)
+        write_frame(mut header, mut out)?
+        return true
+    }
+    note_edit(mut server.reports)
+    refresh_settings(mut server, mut header)?
+    if !is_any_due && !server.reports.unpublished.is_empty() {
+        publish_next(mut server, input_ready)
+        write_frame(mut header, mut server.outbox.publication)?
+        return true
+    }
+    if !server.searches.is_empty() && !is_project_due {
+        server.passed.searches = 0
+        advance_open_search(mut server, mut out)
+        write_frame(mut header, mut server.outbox.warning)?
+        write_frame(mut header, mut out)?
+        return true
+    }
+    compare_reports(mut server, input_ready)
+    if !is_project_due && (!server.reports.unpublished.is_empty() || !server.reports.compared) { return true }
+    refresh_configs(mut server, mut header)?
+    if server.reports.outdated { request_refresh(mut server, mut header)? }
+    if pull_due(server) == .Some(0) {
+        server.passed.project = 0
+        advance_pull(mut server, mut out, input_ready)
+        write_frame(mut header, mut out)?
+        return true
+    }
+    server.types.retired = .None
+    // Not between two files, as the next one may need the same modules.
+    trim_interfaces(mut server.types.solved, server.project.documents)
+    false
+}
+
+/// A `background_step` although messages wait, for as long as it takes to get on with something.
+priv fn take_overdue_turn(mut server: Server, mut header: std.bytes.Bytes, mut out: std.bytes.Bytes, input_ready: () -> bool)
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, FileWorkers, std.sys.Clock, ConfigFiles }
+    fails { std.sys.IoError }
+{
+    let looks: u64 = 0
+    let _ = background_step(mut server, mut header, mut out, { =>
+        looks += 1
+        looks > LOOKS_IN_A_TURN && input_ready()
+    })?
+}
+
+/// Answers every request that is still open before the server ends.
+priv fn finish_requests(mut server: Server, mut header: std.bytes.Bytes)
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Fs, FileWorkers, ConfigFiles }
+    fails { std.sys.IoError }
+{
+    let out = std.bytes.Bytes.new()
+    while !server.reports.asked.is_empty() {
+        answer_asked(mut server, mut out, { => false })
+        write_frame(mut header, mut out)?
+    }
+    while !server.searches.is_empty() {
+        advance_open_search(mut server, mut out)
+        write_frame(mut header, mut server.outbox.warning)?
+        write_frame(mut header, mut out)?
+    }
+    end_pull(mut server.reports.pull, .None, server_cancelled("the server is shutting down"), mut out)
+    write_frame(mut header, mut out)?
+}

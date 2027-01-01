@@ -1,0 +1,187 @@
+namespace luve
+
+priv const MODULE: str = "file:///w/Module.luau"
+
+/// How many files use the module, so that a search takes several steps.
+priv const USES: u64 = 200
+
+priv fn find_references(id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"$MODULE\"},\"position\":{\"line\":0,\"character\":9},\"context\":$WITH_DECLARATION}}"
+}
+
+priv fn cancel(id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":$id}}"
+}
+
+/// What a message sent back is: its method, or its id with an error code or how much it lists.
+priv fn outline_of(body: str) -> str fails { std.json.Bad } {
+    let message = std.json.Cursor.new(std.bytes.of_str(body))
+    if message.get_field("method")? is .Some(method) {
+        return method.as_str()?
+    }
+    let id = message.field("id")?
+    let line = if id.kind()? == .Str { "'${id.as_str()?}'" } else { "${id.as_u64()?}" }
+    if message.get_field("error")? is .Some(error) {
+        line.push(" failed ${error.field("code")?.as_i64()?}")
+        return line
+    }
+    let result = message.field("result")?
+    if result.kind()? == .Array {
+        let count: u64 = 0
+        while result.next_elem()?.is_some() {
+            count += 1
+        }
+        line.push(" lists $count")
+    }
+    line
+}
+
+/// Serves `queued`, which arrives in one read once the module is open. Then each look for more input
+/// finds the next of `arriving`, where an empty one means none yet, and in the end a closed input.
+/// Returns what is sent after the reply to `initialize`, less what is published, and the exit status.
+priv fn session(queued: str, arriving: [str], capabilities: str = "{}") -> (Vec<str>, u8) fails { FrameError, std.Malformed, std.sys.IoError } {
+    provide { std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } { run_session(queued, arriving, capabilities)? }
+}
+
+priv fn run_session(queued: str, arriving: [str], capabilities: str) -> (Vec<str>, u8)
+    needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { FrameError, std.Malformed, std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all("/w")?
+    for i in 0..USES {
+        std.sys.write_text("/w/Use$i.luau", "local M = require(\"./Module\")\nM.go()")?
+    }
+    std.sys.Stdio.Capture.feed_text(framed([
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"workspaceFolders\":[{\"uri\":\"file:///w\",\"name\":\"w\"}],\"capabilities\":$capabilities}}",
+        did_open(MODULE, 1, "return { go = 1 }"),
+    ]))
+    std.sys.Stdio.Capture.feed_text(queued)
+    let next: u64 = 0
+    let status = provide { std.sys.Clock.Fixed, FileWorkers.Inline } { serve_polling("", { =>
+        if next < arriving.len() {
+            std.sys.Stdio.Capture.feed_text(arriving[next])
+            next += 1
+            !arriving[next - 1].is_empty()
+        } else {
+            true
+        }
+    }, { _ => true }, { _ => .Ended([]) }) }
+    let r = frame_reader()
+    feed(mut r, std.sys.Stdio.Capture.stdout_bytes())
+    let sent = bodies(mut r)?
+    sent.retain() { body => !body.contains("publishDiagnostics") }
+    (sent.slice(1, sent.len()), status)
+}
+
+priv fn outlines(sent: [str]) -> Vec<str> fails { std.json.Bad } {
+    let lines: Vec<str> = []
+    for body in sent {
+        lines.push(outline_of(body)?)
+    }
+    lines
+}
+
+test "a cancellation ends the search it names, and what else is asked meanwhile is answered first" {
+    let symbols = request_for(9, "documentSymbol", MODULE)
+    let shutdown = r#"{"jsonrpc":"2.0","id":8,"method":"shutdown"}"#
+    let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#
+    let as_request = r#"{"jsonrpc":"2.0","id":7,"method":"$/cancelRequest","params":{"id":2}}"#
+    let cases: Vec<(Vec<str>, Vec<str>)> = [
+        ([find_references("2"), symbols.clone(), cancel("2")], ["9 lists 1", "2 failed -32800"]),
+        ([find_references("\"2\""), cancel("2"), cancel(r#""\u0032""#)], ["'2' failed -32800"]),
+        ([find_references("2"), cancel("\"2\""), cancel("3"), cancel("null"), cancel("2.5")], ["2 lists ${USES + 1}"]),
+        ([cancel("2"), find_references("2")], ["2 lists ${USES + 1}"]),
+        ([find_references("2"), as_request], ["7 failed -32601", "2 lists ${USES + 1}"]),
+        ([find_references("2"), find_references("3"), cancel("3")], ["3 failed -32800", "2 lists ${USES + 1}"]),
+        ([find_references("2"), shutdown, exit, cancel("2")], ["2 lists ${USES + 1}", "8"]),
+    ]
+    for (messages, want) in cases {
+        let (sent, _) = session(framed(messages), [])?
+        assert outlines(sent)? == want
+    }
+}
+
+test "a search makes way for what arrives while it runs, in pieces or not, and stops when cancelled" {
+    let late = framed([request_for(3, "documentSymbol", MODULE), cancel("2")])
+    let cut = late.find("cancelRequest")?
+    for steps in [1u64, 4] {
+        let arriving = Vec.filled<str>(steps, "")
+        arriving.append_move([late[..cut].clone(), "", late[cut..].clone()])
+        let (sent, _) = session(framed([find_references("2")]), arriving)?
+        assert outlines(sent)? == ["3 lists 1", "2 failed -32800"]
+    }
+}
+
+test "an edit while a search runs moves what it looks for, and ends it if that was edited" {
+    let moved = did_change(MODULE, 2, "-- first\\nreturn { go = 1 }")
+    for steps in [0u64, 1, 4] {
+        for (edit, want) in [(moved.clone(), "2 lists ${USES + 1}"), (did_change(MODULE, 2, "return { other = 1 }"), "2 failed -32801")] {
+            let arriving = Vec.filled<str>(steps, "")
+            arriving.push(framed([edit.clone()]))
+            let (sent, _) = session(framed([find_references("2")]), arriving)?
+            sent.retain() { body => !body.contains("window/showMessage") }
+            assert outlines(sent)? == [want.clone()]
+            if want.contains("lists") { assert sent[0].contains(r#""uri":"file:///w/Module.luau","range":{"start":{"line":1,"#) }
+        }
+    }
+}
+
+test "a malformed frame behind a search is reported after the messages before it" {
+    let input = framed([find_references("2"), request_for(3, "documentSymbol", MODULE)])
+    input.push("Content-Length: x\r\n\r\n${framed([cancel("2")])}")
+    let (sent, status) = session(input, [])?
+    assert outlines(sent)? == ["3 lists 1", "2 lists ${USES + 1}"]
+    assert status == 1
+}
+
+/// What a client can do that asks for diagnostics.
+priv const PULLS: str = "{\"textDocument\":{\"diagnostic\":{}}}"
+
+priv fn ask_project(id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"workspace/diagnostic\",\"params\":{\"previousResultIds\":[]}}"
+}
+
+priv fn ask_module(id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"textDocument/diagnostic\",\"params\":{\"textDocument\":{\"uri\":\"$MODULE\"}}}"
+}
+
+test "what was asked for last but matters most is answered first" {
+    let messages = [
+        ask_project("2"), find_references("3"),
+        ask_module("4"), request_for(5, "documentSymbol", MODULE),
+    ]
+    let idle = Vec.filled<str>(4_000, "")
+    let (sent, _) = session(framed(messages), idle, PULLS)?
+    assert outlines(sent)? == ["5 lists 1", "4", "3 lists ${USES + 1}", "2"]
+}
+
+test "a search is answered although messages never stop to arrive" {
+    let arriving = [framed([request_for(i + 10, "documentSymbol", MODULE)]) for i in 0..2_000]
+    let (sent, _) = session(framed([find_references("2")]), arriving)?
+    let lines = outlines(sent)?
+    assert lines.len() == 2_001
+    assert lines.find_index({ line => line.starts_with("2 ") }) is .Some(at) && at < 1_500
+}
+
+test "each request gets one answer, wherever it is cancelled and the server is shut down" {
+    let shutdown = r#"{"jsonrpc":"2.0","id":9,"method":"shutdown"}"#
+    let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#
+    for steps in [0u64, 1, 2, 3, 7] {
+        let endings: Vec<Vec<str>> = [[shutdown.clone(), exit.clone()], [exit.clone()], []]
+        for ending in endings {
+            for target in ["2", "3", "4", "5"] {
+                let arriving = Vec.filled<str>(steps, "")
+                let last: Vec<str> = [cancel(target), cancel(target)]
+                last.append_move(ending.clone())
+                arriving.push(framed(last))
+                let (sent, _) = session(framed([ask_project("2"), find_references("3"), ask_module("4"), find_references("5")]), arriving, PULLS)?
+                let ids: Vec<str> = []
+                for line in outlines(sent)? { ids.push(line[..1].clone()) }
+                ids.sort()
+                let want: Vec<str> = ["2", "3", "4", "5"]
+                if ending.len() == 2 { want.push("9") }
+                assert ids == want
+            }
+        }
+    }
+}

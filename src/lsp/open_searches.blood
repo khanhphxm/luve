@@ -1,0 +1,212 @@
+namespace luve
+
+/// LSP `RequestCancelled`.
+priv const REQUEST_CANCELLED: i32 = -32800
+
+/// A request whose answer can lie in any file of the workspace. The server takes one step of it at a time
+/// while no message waits, so nothing else that is asked meanwhile waits for it.
+priv struct OpenSearch {
+    id: jsonrpc.Id,
+    asked: SearchRequest,
+    stage: SearchStage = .Waiting,
+    /// Which files there are, as far as that is known.
+    listing: Option<OpenListing> = .None,
+}
+
+/// What a search needs to start, and to start again once a document changed.
+priv enum SearchRequest {
+    References(NavigationParams, u64),
+    Rename(RenameParams, u64),
+    Workspace(WorkspaceRequest, Vec<u8>),
+    Moves(Vec<u8>),
+}
+
+priv enum SearchStage {
+    Waiting,
+    /// With the answer as far as it is written.
+    Running(PendingSearch, std.json.Writer),
+    /// Sent with the next step: what came in with the last files may still cancel it.
+    Found(std.bytes.Bytes),
+    Failed(jsonrpc.RpcError),
+}
+
+priv fn open_search(mut server: Server, id: jsonrpc.Id, move asked: SearchRequest) {
+    server.searches.push(OpenSearch { id: id.clone(), asked: move asked })
+}
+
+/// Ends the search that `target` names. Returns whether it was still open.
+priv fn cancel_search(mut server: Server, target: jsonrpc.Id, mut out: std.bytes.Bytes) -> bool {
+    let .Some(at) = server.searches.find_index { open => open.id == target } else { return false }
+    let _ = server.searches.try_remove(at)
+    jsonrpc.encode_error_into(target, jsonrpc.RpcError.new(REQUEST_CANCELLED, "request cancelled"), mut out)
+    true
+}
+
+/// To be called when an open document, the folders or Studio's instances changed. What a search found so far
+/// may no longer fit together, so it starts again. A rename ends instead, as the user saw another text.
+priv fn restart_searches(mut server: Server) {
+    for open in mut server.searches {
+        if open.stage is .Failed(_) { continue }
+        let begun = std.mem.replace(mut open.stage, if open.asked is .Rename(_, _) { .Failed(modified_error()) } else { .Waiting })
+        if move begun is .Running(.References(search), _) { keep_search(mut search, mut server.project) }
+    }
+}
+
+/// `restart_searches` for something on disk. Only a rename cares: whatever else searches looks at each file when
+/// its turn comes.
+priv fn end_renames(mut server: Server) {
+    for open in mut server.searches {
+        if open.asked is .Rename(_, _) { open.stage = .Failed(modified_error()) }
+    }
+}
+
+/// The text of the document at `uri`, if a search for what stands in it is open.
+priv fn searched_text(server: Server, uri: str) -> Option<std.bytes.Bytes> {
+    let is_searched = server.searches.any() { open => open.asked is .References(request, _) && request.uri == uri }
+    if !is_searched { return .None }
+    .Some(server.project.documents.get_view_str(uri)?.text.clone())
+}
+
+/// Has the searches for what stands in the document at `uri` look for it where an edit to `before` moved it.
+priv fn follow_edit(mut server: Server, uri: str, before: std.bytes.Bytes) {
+    let .Some(after) = document_text(server.project.documents, uri) else { return }
+    for open in mut server.searches {
+        let .References(request, offset) = open.asked else { continue }
+        if request.uri != uri { continue }
+        if moved_offset(before, after, offset) is .Some(place) {
+            open.asked = .References(request.clone(), place)
+        } else {
+            open.stage = .Failed(jsonrpc.RpcError.new(CONTENT_MODIFIED, "What the references were asked of was edited."))
+        }
+    }
+}
+
+/// Where the word at `offset` of `before` is in `after`, which differs in one place. `.None` if that is the word.
+priv fn moved_offset(before: [u8], after: [u8], offset: u64) -> Option<u64> {
+    let shorter = std.num.min(before.len(), after.len())
+    let same: u64 = 0
+    while same < shorter && before[same] == after[same] { same += 1 }
+    let tail: u64 = 0
+    while tail < shorter - same && before[before.len() - tail - 1] == after[after.len() - tail - 1] { tail += 1 }
+    let place = if offset <= same { offset } else if before.len() - offset <= tail { after.len() - (before.len() - offset) } else { return .None }
+    if edited_word(before, offset) == edited_word(after, place) { .Some(place) } else { .None }
+}
+
+priv fn edited_word(text: [u8], offset: u64) -> [u8] from { text } {
+    let from = offset
+    while from > 0 && is_word_byte(text[from - 1]) { from -= 1 }
+    let to = offset
+    while to < text.len() && is_word_byte(text[to]) { to += 1 }
+    text[from..to]
+}
+
+/// Takes the oldest search one step further. Writes the answer to `out` once it is complete.
+priv fn advance_open_search(mut server: Server, mut out: std.bytes.Bytes)
+    needs { std.sys.Random, std.sys.Fs, FileWorkers, ConfigFiles }
+{
+    let .Some(open) = server.searches.try_remove(0) else { return }
+    let OpenSearch { id, asked, stage, listing } = move open
+    let next: SearchStage = match move stage {
+        .Found(answer) => {
+            out = move answer
+            return
+        },
+        .Failed(error) => {
+            jsonrpc.encode_error_into(id, error, mut out)
+            return
+        },
+        .Waiting => match try start_search_for(mut server, mut listing, id, asked) {
+            .Ok(started) => started,
+            .Err(error) => .Failed(error),
+        },
+        .Running(search, w) => match try step_search(mut server, mut listing, move search, move w) {
+            .Ok(reached) => reached,
+            .Err(error) => .Failed(error),
+        },
+    }
+    // Clients often hide the error of a failed request, which then looks like there are no references.
+    if next is .Failed(error) && asked is .References(_, _) { encode_search_warning(error.message, mut server.outbox.warning) }
+    server.searches.insert(0, OpenSearch { id, asked, stage: move next, listing }) catch { std.NotFound { .. } => assert false }
+}
+
+/// `.Waiting` if it has to be called again first.
+priv fn start_search_for(mut server: Server, mut listing: Option<OpenListing>, id: jsonrpc.Id, asked: SearchRequest) -> SearchStage
+    needs { std.sys.Random, std.sys.Fs, FileWorkers, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let needs_all = asked is .Moves(_) || asked is .Workspace(kind, _) && kind != .Outgoing
+    if needs_all && !advance_listing(mut listing, mut server.project, !(asked is .Moves(_)), false) { return .Waiting }
+    let found: Option<PendingSearch> = match asked {
+        .References(request, offset) => {
+            let _ = requested_document(mut server.project.documents, request.uri)?
+            let answers = server.project.uses.answers.view_of()
+            if !answers.is_empty() && !look_together(answers[answers.len() - 1].seen) { return .Waiting }
+            start_workspace_search(mut server.project, request, offset)?.map { move search => PendingSearch.References(move search) }
+        },
+        .Rename(request, offset) => start_workspace_rename(mut server, request, offset)?.map { move search => PendingSearch.References(move search) },
+        .Workspace(kind, params) => {
+            let job = start_job(mut server.project, kind, params)?
+            // An editor asks again with every letter.
+            if job.unread != server.outbox.unread {
+                server.outbox.unread = job.unread.clone()
+                encode_unread_warning(job.unread, mut server.outbox.warning)
+            }
+            .Some(.Workspace(move job))
+        },
+        .Moves(params) => .Some(.Moves(start_moves(mut server, params)?)),
+    }
+    let .Some(search) = move found else {
+        let nothing = std.bytes.Bytes.new()
+        jsonrpc.encode_result_null_into(id, mut nothing)
+        return .Found(move nothing)
+    }
+    let w = begin_result(id, std.bytes.Bytes.new())
+    if asked is .Rename(_, _) {
+        w.begin_object()
+        w.key("documentChanges")
+    }
+    if !(asked is .Moves(_)) { w.begin_array() }
+    .Running(move search, move w)
+}
+
+priv fn step_search(mut server: Server, mut listing: Option<OpenListing>, move search: PendingSearch, move w: std.json.Writer) -> SearchStage
+    needs { std.sys.Random, std.sys.Fs, FileWorkers, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    match move search {
+        .References(files) => {
+            if !advance_search(mut files, mut listing, mut server.project, mut w)? { return .Running(.References(move files), move w) }
+            encode_unread_warning(files.unread, mut server.outbox.warning)
+            w.end_array()
+            if files.rename.is_some() { w.end_object() }
+        },
+        .Workspace(job) => {
+            let done = advance_job(mut job, mut server, mut w)?
+            check_response_size(w, 3)?
+            if !done { return .Running(.Workspace(move job), move w) }
+            w.end_array()
+        },
+        .Moves(job) => {
+            if !advance_moves(mut job, mut server.project) { return .Running(.Moves(move job), move w) }
+            let files = finish_moves(mut job, mut server.project) catch {
+                std.sys.IoError { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "system random source failed"),
+            }
+            write_moves(mut w, files, server.client.document_changes)?
+            write_move_notes(server.project.roots, job.notes, mut server.outbox.warning)
+        },
+    }
+    w.end_object()
+    .Found(std.json.Writer.finish_bytes(move w))
+}
+
+priv fn cancelled_id(params: [u8]) -> Option<jsonrpc.Id> fails { std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(params, .Reject)
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "id") {
+            return read_id(mut p)?
+        }
+        p.skip_value()?
+    }
+    .None
+}

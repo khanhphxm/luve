@@ -1,0 +1,181 @@
+namespace luve
+
+/// How many listings to keep: with the settings, without them, with those that can be used, and of the user's own files.
+priv const MAX_LISTINGS: u64 = 4
+
+/// How many directories to list before looking for a message, each with up to `LISTED_TOGETHER` below it.
+priv const DIRECTORIES_PER_STEP: u64 = 32
+
+/// A listing that is being made, with what it came from so far.
+priv struct OpenListing {
+    heeds_settings: bool,
+    forgives_settings: bool,
+    only_own: bool,
+    roots: Vec<str>,
+    settings: Option<u64>,
+    seen: SeenInputs = SeenInputs {},
+    walk: SourceWalk,
+}
+
+priv fn open_listing(project: Project, heeds_settings: bool, forgives_settings: bool, only_own: bool = false) -> OpenListing needs { std.sys.Fs, ConfigFiles } {
+    let walk = begin_walk(project.documents, project.roots, heeds_settings, forgives_settings, true, only_own)
+    OpenListing { heeds_settings, forgives_settings, only_own, roots: project.roots.clone(), settings: settings_moment(), walk }
+}
+
+/// The index in `project.listings` of what `search_sources` finds with these settings. The disk is only searched
+/// again if something in it changed.
+priv fn list_sources(mut project: Project, heeds_settings: bool, forgives_settings: bool, only_own: bool = false) -> u64
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError, SettingsError }
+{
+    if known_sources(mut project, heeds_settings, forgives_settings, only_own) is .Some(at) { return at }
+    let listing = open_listing(project, heeds_settings, forgives_settings, only_own)
+    let trail = Trail {}
+    defer leave_trail(mut trail)
+    loop {
+        let mark = mark_inputs()
+        errdefer unmark_inputs(mark)
+        if !has_pending(mut listing.walk) {
+            add_seen(mut listing.seen, seen_since(mark))
+            break
+        }
+        let level = [try list_pending(listing.walk.search, mut trail, i) for i in 0..listing.walk.search.pending.len()]
+        let directories = std.mem.take(mut listing.walk.search.pending)
+        add_level(mut listing.walk.search, project.documents, listing.walk.roots, directories, move level)?
+        add_seen(mut listing.seen, seen_since(mark))
+    }
+    keep_sources(mut project, move listing)
+}
+
+/// Does a part of `list_sources`, on several threads. `open` is what was listed so far. Returns true once nothing is left
+/// to do but to ask `list_sources`, which then knows the answer, or finds again what went wrong.
+priv fn advance_listing(mut open: Option<OpenListing>, mut project: Project, heeds_settings: bool, forgives_settings: bool, only_own: bool = false) -> bool
+    needs { std.sys.Fs, FileWorkers, ConfigFiles }
+{
+    let begun = std.mem.take(mut open)
+    let listing = if move begun is .Some(found) && found.settings == settings_moment() && found.roots == project.roots { move found } else {
+        let at = project.listings.find_index({ known => known.heeds_settings == heeds_settings && known.forgives_settings == forgives_settings && known.only_own == only_own })
+        if at is .Some(index) && !look_together(project.listings[index].seen) { return false }
+        if known_sources(mut project, heeds_settings, forgives_settings, only_own).is_some() { return true }
+        open_listing(project, heeds_settings, forgives_settings, only_own)
+    }
+    let mark = mark_inputs()
+    if !has_pending(mut listing.walk) {
+        add_seen(mut listing.seen, seen_since(mark))
+        let _ = keep_sources(mut project, move listing)
+        return true
+    }
+    let rest = set_aside(mut listing.walk.search, DIRECTORIES_PER_STEP)
+    let level = FileWorkers.list(listing.walk.search)
+    let directories = std.mem.take(mut listing.walk.search.pending)
+    let added: Option<()> = try add_level(mut listing.walk.search, project.documents, listing.walk.roots, directories, move level)
+    let seen = seen_since(mark)
+    if added.is_none() { return true }
+    add_seen(mut listing.seen, move seen)
+    listing.walk.search.pending.append_move(move rest)
+    open = .Some(move listing)
+    false
+}
+
+/// What `list_sources` looks for, if it is known and still holds.
+priv fn known_sources(mut project: Project, heeds_settings: bool, forgives_settings: bool, only_own: bool = false) -> Option<u64> needs { std.sys.Fs, ConfigFiles } {
+    let found = project.listings.find_index() { listing =>
+        listing.heeds_settings == heeds_settings && listing.forgives_settings == forgives_settings && listing.only_own == only_own
+    }
+    let .Some(at) = found else { return .None }
+    let listing: view KnownSources = project.listings[at]
+    if settings_moment() == .Some(listing.settings) && listing.roots == project.roots
+        && changed_files(project.documents, listing.seen) is .Some(changed) && changed.is_empty()
+    {
+        see_again(listing.seen)
+        return .Some(at)
+    }
+    .None
+}
+
+priv fn keep_sources(mut project: Project, move listing: OpenListing) -> u64 needs { ConfigFiles } {
+    let OpenListing { heeds_settings, forgives_settings, only_own, roots, settings, seen, walk } = move listing
+    let SourceWalk { search, .. } = move walk
+    let SourceSearch { paths, unread, configs, rojo, .. } = move search
+    paths.sort()
+    if !only_own {
+        trim_texts(paths.len())
+        // Most are of files that are gone.
+        if project.uses.imports.len() / 2 > paths.len() { project.uses.imports = [] }
+    }
+    see_again(seen)
+    let before = project.listings.find_index({ known => known.heeds_settings == heeds_settings && known.forgives_settings == forgives_settings && known.only_own == only_own })
+    if before is .Some(at) {
+        if project.listings[at].paths != paths { named_files_changed() }
+        let _ = project.listings.try_remove(at)
+    }
+    if project.listings.len() == MAX_LISTINGS { let _ = project.listings.try_remove(0) }
+    project.listings.push(KnownSources {
+        heeds_settings, forgives_settings, only_own, roots, settings: settings ?? 0, seen, paths, unread, configs, rojo,
+    })
+    project.listings.len() - 1
+}
+
+/// The Luau files of the workspace, sorted, each once: those on disk that no configuration excludes
+/// and all that are open, whether saved or not. A configuration that cannot be used excludes nothing if that is
+/// forgiven. With `only_own`, closed files that are not the user's own are left out. An open file has the
+/// URI its client gave it. Directories that cannot be read are added to `unread`.
+/// Fails if the text of a file is in doubt. `refuse` makes the error for a reason.
+priv fn listed_uris(
+    mut project: Project, forgives_settings: bool, mut unread: Vec<str>, refuse: (str) -> jsonrpc.RpcError,
+    only_own: bool = false,
+) -> Vec<str>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let at = list_sources(mut project, true, forgives_settings, only_own) catch {
+        ConfigError.Limit => fail refuse("the workspace has too many files or is too deep"),
+        ConfigError.Invalid | ConfigError.Unsupported | ConfigError.Ambiguous | ConfigError.Cycle | ConfigError.Unavailable =>
+            fail refuse("a workspace folder cannot be read"),
+        error => fail refuse(settings_message(error)),
+    }
+    let listing: view KnownSources = project.listings[at]
+    for item in listing.unread { unread.push(item.path.clone()) }
+    let uris: Vec<str> = Vec.with_capacity(listing.paths.len())
+    for path in listing.paths { uris.push(overlaid_uri(project.documents, path, refuse)?) }
+    let roots = project.roots
+    for document in project.documents.values_view() {
+        let .Some(path) = document.path else { continue }
+        if !source_file_name(std.path.file_name_view(path) ?? "") { continue }
+        let .Some(logical) = workspace_path(roots, path) else { continue }
+        let .Some(index) = enclosing_root(roots, logical) else { continue }
+        let root = roots[index]
+        let below: u64 = if root == "/" { 0 } else { root.len() }
+        let allowed = reachable(root, logical, true) catch {
+            _ => fail refuse("$logical is inaccessible"),
+        }
+        if logical[below..].contains("/.git/") || !allowed || disk_entry(logical) is .Link | .Other | .Directory { continue }
+        uris.push(overlaid_uri(project.documents, logical, refuse)?)
+    }
+    uris.sort()
+    uris.dedup()
+    uris
+}
+
+/// `listed_uris` for a request that must not go without a directory.
+priv fn job_uris(mut project: Project, forgives_settings: bool, refuse: (str) -> jsonrpc.RpcError, only_own: bool = false) -> Vec<str>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let unread: Vec<str> = []
+    let uris = listed_uris(mut project, forgives_settings, mut unread, refuse, only_own)?
+    if !unread.is_empty() { fail refuse("${unread[0]} cannot be read") }
+    uris
+}
+
+/// The URI of a file on disk, as the client spelled it if it is open.
+priv fn overlaid_uri(documents: std.SecureMap<str, Document>, path: str, refuse: (str) -> jsonrpc.RpcError) -> str
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    match file_overlay(documents, path) {
+        .Absent => file_uri(path),
+        .Open(uri) => uri,
+        .Unavailable => fail refuse("$path has conflicting or out-of-sync buffers"),
+    }
+}
