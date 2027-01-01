@@ -1,0 +1,1 @@
+- Stop only processes you started, by their id. Never use `pkill` or `killall`: other agents run the same programs.
