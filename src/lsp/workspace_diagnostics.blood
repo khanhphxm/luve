@@ -29,8 +29,22 @@ priv struct WorkspacePull {
     /// all are.
     stops: u64 = 0,
     prepared: bool = false,
+    ahead: Option<AheadFile> = .None,
     /// When to answer whether or not there is news. Set once the first pass begins.
     until: u64 = 0,
+}
+
+/// A file that only has to be inferred itself.
+priv struct AheadFile {
+    uri: str,
+    prepared: PreparedProblems,
+    imports: ReportInputs,
+    /// `WorkspacePull.remaining` without the file.
+    remaining: u64,
+    seen: SeenInputs,
+    /// When it was prepared, and what `TypedWorkspace.released` was then.
+    moment: LinkMoment,
+    released: u64,
 }
 
 @derive(Copy, Eq)
@@ -226,10 +240,13 @@ priv fn advance_file(mut pull: WorkspacePull, mut server: Server, uri: str, inpu
     }
     pull.prepared = false
     pull.stops = 0
-    let mark = mark_inputs()
-    let checked = try check_file(mut pull, mut server, uri, open)
-    let seen = seen_since(mark)
-    let .Some(problems) = move checked? else {
+    let (checked, seen) = if take_ahead(mut pull, mut server, uri)? is .Some(made) { move made } else {
+        let mark = mark_inputs()
+        let fresh = try check_file(mut pull, mut server, uri, open)
+        let looks = seen_since(mark)
+        (move fresh?, looks)
+    }
+    let .Some(problems) = move checked else {
         if told {
             write_cleared(mut pull.answer, uri)?
             pull.news = true
@@ -252,39 +269,46 @@ priv fn advance_file(mut pull: WorkspacePull, mut server: Server, uri: str, inpu
     true
 }
 
-/// Solves the modules that the closed file at `uri` imports, unless `input_ready` stops it. What cannot
-/// be read is reported when the file itself is checked.
+/// Prepares the closed file at `uri`, unless `input_ready` stops it between two of the modules that it needs.
 priv fn solve_ahead(mut pull: WorkspacePull, mut server: Server, uri: str, input_ready: () -> bool)
     needs { std.sys.Random, std.sys.Fs, ConfigFiles }
 {
     pull.prepared = true
     let .Some(path) = file_path(uri) else { return }
-    let found = listed_document(server.project.roots, path) catch {
-        ModuleError.Unavailable | ModuleError.Limit | ModuleError.InvalidText => return,
-    }
-    let .Some(closed) = move found else { return }
-    let checked = cached_resolution(mut closed, parse_mode(uri), false) catch { std.sys.IoError { .. } => return }
-    let .Some(document) = checked else { return }
-    if !document.tree.errors.is_empty() { return }
-    let sites = typed_sites(document)
-    if sites.is_empty() { return }
     // Messages in between can push modules out again. Each stop comes after one was solved, so more
     // stops than there are modules would mean that this gets nowhere.
     let may_stop = pull.stops <= server.types.solved.entries.len()
-    let faults: Vec<ModuleFault> = []
-    server.types.solved.request += 1
-    server.types.solved.unfinished = false
-    // The report collects what was looked at, and can then use what is found here.
+    let remaining = pull.remaining
     let mark = mark_inputs()
-    let _ = resolve_until(
-        mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, uri, sites, mut faults,
-        { => may_stop && input_ready() },
-    )
-    let _ = seen_since(mark)
-    if server.types.solved.unfinished {
+    let moment = link_moment(server.types.solved.told)
+    let made: Option<PreparedProblems> = try prepare_problems(mut server, path, uri, mut remaining, { => may_stop && input_ready() })
+    let seen = seen_since(mark)
+    // What is wrong with the file itself is found again and reported in the next step.
+    let .Some(prepared) = move made else { return }
+    if prepared is .Unfinished {
         pull.stops += 1
         pull.prepared = false
+        return
     }
+    let .Some(now) = moment else { return }
+    let imports = prepared_imports(server.types.solved, prepared)
+    pull.ahead = .Some(AheadFile { uri: uri.clone(), prepared, imports, remaining, seen, moment: now, released: server.types.solved.released })
+}
+
+/// The problems of what `solve_ahead` prepared and what they rest on, or `.None` if that may not hold any more.
+priv fn take_ahead(mut pull: WorkspacePull, mut server: Server, uri: str) -> Option<(Option<Problems>, SeenInputs)>
+    needs { ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let .Some(ahead) = std.mem.take(mut pull.ahead) else { return .None }
+    let AheadFile { uri: name, prepared, imports, remaining, seen, moment, released } = move ahead
+    let mark = mark_inputs()
+    let now = link_moment(server.types.solved.told)
+    let _ = seen_since(mark)
+    if name != uri || now != .Some(moment) || released != server.types.solved.released { return .None }
+    if prepared is .Solved(file) && !has_profile(server.types.solved.environments, file.inputs.settings.profile) { return .None }
+    pull.remaining = remaining
+    .Some((finish_problems(mut server, uri, move prepared, move imports)?, seen))
 }
 
 priv fn check_file(mut pull: WorkspacePull, mut server: Server, uri: str, open: Option<u64>) -> Option<Problems>
@@ -337,12 +361,26 @@ priv fn disk_problems(mut server: Server, path: str, uri: str, mut remaining: u6
     needs { std.sys.Random, std.sys.Fs, ConfigFiles }
     fails { jsonrpc.RpcError, ModuleError }
 {
-    match prepare_problems(mut server, path, uri, mut remaining)? {
-        .Missing => .None,
+    let prepared = prepare_problems(mut server, path, uri, mut remaining, { => false })?
+    let imports = prepared_imports(server.types.solved, prepared)
+    finish_problems(mut server, uri, move prepared, move imports)?
+}
+
+/// What the report of a file takes from others. To be called right after `prepare_problems`, as `report_inputs` is.
+priv fn prepared_imports(typed: TypedWorkspace, prepared: PreparedProblems) -> ReportInputs {
+    let .Solved(file) = prepared else { return ReportInputs {} }
+    let taken: view DocumentInputs = file.inputs
+    report_inputs(typed, taken.inputs.clone(), taken.faults.clone(), [site.clone() for site in taken.sites])
+}
+
+/// `.None` if the file was removed.
+priv fn finish_problems(mut server: Server, uri: str, move prepared: PreparedProblems, move imports: ReportInputs) -> Option<Problems>
+    fails { jsonrpc.RpcError }
+{
+    match move prepared {
+        .Missing | .Unfinished => .None,
         .Found(problems, _) => .Some(move problems),
         .Solved(file) => {
-            let taken: view DocumentInputs = file.inputs
-            let imports = report_inputs(server.types.solved, taken.inputs.clone(), taken.faults.clone(), [site.clone() for site in taken.sites])
             server.types.solved.inferences += 1
             let problems = solved_problems(server.types.solved, server.project.maps, server.project.encoding, uri, file)?
             problems.imports = move imports
@@ -358,6 +396,8 @@ priv enum PreparedProblems {
     /// With the text that they are about, unless none was read.
     Found(Problems, Option<Document>),
     Solved(SolvedFile),
+    /// `stop` held before all that it needs was solved. What is stays known.
+    Unfinished,
 }
 
 /// A file without syntax errors. All that it needs from other files is in the workspace.
@@ -367,8 +407,8 @@ priv struct SolvedFile {
     inputs: DocumentInputs,
 }
 
-/// The part of `disk_problems` that can change `server`.
-priv fn prepare_problems(mut server: Server, path: str, uri: str, mut remaining: u64) -> PreparedProblems
+/// The part of `disk_problems` that can change `server`. `stop` is as in `resolve_until`.
+priv fn prepare_problems(mut server: Server, path: str, uri: str, mut remaining: u64, stop: () -> bool) -> PreparedProblems
     needs { std.sys.Random, std.sys.Fs, ConfigFiles }
     fails { jsonrpc.RpcError, ModuleError }
 {
@@ -383,7 +423,11 @@ priv fn prepare_problems(mut server: Server, path: str, uri: str, mut remaining:
     }
     if known.is_none() { return .Missing }
     if parse_mode(uri) != .Definition && closed.tree.errors.is_empty() {
-        let inputs = document_inputs(mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, closed, uri)
+        server.types.solved.unfinished = false
+        let inputs = document_inputs(
+            mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, closed, uri, stop,
+        )
+        if server.types.solved.unfinished { return .Unfinished }
         return .Solved(SolvedFile { document: move closed, policy, inputs })
     }
     let cache: Option<HoverCache> = .None
