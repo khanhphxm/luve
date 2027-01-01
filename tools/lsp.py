@@ -11,7 +11,7 @@ A REQUEST is one argument, 'METHOD [FILE[:LINE:COLUMN[-LINE:COLUMN]]] [JSON]':
   workspace/symbol {"query": "part"}
   change src/a.luau /tmp/new.luau              Gives the open file the text of another. The disk stays as it is
 
-Lines and columns count from 1, and columns are bytes, as 'luve analyze' prints them. Files are relative to
+Lines and columns count from 1, as 'luve analyze' prints them, but columns are bytes and not characters. Files are relative to
 the folder, and are opened when first named. Answers go to standard output as JSON, and what the server sends
 by itself to standard error. Exits with 1 if an answer is an error, and 2 if the server stops or is silent.
 Scripts can import Client.
