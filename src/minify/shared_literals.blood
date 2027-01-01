@@ -1,0 +1,378 @@
+namespace luve
+
+/// The `before` of a token that is spelled as the name of a shared literal. Its `name` holds the index of the
+/// `LiteralUse`.
+priv const SHARED: u8 = 2
+
+/// The `before` of the first token of the code, which the `local` of shared literals comes before.
+priv const AFTER_SHARED: u8 = 3
+
+/// The shortest spelling of a string that is shared. To share shorter ones makes the source smaller, but what is
+/// left when it is compressed larger.
+priv const MIN_SHARED_STRING: u64 = 32
+
+/// What the `local` takes besides its `declared_bytes`: `local `, a space after it and the `=`, less the two
+/// commas that it does not need.
+priv const LOCAL_BYTES: u64 = 6
+
+/// Literals that many places share: `local a,b=true,"..."` starts the code, and each place has `a` or `b`.
+///
+/// This adds no instruction. From -O1 on, Luau knows the value of a variable that starts as a literal and is never
+/// assigned. It compiles each read of it as that value before it looks at how the read is spelled, and a `local` of
+/// only such variables makes no code and takes no register. Only two things go by the spelling, the key of a
+/// table or an index and `require`, and those keep theirs.
+///
+/// At -O0 they are variables like any other, so `count_fitting` keeps to what Luau allows there.
+priv struct SharedLiterals {
+    /// In the order of the `local`. Only the last can be `nil`, which is not spelled out.
+    literals: Vec<SharedLiteral>,
+    /// In the order of `literals`, and for each in the order of the source.
+    uses: Vec<LiteralUse>,
+}
+
+/// `start..end` is its spelling in `Rewrites.text`, and `first..last` are its uses.
+@derive(Copy)
+priv struct SharedLiteral {
+    start: u32 = 0,
+    end: u32 = 0,
+    first: u32,
+    last: u32,
+    saves: u64,
+    name: ShortName = NO_NAME,
+}
+
+/// `token` is all that is left of `node`, which is the literal at the index `literal`. `bare` says that it is the
+/// argument of a call that lost its parentheses, which a name needs.
+@derive(Copy)
+priv struct LiteralUse {
+    literal: u32 = 0,
+    node: u32,
+    token: u32,
+    bare: bool = false,
+}
+
+priv fn nothing_shared() -> SharedLiterals {
+    SharedLiterals { literals: [], uses: [] }
+}
+
+/// The literals worth sharing in what `edits` leaves of `file`, without names. Adds their spelling to the text of
+/// `made`. `nodes` has at least all literals. The parts `kept` have types, for which a literal says more than a
+/// variable, so nothing there is shared.
+priv fn share_literals(file: ParsedFile, resolution: Resolution, nodes: [u32], kept: [ByteSpan], edits: [TokenEdit], mut made: Rewrites) -> SharedLiterals {
+    // The token that the `local` comes before has room for that in its edit.
+    if file.tree.mode == .Definition || edits[kept_from(file, edits, 0).to_u64()].before != 0 || is_unoptimized(file) {
+        return nothing_shared()
+    }
+    // About where the names of one letter run out.
+    let few = resolution.bindings.len() < 50 || resolution.bindings.count({ binding => !edits[binding.token.to_u64()].dropped }) < 50
+    let name_bytes: u64 = if few { 1 } else { 2 }
+    let uses = shareable_uses(file, resolution, nodes, kept, edits, made, name_bytes)
+    let ranked: Vec<SharedLiteral> = []
+    let first: u64 = 0
+    while first < uses.len() {
+        let text = spelling_of(file, edits, made, uses[first].token)
+        let last = first
+        let old: u64 = 0
+        let new = declared_bytes(text) + name_bytes
+        while last < uses.len() && uses[last].literal == uses[first].literal
+            && (uses[first].literal != STRING || spelling_of(file, edits, made, uses[last].token) == text)
+        {
+            old += text.len()
+            new += name_bytes + extra_bytes(text, uses[last])
+            last += 1
+        }
+        if old > new {
+            ranked.push(SharedLiteral { first: first.to_u32(), last: last.to_u32(), saves: old - new })
+        }
+        first = last
+    }
+    if ranked.is_empty() {
+        return nothing_shared()
+    }
+    ranked.sort_by({ a, b => if a.saves == b.saves { uses[a.first.to_u64()].token.cmp(uses[b.first.to_u64()].token) } else { b.saves.cmp(a.saves) } })
+    ranked.truncate(count_fitting(file, resolution, ranked, uses))
+    let saved: u64 = 0
+    for literal in ranked {
+        saved += literal.saves
+    }
+    if saved <= LOCAL_BYTES {
+        return nothing_shared()
+    }
+    ranked.sort_by({ a, b =>
+        let (left, right) = (uses[a.first.to_u64()], uses[b.first.to_u64()])
+        let (left_nil, right_nil) = (left.literal == NIL, right.literal == NIL)
+        if left_nil == right_nil { left.token.cmp(right.token) } else if right_nil { .Less } else { .Greater }
+    })
+    let shared = nothing_shared()
+    for literal in ranked {
+        let start = made.text.len()
+        let text = spelling_of(file, edits, made, uses[literal.first.to_u64()].token).to_vec()
+        made.text.push_bytes(text)
+        let first_use = shared.uses.len().to_u32()
+        for i in literal.first..literal.last {
+            shared.uses.push(LiteralUse { literal: shared.literals.len().to_u32(), ..uses[i.to_u64()] })
+        }
+        shared.literals.push(SharedLiteral {
+            start: start.to_u32(), end: made.text.len().to_u32(), first: first_use, last: shared.uses.len().to_u32(), ..literal
+        })
+    }
+    shared
+}
+
+/// Whether the file asks for -O0, where a variable costs more than a literal.
+priv fn is_unoptimized(file: ParsedFile) -> bool {
+    for i in 0..skip_comments(file.tokens, 0) {
+        let text = std.bytes.trim_ascii_end(name_text(file, i.to_u32()))
+        if std.bytes.starts_with(text, b"--!optimize") && text[text.len() - 1] == '0' {
+            return true
+        }
+    }
+    false
+}
+
+/// What the literal `text` takes in the `local`, without its name.
+priv fn declared_bytes(text: [u8]) -> u64 {
+    // With a `,` after the name and one after the value, or the `=`.
+    if text == b"nil" { 1 } else { text.len() + 2 }
+}
+
+/// What a name takes in place of the literal `text`, besides itself: parentheses, or a space that a `"` did
+/// not need.
+priv fn extra_bytes(text: [u8], use: LiteralUse) -> u64 {
+    if use.bare { 2 } else if text.len() >= MIN_SHARED_STRING { 1 } else { 0 }
+}
+
+/// How `token` is spelled so far.
+priv fn spelling_of(file: ParsedFile, edits: [TokenEdit], made: Rewrites, token: u32) -> [u8] from { file, made } {
+    let edit = edits[token.to_u64()]
+    if edit.before != RESPELLED {
+        return name_text(file, token)
+    }
+    let rewrite = made.list[edit.name.bytes.to_u64()]
+    made.text.view_of()[rewrite.start.to_u64()..rewrite.end.to_u64()]
+}
+
+/// Puts equal texts next to each other. Most differ in their length.
+priv fn compare_bytes(a: [u8], b: [u8]) -> Ordering {
+    if a.len() != b.len() {
+        return a.len().cmp(b.len())
+    }
+    if a == b {
+        return .Equal
+    }
+    let i: u64 = 0
+    while a[i] == b[i] {
+        i += 1
+    }
+    a[i].cmp(b[i])
+}
+
+// What `LiteralUse.literal` is until the literals are chosen.
+priv const TRUE: u32 = 0
+priv const FALSE: u32 = 1
+priv const NIL: u32 = 2
+priv const STRING: u32 = 3
+
+/// The kinds of nodes that `shareable_uses` looks at, one bit each, which are all in `REWRITABLE`.
+priv const LITERALS: u64 = kind_bits([.Boolean, .Nil, .String, .AttributeList])
+
+/// Every place with a literal that a name could stand in for, by what it is, and equal strings in the order of the
+/// source.
+/// Leaves out literals that are too rare to be worth a name of `name_bytes`.
+priv fn shareable_uses(file: ParsedFile, resolution: Resolution, nodes: [u32], kept: [ByteSpan], edits: [TokenEdit], made: Rewrites, name_bytes: u64) -> Vec<LiteralUse> {
+    let found: Vec<LiteralUse> = []
+    let counts: [u64; 4] = [0; 4]
+    for id in nodes {
+        if LITERALS >> file.tree.nodes[id.to_u64()].kind.index() & 1 == 0 {
+            continue
+        }
+        let node = file.tree.nodes[id.to_u64()]
+        if node.kind == .AttributeList {
+            // Its arguments, which came before it, must be literals.
+            while found.len() > 0 && found[found.len() - 1].token >= node.first {
+                counts[found[found.len() - 1].literal.to_u64()] -= 1
+                found.truncate(found.len() - 1)
+            }
+            continue
+        }
+        let token = file.tokens[node.first.to_u64()]
+        let edit = edits[node.first.to_u64()]
+        if edit.dropped || node.kind == .String && (token.end - token.start).to_u64() < MIN_SHARED_STRING {
+            continue
+        }
+        if edit.before == RESPELLED {
+            // It can be what is left of an operation around the literal, or the `""` of an endless loop.
+            let rewrite = made.list[edit.name.bytes.to_u64()]
+            if rewrite.node != id || rewrite.kind != .Literal {
+                continue
+            }
+        } else if edit.before != 0 || edit.name != NO_NAME {
+            continue
+        }
+        push_candidate(mut found, mut counts, spelling_of(file, edits, made, node.first), id, node.first)
+    }
+    if made.folds != 0 {
+        for i in 0..made.list.len() {
+            let rewrite = made.list[i]
+            let edit = edits[rewrite.token.to_u64()]
+            if rewrite.kind == .Value && !edit.dropped && edit.before == RESPELLED && edit.name.bytes.to_u64() == i {
+                push_candidate(mut found, mut counts, spelling_of(file, edits, made, rewrite.token), rewrite.node, rewrite.token)
+            }
+        }
+    }
+    let uses: Vec<LiteralUse> = []
+    let strings: Vec<LiteralUse> = []
+    for (literal, text) in [(TRUE, "true"), (FALSE, "false"), (NIL, "nil"), (STRING, "")] {
+        let count = counts[literal.to_u64()]
+        if count < 2 || literal != STRING && count * text.len() <= (count + 1) * name_bytes + declared_bytes(text) {
+            continue
+        }
+        for entry in found {
+            if entry.literal == literal && (kept.is_empty() || part_with(kept, file.tokens[entry.token.to_u64()].start).is_none())
+                && use_at(file, resolution, edits, made, entry.node, entry.token) is .Some(bare)
+            {
+                let use = LiteralUse { bare, ..entry }
+                if literal == STRING {
+                    strings.push(use)
+                } else {
+                    uses.push(use)
+                }
+            }
+        }
+    }
+    strings.sort_by({ a, b =>
+        let order = compare_bytes(spelling_of(file, edits, made, a.token), spelling_of(file, edits, made, b.token))
+        if order == .Equal { a.token.cmp(b.token) } else { order }
+    })
+    for use in strings {
+        uses.push(use)
+    }
+    uses
+}
+
+priv fn push_candidate(mut found: Vec<LiteralUse>, mut counts: [u64; 4], text: [u8], node: u32, token: u32) {
+    let literal = match text[0] {
+        't' => TRUE,
+        'f' => FALSE,
+        'n' => NIL,
+        '"' | '\'' | '[' if text.len() >= MIN_SHARED_STRING => STRING,
+        _ => return,
+    }
+    counts[literal.to_u64()] += 1
+    found.push(LiteralUse { literal, node, token })
+}
+
+/// Whether the literal `id`, of which `token` is left, is a `bare` argument. None where a name would mean something
+/// else, or where Luau or other tools go by the spelling.
+priv fn use_at(file: ParsedFile, resolution: Resolution, edits: [TokenEdit], made: Rewrites, id: u32, token: u32) -> Option<bool> {
+    let tree = file.tree
+    let inner = id
+    let around = parent_of(tree, inner)
+    while kept_part(file, edits, made, around) != around {
+        inner = around
+        around = parent_of(tree, inner)
+    }
+    let parent = tree.nodes[around.to_u64()]
+    let bare = false
+    match parent.kind {
+        // As in `("a"):rep(2)`, where a name needs no parentheses.
+        .Group => return .None,
+        .Cast | .Index => return .None,
+        .Field if parent.child_count == 2 && children_of(tree, parent)[0] == inner => return .None,
+        .Arguments => {
+            let call = tree.nodes[parent_of(tree, around).to_u64()]
+            if name_text(file, call.first) == b"require" && reference_at(resolution, call.first) is .Some(callee) && callee.target is .Global {
+                return .None
+            }
+            bare = edits[parent.first.to_u64()].dropped || file.tokens[parent.first.to_u64()].kind != .LParen
+        }
+        _ => {}
+    }
+    if !bare && is_called(file, edits, token) { .None } else { .Some(bare) }
+}
+
+/// Whether a name in place of `token` would be called, as a statement that starts with a parenthesis follows.
+priv fn is_called(file: ParsedFile, edits: [TokenEdit], token: u32) -> bool {
+    let next = kept_from(file, edits, token + 1).to_u64()
+    file.tokens[next].kind == .LParen || edits[next].before == '('
+}
+
+/// How many of `ranked`, from the first on, can be variables of the whole file at -O0. Each is a variable and a
+/// register of the code outside all functions, and each function that names one takes it from outside.
+///
+/// Counts what is dropped as well. So only where that fills the last room can minifying again let more in.
+priv fn count_fitting(file: ParsedFile, resolution: Resolution, ranked: [SharedLiteral], uses: [LiteralUse]) -> u64 {
+    let room = std.num.min(MAX_CHUNK_LOCALS, MAX_REGISTERS.saturating_sub(most_chunk_registers(file.tree, MAX_REGISTERS - MAX_CHUNK_LOCALS)))
+    let fits = std.num.min(ranked.len(), room.saturating_sub(most_chunk_locals(resolution)))
+    if resolution.bindings.len() + fits <= MAX_CAPTURED_LOCALS {
+        return fits
+    }
+    let functions = function_scopes(resolution)
+    let taken = taken_variables(file, resolution, functions)
+    let marks: Vec<u32> = Vec.filled(resolution.scopes.len(), NONE)
+    for i in 0..fits {
+        for use in uses[ranked[i].first.to_u64()..ranked[i].last.to_u64()] {
+            let scope = scope_at(resolution, file.tokens[use.token.to_u64()].start)
+            if !take_from_outside(resolution, functions, mut taken, mut marks, i.to_u32(), scope, 0) {
+                return i
+            }
+        }
+    }
+    fits
+}
+
+/// By scope, the scope of the function that it is in, or 0 outside all.
+priv fn function_scopes(resolution: Resolution) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(resolution.scopes.len())
+    for i in 0..resolution.scopes.len() {
+        let scope = resolution.scopes[i]
+        let around = if scope.parent is .Some(id) { out[id.raw.to_u64()] } else { 0 }
+        out.push(if scope.kind is .Function | .TypeFunction { i.to_u32() } else { around })
+    }
+    out
+}
+
+/// By the scope of a function, how many variables from outside it uses.
+priv fn taken_variables(file: ParsedFile, resolution: Resolution, functions: [u32]) -> Vec<u32> {
+    let taken: Vec<u32> = Vec.filled(resolution.scopes.len(), 0)
+    let pairs: Vec<(u32, u32)> = []
+    for reference in resolution.references {
+        if reference.captured && reference.target is .Bound(id) {
+            pairs.push((id.raw, file.tokens[reference.token.to_u64()].start))
+        }
+    }
+    pairs.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let marks: Vec<u32> = Vec.filled(resolution.scopes.len(), NONE)
+    for (binding, at) in pairs {
+        let home = functions[resolution.bindings[binding.to_u64()].scope.raw.to_u64()]
+        let _ = take_from_outside(resolution, functions, mut taken, mut marks, binding, scope_at(resolution, at), home)
+    }
+    taken
+}
+
+/// Counts the variable `id` of the function `home` for each function between that and `scope`, once as long as no
+/// other variable comes between. Returns false if one then has too many.
+priv fn take_from_outside(
+    resolution: Resolution, functions: [u32], mut taken: Vec<u32>, mut marks: Vec<u32>, id: u32, scope: u32, home: u32,
+) -> bool {
+    let function = functions[scope.to_u64()]
+    while function != home && function != 0 && marks[function.to_u64()] != id {
+        marks[function.to_u64()] = id
+        taken[function.to_u64()] += 1
+        if taken[function.to_u64()].to_u64() > MAX_CAPTURED_LOCALS {
+            return false
+        }
+        function = if resolution.scopes[function.to_u64()].parent is .Some(around) { functions[around.raw.to_u64()] } else { 0 }
+    }
+    true
+}
+
+/// The innermost scope around the byte `at`, which is the last to start before it or around that one.
+priv fn scope_at(resolution: Resolution, at: u32) -> u32 {
+    let at_scope = std.slice.partition_point(resolution.scopes, { scope => scope.start <= at }) - 1
+    while at >= resolution.scopes[at_scope].end {
+        let .Some(around) = resolution.scopes[at_scope].parent else { return 0 }
+        at_scope = around.raw.to_u64()
+    }
+    at_scope.to_u32()
+}

@@ -20,6 +20,7 @@ The exit status is 1 if anything differs. Files that luau-compile refuses are on
 """
 import argparse
 import collections
+import filecmp
 import concurrent.futures
 import os
 import random
@@ -97,7 +98,13 @@ def check_file(luve, path, scratch):
                 if not is_faster(before, after):
                     return f'DIFFERENT {options} {level}'
                 faster = True
+        if bytecode(out, '-O0') is None and bytecode(path, '-O0') is not None:
+            return f'BROKEN {options} -O0'
+        again = run(luve, 'minify', *options, '-o', out + '.again', out)
+        if again.returncode or not filecmp.cmp(out, out + '.again', shallow=False):
+            return f'CHANGED {options} by minifying it again'
         os.remove(out)
+        os.remove(out + '.again')
     return 'faster' if faster else 'same'
 
 
@@ -155,7 +162,8 @@ class Program:
     def literal(self):
         return self.pick('1000000', '0x1F', '0.50', '0b101', '12_000', '1.5e-7', '0xffffffffffff', '100', '9007199254740993', '5.',
                          "'a'", '"b"', "'it\\'s'", "'\\065\\x42\\u{43}'", "'\\n\\n\\n\\n\\n'", '[[x\ny]]', "'\\0001'", "'\\z   q\\t'",
-                         '[==[]]]==]', "'\\255'", 'true', 'false', 'nil')
+                         '[==[]]]==]', "'\\255'", 'true', 'false', 'nil',
+                         "'a text that is long enough to be shared'", '"a text that is long enough to be shared"')
 
     def known(self, depth=0):
         """An expression that may be known from its literals, but cannot fail."""
