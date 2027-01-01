@@ -159,47 +159,129 @@ priv fn infer_checked(document: Document, move types: LocalTypes) -> LocalTypes 
     finish_checks(document, solve_types(document, move types, false))
 }
 
-/// The types for an editor, without the problems, and what `finish_checks` needs to find those. The checks
+/// The types for an editor, without the problems, and what finds those. The checks
 /// open aliases that nothing else did, which a list would show. So an editor must always get these types, or
 /// its lists would depend on what it asked before.
-priv fn infer_unchecked(document: Document, move types: LocalTypes) -> (LocalTypes, Inference) {
+priv fn infer_unchecked(document: Document, move types: LocalTypes) -> (LocalTypes, Checks) {
     let facts = solve_types(document, move types, false)
     let rest = facts.clone()
     generalize_functions(mut facts)
     open_bindings(mut facts, document)
-    (seal_types(move facts, document, false), move rest)
+    (seal_types(move facts, document, false), Checks { facts: move rest })
 }
 
+/// `infer_checked` if `check` holds, or else `infer_unchecked`.
+priv fn infer_document_types(document: Document, move types: LocalTypes, check: bool) -> (LocalTypes, Option<Checks>) {
+    if check { return (infer_checked(document, move types), .None) }
+    let (inferred, rest) = infer_unchecked(document, move types)
+    (move inferred, .Some(move rest))
+}
+
+/// Goes on with the checks of `document`, whose types are in `cache`, until `stop` holds. Returns whether
+/// they are done.
+priv fn run_checks(mut cache: Option<HoverCache>, document: Document, stop: () -> bool) -> bool {
+    let .Some(active) = std.mem.take(mut cache) else { assert false }
+    let done = active.checked
+    if std.mem.take(mut active.unchecked) is .Some(checks) {
+        done = advance_checks(mut checks, document, stop)
+        if done {
+            note_exhaustion(mut checks.facts)
+            active.types.issues = std.mem.take(mut checks.facts.types.issues)
+            active.types.exhausted = checks.facts.types.exhausted
+            active.checked = true
+            active.bytes = 0
+        } else { active.unchecked = .Some(move checks) }
+    }
+    cache = .Some(move active)
+    done
+}
+
+/// Calls or values to check between two looks at whether something else is waiting.
+priv const CHECKS_PER_LOOK: u64 = 8
+
+@derive(Copy, Eq)
+priv enum CheckStage {
+    Start,
+    Calls,
+    Symbols,
+    Operators,
+    Values,
+    Fields,
+    Done,
+}
+
+/// The checks of a document, which can stop between two steps and go on later.
+priv struct Checks {
+    facts: Inference,
+    stage: CheckStage = .Start,
+    fields: FieldChecks = FieldChecks {},
+    calls: UncheckedCalls = UncheckedCalls {},
+    values: Vec<TypeObligation> = [],
+}
+
+/// The types after all checks, with the problems.
 priv fn finish_checks(document: Document, move facts: Inference) -> LocalTypes {
-    check_writes(mut facts, document)
-    // The checks consume the uses that these errors point to.
-    report_conflicts(mut facts, document)
-    let needs_fields = find_field_checks(mut facts, document)
-    check_obligations(mut facts, document)
-    generalize_functions(mut facts)
-    // An inferred parameter that nothing binds is `unknown` from here on.
-    facts.answers = Answers {}
-    own_types(mut facts, .Settled)
-    check_fields(mut facts, document, needs_fields)
-    seal_types(move facts, document, false)
+    let checks = Checks { facts: move facts }
+    let _ = advance_checks(mut checks, document, { => false })
+    seal_types(move checks.facts, document, false)
 }
 
-priv fn check_obligations(mut facts: Inference, document: Document) {
-    if facts.types.mode == .Nocheck || !document.tree.errors.is_empty() { return }
-    // The other checks need to know which calls give back a literal.
-    check_calls(mut facts, document)
-    check_returns(mut facts, document)
-    check_symbols(mut facts, document)
-    check_reductions(mut facts, document)
-    check_casts(mut facts, document)
-    check_loops(mut facts, document)
-    report_module_faults(mut facts, document)
-    if facts.types.mode == .Strict { check_properties(mut facts, document) }
-    let operators = std.mem.take(mut facts.operators)
-    for entry in operators { check_operator(mut facts, document, entry) }
-    let work = std.mem.take(mut facts.obligations)
-    for item in work {
-        value_mismatch(mut facts, document, item.expression, item.actual, item.expected, item.related)
+/// Goes on with the checks until `stop` holds, and returns whether they are done.
+priv fn advance_checks(mut checks: Checks, document: Document, stop: () -> bool) -> bool {
+    while checks.stage != .Done {
+        if stop() { return false }
+        checks.stage = check_step(mut checks, document)
+    }
+    true
+}
+
+/// Does one step and returns the stage of the next.
+priv fn check_step(mut checks: Checks, document: Document) -> CheckStage {
+    match checks.stage {
+        .Start => {
+            check_writes(mut checks.facts, document)
+            // The checks consume the uses that these errors point to.
+            report_conflicts(mut checks.facts, document)
+            checks.fields = find_field_checks(mut checks.facts, document)
+            if checks.facts.types.mode == .Nocheck || !document.tree.errors.is_empty() { return .Fields }
+            // The other checks need to know which calls give back a literal.
+            checks.calls = open_calls(mut checks.facts, document)
+            .Calls
+        }
+        .Calls => if check_some_calls(mut checks.facts, document, mut checks.calls) { .Calls } else { .Symbols },
+        .Symbols => {
+            check_returns(mut checks.facts, document)
+            check_symbols(mut checks.facts, document)
+            .Operators
+        }
+        .Operators => {
+            check_reductions(mut checks.facts, document)
+            check_casts(mut checks.facts, document)
+            check_loops(mut checks.facts, document)
+            report_module_faults(mut checks.facts, document)
+            if checks.facts.types.mode == .Strict { check_properties(mut checks.facts, document) }
+            let operators = std.mem.take(mut checks.facts.operators)
+            for entry in operators { check_operator(mut checks.facts, document, entry) }
+            checks.values = std.mem.take(mut checks.facts.obligations)
+            checks.values.reverse()
+            .Values
+        }
+        .Values => {
+            for _ in 0..CHECKS_PER_LOOK {
+                let .Some(item) = checks.values.try_pop() else { return .Fields }
+                value_mismatch(mut checks.facts, document, item.expression, item.actual, item.expected, item.related)
+            }
+            .Values
+        }
+        .Fields => {
+            generalize_functions(mut checks.facts)
+            // An inferred parameter that nothing binds is `unknown` from here on.
+            checks.facts.answers = Answers {}
+            own_types(mut checks.facts, .Settled)
+            check_fields(mut checks.facts, document, checks.fields)
+            .Done
+        }
+        .Done => .Done,
     }
 }
 

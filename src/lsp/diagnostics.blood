@@ -56,6 +56,7 @@ priv fn respond_diagnostics(
     related: bool,
     params: [u8],
     mut out: std.bytes.Bytes,
+    stop: () -> bool,
     tags: DiagnosticTags = DiagnosticTags {},
 ) -> Option<MadeReport> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
     let asked: Option<str> = .None
@@ -67,7 +68,9 @@ priv fn respond_diagnostics(
             fail jsonrpc.RpcError.invalid_params("textDocument.uri must be a non-empty string")
         }
         if document_text(documents, uri).is_some() { asked = .Some(uri.clone()) }
-        let .Some(problems) = document_problems(mut documents, roots, mut typed, mut maps, mut cache, encoding, uri)? else {
+        let found = document_problems(mut documents, roots, mut typed, mut maps, mut cache, encoding, uri, stop)?
+        if typed.unfinished { return .None }
+        let .Some(problems) = move found else {
             fail jsonrpc.RpcError.new(REQUEST_FAILED, "document is not open or is out of sync")
         }
         let detailed = related
@@ -113,10 +116,12 @@ priv fn publish_diagnostics(
     uri: str,
     refresh: bool,
     mut out: std.bytes.Bytes,
+    stop: () -> bool,
     tags: DiagnosticTags = DiagnosticTags {},
 ) -> ReportInputs needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
-    let problems = document_problems(mut documents, roots, mut typed, mut maps, mut cache, encoding, uri)?
-        ?? Problems { version: .None, diagnostics: [], positions: [] }
+    let found = document_problems(mut documents, roots, mut typed, mut maps, mut cache, encoding, uri, stop)?
+    if typed.unfinished { return ReportInputs {} }
+    let problems = move found ?? Problems { version: .None, diagnostics: [], positions: [] }
     let version: Option<i32> = if versioned { problems.version } else { .None }
     let state = [PublishedIssue {
         start: item.span.start,
@@ -138,7 +143,8 @@ priv fn publish_diagnostics(
 }
 
 /// `.None` if the document is closed or out of sync. If the settings that apply to it cannot be used,
-/// the only problem says so.
+/// the only problem says so. Once `stop` holds, sets `typed.unfinished` and gives nothing of use, but what was
+/// done of the work is kept for the next time.
 priv fn document_problems(
     mut documents: std.SecureMap<str, Document>,
     roots: [str],
@@ -147,7 +153,9 @@ priv fn document_problems(
     mut cache: Option<HoverCache>,
     encoding: Encoding,
     uri: str,
+    stop: () -> bool,
 ) -> Option<Problems> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    typed.unfinished = false
     let .Some(index) = documents.index_of_str_opt(uri) else { return .None }
     let open: view Document = documents.values_view()[index]
     if !open.synced {
@@ -168,7 +176,8 @@ priv fn document_problems(
         std.sys.IoError { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "system random source failed"),
     }
     let .Some(document) = checked else { return .None }
-    let (diagnostics, imports) = source_report(mut typed, mut maps, mut cache, roots, documents, document, uri, policy)
+    let (diagnostics, imports) = source_report(mut typed, mut maps, mut cache, roots, documents, document, uri, policy, stop)
+    if typed.unfinished { return .None }
     let positions = report_positions(document.text, document.line_starts, diagnostics, encoding)?
     let version = document.version
     .Some(Problems { version: .Some(version), diagnostics, positions, imports })
@@ -195,15 +204,19 @@ priv fn source_report(
     document: Document,
     uri: str,
     policy: ReportPolicy,
+    stop: () -> bool,
 ) -> (Vec<Diagnostic>, ReportInputs) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
     let imports = ReportInputs {}
     let report = file_report(document, policy) { seen =>
-        // The types of what is left of a damaged document must not answer other requests for it.
-        let apart: Option<HoverCache> = .None
         let (found, inputs) = if document.tree.errors.is_empty() {
-            typed_findings(mut typed, mut maps, mut cache, roots, documents, seen, uri, policy)
+            typed_findings(mut typed, mut maps, mut cache, roots, documents, seen, uri, policy, stop)
         } else {
-            typed_findings(mut typed, mut maps, mut apart, roots, documents, seen, uri, policy)
+            // The types of what is left of a damaged document must not answer other requests for it.
+            let open = document_text(documents, uri).is_some()
+            let apart: Option<HoverCache> = if open { std.mem.take(mut typed.recovered) } else { .None }
+            let made = typed_findings(mut typed, mut maps, mut apart, roots, documents, seen, uri, policy, stop)
+            if open { typed.recovered = move apart }
+            made
         }
         imports = move inputs
         found
@@ -221,8 +234,13 @@ priv fn typed_findings(
     document: Document,
     uri: str,
     policy: ReportPolicy,
+    stop: () -> bool,
 ) -> (Findings, ReportInputs) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
-    let _ = active_types(mut cache, mut typed, mut maps, roots, documents, document, uri, true)
+    let mode = active_types(mut cache, mut typed, mut maps, roots, documents, document, uri, true).mode
+    if !run_checks(mut cache, document, stop) {
+        typed.unfinished = true
+        return (Findings { mode }, ReportInputs {})
+    }
     let .Some(solved) = cache else { assert false }
     (solved_findings(typed, solved, document, policy), report_inputs(typed, solved.inputs.clone(), solved.types.faults.clone(), solved.sites.clone()))
 }
