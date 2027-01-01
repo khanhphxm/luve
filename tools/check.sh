@@ -147,6 +147,8 @@ other_editor_tests() {
 cli_tests() { printf 'src/%s\n' cli project; }
 core_tests() { find src -mindepth 1 -maxdepth 1 -type d ! -name editor | grep -vxF "$(cli_tests)"; }
 
+run_lint() { blood lint && python3 tools/comments.py; }
+
 run_tools() {
     local tool
     for tool in gate api; do (cd "tools/$tool" && blood test) || return 1; done
@@ -237,7 +239,7 @@ start() { if [ -n "$side_by_side" ]; then "$@" & else "$@"; fi; }
 if wants check && ! step check blood check; then
     echo 'skip  everything else, which needs code that compiles'
 else
-    if wants lint; then start step lint blood lint; fi
+    if wants lint; then start step lint run_lint; fi
     if wants tests; then start step tests run_tests tests src; fi
     # shellcheck disable=SC2046
     if wants tests-editor; then start step tests-editor run_tests tests-editor $(editor_tests); fi
