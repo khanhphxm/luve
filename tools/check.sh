@@ -240,6 +240,12 @@ compare() {
     [ $count -gt 0 ] && [ $differ = 0 ]
 }
 
+# The check has to build the inference into a program of its own, as the command has no way to change the order.
+check_orders() {
+    blood build orders.main --release -o "$builds/orders" > "$logs/orders-build.out" 2>&1 || { cat "$logs/orders-build.out"; return 1; }
+    python3 tools/orders.py "$builds/orders" "$projects"
+}
+
 compare_answers() { python3 tools/answers.py "$against" "$release" "$projects" --show 3 --accept "$accept"; }
 
 use_release() {
@@ -256,6 +262,7 @@ use_release() {
     [ -z "$edit" ] || step edits run_edits &
     [ -z "$against" ] || step compare compare &
     [ -z "$against" ] || step answers compare_answers &
+    [ -z "$against" ] || step orders check_orders &
     wait
 }
 
