@@ -1,0 +1,188 @@
+namespace minify
+
+// Luau puts a `local` with one variable and one value in the highest register of a variable that is no longer used,
+// if there is one. It knows which are at the start of each statement in the block of that variable. What a call gives
+// then needs another instruction to get there, unless that register is the last one.
+//
+// So to drop a variable, or the last use of one, can add an instruction to a later `local`. The functions here tell
+// when. `edits` has what is gone before.
+
+/// Whether it can add an instruction to a later `local` that the statement `id` in `block` goes, which declares
+/// variables that nothing uses. Leaves out the uses of others in it.
+priv fn frees_register(file: syntax.ParsedFile, resolution: syntax.Resolution, found: NameTally, edits: [TokenEdit], id: u32, block: u32) -> bool {
+    let tree = file.tree
+    let node = tree.nodes[id.to_u64()]
+    let single = node.kind == .LocalFunction || syntax.first_child(tree, node).child_count == 1
+    if node.kind == .Local && single && takes_no_register(tree, node) {
+        return false
+    }
+    let function = function_scope_of(resolution, scope_at(resolution, syntax.node_start(file, node)))
+    let end = tree.nodes[block.to_u64()].end
+    // Several variables are in new registers, which are free again at the end of the block.
+    let laters = call_locals(file, resolution, edits, node.end, if single { .None } else { .Some(end) }, function)
+    if laters.is_empty() {
+        return false
+    }
+    for i in 0..resolution.bindings.len() {
+        let binding = resolution.bindings[i]
+        if found.captured[i] || binding.token >= node.first && binding.token < node.end || binding.token >= tree.nodes[laters[laters.len() - 1].to_u64()].first
+            || found.counts[i] > 1 && found.last[i] > tree.nodes[laters[laters.len() - 1].to_u64()].first
+            || function_scope_of(resolution, binding.scope.raw) != function || !(binding.kind is .Local | .Function | .Parameter | .Loop | .Receiver)
+        {
+            continue
+        }
+        let last = if found.counts[i] == 1 { 0 } else { last_kept_use(resolution, edits, i, NO_SPAN, NO_SPAN) }
+        for later in laters {
+            if last >= statement_around(file, resolution, binding, later) || !holds_register(file, resolution, function, i, later) {
+                continue
+            }
+            // If it was free before, this variable was in its register. It is free again after the next statement, but
+            // not after the block.
+            let before = binding.token < node.first && last < statement_around(file, resolution, binding, id)
+            if !single || before != (tree.nodes[later.to_u64()].first < end) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether it can add an instruction to a later `local` that the uses of variables in the tokens of `gone` go,
+/// without those in its part `kept`.
+priv fn ends_variable(file: syntax.ParsedFile, resolution: syntax.Resolution, edits: [TokenEdit], gone: WrittenSpan, kept: WrittenSpan) -> bool {
+    let references = resolution.references.view_of()
+    for reference in references[std.slice.partition_point(references, { entry => entry.token < gone.first })..] {
+        if reference.token >= gone.end {
+            break
+        }
+        let .Bound(id) = reference.target else { continue }
+        if reference.captured || is_within(kept, reference.token) {
+            continue
+        }
+        let i = id.raw.to_u64()
+        let binding = resolution.bindings[i]
+        // A variable that is declared there goes as well.
+        if is_within(gone, binding.token) {
+            continue
+        }
+        if references.any({ entry => entry.captured && entry.target == reference.target }) {
+            continue
+        }
+        let function = function_scope_of(resolution, binding.scope.raw)
+        let new = last_kept_use(resolution, edits, i, gone, kept)
+        for later in call_locals(file, resolution, edits, std.num.max(new, binding.token), .None, function) {
+            if !holds_register(file, resolution, function, i, later) {
+                continue
+            }
+            let statement = statement_around(file, resolution, binding, later)
+            if new < statement && statement <= last_use(resolution, i) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv const NO_SPAN: WrittenSpan = WrittenSpan { first: 0, end: 0 }
+
+priv fn is_within(span: WrittenSpan, token: u32) -> bool {
+    token >= span.first && token < span.end
+}
+
+/// Whether the `local` `node` has one variable that is always the same literal, for which Luau takes no register.
+priv fn takes_no_register(tree: syntax.Tree, node: syntax.Node) -> bool {
+    let .Some(values) = syntax.find_child(tree, node, .Values) else { return true }
+    values.child_count == 1 && syntax.first_child(tree, values).kind is .Number | .String | .Boolean | .Nil
+}
+
+/// The statements from the token `first` on, and before `end` if there is one, in the function with the scope `function` that declare one variable with
+/// what a call gives.
+priv fn call_locals(file: syntax.ParsedFile, resolution: syntax.Resolution, edits: [TokenEdit], first: u32, end: Option<u32>, function: u32) -> Vec<u32> {
+    let tree = file.tree
+    let found: Vec<u32> = []
+    let limit = resolution.scopes[function.to_u64()].end
+    for at in std.slice.partition_point(tree.nodes, { node => node.end <= first })..tree.nodes.len() {
+        let node = tree.nodes[at]
+        if end is .Some(last) && node.first >= last && node.kind == .Local {
+            break
+        }
+        if node.kind != .Local || node.first < first || edits[node.first.to_u64()].dropped || syntax.first_child(tree, node).child_count != 1 {
+            continue
+        }
+        if syntax.node_start(file, node) >= limit {
+            break
+        }
+        let .Some(values) = syntax.find_child(tree, node, .Values) else { continue }
+        if values.child_count == 1 && ends_in_call(tree, values) && is_statement(tree, at.to_u32())
+            && function_scope_of(resolution, scope_at(resolution, syntax.node_start(file, node))) == function
+        {
+            found.push(at.to_u32())
+        }
+    }
+    found
+}
+
+/// The scope of the function that the scope `id` is in, or of the file.
+priv fn function_scope_of(resolution: syntax.Resolution, id: u32) -> u32 {
+    let at = id
+    while !(resolution.scopes[at.to_u64()].kind is .Function | .TypeFunction) {
+        let .Some(around) = resolution.scopes[at.to_u64()].parent else { return at }
+        at = around.raw
+    }
+    at
+}
+
+/// Whether the variable `i` has a register in `function` that the statement `later` could get, once nothing uses it.
+/// One that a function in it uses keeps its register, which the caller must look at.
+priv fn holds_register(file: syntax.ParsedFile, resolution: syntax.Resolution, function: u32, i: u64, later: u32) -> bool {
+    let binding = resolution.bindings[i]
+    let scope = resolution.scopes[binding.scope.raw.to_u64()]
+    let statement = file.tree.nodes[later.to_u64()]
+    let start = syntax.node_start(file, statement)
+    binding.kind is .Local | .Function | .Parameter | .Loop | .Receiver && !binding.exported && binding.token < statement.first
+        && start >= scope.start && start < scope.end && function_scope_of(resolution, binding.scope.raw) == function
+}
+
+/// The first token of the statement around the statement `id` that is in the block of `binding` itself.
+priv fn statement_around(file: syntax.ParsedFile, resolution: syntax.Resolution, binding: syntax.Binding, id: u32) -> u32 {
+    let tree = file.tree
+    let start = resolution.scopes[binding.scope.raw.to_u64()].start
+    let first = tree.nodes[id.to_u64()].first
+    let at = id
+    while at != tree.root {
+        let around = parent_of(tree, at)
+        let node = tree.nodes[around.to_u64()]
+        if node.kind == .Block {
+            if around != tree.root && syntax.node_start(file, node) < start {
+                break
+            }
+            first = tree.nodes[at.to_u64()].first
+        }
+        at = around
+    }
+    first
+}
+
+/// The last token that names the variable `i`, or 0.
+priv fn last_use(resolution: syntax.Resolution, i: u64) -> u32 {
+    let last: u32 = 0
+    for reference in resolution.references {
+        if reference.target is .Bound(id) && id.raw.to_u64() == i {
+            last = reference.token
+        }
+    }
+    last
+}
+
+/// The same without what `edits` drops and what goes with the tokens of `gone`, which is all but its part `kept`.
+priv fn last_kept_use(resolution: syntax.Resolution, edits: [TokenEdit], i: u64, gone: WrittenSpan, kept: WrittenSpan) -> u32 {
+    let last: u32 = 0
+    for reference in resolution.references {
+        if reference.target is .Bound(id) && id.raw.to_u64() == i && !edits[reference.token.to_u64()].dropped
+            && (!is_within(gone, reference.token) || is_within(kept, reference.token))
+        {
+            last = reference.token
+        }
+    }
+    last
+}
