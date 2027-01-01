@@ -1,0 +1,133 @@
+namespace luve
+
+/// What the functions that take the name of a class accept of one that a definition file declares. For a
+/// class of the host, `Host.classes` tells.
+@derive(Copy, Eq)
+priv struct ClassUses {
+    /// Whether an instance can be of this class.
+    instance: bool = false,
+    service: bool = false,
+    created: bool = false,
+}
+
+/// The names that the first line of a definition file lists, each `.None` without such a list.
+priv struct ClassLists {
+    services: Option<Set<str>> = .None,
+    created: Option<Set<str>> = .None,
+}
+
+priv fn class_lists(text: [u8], format: HostLists) -> ClassLists {
+    let none = ClassLists {}
+    let start: [u8] = format.start
+    if !std.bytes.starts_with(text, start) { return none }
+    let end = std.bytes.find_byte(text, start.len(), text.len(), '\n')
+    let line = std.json.Cursor.new(text[start.len()..end])
+    try {
+        ClassLists { services: listed_names(line, format.services)?, created: listed_names(line, format.created)? }
+    } catch {
+        std.json.Bad { .. } => none,
+    }
+}
+
+priv fn listed_names(line: std.json.Cursor, key: str) -> Option<Set<str>> fails { std.json.Bad } {
+    let .Some(list) = line.opt_field(key)? else { return .None }
+    let names: Set<str> = []
+    while list.next_elem()? is .Some(name) { let _ = names.insert(name.as_str()?) }
+    .Some(names)
+}
+
+/// Notes what the classes that `document`, a definition file, declares are good for, and gives their
+/// functions the rules that `host` has for those names. A file that says nothing about a class of
+/// instances leaves every use of it possible. Does nothing for classes unlike those of `host`.
+priv fn describe_classes(mut types: LocalTypes, document: Document, host: Host) {
+    let .Some(file) = types.store.class_file else { return }
+    let lists = class_lists(document.text, host.lists)
+    let based = types.store.host.is_some()
+    for i in 0..types.store.classes.len() {
+        if types.store.classes[i].source != .File(file) || !is_instance_class(types, i.to_u32(), host.base) { continue }
+        based = true
+        let name = types.store.classes[i].name.clone()
+        let root = name == host.base
+        types.store.classes[i].uses = ClassUses {
+            instance: true,
+            service: !root && (if lists.services is .Some(names) { names.contains(name) } else { true }),
+            created: !root && (if lists.created is .Some(names) { names.contains(name) } else { true }),
+        }
+        let at = i.to_u32()
+        for _ in 0..MAX_TYPE_DEPTH {
+            rule_class(mut types.store, document, host, at)
+            if !root { break }
+            let .Some(above) = class_ancestor(types, at) else { break }
+            at = above
+        }
+    }
+    if !based { return }
+    for i in 0..document.resolution.bindings.len() {
+        let binding = document.resolution.bindings[i]
+        if binding.kind != .Declared { continue }
+        let .Value(ty) = types.bindings[i] else { continue }
+        let .Table(table) = types.store.nodes[unaliased(types, ty).raw.to_u64()] else { continue }
+        let .Some(rules) = engine_row(host.calls, token_str(parsed_file(document), document.tokens[binding.token.to_u64()])) else { continue }
+        let fields = types.store.tables.at(table.to_u64()).to_vec()
+        // Any library can have the name of the host's.
+        fields.retain { field => gives_instance(types, field.value, host.base) }
+        set_call_rules(mut types.store, document, rules, fields)
+    }
+}
+
+priv fn gives_instance(types: LocalTypes, function: TypeId, base: str) -> bool {
+    let .Some(index) = signature_of(types.store, function) else { return false }
+    let .Some(result) = pack_type(types.store, types.store.functions[index].returns, 0) else { return false }
+    class_index(types, result) is .Some(class) && is_instance_class(types, class, base)
+}
+
+priv fn rule_class(mut store: TypeStore, document: Document, host: Host, class: u32) {
+    let entry: view ExternClass = store.classes[class.to_u64()]
+    if !(entry.source is .File(_)) { return }
+    let .Some(rules) = engine_row(host.calls, entry.name) else { return }
+    let .Some(table) = class_table(store, class) else { return }
+    let fields = store.tables.at(table.to_u64()).to_vec()
+    set_call_rules(mut store, document, rules, fields)
+}
+
+/// Whether `class` is the one that all instances extend, or is below it.
+priv fn is_instance_class(types: LocalTypes, class: u32, base: str) -> bool {
+    let at = class
+    for _ in 0..MAX_TYPE_DEPTH {
+        if types.store.classes[at.to_u64()].name == base { return true }
+        let .Some(above) = class_ancestor(types, at) else { return false }
+        at = above
+    }
+    false
+}
+
+/// The class `name` of a definition file. An alias is not a class, whatever it stands for.
+priv fn file_class(types: LocalTypes, name: str) -> Option<TypeId> {
+    let .Alias(index) = types.bindings[types.store.ambient_types.lookup(name)?.raw.to_u64()] else { return .None }
+    let body = types.store.aliases[index.to_u64()].body
+    let .Extern(class) = types.store.nodes[body.raw.to_u64()] else { return .None }
+    let entry: view ExternClass = types.store.classes[class.to_u64()]
+    if entry.source is .File(_) && entry.name == name { .Some(body) } else { .None }
+}
+
+/// Whether the class `name` of the environment is one that `rule` can be given. One that a definition file
+/// declares stands in place of that of the host.
+priv fn accepts_class(types: LocalTypes, rule: CallRule, name: str) -> bool {
+    let .Some(ty) = file_class(types, name) else {
+        return types.store.host is .Some(host) && names_class(host, rule, name)
+    }
+    let .Some(class) = class_index(types, ty) else { return false }
+    let uses = types.store.classes[class.to_u64()].uses
+    match rule {
+        .Create => uses.created,
+        .Service | .OldService | .MaybeService => uses.service,
+        .IsClass | .OfClass => uses.instance,
+        .None | .Copy | .CopyOf | .Child | .AwaitedChild | .Ancestor | .Property => false,
+    }
+}
+
+/// The class of what a function with `rule` gives for `name`.
+priv fn ruled_class(mut types: LocalTypes, rule: CallRule, name: str) -> Option<TypeId> {
+    if !accepts_class(types, rule, name) { return .None }
+    if file_class(types, name) is .Some(ty) { .Some(ty) } else { instance_type(mut types, name) }
+}
