@@ -98,6 +98,15 @@ Do not edit them by hand.
 `luve.schema.json` is what `luve schema` prints. The settings of users link to it, so renew it with every change of a
 setting.
 
+## Releasing
+
+1. Take `-dev` off the version in `src/cli/help.blood` and `src/cli/package.blood`, in the last commit before the release.
+   `luve init` then writes a link to a tag that is only there once the release is published.
+2. When CI has passed on `main`, run `gh workflow run release.yml`. It builds and tests the files and drafts the release.
+   Elsewhere, or with `-dev`, it only builds and tests.
+3. Read the draft and publish it, which makes the tag.
+4. Set the next version, with `-dev`.
+
 ## Code quality
 
 - Introduce abstractions when they simplify existing code, not anticipated needs.

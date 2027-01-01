@@ -8,7 +8,7 @@ skip=$all
 [ $# -gt 0 ] || skip=''
 for file; do
     case $file in
-        LICENSE | README.md | AGENTS.md | .omp/* | .github/dependabot.yml | .github/workflows/roblox.yml) needless=$all ;;
+        LICENSE | README.md | AGENTS.md | .omp/* | .github/dependabot.yml | .github/workflows/release.yml | .github/workflows/roblox.yml) needless=$all ;;
         # `check` has the tests of tools/api, and nothing in CI runs the others.
         tools/api/* | tools/answers.py | tools/corpora.py | tools/fix_check.py | \
             tools/goals.py | tools/minify_check.py | tools/minify_order_check.py | tools/mistakes.py | tools/moves.py | \
