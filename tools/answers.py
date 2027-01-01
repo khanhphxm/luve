@@ -51,7 +51,7 @@ GATE = Path(__file__).resolve().parent / 'gate'
 # Comments and plain strings have no names. Those inside `{}` of an interpolated string are found as well.
 NAMES = re.compile(rb'--\[(=*)\[.*?\]\1\]|--[^\n]*|\[(=*)\[.*?\]\2\]|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|\d\w*|(?P<name>[A-Za-z_]\w*)', re.S)
 KEYWORDS = set(b'and break do else elseif end false for function if in local nil not or repeat return then true until while'.split())
-VAGUE = re.compile(r'(?:\S+: )?(?:any|unknown|\*error-type\*|\?)')
+VAGUE = re.compile(r'(?:\S+: )?(?:any|unknown|\*error-type\*|\*unresolved\*|\?)')
 # To read each answer as JSON takes longer than to make it.
 ANSWER = re.compile(rb'\{"jsonrpc":"2\.0","id":(\d+),"result":')
 FENCE = re.compile(r'```luau\n(.*?)\n```', re.S)
