@@ -83,17 +83,19 @@ priv struct Bundler {
     moved: Vec<str>,
     uses_lune: bool = false,
     size: u64,
+    workers: u64,
 }
 
 /// One Luau file that does what the file `entry` does without reading any other. Both paths are
 /// absolute and normalized, and `entry` is below `root`. Every module that `entry` can reach through
 /// `require` is included, and runs only when it is required. What `external` names, where `*` stands for
-/// any text, is left for the runtime to find, and so is what no file can be. Fails if any other module
+/// any text, is left for the runtime to find, and so is what no file can be. `workers` threads read modules at
+/// the same time. Fails if any other module
 /// cannot be known, or could do something else in a bundle than on its own.
 priv fn bundle_source(
-    root: str, entry: str, move definitions: Vec<DefinedName> = [], move external: Vec<str> = [],
+    root: str, entry: str, workers: u64, move definitions: Vec<DefinedName> = [], move external: Vec<str> = [],
 ) -> Bundle
-    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, ConfigFiles }
     fails { BundleError }
 {
     let roots: Vec<str> = [root.clone()]
@@ -117,6 +119,7 @@ priv fn bundle_source(
             computed: [],
             moved: [],
             size: 0,
+            workers,
         }
     } catch {
         std.sys.IoError { .. } => fail bundle_error(entry, "the system random source failed"),
@@ -124,14 +127,14 @@ priv fn bundle_source(
     let _ = module_index(mut b, path)?
     let refusals: Vec<BundleRefusal> = []
     let next: u64 = 0
-    while next < b.modules.len() {
-        load_module(mut b, next) catch {
-            BundleError { refusals: found } => {
-                refusals.append_move(found)
+    while next < b.modules.len() && refusals.len() < MAX_BUNDLE_REFUSALS {
+        for outcome in load_modules(mut b, next) {
+            next += 1
+            if outcome is .Err(BundleError { refusals: found }) {
+                refusals.append_move(found.clone())
                 if refusals.len() == MAX_BUNDLE_REFUSALS { break }
             }
         }
-        next += 1
     }
     if !refusals.is_empty() {
         fail BundleError { refusals }
@@ -229,18 +232,93 @@ priv fn bundled_line(text: [u8], offset: u32) -> u64 {
     std.bytes.count_byte(text[..offset.to_u64()], '\n') + 1
 }
 
-/// Reads the module `index` and replaces what its `require`s load with modules, which it adds if they are new.
-priv fn load_module(mut b: Bundler, index: u64)
+/// A module as far as it can be read without knowing what the others are.
+priv struct PreparedModule {
+    file: std.sys.FileId,
+    /// Of its text, in bytes.
+    size: u64,
+    shebang: std.bytes.Bytes = std.bytes.Bytes.new(),
+    source: Result<ModuleSource, BundleError>,
+}
+
+priv struct ModuleSource {
+    document: Document,
+    uses: Vec<TokenUse>,
+    found: RequireUses,
+    /// What `resolve_file` gives for each of `found.sites`, or `.None` if it names no path.
+    files: Vec<Option<Result<Option<str>, ConfigError>>>,
+}
+
+/// A module whose `require`s lead to others by their index.
+priv struct JoinedModule {
+    source: ModuleSource,
+    targets: Vec<SiteTarget>,
+    is_mapped: bool,
+}
+
+/// Reads modules from the index `first` on, at least one, and replaces what their `require`s load with modules, which
+/// it adds if they are new. What does not depend on the order of the modules is done by several threads.
+priv fn load_modules(mut b: Bundler, first: u64) -> Vec<Result<(), BundleError>>
+    needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, ConfigFiles }
+{
+    let prepared = prepare_modules(b, first)
+    let joined: Vec<Result<JoinedModule, BundleError>> = Vec.with_capacity(prepared.len())
+    for module in move prepared {
+        let index = first + joined.len()
+        joined.push(try join_bundled(mut b, index, move module))
+    }
+    let scans = scan_joined(joined, first == 0, b.workers)
+    let outcomes: Vec<Result<(), BundleError>> = Vec.with_capacity(joined.len())
+    for module in move joined {
+        let at = outcomes.len()
+        outcomes.push(match move module {
+            .Ok(known) => try finish_bundled(mut b, first + at, move known, std.mem.take(mut scans[at])),
+            .Err(error) => .Err(error),
+        })
+    }
+    outcomes
+}
+
+/// How many modules are prepared at a time.
+priv const PREPARED_TOGETHER: u64 = 512
+/// After how many bytes no more of them are, as what is known of their code takes many times that.
+priv const MAX_PREPARED_BYTES: u64 = 4_194_304
+
+/// `prepare_module` for the modules from `first` on, up to one that there is no room for.
+priv fn prepare_modules(b: Bundler, first: u64) -> Vec<Result<PreparedModule, BundleError>>
+    needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, ConfigFiles }
+{
+    let batches = new_batches(std.num.min(b.modules.len() - first, PREPARED_TOGETHER))
+    let workers = b.workers
+    let held: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let results = batched_results(std.tasks.for_n_bounded(busy_workers(batches, workers), workers) { _ =>
+        let trail = Trail {}
+        let share: Vec<Batch<Option<Result<PreparedModule, BundleError>>>> = []
+        while take_batch(batches) is .Some(start) {
+            let results: Vec<Option<Result<PreparedModule, BundleError>>> = []
+            for i in start..batch_end(batches, start) {
+                results.push(if held.load(.Relaxed) < MAX_PREPARED_BYTES { .Some(try prepare_module(b, mut trail, first + i, held)) } else { .None })
+            }
+            share.push(Batch { first: start, results })
+        }
+        leave_trail(mut trail)
+        share
+    })
+    let prepared: Vec<Result<PreparedModule, BundleError>> = []
+    for result in move results {
+        let .Some(module) = move result else { break }
+        prepared.push(move module)
+    }
+    prepared
+}
+
+/// Adds the size of the module to `held`.
+priv fn prepare_module(b: Bundler, mut trail: Trail, index: u64, held: std.sync.Atomic<u64>) -> PreparedModule
     needs { std.sys.Random, std.sys.Fs, ConfigFiles }
     fails { BundleError }
 {
     let (path, label) = (b.modules[index].path.clone(), b.modules[index].label.clone())
-    if path_mode(path) == .Definition {
-        fail bundle_error(label, "a definition file has no code to run")
-    }
-    let is_mapped = has_instance(mut b, path, label)?
-    note_configs(mut b, path)?
-    let (file, text) = read_bundled(b.roots[0], path) catch {
+    let (file, text) = read_bundled(mut trail, b.roots[0], path) catch {
         ModuleError.Unavailable => fail bundle_error(label, "it ${read_problem(path, "is missing, is a link, changed while it was read, or cannot be read")}"),
         ModuleError.Limit => fail bundle_error(label, "the modules have more than $MAX_BUNDLE_BYTES bytes in total"),
         ModuleError.InvalidText => fail bundle_error(label, "it is not valid UTF-8"),
@@ -251,18 +329,25 @@ priv fn load_module(mut b: Bundler, index: u64)
         }
         text = move converted
     }
-    b.size += text.len()
-    if b.size > MAX_BUNDLE_BYTES {
-        fail bundle_error(label, "the modules have more than $MAX_BUNDLE_BYTES bytes in total")
-    }
+    let size = text.len()
+    let _ = held.fetch_add(size, .Relaxed)
     let mark: u64 = if text.view_of().starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
     let start = if text.view_of()[mark..].starts_with(b"#!") {
         std.bytes.find_byte(text, mark, text.len(), '\n')
     } else {
         mark
     }
-    b.modules[index].shebang = copied_bytes(text.view_of()[mark..start])
-    let document = closed_document(if start == 0 { move text } else { copied_bytes(text.view_of()[start..]) })
+    let shebang = copied_bytes(text.view_of()[mark..start])
+    let source = try read_requires(b, path, label, if start == 0 { move text } else { copied_bytes(text.view_of()[start..]) })
+    PreparedModule { file, size, shebang, source }
+}
+
+/// The module `label` at `path`, with the Luau source `text`.
+priv fn read_requires(b: Bundler, path: str, label: str, move text: std.bytes.Bytes) -> ModuleSource
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { BundleError }
+{
+    let document = closed_document(move text)
     try {
         let _ = cached_resolution(mut document, .Source, false)?
         if !b.definitions.is_empty() && document.tree.errors.is_empty()
@@ -274,54 +359,100 @@ priv fn load_module(mut b: Bundler, index: u64)
                 fail bundle_error(label, "what --define makes of it is not valid Luau, which is a bug in luve")
             }
         }
+        check_syntax(parsed_file(document), document.resolution)?
+        let uses = token_uses(parsed_file(document))
+        let found = find_requires(document, mut uses)?
+        let importer = file_uri(path)
+        let files: Vec<Option<Result<Option<str>, ConfigError>>> = Vec.with_capacity(found.sites.len())
+        for site in found.sites {
+            files.push(match site.import {
+                .Path(specifier) => .Some(try resolve_file(b.roots, b.documents, importer, specifier, true)),
+                _ => .None,
+            })
+        }
+        ModuleSource { document, uses, found, files }
     } catch {
         std.sys.IoError { .. } => fail bundle_error(label, "the system random source failed"),
         DefinedWrite { offset, reason } => fail bundle_error_at(label, document.text, offset, reason),
+        BundleIssue { offset, reason } => fail bundle_error_at(label, document.text, offset, reason),
         _ => ?,
     }
-    b.noted.insert(path.clone(), .Some(file))
-    let scan = scan_module(mut b, index, document, is_mapped) catch {
-        BundleIssue { offset, reason } => fail bundle_error_at(label, document.text, offset, reason),
-    }
-    b.modules[index].scan = move scan
-    b.modules[index].text = std.mem.replace(mut document.text, std.bytes.Bytes.new())
 }
 
-priv fn scan_module(mut b: Bundler, index: u64, document: Document, is_mapped: bool) -> BundleScan
+/// Finds the modules that the module `index` requires, and adds those that are new.
+priv fn join_bundled(mut b: Bundler, index: u64, move prepared: Result<PreparedModule, BundleError>) -> JoinedModule
     needs { std.sys.Fs, ConfigFiles }
-    fails { BundleIssue }
+    fails { BundleError }
 {
-    let path = b.modules[index].path.clone()
-    check_syntax(parsed_file(document), document.resolution)?
-    let uses = token_uses(parsed_file(document))
-    let found = find_requires(document, mut uses)?
+    let (path, label) = (b.modules[index].path.clone(), b.modules[index].label.clone())
+    if path_mode(path) == .Definition {
+        fail bundle_error(label, "a definition file has no code to run")
+    }
+    let is_mapped = has_instance(mut b, path, label)?
+    note_configs(mut b, path)?
+    let PreparedModule { file, size, shebang, source } = (move prepared)?
+    b.size += size
+    if b.size > MAX_BUNDLE_BYTES {
+        fail bundle_error(label, "the modules have more than $MAX_BUNDLE_BYTES bytes in total")
+    }
+    b.modules[index].shebang = move shebang
+    let known = (move source)?
+    b.noted.insert(path.clone(), .Some(file))
     let importer = file_uri(path)
-    let targets: Vec<SiteTarget> = Vec.with_capacity(found.sites.len())
-    for site in found.sites {
-        let offset = document.tokens[site.callee.to_u64()].start
-        let target = site_target(mut b, index, importer, offset, site.import, is_mapped)?
+    let targets: Vec<SiteTarget> = Vec.with_capacity(known.found.sites.len())
+    for i in 0..known.found.sites.len() {
+        let site: view RequireSite = known.found.sites[i]
+        let offset = known.document.tokens[site.callee.to_u64()].start
+        let target = site_target(mut b, index, importer, offset, site.import, known.files[i], is_mapped) catch {
+            BundleIssue { offset: at, reason } => fail bundle_error_at(label, known.document.text, at, reason),
+        }
         if target == .Runtime && moves_path(mut b, importer, site.import) {
-            b.moved.push("${b.modules[index].label}:${bundled_line(document.text, offset)}")
+            b.moved.push("$label:${bundled_line(known.document.text, offset)}")
         }
         targets.push(target)
     }
-    let scan = if index == 0 {
-        scan_bundled(document, move found, targets, move uses, .Entry)?
-    } else {
-        let (root, entry, label) = (b.roots[0].clone(), b.modules[0].label.clone(), b.modules[index].label.clone())
-        let place: Option<MappedPlace> = if is_mapped { mapped_place(b.documents, mut b.maps, root, entry, label) } else { .None }
-        scan_bundled(document, move found, targets, move uses, .Module(place))?
+    JoinedModule { source: move known, targets, is_mapped }
+}
+
+/// `scan_bundled` for those of `joined` that no map places, as it needs the map for the others. The entry can be the
+/// first of them.
+priv fn scan_joined(joined: [Result<JoinedModule, BundleError>], has_entry: bool, workers: u64) -> Vec<Option<Result<BundleScan, BundleIssue>>>
+    needs { std.tasks.Tasks }
+{
+    std.tasks.for_n_bounded(joined.len(), workers) { i =>
+        let found: Option<Result<BundleScan, BundleIssue>> = if joined[i] is .Ok(module) && !module.is_mapped {
+            let source: view ModuleSource = module.source
+            let place: BundlePlace = if has_entry && i == 0 { .Entry } else { .Module(.None) }
+            .Some(try scan_bundled(source.document, source.found, module.targets, source.uses.clone(), place))
+        } else { .None }
+        found
     }
-    if index > 0 && scan.globals.script is .Some(offset) && (is_mapped || runs_in_host(mut b, path) != .Some(false)) {
-        fail BundleIssue {
-            offset,
-            reason: "it uses 'script' for more than finding modules, and in a bundle that is the script of the entry. Do this in the entry and pass the result on",
-        }
+}
+
+/// Changes what its `require`s load in the text of the module `index`, and keeps it. `scan` has what came of that if
+/// no map places it.
+priv fn finish_bundled(mut b: Bundler, index: u64, move joined: JoinedModule, move scan: Option<Result<BundleScan, BundleIssue>>)
+    needs { std.sys.Fs, ConfigFiles }
+    fails { BundleError }
+{
+    let JoinedModule { source, targets, is_mapped } = move joined
+    let ModuleSource { document, uses, found, .. } = move source
+    let known: Result<BundleScan, BundleIssue> = if move scan is .Some(done) { move done } else {
+        let (root, entry, label) = (b.roots[0].clone(), b.modules[0].label.clone(), b.modules[index].label.clone())
+        let place: BundlePlace = if index == 0 { .Entry } else { .Module(mapped_place(b.documents, mut b.maps, root, entry, label)) }
+        try scan_bundled(document, found, targets, uses, place)
+    }
+    let scan = (move known)? catch {
+        BundleIssue { offset, reason } => fail bundle_error_at(b.modules[index].label, document.text, offset, reason),
+    }
+    if index > 0 && scan.globals.script is .Some(offset) && (is_mapped || runs_in_host(mut b, b.modules[index].path.clone()) != .Some(false)) {
+        fail bundle_error_at(b.modules[index].label, document.text, offset, "it uses 'script' for more than finding modules, and in a bundle that is the script of the entry. Do this in the entry and pass the result on")
     }
     for offset in scan.outside {
         b.computed.push("${b.modules[index].label}:${bundled_line(document.text, offset)}")
     }
-    scan
+    b.modules[index].scan = move scan
+    b.modules[index].text = std.mem.replace(mut document.text, std.bytes.Bytes.new())
 }
 
 /// Where the module and the entry with these labels are, if one map has both.
@@ -440,12 +571,14 @@ priv fn copied_bytes(text: [u8]) -> std.bytes.Bytes {
     copy
 }
 
-priv fn read_bundled(root: str, path: str) -> (std.sys.FileId, std.bytes.Bytes)
+priv fn read_bundled(mut trail: Trail, root: str, path: str) -> (std.sys.FileId, std.bytes.Bytes)
     needs { std.sys.Fs, ConfigFiles }
     fails { ModuleError }
 {
-    let opened = open_module(root, path) catch { _ => fail .Unavailable }
-    let .Some(fd) = opened else { fail .Unavailable }
+    let entry = find_contained(root, path) catch { _ => fail .Unavailable }
+    let .Some(Contained { target, .. }) = entry else { fail .Unavailable }
+    let opened = open_on_trail(mut trail, root, target ?? path, false) catch { _ => fail .Unavailable }
+    let .Some(fd) = move opened else { fail .Unavailable }
     defer std.sys.Fs.close_quiet(move fd)
     let stat = module_stat(fd)?
     if stat.kind != .File {
