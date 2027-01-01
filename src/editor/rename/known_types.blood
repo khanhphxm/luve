@@ -1,0 +1,138 @@
+namespace editor
+
+/// What the types of the file at `uri` say of each lookup of the old and the new name, by the token of the name.
+priv struct TypedLookups {
+    uri: str,
+    found: Map<u32, analysis.MemberWriters> = [],
+}
+
+priv fn typed_lookups(document: project.Document, types: analysis.LocalTypes, uri: str, names: [str]) -> TypedLookups {
+    let lookups = TypedLookups { uri: uri.clone() }
+    for name in names {
+        for key in keys_named(document, name) {
+            if key.declares || key.owner == MODULE_EXPORTS { continue }
+            let writers = analysis.member_writers(document, types, key.token)
+            let owner = syntax.bare_value(document.tree, document.tree.nodes[key.owner.to_u64()])
+            if writers == .Unknown && named_binding(document, owner) is .Some(id) && analysis.is_any_variable(types, id) { writers = .Any }
+            lookups.found.insert(key.token, writers)
+        }
+    }
+    lookups
+}
+
+/// `key_meaning` for a lookup that only the types can tell of. They are as good as what the user wrote: a cast or an
+/// annotation can be wrong, and then the code is at odds with itself. What is relied on is only where the function
+/// that the lookup finds has its body. That a type lists the name says nothing, because other tables fit it too.
+priv fn typed_meaning(
+    mut project_settings: Project,
+    mut search: WorkspaceSearch,
+    mut scope: RenameScope,
+    uri: str,
+    key: MemberKey,
+    name: str,
+) -> KeyMeaning needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Some(typed) = scope.typed else { return .Open(.Value) }
+    if typed.uri != uri { return .Open(.Value) }
+    let files = match typed.found.lookup(key.token) ?? .Unknown {
+        .Unknown => return .Open(.Value),
+        .Any => return .Open(.Any),
+        .Given => return .Other,
+        .Files(files) => files,
+    }
+    let all: Option<KeyMeaning> = .None
+    for file in files {
+        let source = if file == 0 { analysis.source_key(project.file_path(uri) ?? "") } else { file }
+        let found = scope.writers.lookup(source)
+        let .Some(writer) = found else { return .Open(.Value) }
+        let meaning = class_meaning(mut project_settings, mut search, mut scope, writer, name)?
+        // A value that can be one of several is for the user to judge, unless none of them matters.
+        if all is .Some(other) && other != meaning { return .Open(.Value) }
+        all = .Some(meaning)
+    }
+    all ?? .Open(.Value)
+}
+
+/// `key_meaning` for a lookup that finds the function `name` which the file at the index `file` of `search.uris` has.
+priv fn class_meaning(
+    mut project_settings: Project,
+    mut search: WorkspaceSearch,
+    mut scope: RenameScope,
+    file: u32,
+    name: str,
+) -> KeyMeaning needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError } {
+    let is_new = name == scope.member.new_name
+    if scope.classes.lookup((file, is_new)) is .Some(known) { return known }
+    let meaning = written_meaning(mut project_settings, mut search, mut scope, search.uris[file.to_u64()].clone(), name, is_new)?
+    scope.classes.insert((file, is_new), meaning)
+    meaning
+}
+
+priv fn written_meaning(
+    mut project_settings: Project,
+    mut search: WorkspaceSearch,
+    mut scope: RenameScope,
+    uri: str,
+    name: str,
+    is_new: bool,
+) -> KeyMeaning needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError } {
+    let opened = open_source(mut search.files, project_settings, uri, mut search.remaining)?
+    if opened.is_none() { return .Open(.Value) }
+    let index = member_file(mut project_settings, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], project_settings.documents, uri)
+    let declared = keys_named(document, name).filter({ key => key.declares })
+    if target_file(search.target, uri)? {
+        // The body is that of the member if the file has no other for the name.
+        let is_own = !is_new && declared.len() == 1 && declared[0].owner != MODULE_EXPORTS
+            && is_function(project.parsed_file(document), declared[0].value)
+        return if is_own { .Typed } else { .Open(.Value) }
+    }
+    if declared.is_empty() { return .Open(.Value) }
+    for key in declared {
+        if key.owner == MODULE_EXPORTS { return .Open(.Value) }
+        let place = traced_place(mut project_settings, mut search, mut scope.member, uri, key.owner, 0)? ?? return .Open(.Value)
+        // An object of a class above the one with the member can be one of that class.
+        match kinship(mut project_settings, mut search, mut scope, place)? {
+            .None => {},
+            .Heirs => return .Open(.Override),
+            .Forebears | .Unknown => return .Open(.Value),
+        }
+    }
+    .Other
+}
+
+/// Whether `value` is a function that is written there, or there is only a function statement.
+priv fn is_function(file: syntax.ParsedFile, value: Option<CallSource>) -> bool {
+    match value {
+        .None => true,
+        .Some(.Node(id)) => syntax.bare_value(file.tree, file.tree.nodes[id.to_u64()]).kind == .FunctionExpr,
+        .Some(_) => false,
+    }
+}
+
+/// Whether `key` may give a table a function that is the renamed member, so that finding that function there does
+/// not mean finding the member. `keys` are all in the file with that name.
+priv fn may_copy(
+    mut project_settings: Project,
+    mut search: WorkspaceSearch,
+    mut scope: RenameScope,
+    uri: str,
+    key: MemberKey,
+    keys: [MemberKey],
+    name: str,
+) -> bool needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError } {
+    let index = member_file(mut project_settings, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], project_settings.documents, uri)
+    let file = project.parsed_file(document)
+    if !key.declares || file.tree.nodes[key.owner.to_u64()].kind == .TypeTable || is_function(file, key.value) { return false }
+    let .Some(.Node(id)) = key.value else { return true }
+    let value = syntax.bare_value(file.tree, file.tree.nodes[id.to_u64()])
+    if value.kind is .Nil | .Boolean | .Number | .String | .Table | .Binary | .Unary { return value.kind == .Binary }
+    if !(value.kind is .Member | .Index) { return true }
+    let last = syntax.bare_value(file.tree, syntax.last_child(file.tree, value)).first
+    for other in keys {
+        if other.token == last {
+            return traced_meaning(mut project_settings, mut search, mut scope, uri, other, name)? != .Other
+        }
+    }
+    true
+}

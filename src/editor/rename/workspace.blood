@@ -2,13 +2,15 @@ namespace editor
 
 /// Takes one step of a rename across files: notes the state of one file, or writes the edits to one.
 /// Returns true once all of them are in `w` and no file has changed since. After a failure `search`
-/// cannot go on, and what is in `w` must not be sent.
-priv fn advance_rename(mut search: WorkspaceSearch, mut project_settings: Project, mut w: std.json.Writer) -> bool
+/// cannot go on, and what is in `w` must not be sent. A step that finds out types ends early once `stop` holds.
+priv fn advance_rename(
+    mut search: WorkspaceSearch, mut project_settings: Project, mut solved: analysis.TypedWorkspace, mut w: std.json.Writer, stop: () -> bool,
+) -> bool
     needs { std.sys.Random, std.sys.Fs, project.ConfigFiles }
     fails { jsonrpc.RpcError }
 {
     let .Some(run) = std.mem.take(mut search.rename) else { fail cross_rename_error("the rename has already ended") }
-    let done = step_rename(mut run, mut search, mut project_settings, mut w)?
+    let done = step_rename(mut run, mut search, mut project_settings, mut solved, mut w, stop)?
     search.rename = .Some(move run)
     done
 }
@@ -17,7 +19,9 @@ priv fn step_rename(
     mut run: RenameRun,
     mut search: WorkspaceSearch,
     mut project_settings: Project,
+    mut solved: analysis.TypedWorkspace,
     mut w: std.json.Writer,
+    stop: () -> bool,
 ) -> bool needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError } {
     // Every file is noted before any is read, because what a name means in one can depend on another
     // whose turn comes later. From here on `snapshots` and `uris` go by the same index.
@@ -65,6 +69,7 @@ priv fn step_rename(
         recheck_rename(project_settings, run)?
         return true
     }
+    if run.awaits_types && !learn_types(mut run, mut search, mut project_settings, mut solved, stop)? { return false }
     let uri = search.uris[search.next]
     let version = run.snapshots[search.next].version
     search.next += 1
@@ -84,6 +89,13 @@ priv fn step_rename(
         run.scope = .Some(move scope)
         match move found {
             .Ok(edits) => {
+                if !run.has_types && (is_untraced(edits.doubtful) || is_untraced(edits.taken)) {
+                    run.awaits_types = true
+                    search.next -= 1
+                    if owner { search.seen_owner = false }
+                    return false
+                }
+                run.has_types = false
                 if !edits.ranges.is_empty() || !edits.doubtful.is_empty() || !edits.taken.is_empty() {
                     run.edits.push(move edits)
                 }
@@ -153,6 +165,34 @@ priv fn is_apart(mut search: WorkspaceSearch, mut project_settings: Project, uri
     true
 }
 
+/// Whether the types of the file could say more of a place.
+priv fn is_untraced(edits: [DoubtfulEdit]) -> bool {
+    edits.any({ edit => edit.doubt == .Value })
+}
+
+/// Finds out the types of the next file, which has names that nothing else tells apart. Returns false if `stop`
+/// held before that was done, and goes on from there the next time.
+priv fn learn_types(
+    mut run: RenameRun, mut search: WorkspaceSearch, mut project_settings: Project, mut solved: analysis.TypedWorkspace, stop: () -> bool,
+) -> bool needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError } {
+    let uri = search.uris[search.next]
+    let index = member_file(mut project_settings, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], project_settings.documents, uri)
+    let settings = analysis.type_settings(mut solved, mut project_settings.maps, project_settings.roots, project_settings.documents, document, uri)
+    let done = analysis.solve_until(
+        mut run.types, mut solved, mut project_settings.maps, project_settings.roots, project_settings.documents, document, uri,
+        move settings, false, stop,
+    )
+    if !done { return false }
+    let .Some(current) = std.mem.take(mut run.types) else { assert false }
+    let .Some(scope) = std.mem.take(mut run.scope) else { assert false }
+    scope.typed = .Some(typed_lookups(document, current.types, uri, [scope.member.origin.name.clone(), run.new_name.clone()]))
+    run.scope = .Some(move scope)
+    run.awaits_types = false
+    run.has_types = true
+    true
+}
+
 /// Starts over with `rename_file`, which needs to know more of every file, because of `reason`.
 priv fn search_again(mut run: RenameRun, mut search: WorkspaceSearch, reason: str) {
     run.blocker = .Some(reason.clone())
@@ -173,10 +213,17 @@ priv fn new_scope(search: WorkspaceSearch, run: RenameRun) -> RenameScope {
 priv fn open_question(mut run: RenameRun, target: ReferenceTarget) -> Option<(str, bool)> fails { jsonrpc.RpcError } {
     let .Some(scope) = run.scope else { return .None }
     let .Some(key) = target.member else { fail cross_rename_error("a module cannot be renamed") }
+    if scope.is_copied {
+        for i in 0..run.edits.len() {
+            let typed = std.mem.take(mut run.edits[i].typed)
+            run.edits[i].ranges.retain { range => !typed.any({ edit => edit.range == range }) }
+            for edit in typed { run.edits[i].doubtful.push(edit) }
+        }
+    }
     let is_loose = scope.is_loose
     let is_inherited = scope.is_inherited
-    let has_doubt = run.edits.any({ file => file.doubtful.any({ edit => edit.doubt == .Value }) })
-    let has_taken = run.edits.any({ file => file.taken.any({ edit => edit.doubt == .Value }) })
+    let has_doubt = run.edits.any({ file => file.doubtful.any({ edit => edit.doubt is .Value | .Any }) })
+    let has_taken = run.edits.any({ file => file.taken.any({ edit => edit.doubt is .Value | .Any }) })
     run.caution = scope.hazard.clone()
     let first: Option<(str, bool)> = if scope.hazard is .Some(reason) { .Some((reason.clone(), true)) } else { .None }
     for i in 0..run.edits.len() {
@@ -237,7 +284,7 @@ priv fn crowd(edits: [FileEdits], name: str) -> Option<str> {
 /// tables have if one of them can get between a lookup and that table.
 priv fn matters(doubt: RenameDoubt, has_value: bool, is_loose: bool, is_inherited: bool) -> bool {
     match doubt {
-        .Value | .Text => true,
+        .Value | .Any | .Text => true,
         .Field | .Shape => has_value || is_loose,
         .Override => has_value || is_inherited,
     }
@@ -273,7 +320,7 @@ priv fn write_edits(mut w: std.json.Writer, edits: [FileEdits], caution: Option<
     if caution is .Some(reason) {
         write_annotation(mut w, CAUTION_ID, "Every certain use", reason[cross_rename_error("").message.len()..])
     }
-    for doubt in [RenameDoubt.Value, .Override, .Field, .Shape, .Text] {
+    for doubt in [RenameDoubt.Value, .Any, .Override, .Field, .Shape, .Text] {
         if !edits.any({ file => file.doubtful.any({ edit => edit.doubt == doubt }) }) {
             continue
         }
@@ -298,6 +345,7 @@ priv fn write_annotation(mut w: std.json.Writer, id: str, label: str, descriptio
 priv fn doubt_id(doubt: RenameDoubt) -> str {
     match doubt {
         .Value => "value",
+        .Any => "any",
         .Field => "field",
         .Shape => "type",
         .Override => "override",
@@ -308,6 +356,7 @@ priv fn doubt_id(doubt: RenameDoubt) -> str {
 priv fn doubt_label(doubt: RenameDoubt) -> (str, str) {
     match doubt {
         .Value => ("Used on a value of unknown origin", "Confirm where the value is the one whose member is renamed"),
+        .Any => ("Used on a value whose type is `any`", "Confirm where the value is the one whose member is renamed. A type for it would tell"),
         .Field => ("In another table", "Confirm where the table takes the place of the one whose member is renamed"),
         .Shape => ("In a type", "Confirm where the type is for the value whose member is renamed"),
         .Override => ("Declared again by a class that inherits it", "Confirm where the members have to keep the same name"),
