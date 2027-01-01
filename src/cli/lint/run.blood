@@ -6,6 +6,8 @@ priv struct LintSetup {
     settings: lint.LintSettings,
     mode: project.CheckMode,
     declared: Vec<str>,
+    missed: Option<u64>,
+    unclear: Option<u64>,
     environments: Vec<LintEnvironment> = [],
 }
 
@@ -13,6 +15,7 @@ priv struct LintSetup {
 priv struct LintEnvironment {
     roblox: Option<bool>,
     globals: u64,
+    missed: Option<u64>,
 }
 
 priv struct LintGlobals {
@@ -29,6 +32,7 @@ priv struct LintJob {
 priv struct LintChoice {
     setup: u64,
     globals: Option<u64>,
+    missed: Option<u64> = .None,
 }
 
 priv struct LintRun {
@@ -51,6 +55,7 @@ priv struct LintPlan {
     setups: Vec<LintSetup> = [],
     places: Map<(u64, str), project.RobloxPlaces> = [],
     globals: Vec<LintGlobals> = [],
+    missed: Vec<analysis.LeftOut> = [],
 }
 
 priv fn run_lint(cwd: str, request: LintRequest, fetch: (str) -> Result<project.Download, project.RemoteError>, home: str = "") -> u8
@@ -63,10 +68,10 @@ priv fn run_lint(cwd: str, request: LintRequest, fetch: (str) -> Result<project.
     let selection = select_paths(place, request.paths)
     let run = lint_projects(selection, request.fix, request.offline, fetch)?
     tell_refusals(mut run.reports, selection.refusals, request.format)?
+    let notes = take_left_out(mut run.reports, request.format)?
     write_fixes(mut run, selection.base)
     let shown = rendered_result(run.reports, request.format, request.colored, fix_counts(run, request.fix))?
     let LintRun { reports, links, left_out, skipped, partly_deprecated, .. } = move run
-    let notes = ""
     if !skipped.is_empty() {
         notes.push("${labeled("warning", "only `luve analyze` can check these rules: ${std.text.join(skipped, ", ")}", "")}\n")
     }
@@ -158,6 +163,8 @@ priv fn lint_sources(root: str, inputs: [str], fix: bool = false) -> LintRun
         }
     }
     let paths = [job.path.clone() for job in jobs]
+    let causes: Vec<analysis.ConfigReport> = []
+    for missed in plan.missed { add_cause(mut causes, missed) }
     let batches = project.new_batches(jobs.len())
     let base = project.open_base(root)
     defer project.close_base(base)
@@ -167,7 +174,7 @@ priv fn lint_sources(root: str, inputs: [str], fix: bool = false) -> LintRun
     })
     let (results, warned) = scope {
         let warned = fork {
-            provide { std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } { find_warnings(lookups, plan.documents, root, paths) }
+            provide { std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } { find_warnings(lookups, plan.documents, root, paths, causes) }
         }
         let results = project.batched_results(std.tasks.for_n_bounded(project.useful_workers(batches.count, workers), workers) { _ =>
             let trail = project.trail_from(base)
@@ -217,10 +224,10 @@ priv struct LintLookups {
 }
 
 priv fn find_warnings(
-    lookups: std.sync.Mutex<LintLookups>, documents: std.SecureMap<str, project.Document>, root: str, paths: [str],
+    lookups: std.sync.Mutex<LintLookups>, documents: std.SecureMap<str, project.Document>, root: str, paths: [str], causes: [analysis.ConfigReport],
 ) -> Vec<ConfigFinding> needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
     lookups.with { mut own =>
-        let found = config_warnings(mut own.environments, documents, root, paths)
+        let found = config_warnings(mut own.environments, documents, root, paths, causes)
         found.append_move(map_warnings(mut own.maps, documents, root, paths))
         found
     }
@@ -243,20 +250,26 @@ priv fn choose_setup(mut plan: LintPlan, search: project.SourceSearch, path: str
         chosen_roblox(mut plan, index, nearest_above(search.rojo, plan.root, path), path)
     } else { Option<bool>.None }
     let known = std.slice.find_index(plan.setups[index].environments.view_of(), { known => known.roblox == roblox })
-    if known is .Some(at) { return LintChoice { setup: index, globals: .Some(plan.setups[index].environments[at].globals) } }
+    if known is .Some(at) {
+        let environment = plan.setups[index].environments[at]
+        return LintChoice { setup: index, globals: .Some(environment.globals), missed: environment.missed }
+    }
     plan.requests += 1
-    let profile = check_settings(
-        mut plan.environments, mut plan.maps, plan.documents, [plan.root.clone()], plan.root, path,
-        plan.setups[index].policy.project, plan.requests,
-    )?
+    let roots: Vec<str> = [plan.root.clone()]
+    let profile = analysis.profile_for(mut plan.environments, mut plan.maps, plan.documents, roots, path, plan.requests, .None)
+    let missed = plan.setups[index].missed
+    if missed.is_none() {
+        let at = project.RootedPath { root: plan.root.clone(), path: path.clone() }
+        missed = add_missed(mut plan.missed, analysis.left_out_by_settings(plan.environments, mut plan.maps, plan.documents, at, plan.setups[index].policy.project, profile))
+    }
     let globals = std.slice.find_index(plan.globals.view_of(), { known => known.revision == profile.revision }) ?? plan.globals.len()
     if globals == plan.globals.len() {
         plan.globals.push(LintGlobals {
             revision: profile.revision, globals: analysis.profile_globals(plan.environments, profile).to_owned(),
         })
     }
-    plan.setups[index].environments.push(LintEnvironment { roblox, globals })
-    LintChoice { setup: index, globals: .Some(globals) }
+    plan.setups[index].environments.push(LintEnvironment { roblox, globals, missed })
+    LintChoice { setup: index, globals: .Some(globals), missed }
 }
 
 priv fn nearest_above(directories: Set<str>, root: str, path: str) -> str {
@@ -280,9 +293,19 @@ priv fn find_setup(mut plan: LintPlan, directory: str, path: str) -> u64
     }
     policy.limit = project.MAX_COMMAND_DIAGNOSTICS
     let options = analysis.configured_options(plan.documents, roots, path, .None)
+    let unclear: Option<u64> = if options.unclear_mode && options.doubt is .Some(broken) {
+        add_missed(mut plan.missed, analysis.broken_config(plan.documents, plan.root, broken, true))
+    } else { .None }
+    let doubt = analysis.configured_options(plan.documents, roots, path, .Some(.Nocheck)).doubt
+    let missed: Option<u64> = if doubt is .Some(broken) { add_missed(mut plan.missed, analysis.broken_config(plan.documents, plan.root, broken, false)) } else { .None }
     let settings = lint.lint_settings(policy)
-    plan.setups.push(LintSetup { directory: directory.clone(), policy, settings, mode: options.mode, declared: options.globals })
+    plan.setups.push(LintSetup { directory: directory.clone(), policy, settings, mode: options.mode, declared: options.globals, missed, unclear })
     plan.setups.len() - 1
+}
+
+priv fn add_missed(mut all: Vec<analysis.LeftOut>, move found: Option<analysis.LeftOut>) -> Option<u64> {
+    all.push((move found)?)
+    .Some(all.len() - 1)
 }
 
 priv fn chosen_roblox(mut plan: LintPlan, index: u64, move rojo: str, path: str) -> Option<bool>
@@ -371,11 +394,16 @@ priv fn lint_text(
     }
     assert checked.is_some()
     let issues = analysis.file_report(closed, setup.policy) { seen =>
-        let mode = analysis.header_mode(project.parsed_file(seen)) ?? setup.mode
+        let header = analysis.header_mode(project.parsed_file(seen))
+        let mode = header ?? setup.mode
+        let missed = if choice.globals.is_some() && header.is_none() && setup.unclear.is_some() { setup.unclear } else { choice.missed }
         let lints = if choice.globals is .Some(at) {
-            lint.lint_document(seen, plan.globals[at].globals, setup.declared, setup.settings, true, mode, .None)
+            lint.lint_document(seen, plan.globals[at].globals, setup.declared, setup.settings, missed.is_none(), mode, .None)
         } else { [] }
-        analysis.Findings { lints, mode, untyped: true }
+        let notice: Option<project.Diagnostic> = if missed is .Some(at) && !analysis.is_luau_config(path) {
+            .Some(plan.missed[at].notice.clone())
+        } else { .None }
+        analysis.Findings { lints, mode, untyped: true, left_out: notice }
     }
     (move closed, issues)
 }

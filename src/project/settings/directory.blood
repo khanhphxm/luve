@@ -1,15 +1,10 @@
 namespace project
 
-pub struct DirectorySettings {
-    settings: ConfigSettings,
-    usable: bool,
-}
-
 pub fn directory_settings(
     documents: std.SecureMap<str, Document>,
     root: str,
     directory: str,
-) -> DirectorySettings needs { std.sys.Fs, ConfigFiles } {
+) -> ConfigSettings needs { std.sys.Fs, ConfigFiles } {
     let .Settings(found) = config_answer(documents, root, .Settings(directory.clone())) else { assert false }
     found
 }
@@ -18,11 +13,10 @@ priv fn read_directory_settings(
     documents: std.SecureMap<str, Document>,
     root: str,
     directory: str,
-) -> DirectorySettings needs { std.sys.Fs, ConfigFiles } {
+) -> ConfigSettings needs { std.sys.Fs, ConfigFiles } {
     let settings = ConfigSettings {}
-    let found = try find_directory_settings(documents, root, directory, mut settings)
-    if found == .Err(.Limit) && settings.fault.is_none() { settings.fault = .Some(ConfigFault { reason: LARGE_CONFIG }) }
-    DirectorySettings { settings, usable: found.is_ok() }
+    let _ = try find_directory_settings(documents, root, directory, mut settings)
+    settings
 }
 
 priv fn find_directory_settings(
@@ -31,90 +25,83 @@ priv fn find_directory_settings(
     directory: str,
     mut settings: ConfigSettings,
 ) needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
-    let prefix = if directory == "/" { "" } else { directory }
-    let luaurc = find_config(documents, root, "$prefix/.luaurc")?
+    let luaurc = named_config(documents, root, directory, ".luaurc", mut settings)?
     defer close_source(move luaurc)
-    let luau = find_config(documents, root, "$prefix/.config.luau")?
+    let luau = named_config(documents, root, directory, ".config.luau", mut settings)?
     defer close_source(move luau)
-    if luaurc is .Missing {
-        read_source_settings(documents, luau, true, mut settings)?
-    } else if luau is .Missing {
-        read_source_settings(documents, luaurc, false, mut settings)?
-    } else {
-        // As in Luau, which checks the files here with what the directories above say.
+    let is_double = !(luaurc is .Missing) && !(luau is .Missing)
+    read_source_settings(documents, luaurc, directory, false, mut settings)
+    if !is_double { read_source_settings(documents, luau, directory, true, mut settings) } else {
+        let other = ConfigSettings {}
+        read_source_settings(documents, luau, directory, true, mut other)
+        settings = shared_limits(settings, other)
         settings.fault = .Some(ConfigFault { reason: "There is a .config.luau in the same directory, so neither of them is used. Remove one." })
     }
+}
+
+/// Luau uses neither of two files in one directory. Only what one of them turns off counts here.
+priv fn shared_limits(a: ConfigSettings, b: ConfigSettings) -> ConfigSettings {
+    let mode = std.num.max(a.mode ?? .Strict, b.mode ?? .Strict)
+    let limits = ConfigSettings { mode: if mode == .Strict { .None } else { .Some(mode) }, unclear_mode: a.unclear_mode || b.unclear_mode, cut_short: true }
+    for i in 0..LUAU_RULE_COUNT {
+        if a.lint.enabled[i] == .Some(false) || b.lint.enabled[i] == .Some(false) { limits.lint.enabled[i] = .Some(false) }
+    }
+    limits
+}
+
+priv fn named_config(
+    documents: std.SecureMap<str, Document>, root: str, directory: str, name: str, mut settings: ConfigSettings,
+) -> ConfigSource needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    find_config(documents, root, child_path(directory, name)) catch {
+        error => {
+            note_unread(mut settings, directory, name == ".config.luau", error)
+            fail error
+        },
+    }
+}
+
+priv fn note_unread(mut settings: ConfigSettings, directory: str, is_luau: bool, error: ConfigError) needs { std.sys.Fs } {
+    let name = if is_luau { ".config.luau" } else { ".luaurc" }
+    let reason = if error == .Limit { LARGE_CONFIG } else { "it ${read_problem(child_path(directory, name))}" }
+    settings.fault = .Some(ConfigFault { source: name, reason })
+    settings.cut_short = true
+    set_unclear_mode(mut settings)
 }
 
 priv fn read_source_settings(
     documents: std.SecureMap<str, Document>,
     source: ConfigSource,
+    directory: str,
     is_luau: bool,
     mut settings: ConfigSettings,
-) needs { std.sys.Fs } fails { ConfigError } {
+) needs { std.sys.Fs } {
     match source {
         .Missing => {},
-        .Document(uri) => {
-            let .Some(text) = document_text(documents, uri) else { fail .Unavailable }
-            read_settings(text, is_luau, mut settings)?
+        .Document(uri) => if document_text(documents, uri) is .Some(text) { read_settings(text, is_luau, mut settings) } else {
+            note_unread(mut settings, directory, is_luau, .Unavailable)
         },
-        .File(fd) => {
-            let text = read_config(fd)?
-            read_settings(text, is_luau, mut settings)?
+        .File(fd) => match try read_config(fd) {
+            .Ok(text) => read_settings(text, is_luau, mut settings),
+            .Err(error) => note_unread(mut settings, directory, is_luau, error),
         },
     }
 }
 
-priv fn read_settings(text: [u8], is_luau: bool, mut settings: ConfigSettings) fails { ConfigError } {
-    if is_luau {
-        read_luau_settings(text, mut settings)?
-    } else {
-        let _ = read_luaurc_settings(text, mut settings)?
-    }
+priv fn read_settings(text: [u8], is_luau: bool, mut settings: ConfigSettings) {
+    let read = if is_luau { try read_luau_config(text, mut settings) } else { try read_luaurc_settings(text, mut settings) }
+    if read.is_ok() { return }
+    settings.cut_short = true
+    recover_settings(text, is_luau, mut settings)
 }
 
-priv fn read_luau_settings(text: [u8], mut settings: ConfigSettings) fails { ConfigError } {
-    if text.len() > MAX_CONFIG_BYTES {
-        fail .Limit
-    }
-    let tokens = syntax.lex(text)
-    let tree = syntax.parse(text, tokens, .Source)
-    if !tree.errors.is_empty() {
-        // Luau cannot run it either, and goes on with what the directories above say.
-        let problem = syntax_diagnostic(tree.errors[0], .SyntaxError, .Error)
-        settings.fault = .Some(placed_fault(".config.luau", text, problem.span, problem.message))
-        return
-    }
-    let file = syntax.ParsedFile { source: text, tokens, tree }
-    let .Some(luau) = table_entry(file, returned_table(file)?, "luau") else { return }
-    if luau.kind != .Table {
-        fail .Invalid
-    }
-    for id in syntax.children_of(tree, luau) {
-        let field = tree.nodes[id.to_u64()]
-        if entry_value(tree, field).kind != .Nil && entry_name(file, field).is_none() {
-            settings.rejected = true
-        }
-    }
-    if table_entry(file, luau, "globals") is .Some(list) {
-        settings.replaces_globals = true
-        if (try read_global_list(file, list, mut settings.globals)).is_err() {
-            settings.rejected = true
-        }
-    }
-    settings.lint = read_static_lints(file, luau)
-    if table_entry(file, luau, "languagemode") is .Some(value) {
-        settings.mode = language_mode(string_literal(file, value) ?? fail .Invalid)
-        if settings.mode.is_none() {
-            settings.rejected = true
-        }
-    }
+pub fn config_fault(text: [u8], is_luau: bool) -> Option<ConfigFault> {
+    let settings = ConfigSettings {}
+    read_settings(text, is_luau, mut settings)
+    settings.fault
 }
 
-priv fn read_global_list(file: syntax.ParsedFile, list: syntax.Node, mut globals: Vec<str>) fails { ConfigError } {
-    if list.kind != .Table {
-        fail .Invalid
-    }
+priv fn read_global_list(file: syntax.ParsedFile, list: syntax.Node, mut globals: Vec<str>) -> bool {
+    if list.kind != .Table { return false }
     let keys: Vec<u64> = []
     let position: u64 = 0
     for id in syntax.children_of(file.tree, list) {
@@ -127,15 +114,14 @@ priv fn read_global_list(file: syntax.ParsedFile, list: syntax.Node, mut globals
         if value.kind == .Nil {
             continue
         }
-        globals.push(string_literal(file, value) ?? fail .Invalid)
-        keys.push(if positional { position } else { number_key(file, field) ?? fail .Invalid })
+        globals.push(string_literal(file, value) ?? return false)
+        keys.push(if positional { position } else { number_key(file, field) ?? return false })
     }
     keys.sort()
     for i in 0..keys.len() {
-        if keys[i] != i + 1 {
-            fail .Invalid
-        }
+        if keys[i] != i + 1 { return false }
     }
+    true
 }
 
 priv fn number_key(file: syntax.ParsedFile, field: syntax.Node) -> Option<u64> {

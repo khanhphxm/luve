@@ -2,17 +2,21 @@ namespace project
 
 pub struct ConfigSettings {
     mode: Option<CheckMode> = .None,
+    /// Whether `mode` is `.Nocheck` only because nobody can tell which one was meant.
+    unclear_mode: bool = false,
     globals: Vec<str> = [],
     replaces_globals: bool = false,
-    rejected: bool = false,
     lint: LuauLints = LuauLints {},
-    lint_rejected: bool = false,
     fault: Option<ConfigFault> = .None,
+    /// Whether reading stopped at `fault`, so that globals can be missing.
+    cut_short: bool = false,
 }
 
 pub struct ConfigFault {
     source: str = ".luaurc",
     reason: str,
+    level: Severity = .Error,
+    is_syntax: bool = false,
     span: syntax.ByteSpan = syntax.ByteSpan { start: 0, end: 0 },
     start: syntax.Position = syntax.Position { line: 0, character: 0 },
     end: syntax.Position = syntax.Position { line: 0, character: 0 },
@@ -24,7 +28,7 @@ priv fn parse_luaurc(text: [u8]) -> Vec<Alias> fails { ConfigError } {
     read_luaurc_settings(text, mut settings)?
 }
 
-/// As in Luau, the last mode wins, but none counts after one that is not a mode. No lint counts after a wrong value.
+/// As in Luau, the last mode wins.
 pub fn read_luaurc_settings(text: [u8], mut settings: ConfigSettings) -> Vec<Alias> fails { ConfigError } {
     if text.len() > MAX_CONFIG_BYTES {
         settings.fault = .Some(ConfigFault { reason: LARGE_CONFIG })
@@ -77,7 +81,7 @@ pub fn read_luaurc_settings(text: [u8], mut settings: ConfigSettings) -> Vec<Ali
             if depth == 2 && section == "aliases" {
                 add_alias(mut aliases, key, value) catch {
                     error => {
-                        let reason = if error == .Limit { "there are more than $MAX_CONFIG_ALIASES aliases" } else { "the alias `$key` has a name or path that Luau refuses" }
+                        let reason = if error == .Limit { MANY_ALIASES } else { refused_alias(key) }
                         note_config_fault(mut settings, text, named, reason)
                         fail error
                     },
@@ -85,16 +89,17 @@ pub fn read_luaurc_settings(text: [u8], mut settings: ConfigSettings) -> Vec<Ali
             } else if depth == 1 && key == "languageMode" {
                 let mode = language_mode(value)
                 if mode.is_none() {
-                    settings.rejected = true
+                    settings.unclear_mode = true
                     note_config_fault(mut settings, text, token, "`languageMode` must be \"strict\", \"nonstrict\" or \"nocheck\"")
                 }
-                if !settings.rejected {
-                    settings.mode = mode
-                }
+                settings.mode = if settings.unclear_mode { .Some(.Nocheck) } else { mode }
             } else if depth == 1 && key == "globals" {
                 settings.globals.push(move value)
             } else if depth == 2 && section == "lint" || depth == 1 && key is "lintErrors" | "typeErrors" {
-                read_lint_setting(mut settings, key, value, depth == 1)
+                if !read_lint_setting(mut settings.lint, key, value, depth == 1) {
+                    let reason = if config_flag(value).is_none() { "`$key` must be true or false" } else { "Luau has no lint `$key`" }
+                    note_config_fault(mut settings, text, if config_flag(value).is_none() { token } else { named }, reason, .Warning)
+                }
             } else {
                 let reason = if section is "languageMode" | "lint" | "lintErrors" | "typeErrors" | "globals" | "aliases" { "`$section` cannot have this value" } else { "Luau has no setting `$section`" }
                 note_config_fault(mut settings, text, section_at, reason)
@@ -111,17 +116,11 @@ pub fn read_luaurc_settings(text: [u8], mut settings: ConfigSettings) -> Vec<Ali
     }
 }
 
-priv fn read_lint_setting(mut settings: ConfigSettings, key: str, value: str, outer: bool) {
-    if settings.rejected || settings.lint_rejected { return }
-    let .Some(enabled) = config_flag(value) else {
-        settings.lint_rejected = true
-        return
-    }
-    if !outer {
-        settings.lint_rejected = !set_luau_lint(mut settings.lint, key, enabled)
-    } else if key == "lintErrors" {
-        settings.lint.errors = .Some(enabled)
-    }
+priv fn read_lint_setting(mut lint: LuauLints, key: str, value: str, outer: bool) -> bool {
+    let flag = config_flag(value)
+    if !outer { return set_luau_lint(mut lint, key, flag == .Some(true)) && flag.is_some() }
+    if key == "lintErrors" && flag.is_some() { lint.errors = flag }
+    flag.is_some()
 }
 
 pub fn language_mode(name: [u8]) -> Option<CheckMode> {
@@ -138,9 +137,9 @@ pub fn language_mode(name: [u8]) -> Option<CheckMode> {
 
 priv const LARGE_CONFIG: str = "it's over ${MAX_CONFIG_BYTES / 1024} KiB"
 
-priv fn note_config_fault(mut settings: ConfigSettings, text: [u8], token: syntax.Token, reason: str) {
-    if settings.fault.is_some() { return }
-    settings.fault = .Some(placed_fault(".luaurc", text, syntax.ByteSpan { start: token.start, end: token.end }, reason))
+priv fn note_config_fault(mut settings: ConfigSettings, text: [u8], token: syntax.Token, reason: str, level: Severity = .Error) {
+    if settings.fault is .Some(known) && known.level >= level { return }
+    settings.fault = .Some(ConfigFault { level, ..placed_fault(".luaurc", text, syntax.ByteSpan { start: token.start, end: token.end }, reason) })
 }
 
 priv fn placed_fault(source: str, text: [u8], span: syntax.ByteSpan, reason: str) -> ConfigFault {
@@ -194,5 +193,53 @@ priv fn config_string(mut settings: ConfigSettings, text: [u8], token: syntax.To
     }
 }
 
-@derive(Copy, Eq, Show)
+/// From the one that finds most to the one that finds least.
+@derive(Copy, Eq, Ord, Show)
 pub enum CheckMode { Strict, Nonstrict, Nocheck }
+
+/// What a broken file may have meant to turn off is off.
+priv fn recover_settings(text: [u8], is_luau: bool, mut settings: ConfigSettings) {
+    let at: u64 = 0
+    let word: Option<str> = .None
+    let key: Option<str> = .None
+    let open_modes: u64 = 0
+    loop {
+        let token = next_config_token(text, mut at)
+        match token.kind {
+            .Eof => break,
+            .QuotedString | .Name | .ReservedTrue | .ReservedFalse => {
+                let quoted: u32 = if token.kind == .QuotedString { 1 } else { 0 }
+                let found = std.text.ascii_lower_str(std.text.from_utf8_lossy(text[(token.start + quoted).to_u64()..(token.end - quoted).to_u64()]))
+                if std.mem.take(mut key) is .Some(name) {
+                    if name == "languagemode" {
+                        if language_mode(found) is .Some(mode) {
+                            open_modes -= 1
+                            settings.mode = .Some(std.num.max(settings.mode ?? .Strict, mode))
+                        }
+                    } else if found != "true" { turn_off(mut settings.lint, name) }
+                } else {
+                    if found == "languagemode" { open_modes += 1 }
+                    word = .Some(found)
+                }
+            }
+            .Colon | .Assign => key = std.mem.take(mut word),
+            .LBracket | .RBracket | .Comment | .BlockComment => {}
+            _ => {
+                word = .None
+                key = .None
+            }
+        }
+    }
+    if open_modes != 0 || is_luau && syntax.has_text(text, "require") { set_unclear_mode(mut settings) }
+}
+
+priv fn set_unclear_mode(mut settings: ConfigSettings) {
+    settings.mode = .Some(.Nocheck)
+    settings.unclear_mode = true
+}
+
+priv fn turn_off(mut lint: LuauLints, name: str) {
+    for i in 0..LUAU_RULE_COUNT {
+        if name == "*" || std.text.ascii_lower_str(source_name(LintRule.of(i))) == name { lint.enabled[i] = .Some(false) }
+    }
+}

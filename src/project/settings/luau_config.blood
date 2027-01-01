@@ -1,59 +1,92 @@
 namespace project
 
+priv struct MisplacedValue {
+    error: ConfigError = .Invalid,
+    node: syntax.Node,
+    reason: str,
+}
+
+priv const NOT_RUN: str = "luve doesn't run this file, so write plain values instead"
+
 priv fn parse_luau_config(text: [u8]) -> Vec<Alias> fails { ConfigError } {
+    let settings = ConfigSettings {}
+    read_luau_config(text, mut settings)?
+}
+
+priv fn read_luau_config(text: [u8], mut settings: ConfigSettings) -> Vec<Alias> fails { ConfigError } {
     if text.len() > MAX_CONFIG_BYTES {
-        fail ConfigError.Limit
+        settings.fault = .Some(ConfigFault { source: ".config.luau", reason: LARGE_CONFIG })
+        fail .Limit
     }
     let tokens = syntax.lex(text)
     let tree = syntax.parse(text, tokens, .Source)
     if !tree.errors.is_empty() {
-        fail ConfigError.Invalid
+        let problem = syntax_diagnostic(tree.errors[0], .SyntaxError, .Error)
+        settings.fault = .Some(ConfigFault { is_syntax: true, ..placed_fault(".config.luau", text, problem.span, problem.message) })
+        fail .Invalid
     }
     let file = syntax.ParsedFile { source: text, tokens, tree }
-    let config = returned_table(file)?
-    let .Some(luau) = table_entry(file, config, "luau") else { return [] }
-    if luau.kind != .Table {
-        fail ConfigError.Invalid
+    try { read_luau_table(file, mut settings)? } catch {
+        MisplacedValue { error, node, reason } => {
+            note_node_fault(mut settings, file, node, reason)
+            fail error
+        },
     }
-    for id in syntax.children_of(tree, luau) {
-        let field = tree.nodes[id.to_u64()]
-        if entry_value(tree, field).kind != .Nil && entry_name(file, field).is_none() {
-            fail ConfigError.Invalid
+}
+
+priv fn read_luau_table(file: syntax.ParsedFile, mut settings: ConfigSettings) -> Vec<Alias> fails { MisplacedValue } {
+    let .Some(luau) = table_entry(file, returned_table(file)?, "luau") else { return [] }
+    if luau.kind != .Table { fail MisplacedValue { node: luau, reason: "`luau` must be a table" } }
+    for id in syntax.children_of(file.tree, luau) {
+        let field = file.tree.nodes[id.to_u64()]
+        if entry_value(file.tree, field).kind != .Nil && entry_name(file, field).is_none() { fail MisplacedValue { node: field, reason: "a setting needs a name" } }
+    }
+    read_static_lints(file, luau, mut settings)
+    if table_entry(file, luau, "languagemode") is .Some(value) {
+        settings.mode = if string_literal(file, value) is .Some(name) { language_mode(name) } else { .None }
+        if settings.mode.is_none() {
+            set_unclear_mode(mut settings)
+            note_node_fault(mut settings, file, value, "`languagemode` must be \"strict\", \"nonstrict\" or \"nocheck\"")
+        }
+    }
+    if table_entry(file, luau, "globals") is .Some(list) {
+        settings.replaces_globals = true
+        if !read_global_list(file, list, mut settings.globals) {
+            settings.cut_short = true
+            note_node_fault(mut settings, file, list, "`globals` must be a list of strings")
         }
     }
     let .Some(aliases) = table_entry(file, luau, "aliases") else { return [] }
-    if aliases.kind != .Table {
-        fail ConfigError.Invalid
-    }
+    if aliases.kind != .Table { fail MisplacedValue { node: aliases, reason: "`aliases` must be a table" } }
     alias_entries(file, aliases)?
 }
 
-priv fn returned_table(file: syntax.ParsedFile) -> syntax.Node fails { ConfigError } {
+priv fn note_node_fault(mut settings: ConfigSettings, file: syntax.ParsedFile, node: syntax.Node, reason: str, level: Severity = .Error) {
+    if settings.fault is .Some(known) && known.level >= level { return }
+    let span = syntax.ByteSpan { start: 0, end: 0 }
+    if node.end > node.first { span = syntax.ByteSpan { start: file.tokens[node.first.to_u64()].start, end: file.tokens[node.end.to_u64() - 1].end } }
+    settings.fault = .Some(ConfigFault { level, ..placed_fault(".config.luau", file.source, span, reason) })
+}
+
+priv fn returned_table(file: syntax.ParsedFile) -> syntax.Node fails { MisplacedValue } {
     let tree = file.tree
     let block = tree.nodes[tree.root.to_u64()]
-    if block.child_count == 0 {
-        fail ConfigError.Invalid
-    }
+    let nothing = "this file has to return a table"
+    if block.child_count == 0 { fail MisplacedValue { node: block, reason: nothing } }
     let statement = syntax.first_child(tree, block)
-    if statement.kind != .Return {
-        fail ConfigError.Unsupported
-    }
-    if statement.child_count == 0 {
-        fail ConfigError.Invalid
-    }
+    if statement.kind != .Return { fail MisplacedValue { error: .Unsupported, node: statement, reason: NOT_RUN } }
+    if statement.child_count == 0 { fail MisplacedValue { node: statement, reason: nothing } }
     let values = syntax.first_child(tree, statement)
     for id in syntax.children_of(tree, values) {
         check_literal_value(file, tree.nodes[id.to_u64()])?
     }
     let config = syntax.bare_value(tree, syntax.first_child(tree, values))
-    if values.child_count != 1 || config.kind != .Table {
-        fail ConfigError.Invalid
-    }
+    if values.child_count != 1 || config.kind != .Table { fail MisplacedValue { node: values, reason: nothing } }
     config
 }
 
 /// Table keys must be numbers or strings without NUL, at which Luau would cut a key short.
-priv fn check_literal_value(file: syntax.ParsedFile, node: syntax.Node) fails { ConfigError } {
+priv fn check_literal_value(file: syntax.ParsedFile, node: syntax.Node) fails { MisplacedValue } {
     let tree = file.tree
     let value = syntax.bare_value(tree, node)
     match value.kind {
@@ -61,7 +94,7 @@ priv fn check_literal_value(file: syntax.ParsedFile, node: syntax.Node) fails { 
         .Unary => {
             let negates = file.tokens[value.first.to_u64()].kind == .Minus
             if !negates || syntax.bare_value(tree, syntax.first_child(tree, value)).kind != .Number {
-                fail ConfigError.Unsupported
+                fail MisplacedValue { error: .Unsupported, node: value, reason: NOT_RUN }
             }
         }
         .Table => for id in syntax.children_of(tree, value) {
@@ -71,45 +104,40 @@ priv fn check_literal_value(file: syntax.ParsedFile, node: syntax.Node) fails { 
                 check_literal_value(file, key)?
                 let numeric = syntax.bare_value(tree, key).kind is .Number | .Unary
                 if !numeric && entry_name(file, field).is_none() {
-                    fail ConfigError.Invalid
+                    fail MisplacedValue { node: key, reason: "a key must be a number or a string" }
                 }
             }
             check_literal_value(file, syntax.last_child(tree, field))?
         },
-        _ => fail ConfigError.Unsupported,
+        _ => fail MisplacedValue { error: .Unsupported, node: value, reason: NOT_RUN },
     }
 }
 
 /// As when Luau builds the table, the last value of a repeated key wins, and `nil` removes the key.
-priv fn alias_entries(file: syntax.ParsedFile, table: syntax.Node) -> Vec<Alias> fails { ConfigError } {
+priv fn alias_entries(file: syntax.ParsedFile, table: syntax.Node) -> Vec<Alias> fails { MisplacedValue } {
     let tree = file.tree
-    let entries: Vec<Alias> = []
+    let entries: Vec<(Alias, syntax.Node)> = []
     for id in syntax.children_of(tree, table) {
         let field = tree.nodes[id.to_u64()]
         let value = entry_value(tree, field)
         let .Some(name) = entry_name(file, field) else {
-            if value.kind == .Nil {
-                continue
-            }
-            fail ConfigError.Invalid
+            if value.kind == .Nil { continue }
+            fail MisplacedValue { node: field, reason: "an alias needs a name" }
         }
-        let _ = entries.try_remove(entries.find_index { entry => entry.name == name } ?? entries.len())
-        if value.kind == .Nil {
-            continue
-        }
-        if entries.len() == MAX_CONFIG_ALIASES {
-            fail ConfigError.Limit
-        }
-        entries.push(Alias { name, target: string_literal(file, value) ?? fail ConfigError.Invalid })
+        let _ = entries.try_remove(entries.find_index { entry => entry.0.name == name } ?? entries.len())
+        if value.kind == .Nil { continue }
+        if entries.len() == MAX_CONFIG_ALIASES { fail MisplacedValue { error: .Limit, node: field, reason: MANY_ALIASES } }
+        let .Some(target) = string_literal(file, value) else { fail MisplacedValue { node: value, reason: "the path of the alias `$name` must be a string" } }
+        entries.push((Alias { name, target }, field))
     }
     let aliases: Vec<Alias> = []
-    for entry in move entries {
+    for (entry, field) in move entries {
         let count = aliases.len()
-        add_alias(mut aliases, entry.name, move entry.target)?
-        // Which of two names that differ only in case wins depends on Luau's hash order.
-        if aliases.len() == count {
-            fail ConfigError.Invalid
+        add_alias(mut aliases, entry.name, entry.target.clone()) catch {
+            error => fail MisplacedValue { error, node: field, reason: refused_alias(entry.name) },
         }
+        // Which of two names that differ only in case wins depends on Luau's hash order.
+        if aliases.len() == count { fail MisplacedValue { node: field, reason: "another alias is called `${entry.name}` too, apart from capital letters" } }
     }
     aliases
 }

@@ -63,12 +63,14 @@ priv fn analyzed_text(inputs: [str]) -> str
     rendered(analyze_sources("/w", inputs, 3)?, .Concise, 3)?.output.to_str()?
 }
 
+priv fn incomplete(path: str, cause: str) -> str { "$path:1:1 warning[incomplete-analysis] Unknown names${analysis.BECAUSE_OF}$cause." }
+
 priv fn analysis_fault(inputs: [str] = []) -> str
     needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, project.ConfigFiles }
     fails { AnalysisError, std.Malformed }
 {
     match try analyze_sources("/w", inputs, 3) {
-        .Ok(reports) => if reports_status(reports) == 2 { rendered(reports, .Concise, 3)?.output.to_str()? } else { "" },
+        .Ok(reports) => if reports_status(reports) != 0 { rendered(reports, .Concise, 3)?.output.to_str()? } else { "" },
         .Err(error) => error.message,
     }
 }
@@ -202,38 +204,40 @@ test "a file that cannot be read is an error of its own, unless it is ignored" {
     }
 }
 
-test "a directory with two configurations is one error, and the one above it decides for its files" {
+test "a directory with two configurations is one error, and what either could allow is no other" {
     provide { std.sys.Random.Fixed, std.sys.MemFs, std.tasks.PoolTasks, project.ConfigFiles.Memory } {
         put_all([
             ("/w/.luaurc", r#"{"languageMode":"strict","globals":["above"]}"#),
-            ("/w/both/.luaurc", r#"{"languageMode":"nocheck"}"#),
+            ("/w/both/.luaurc", r#"{"globals":["below"]}"#),
             ("/w/both/.config.luau", "return {}"),
             ("/w/both/deep/Two.luau", "local n: number = 'a'\nreturn n + above + below"),
         ])?
         let expected = [
+            incomplete("both/deep/Two.luau", "both/.luaurc"),
             "both/deep/Two.luau:1:19 error[type-mismatch] Expected `number`, got `string`.",
-            "both/deep/Two.luau:2:20 error[unknown-global] Unknown global `below`.",
             "both/.luaurc:1:1 error[invalid-config] There is a .config.luau in the same directory, so neither of them is used. Remove one.",
         ]
-        assert analyzed_text([])?.lines() == expected
+        assert std.text.join(analyzed_text([])?.lines(), "\n") == std.text.join(expected.to_vec(), "\n")
         assert analyzed_text(["/w/both/deep/Two.luau"])?.lines() == expected
-        std.sys.Fs.remove("/w/both/.config.luau")?
-        assert analyzed_text([])? == "both/deep/Two.luau:2:20 warning[unknown-global] Unknown global `below`.\n"
+        std.sys.Fs.remove("/w/both/.luaurc")?
+        assert analyzed_text([])?.contains("Unknown global `below`")
     }
 }
 
-test "a .config.luau with a syntax error is one error, and the one above it decides for its files" {
+test "a .config.luau with a syntax error is one error, and its files are checked without it" {
     provide { std.sys.Random.Fixed, std.sys.MemFs, std.tasks.PoolTasks, project.ConfigFiles.Memory } {
         put_all([
             ("/w/.luaurc", r#"{"languageMode":"strict"}"#),
             ("/w/x/.config.luau", "return {\n\tluau = \n}"),
-            ("/w/x/One.luau", "local n: number = 'a'\nreturn n"),
+            ("/w/x/One.luau", "local n: number = 'a'\nreturn n + mystery"),
         ])?
+        let notice = incomplete("x/One.luau", "x/.config.luau")
         let problem = "x/One.luau:1:19 error[type-mismatch] Expected `number`, got `string`."
-        assert analyzed_text([])?.lines() == ["x/.config.luau:3:1 error[syntax-error] Expected an expression.", problem.clone()]
-        assert analyzed_text(["/w/x/One.luau"])?.lines() == [problem, "x/.config.luau:3:1 error[invalid-config] Expected an expression."]
+        assert analyzed_text([])?.lines() == ["x/.config.luau:3:1 error[syntax-error] Expected an expression.", notice.clone(), problem.clone()]
+        assert analyzed_text(["/w/x/One.luau"])?.lines() == [notice, problem, "x/.config.luau:3:1 error[invalid-config] Expected an expression."]
         assert editor.editor_items("/w/x/.config.luau")?.contains("syntax-error")
-        assert editor.editor_items("/w/x/One.luau")?.contains("type-mismatch")
+        let shown = editor.editor_items("/w/x/One.luau")?
+        assert shown.contains("type-mismatch") && shown.contains(analysis.BECAUSE_OF)
     }
 }
 
@@ -247,34 +251,63 @@ test "scripts of a Rojo project find each other without a sourcemap" {
     }
 }
 
-test "a broken file that all others depend on is one error, wherever the settings name it" {
-    let files = [("/w/a.luau", "return 1"), ("/w/sub/b.luau", "return 2")]
-    for (path, text, reason) in [
-        ("/w/luve.jsonc", "{\n[", "expected a string"),
-        ("/w/.luaurc", "{\n[", "expected the name of a setting in quotes"),
-        ("/w/.luaurc", "{\n\"extends\": \"./base\"}", "Luau has no setting `extends`"),
-        ("/w/.luaurc", "{\n\"other\": {\"a\": true}}", "Luau has no setting `other`"),
-        ("/w/.luaurc", "{\n\"aliases\": \"a\"}", "`aliases` cannot have this value"),
-        ("/w/.luaurc", "{\"globals\": [\n1]}", "expected a string"),
-        ("/w/.luaurc", "{\"languageMode\":\n\"fast\"}", "`languageMode` must be \"strict\", \"nonstrict\" or \"nocheck\""),
-        ("/w/.luaurc", "{\"aliases\": {\n\"a/b\": \"c\"}}", "the alias `a/b` has a name or path that Luau refuses"),
-        ("/w/.luaurc", "{\"lintErrors\": true\n\"typeErrors\": true}", "expected ',' or '}'"),
-        ("/w/.luaurc", " ".repeat(300_000), "it's over 256 KiB"),
+test "broken project settings are one error for all files that they keep from being checked" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, std.tasks.PoolTasks, project.ConfigFiles.Memory } {
+        put_all([("/w/a.luau", "return 1"), ("/w/sub/b.luau", "return 2"), ("/w/luve.jsonc", "{\n[")])?
+        let reports = analyze_sources("/w", [], 3)?
+        assert reports.len() == 1 && reports[0].unchecked == ["a.luau", "sub/b.luau"] && reports_status(reports) == 2
+        assert rendered(reports, .Concise, 3)?.output.to_str()?.starts_with("luve.jsonc:2:1 error[invalid-config] 2 files weren't checked because of this file: expected a string")
+        assert closing_line(rendered(reports, .Concise, 3)?.counts, "1ms") == "Checked 0 of 2 files in 1ms, 1 error"
+        assert rendered(reports, .Json, 3)?.output.to_str()?.contains(",\"unchecked\":[\"a.luau\",\"sub/b.luau\"]}],\"summary\":{\"checked\":0,\"unchecked\":2,\"errors\":1,")
+    }
+}
+
+test "a mistake in a .luaurc or .config.luau is one error at its place, and the code is checked without what it decides" {
+    for (name, text, reason) in [
+        (".luaurc", "{\n[", "expected the name of a setting in quotes"),
+        (".luaurc", "{\n\"extends\": \"./base\"}", "Luau has no setting `extends`"),
+        (".luaurc", "{\n\"aliases\": \"a\"}", "`aliases` cannot have this value"),
+        (".luaurc", "{\"globals\": [\n1]}", "expected a string"),
+        (".luaurc", "{\"aliases\": {\n\"a/b\": \"c\"}}", "the alias `a/b` has a name or path that Luau refuses"),
+        (".luaurc", "{\"lintErrors\": true\n\"typeErrors\": true}", "expected ',' or '}'"),
+        (".luaurc", "{\"aliases\": {\"x\":\n1}}", "expected a string, true or false"),
+        (".config.luau", "return { luau = { aliases = { x =\n1 } } }", "the path of the alias `x` must be a string"),
+        (".config.luau", "return { luau = { aliases = { x = './x' }, globals =\n'mystery' } }", "`globals` must be a list of strings"),
+        (".config.luau", "return { luau =\nload() }", "luve doesn't run this file, so write plain values instead"),
+        (".config.luau", "return {\n", "Expected `}`, got the end of the file."),
     ] {
         provide { std.sys.Random.Fixed, std.sys.MemFs, std.tasks.PoolTasks, project.ConfigFiles.Memory } {
-            put_all(files)?
-            project.put_text(path, text)?
-            let reports = analyze_sources("/w", [], 3)?
-            assert reports.len() == 1 && reports[0].unchecked == ["a.luau", "sub/b.luau"]
-            let line = "${path[3..]}:${if text.contains("\n") { "2:1" } else { "1:1" }} error[invalid-config] 2 files weren't checked because of this file: $reason"
-            assert rendered(reports, .Concise, 3)?.output.to_str()?.starts_with(line)
-            assert closing_line(rendered(reports, .Concise, 3)?.counts, "1ms") == "Checked 0 of 2 files in 1ms, 1 error"
-            assert rendered(reports, .Json, 3)?.output.to_str()?.contains(",\"unchecked\":[\"a.luau\",\"sub/b.luau\"]}],\"summary\":{\"checked\":0,\"unchecked\":2,\"errors\":1,")
+            put_all([
+                ("/w/luve.jsonc", r#"{"environment":"roblox"}"#), ("/w/$name", text.clone()),
+                ("/w/a.luau", "--!strict\nlocal m = require('@x/m')\nlocal n: number = 'a'\nreturn { m, n, mystery }"), ("/w/x/m.luau", "return 1"),
+            ])?
+            let found = analyzed_text(["/w/a.luau"])?.lines()
+            assert std.text.join(found, "\n") == std.text.join([
+                incomplete("a.luau", name), "a.luau:3:19 error[type-mismatch] Expected `number`, got `string`.", "$name:2:1 error[invalid-config] $reason",
+            ], "\n")
+            let shown = editor.editor_items("/w/a.luau")?
+            assert shown.contains(analysis.BECAUSE_OF) && !shown.contains("unknown-")
         }
     }
 }
 
-test "a broken configuration around a module fails the files that need it, even if the module is ignored" {
+test "without a mode that can be told, type errors stay out, and a wrong lint only costs itself" {
+    for (name, text, expected) in [
+        (".luaurc", r#"{"languageMode":"nochek","globals":["mystery"]}"#, "a.luau:1:1 warning[incomplete-analysis] Type errors and unknown names${analysis.BECAUSE_OF}.luaurc.|.luaurc:1:17 error[invalid-config] `languageMode` must be \"strict\", \"nonstrict\" or \"nocheck\""),
+        (".luaurc", r#"{"lint":{"Nope":true},"globals":["mystery"]}"#, "a.luau:1:17 error[checked-call] |.luaurc:1:10 warning[invalid-config] Luau has no lint `Nope`"),
+        (".config.luau", "return { luau = { lint = { LocalUnused = 0 }, globals = { 'mystery' } } }", "a.luau:1:17 error[checked-call] |.config.luau:1:42 warning[invalid-config] `LocalUnused` must be true or false"),
+    ] {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, std.tasks.PoolTasks, project.ConfigFiles.Memory } {
+            put_all([("/w/$name", text.clone()), ("/w/a.luau", "return math.abs('x') + mystery")])?
+            let found = analyzed_text(["/w/a.luau"])?.lines()
+            let wanted = expected.split("|")
+            let shown = [if i < wanted.len() && found[i].starts_with(wanted[i]) { wanted[i].clone() } else { found[i].clone() } for i in 0..found.len()]
+            assert std.text.join(shown, "|") == expected
+        }
+    }
+}
+
+test "a broken configuration around a module is told to the files that need it, even if the module is ignored" {
     provide { std.sys.Random.Fixed, std.sys.MemFs, std.tasks.PoolTasks, project.ConfigFiles.Memory } {
         put_all([
             ("/w/luve.jsonc", r#"{"diagnostics":{"ignore":["skip/**"]}}"#),
@@ -284,9 +317,9 @@ test "a broken configuration around a module fails the files that need it, even 
             ("/w/Alone.luau", "return 1"),
             ("/w/Uses.luau", "return require('./skip/Pass')"),
         ])?
-        let reports = analyze_sources("/w", [], 3)?
-        assert reports[1].path == "skip/.luaurc" && reports[1].unchecked == ["Uses.luau"]
-        assert analysis_fault()?.starts_with("skip/.luaurc:1:2 error[invalid-config] 1 file wasn't checked because of this file: ")
+        assert analyzed_text(["/w/Uses.luau"])?.lines() == [
+            incomplete("Uses.luau", "skip/.luaurc"), "skip/.luaurc:1:2 error[invalid-config] expected the name of a setting in quotes",
+        ]
         assert analysis_fault(["/w/Alone.luau"])? == ""
     }
 }
@@ -303,13 +336,12 @@ test "a broken definition file is one error at its fault, whether or not it is a
         ] {
             project.put_text("/w/types/host.d.luau", text)?
             let reports = analyze_sources("/w", [], 3)?
-            assert reports.len() == 1 && reports[0].path == "types/host.d.luau" && reports[0].unchecked == ["a.luau", "z.luau"]
             let lines = rendered(reports, .Concise, 3)?.output.to_str()?.lines()
-            assert lines.len() == 1 + others && reports[0].errors == 1 + others
-            assert lines[0].starts_with("types/host.d.luau:$place error[invalid-config] 2 files weren't checked because of this file: ")
-            assert !lines[0].contains("/w/")
-            assert closing_line(rendered(reports, .Concise, 3)?.counts, "1ms").starts_with("Checked 1 of 3 files in 1ms, ")
-            assert analyzed_text(["/w/a.luau"])?.starts_with("types/host.d.luau:$place error[invalid-config] 1 file wasn't checked")
+            let own = [line.clone() for line in lines if line.starts_with("types/host.d.luau:")]
+            assert own.len() == 1 + others && own[0].starts_with("types/host.d.luau:$place error[") && !own[0].contains("/w/")
+            assert lines.len() == 3 + others && lines.contains(incomplete("a.luau", "types/host.d.luau")) && lines.contains(incomplete("z.luau", "types/host.d.luau"))
+            let named = analyzed_text(["/w/a.luau"])?.lines()
+            assert named.len() == 2 && named[0] == incomplete("a.luau", "types/host.d.luau") && named[1].starts_with("types/host.d.luau:$place error[invalid-config] ")
         }
     }
 }
@@ -333,7 +365,7 @@ test "what keeps an analysis from being complete is the same warning in an edito
     }
 }
 
-test "an input that cannot be used fails the analysis, though the editor only shows less" {
+test "an input that cannot be used is an error and never silent, in the editor too" {
     let missed: Vec<str> = []
     for (path, text, reason) in [
         ("/w/luve.jsonc", "{", "luve.jsonc"),
@@ -348,15 +380,16 @@ test "an input that cannot be used fails the analysis, though the editor only sh
             project.put_text("/w/Main.luau", "return mystery")?
             project.put_text(path, text)?
             let fault = analysis_fault(["/w/Main.luau"])?
-            if !fault.contains(reason) {
-                missed.push("$reason: $fault")
-            }
+            let shown = editor.editor_items("/w/Main.luau")?
+            let told = if text == "{" && path.ends_with("luve.jsonc") { "wasn't checked" } else { analysis.BECAUSE_OF }
+            if !fault.contains(reason) || !fault.contains("error[invalid-config]") || fault.contains("mystery") { missed.push("$reason: $fault") }
+            if !shown.contains(told) || shown.contains("mystery") { missed.push("$reason: $shown") }
         }
     }
     assert std.text.join(missed, "\n") == ""
 }
 
-test "a module with unusable settings of its own fails the files that need it, and no others" {
+test "a module with unusable settings of its own is told to the files that need it, and no others" {
     provide { std.sys.Random.Fixed, std.sys.MemFs, std.tasks.PoolTasks, project.ConfigFiles.Memory } {
         put_all([
             ("/w/lib/luve.jsonc", r#"{"types":{"definitions":["missing.d.luau"]}}"#),
@@ -365,7 +398,7 @@ test "a module with unusable settings of its own fails the files that need it, a
             ("/w/Alone.luau", "return 1"),
         ])?
         let fault = analysis_fault(["/w/Uses.luau"])?
-        assert fault.starts_with("lib/luve.jsonc:1:26 error[invalid-config] 1 file wasn't checked because of this file: ") && fault.contains("missing.d.luau")
+        assert fault.lines() == [incomplete("Uses.luau", "lib/luve.jsonc"), "lib/luve.jsonc:1:26 error[invalid-config] definitions `missing.d.luau` doesn't exist"]
         assert analysis_fault(["/w/Alone.luau"])? == ""
     }
 }
@@ -388,9 +421,7 @@ test "a file whose imports need too many definitions is the one reported, with t
         let inputs = put_crowded_projects("/w")?
         inputs.push("/w/Uses.luau")
         project.put_text("/w/Uses.luau", "return { require('./a/Lib'), require('./b/Lib'), require('./c/Lib') }")?
-        assert analysis_fault(inputs)? == "Uses.luau:1:1 error[too-many-definitions] This file wasn't checked: $CROWDED_REASON\n"
-        assert CROWDED_REASON.contains("${analysis.MAX_ENVIRONMENT_BYTES / (1024 * 1024)} MiB")
-        assert CROWDED_REASON.contains("${analysis.MAX_PROFILES} environments")
+        assert analysis_fault(inputs)?.starts_with("Uses.luau:1:1 error[incomplete-analysis] Unknown names aren't reported in this file, because its type definitions don't fit")
     }
 }
 
