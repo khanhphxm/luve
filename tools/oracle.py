@@ -38,13 +38,19 @@ import lsp
 
 ALL = 'workspace/diagnostic'
 ASKED = {'completion': 6, 'diagnostic': 5, 'hover': 4, 'definition': 4, 'signatureHelp': 1, 'inlayHint': 1, 'rename': 1,
-         'references': 1, 'documentSymbol': 1, 'semanticTokens/full': 1, 'codeAction': 1, ALL: .1}
+         'references': 1, 'documentSymbol': 1, 'semanticTokens/full': 1, 'codeAction': 1, ALL: .1,
+         'workspace/symbol': .5, 'workspace/willRenameFiles': .3}
+SETTINGS = ['{}', '{ "environment": "standard" }', '{ "environment": "roblox" }', '{ "exclude": ["src/*/src/Client"] }',
+            '{ "diagnostics": { "severity": { "unused-variable": "off", "unknown-global": "warning" } } }']
+# `analyze` says these once for all files.
+NOTES = ('The types of modules loaded by name', 'No configuration in this workspace defines the alias', 'The packages are not installed')
 WAYS = ['type', 'type', 'paste', 'delete', 'cut', 'comment', 'rename', 'move', 'retype', 'retype', 'break']
 UNFINISHED = ['(', '{', '"', '[[', '--[[', '`', '.', ':', '::', '<', ')', ' end', ' =', '\nif x then', '\nlocal x =',
               '\nreturn', '\nlocal function f(', '\nfor i = ', '\ntype T = {', '\nlocal x: ', '\n--!strict\n']
 TYPES, VALUES = ['number', 'string?', '{ string }', 'Missing'], ['1', '"a"', '{ a = 1 }']
 SIZES, LUAU = [2_000, 8_000, 32_000, 200_000], ('.lua', '.luau')
-CAPABILITIES = {**lsp.CAPABILITIES, 'general': {'positionEncodings': ['utf-16']}, 'textDocument': {
+CAPABILITIES = {**lsp.CAPABILITIES, 'general': {'positionEncodings': ['utf-16']}, 'workspace': {
+    **lsp.CAPABILITIES['workspace'], 'fileOperations': {'willRename': True}}, 'textDocument': {
     **lsp.CAPABILITIES['textDocument'],  # And diagnostics with all that `luve analyze` has as JSON.
     **dict.fromkeys(('diagnostic', 'publishDiagnostics'), {'relatedInformation': True, 'tagSupport': {'valueSet': [1, 2]}}),
     'completion': {'completionItem': {'snippetSupport': True, 'labelDetailsSupport': True}}}}
@@ -99,7 +105,7 @@ class Editor(lsp.Client):
         (was_open, old), self.state = self.state[file], after(self.state, [step])
         new, item, path = self.state[file][1], {'uri': self.uri(file)}, self.folder / file
         if kind == 'open':
-            self.open(file, new)
+            self.open(file, None if was_open else new)
         elif kind != 'edit' or not was_open:
             path.unlink() if kind == 'remove' else path.write_bytes(new.encode())
             event = {**item, 'type': 3 if kind == 'remove' else 1 if was_open is None else 2}
@@ -123,8 +129,11 @@ class Editor(lsp.Client):
         elif method == ALL:
             # The server waits with the answer if there is nothing new, so one report is always asked for anew.
             params = {'previousResultIds': [{'uri': each, 'value': known[each]['resultId']} for each in [*known][1:] if 'resultId' in known[each]]}
+        elif 'workspace/' in method:
+            params = {'query': (re.findall(r'\w+', lines[row][:column]) or ['a'])[-1],
+                      'files': [{'oldUri': uri, 'newUri': self.uri(Path(file).with_stem('moved'))}]}
         try:
-            answer = self.request(method if method == ALL else 'textDocument/' + method, params)
+            answer = self.request(method if 'workspace/' in method else 'textDocument/' + method, params)
         except (EOFError, TimeoutError) as stopped:
             return re.sub(' before.*', '', str(stopped))
         result = answer.get('result', answer.get('error'))
@@ -155,15 +164,19 @@ def compare(got, new, ask):
     if ask[2] not in ('diagnostic', ALL) or not got[:1] == want[:1] == '{' or '"code": -3' in got + want:
         return ('history', got, want) if got != want or want.startswith(('no answer', 'the server ended')) else None
     answers = [json.loads(got), json.loads(want)]
-    if 'invalid-config' not in want:
+    if 'This file was not checked' not in want:
         command = [BINARY, 'analyze', '--output-format', 'json', *([ask[1]] if ask[2] != ALL else [])]
         said = subprocess.run(command, cwd=new.folder, capture_output=True).stdout or b'{"files": []}'
         said = json.loads(said.decode().replace(str(new.folder), ''))['files']
         answers += [{report['path']: report['diagnostics'] for report in said if report['path'].endswith(LUAU if ask[2] == ALL else ask[1])}
                     ] if not any(report.get('unchecked') for report in said) else []
     for how, *pair in zip(('history', 'analyze'), answers, answers[1:]):
-        answer, right = ({file: kept for file, items in each.items() if (kept := [
-            item for item in items if item['code'] != 'unknown-loader' or how == 'history'])} for each in pair)
+        # An editor gets those of closed configurations apart.
+        answer, right = ({file: kept for file, items in each.items() if (kept := [item for item in items if how == 'history' or not (
+            item['message'].startswith(NOTES) or ask[2] == ALL and item['code'] == 'invalid-config')])} for each in pair)
+        for file, items in answer.items() if how == 'analyze' else ():
+            if items[-1]['code'] == 'too-many-errors' and all(item in right.get(file, ()) for item in items[:-1]):
+                right[file] = items  # The server shows fewer.
         if answer != right:
             return how, json.dumps(answer), json.dumps(right)
     return None
@@ -172,7 +185,7 @@ def compare(got, new, ask):
 def verdict(state, steps, ask):
     with editor('running', state) as running:
         got = [running.do(step) for step in [*steps, ask]][-1]
-    with editor('new', running.state) as new:
+    with editor('another', running.state) as new:
         return compare(got, new, ask)
 
 
@@ -223,9 +236,16 @@ def scenario(seed, length):
             required = sorted({FILES[name] for name in called if name in FILES} - {*names})
             names += r.sample(required, min(len(required), 2))
         names += [file for file in CONFIGS if names[0].startswith(file.rpartition('/')[0]) and file not in names][-1:] if r.random() < .15 else []
-        texts = {file: TEXTS[file] for file in names}
-    undo = {file: [text] for file, text in texts.items()}
-    state = start = {file: [file == names[0] or r.random() < .7, text] for file, text in texts.items()}
+        names += ['luve.jsonc'] if r.random() < .1 and 'luve.jsonc' not in names else []
+        texts = {file: TEXTS.get(file, '{}') for file in names}
+    state = {file: [None if file not in TEXTS and file == 'luve.jsonc' else file == names[0] or r.random() < .7, text]
+                     for file, text in texts.items()}
+    old = twin = None
+    if r.random() < .3:
+        old = r.choice([name for name in names if name.endswith(LUAU)])
+        twin = r.choice([str(Path(old).with_stem('moved')), 'moved/' + old])
+        names, state, texts[twin] = [*names, twin], {**state, twin: [None, texts[old]]}, texts[old]
+    start, undo = state, {file: [text] for file, text in texts.items()}
     while len(steps) < length:
         file, way, count = r.choice(names), r.choice(WAYS), r.randint(1, 30)
         if planned:
@@ -233,6 +253,8 @@ def scenario(seed, length):
         elif r.random() < .25:
             way, changed = None, [(file, text) for text in undo[file][-2::-1][:count]]
             undo[file] = undo[file][:max(1, len(undo[file]) - count)]
+        elif file == 'luve.jsonc' and r.random() < .7:
+            changed = [(file, r.choice(SETTINGS))]
         else:
             changed = edits(r, way, {name: undo[name][-1] for name in names}, r.choice(names[1:] or names) if way == 'retype' else file)
         for file, text in changed:
@@ -241,6 +263,10 @@ def scenario(seed, length):
             step = [['edit', file, text, 'full' if r.random() < .1 else 'lines' if way in ('rename', 'comment') else 'range']]
             step += [[r.choice(['save', 'close', 'remove']) if state[file][0] else 'open', file]] if r.random() < .08 else []
             state = after(state, step)
+            pair = r.sample([old, twin], 2) if names[-1] == twin and r.random() < .1 else ()
+            if pair and state[pair[0]][0] is not None:  # It moves, in place of what may be there.
+                move = [['remove', pair[0]], ['edit', pair[1], state[pair[0]][1], 'full'], ['open', pair[1]]]
+                state, step = after(state, move), step + move
             shown, asks = [name for name in names if state[name][0] and name.endswith(LUAU)], []
             for method in r.choices([*asked], asked.values(), k=r.randint(1, 8)) if shown else ():
                 about = r.choice([file, *shown] if file in shown else shown)
@@ -260,7 +286,7 @@ def explore(seed, length):
         for number, (step, asks) in enumerate(steps, 1):
             got = [running.do(each) for each in step + asks][len(step):]
             done, answers, order = done + step, answers + len(asks), r.sample(range(len(asks)), len(asks))
-            with editor('new', running.state) as new:
+            with editor('another', running.state) as new:
                 for at, index in enumerate(order):
                     if wrong := compare(got[index], new, asks[index]):
                         for case in (state, done + asks[:index], asks[index]), (running.state, [asks[i] for i in order[:at]], asks[index]):
@@ -327,7 +353,7 @@ def latency(files, counts):
                         time.sleep(pause)
                         sent, answer = len(server.sent), [server.do(step) for step in steps][-1]
                         found += [(name, server.sent[sent], server.arrived, answer)] if name and length else []
-                    with editor('new', server.state) as new:
+                    with editor('another', server.state) as new:
                         right = {'completion': new.do(ask), 'diagnostic': new.do(check)}
                     for name, sent, arrived, got in found:
                         what = 'diagnostic' if name == 'diagnostics' else 'completion'
@@ -364,7 +390,7 @@ def prepare(binary, project, clone):
     CONFIGS = [file for file in TEXTS if file.endswith(('.luaurc', 'luve.jsonc', '.config.luau'))]
     COMMITS = [entry for entry in map(str.split, git('log', '--diff-filter=M', '--name-only', '--format=%x00%H', '--', '*.lua', '*.luau')
                                       .split('\0')) if 2 <= len(entry) <= 4] if clone else []
-    for copy in ('running', 'new'):
+    for copy in ('running', 'another'):
         shutil.copytree(project, Path(COPIES.name) / copy, symlinks=True, ignore=shutil.ignore_patterns('.git'))
 
 
