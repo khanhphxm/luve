@@ -43,7 +43,7 @@ ASKED = {'completion': 6, 'diagnostic': 5, 'hover': 4, 'definition': 4, 'signatu
 SETTINGS = ['{}', '{ "environment": "standard" }', '{ "environment": "roblox" }', '{ "exclude": ["src/*/src/Client"] }',
             '{ "diagnostics": { "severity": { "unused-variable": "off", "unknown-global": "warning" } } }']
 # `analyze` says these once for all files.
-NOTES = ('The types of modules loaded by name', 'No configuration in this workspace defines the alias', 'The packages are not installed')
+NOTES = ('Modules loaded by name', 'No .luaurc here defines the alias', 'Install your packages')
 WAYS = ['type', 'type', 'paste', 'delete', 'cut', 'comment', 'rename', 'move', 'retype', 'retype', 'break']
 UNFINISHED = ['(', '{', '"', '[[', '--[[', '`', '.', ':', '::', '<', ')', ' end', ' =', '\nif x then', '\nlocal x =',
               '\nreturn', '\nlocal function f(', '\nfor i = ', '\ntype T = {', '\nlocal x: ', '\n--!strict\n']
