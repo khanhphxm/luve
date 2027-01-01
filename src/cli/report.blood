@@ -30,68 +30,107 @@ priv fn reports_status(reports: [FileReport]) -> u8 {
 }
 
 /// All of the output for one analysis, apart from what a watch adds.
-priv fn rendered(reports: [FileReport], json: bool) -> std.bytes.Bytes
-    needs { std.os.Libc, std.tasks.Tasks }
-    fails { CommandError }
-{
-    if json { return reports_json(reports) }
-    reports_text(reports, file_worker_count()) catch {
-        AnalysisError { message } => fail CommandError { message: visible(message) },
-    }
+priv struct Rendered {
+    output: std.bytes.Bytes,
+    counts: ProblemCounts,
 }
 
-/// One JSON object and a line break. Files without problems are listed too. A file that keeps others
-/// from being checked names them as `unchecked`, and nothing else does.
-priv fn reports_json(reports: [FileReport]) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"files\":[")
-    for i in 0..reports.len() {
-        if i > 0 {
-            out.push_str(",")
-        }
-        out.push_str("{\"path\":")
-        std.json.push_str(mut out, reports[i].path)
-        out.push_str(",\"diagnostics\":")
-        out.push_bytes(reports[i].diagnostics)
-        if !reports[i].unchecked.is_empty() {
-            out.push_str(",\"unchecked\":")
-            out.push_str(std.json.encode(reports[i].unchecked))
-        }
-        out.push_str("}")
-    }
-    out.push_str("]}\n")
-    out
+/// What a closing line says about all reports.
+priv struct ProblemCounts {
+    /// By `severity_label`, from errors to hints.
+    severities: [u64; 4] = [0; 4],
+    codes: Map<str, u64> = [],
+    /// How many files have problems.
+    files: u64 = 0,
+    checked: u64 = 0,
+    unchecked: u64 = 0,
 }
 
-/// The `report_text` of each of `reports`, written by `workers`.
-priv fn reports_text(reports: [FileReport], workers: u64) -> std.bytes.Bytes
+/// `reports` as `format` has them, by `workers` threads.
+priv fn rendered(reports: [FileReport], format: ReportFormat, workers: u64) -> Rendered
     needs { std.tasks.Tasks }
     fails { AnalysisError }
 {
-    let parts: Vec<Result<std.bytes.Bytes, AnalysisError>> = std.tasks.for_n_bounded(reports.len(), workers) { i =>
-        try report_text(reports[i])
+    let parts: Vec<Result<RenderedFile, AnalysisError>> = std.tasks.for_n_bounded(reports.len(), workers) { i =>
+        try rendered_file(reports[i], format)
     }
-    let out = std.bytes.Bytes.new()
-    for part in move parts { out.push_bytes(part?) }
+    let counts = ProblemCounts {}
+    let output = std.bytes.Bytes.new()
+    if format == .Json { output.push_str("{\"version\":1,\"files\":[") }
+    let listed = false
+    let at: u64 = 0
+    for part in move parts {
+        let file = part?
+        count_problems(mut counts, reports[at], file.problems)
+        at += 1
+        if file.text.is_empty() { continue }
+        if format == .Json && listed { output.push_str(",") }
+        listed = true
+        output.push_bytes(file.text)
+    }
+    if format == .Json {
+        output.push_str("],\"summary\":{\"checked\":${counts.checked},\"unchecked\":${counts.unchecked},\"errors\":${counts.severities[0]},")
+        output.push_str("\"warnings\":${counts.severities[1]},\"information\":${counts.severities[2]},\"hints\":${counts.severities[3]}}}\n")
+    }
+    Rendered { output, counts }
+}
+
+priv struct RenderedFile {
+    text: std.bytes.Bytes,
+    problems: Vec<(u64, str)>,
+}
+
+/// The text is empty for a file that there is nothing to say about. Fails if the diagnostics are not what
+/// `analyze_file` made.
+priv fn rendered_file(report: FileReport, format: ReportFormat) -> RenderedFile fails { AnalysisError } {
+    let problems = std.json.decode_bytes<Vec<ReportedProblem>>(report.diagnostics) catch {
+        std.json.Bad { .. } => fail AnalysisError { message: "the report of ${report.path} is damaged" },
+    }
+    let text = match format {
+        .Text => text_report(report.path, problems),
+        .Json => if problems.is_empty() && report.unchecked.is_empty() { std.bytes.Bytes.new() } else { json_report(report) },
+        .Github => github_report(report.path, problems),
+    }
+    RenderedFile { text, problems: [(problem.severity, problem.code.clone()) for problem in problems] }
+}
+
+priv fn count_problems(mut counts: ProblemCounts, report: FileReport, problems: [(u64, str)]) {
+    if report.checked { counts.checked += 1 }
+    counts.unchecked += report.unchecked.len()
+    if !problems.is_empty() { counts.files += 1 }
+    for (severity, code) in problems {
+        counts.severities[severity - 1] += 1
+        counts.codes.insert(code.clone(), (counts.codes.lookup(code) ?? 0) + 1)
+    }
+}
+
+/// A file that keeps others from being checked names them as `unchecked`, and nothing else does.
+priv fn json_report(report: FileReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(report.diagnostics.len() + report.path.len() + 32)
+    out.push_str("{\"path\":")
+    std.json.push_str(mut out, report.path)
+    out.push_str(",\"diagnostics\":")
+    out.push_bytes(report.diagnostics)
+    if !report.unchecked.is_empty() {
+        out.push_str(",\"unchecked\":")
+        out.push_str(std.json.encode(report.unchecked))
+    }
+    out.push_str("}")
     out
 }
 
 /// A line `path:line:column severity[code] message` for each problem, counted from 1 with columns in
-/// UTF-16 units. What else there is to say about it follows on indented lines. Fails if `diagnostics`
-/// is not what `analyze_file` made.
-priv fn report_text(report: FileReport) -> std.bytes.Bytes fails { AnalysisError } {
+/// UTF-16 units. What else there is to say about it follows on indented lines.
+priv fn text_report(path: str, problems: [ReportedProblem]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    let problems = std.json.decode_bytes<Vec<ReportedProblem>>(report.diagnostics) catch {
-        std.json.Bad { .. } => fail AnalysisError { message: "the report of ${report.path} is damaged" },
-    }
     for problem in problems {
-        push_place(mut out, report.path, problem.range.start)
+        push_place(mut out, path, problem.range.start)
         out.push_str(" ${severity_label(problem.severity)}[${problem.code}] ")
         push_visible(mut out, problem.message)
         out.push_str("\n")
         for note in problem.relatedInformation {
             out.push_str("  ")
-            push_place(mut out, report.path, note.location.range.start)
+            push_place(mut out, path, note.location.range.start)
             out.push_str(" ")
             push_visible(mut out, note.message)
             out.push_str("\n")
@@ -100,20 +139,74 @@ priv fn report_text(report: FileReport) -> std.bytes.Bytes fails { AnalysisError
     out
 }
 
-/// The line that ends each text report of a watch.
-priv fn reports_summary(reports: [FileReport]) -> str {
-    let errors: u64 = 0
-    let checked: u64 = 0
-    let unchecked: u64 = 0
-    for report in reports {
-        errors += report.errors
-        unchecked += report.unchecked.len()
-        if report.checked { checked += 1 }
+/// A workflow command for each problem. GitHub finds the file only if `path` starts at the root of the
+/// repository.
+priv fn github_report(path: str, problems: [ReportedProblem]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for problem in problems {
+        let level = match problem.severity {
+            1 => "error",
+            2 => "warning",
+            _ => "notice",
+        }
+        out.push_str("::$level file=")
+        push_escaped(mut out, path, true)
+        out.push_str(",line=${problem.range.start.line + 1},endLine=${problem.range.end.line + 1}")
+        // GitHub refuses columns for a range of several lines.
+        if problem.range.start.line == problem.range.end.line {
+            out.push_str(",col=${problem.range.start.character + 1},endColumn=${problem.range.end.character + 1}")
+        }
+        out.push_str(",title=${problem.code}::")
+        push_escaped(mut out, problem.message, false)
+        out.push_str("\n")
     }
-    let total = checked + unchecked
-    let files = if unchecked == 0 { "" } else { "$checked of " }
-    files.push(if total == 1 { "1 file" } else { "$total files" })
-    "Checked $files: $errors ${if errors == 1 { "error" } else { "errors" }}"
+    out
+}
+
+/// Adds `text` as a workflow command spells it. A property must not hold what ends one, either.
+priv fn push_escaped(mut out: std.bytes.Bytes, text: str, property: bool) {
+    for byte in std.bytes.of_str(text) {
+        match byte {
+            '%' => out.push_str("%25"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            ':' if property => out.push_str("%3A"),
+            ',' if property => out.push_str("%2C"),
+            _ => out.push_byte(byte),
+        }
+    }
+}
+
+/// How many kinds of problems the closing line names.
+priv const NAMED_CODES: u64 = 3
+
+/// The closing line: how many files were checked, and what was found most often.
+priv fn closing_line(counts: ProblemCounts) -> str {
+    let total = counts.checked + counts.unchecked
+    let text = "Checked "
+    if counts.unchecked != 0 { text.push("${counts.checked} of ") }
+    text.push("${counted(total, "file")}: ")
+    let found: Vec<str> = []
+    let labels = ["error", "warning", "note", "hint"]
+    for i in 0..4 { if counts.severities[i] != 0 { found.push(counted(counts.severities[i], labels[i])) } }
+    if found.is_empty() {
+        text.push("no problems.")
+        return text
+    }
+    text.push(std.text.join(found, ", "))
+    if counts.files != total { text.push(" in ${counted(counts.files, "file")}") }
+    text.push(".")
+    let codes: Vec<(str, u64)> = [(code.clone(), counts.codes.lookup(code) ?? 0) for code in counts.codes.keys_view()]
+    // The first one found goes first among those that are as frequent.
+    std.slice.sort_by_key(mut codes, { entry => std.u64.MAX - entry.1 })
+    if codes.len() == 1 || codes[0].1 == 1 { return text }
+    let named = [" ${codes[i].0} ${codes[i].1}" for i in 0..std.num.min(codes.len(), NAMED_CODES)]
+    text.push(" Most frequent:${std.text.join(named, ",")}.")
+    text
+}
+
+priv fn counted(count: u64, thing: str) -> str {
+    if count == 1 { "1 $thing" } else { "$count ${thing}s" }
 }
 
 /// `text` as `push_visible` adds it.
