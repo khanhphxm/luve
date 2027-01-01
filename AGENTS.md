@@ -98,6 +98,20 @@ Do not edit them by hand.
 - Comment only to explain non-obvious decisions, constraints, or invariants.
 - No section banners, code narration, commented-out code, or change history.
 
+## Writing
+
+For help, settings, messages, docs and comments:
+
+- First ask who needs this. If nobody does, leave it out.
+- Say what it does for the user, then stop.
+- Use words you'd say out loud.
+- Show an example instead of explaining.
+- Edge cases go in the docs, never in help or a setting's description.
+- Comment only what would surprise a good programmer, in a line or two.
+
+Bad: How names that are no paths, as in require("Maid"), lead to modules.
+Good: How to find modules required by name, like `require("Maid")`.
+
 ## Testing
 
 - Test observable behavior, not implementation details.
