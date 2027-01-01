@@ -6,6 +6,7 @@ usage: minify_check.py LUVE [--count N] [--seed N] [DIR]...
 Every Luau file below each DIR is minified on its own, and the official compiler must make the same bytecode of
 the result at -O1, and with --keep-types at -O2, but for:
 
+  what goes                   locals and functions that nothing uses, so there can be fewer instructions
   a faster spelling           `t["a"]` and `(f)(x)` keep Luau from using what it knows of globals, and `{["a"] = 1}`
                               from copying a template. So there the result may have other instructions of these
                               kinds, but never more of them
@@ -65,9 +66,9 @@ FASTER = {b'GETTABLEKS', b'GETIMPORT', b'SETTABLEKS', b'LOADK', b'LOADN', b'LOAD
 
 
 def is_faster(before, after):
-    """Whether only the instructions in FASTER differ, and no more of them run."""
+    """Whether there are more instructions only of the kinds in FASTER, and no more in all."""
     old, new = (collections.Counter(INSTRUCTION.findall(NOTES.sub(b'', listing))) for listing in (before, after))
-    changed = {name for name in old | new if old[name] != new[name]}
+    changed = {name for name in new if new[name] > old[name]}
     skipped = sum(new[name] - old[name] for name in changed if name.startswith(b'FAST'))
     return changed <= FASTER and new.total() - skipped <= old.total()
 
@@ -205,7 +206,7 @@ class Program:
         return text
 
     def statement(self, depth=0):
-        kind = self.r.randrange(15 if depth < 3 else 5)
+        kind = self.r.randrange(18 if depth < 3 else 5)
         end = self.pick('\n', '\n', ';\n')
         if kind == 0:
             name = self.fresh()
@@ -249,14 +250,38 @@ class Program:
                 f'elseif {self.known()} then\n{self.block(depth)}') + f'end{self.pick(end, ";")}(print or say)({self.spelled()}){end}'
         if kind == 14:
             return f'while {self.pick("true", "(true)", "1 > 2", "not nil")} do\n{self.block(depth)}break end{end}'
+        if kind in (15, 16):
+            return self.unused(depth) + end
+        if kind == 17:
+            name = self.fresh()
+            kept = self.names
+            self.names = ['n', 'self.at', 'self.at', name]
+            inner = self.pick('', 'local function inner() return self.at end print(inner())\n',
+                              'local other = { at = 1 } function other:get() return self.at + self.at, self end print((other:get()))\n')
+            text = f'function object:m{name}({name}{self.pick(": number, ...: any", ", ...")})\n{inner}{self.block(depth)}return self.at, {name}\nend{end}'
+            self.names = kept
+            return text + f'print(object:m{name}({self.number()}, 1)){end}'
         return f'do\n{self.block(depth)}end{end}'
+
+    def unused(self, depth):
+        """Declarations that nothing names, or only one of the others."""
+        a, b, c = self.fresh(), self.fresh(), self.fresh()
+        value = lambda: self.pick(self.literal(), self.spelled(depth), f'say({self.number()})', f'(two({self.number()}))', 'object.two', 'n', '{ n, k = n }',
+                                  f'not {self.pick(*self.names)}', f'function(...) return {self.number()} end', 'missing_global', f'n == {self.literal()}')
+        return self.pick(
+            lambda: f'local {a} = {value()}',
+            lambda: f'local {a}, {b} = {value()}, {value()}',
+            lambda: f'local {a}; local {b} = {value()};(print or say)({self.number()})',
+            lambda: f'local function {a}() return {a}() end local function {b}(...) {self.block(depth)}return {a}, {b} end local {c} = {{ {b} }}',
+            lambda: f'local {a} = {{}} local function {b}() {a}.x = 1 end {a}.y = {self.number()} for k in {a} do print(k) end',
+        )()
 
     def text(self):
         head = ('local local_dev: boolean = _G.DEV == true\nlocal n = 3\n'
                  'local function say(x: number): number print("say", x) return x end\n'
                  'local function two(x: any): (any, any) return x, "second" end\n'
                  'local function show(t) local r = {} for k, v in t do r[#r + 1] = tostring(k) .. "=" .. tostring(v) end return table.concat(r, ",") end\n'
-                 'local object = {} function object:two<T>(x: T): (T, T) return x, x end\n')
+                 'local object = { at = 7 } function object:two<T>(x: T): (T, T) return x, x end\n')
         return head + ''.join(self.statement() for _ in range(12)) + 'print(n, ...)\n'
 
 
