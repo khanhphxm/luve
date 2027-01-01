@@ -78,6 +78,11 @@ Checks beyond the tests. Each takes a `luve` you built, and explains itself with
   ```sh
   python3 tools/mistakes.py path/to/luve path/to/project --luck path/to/luck
   ```
+- After changing what `analyze` reports, run programs that work and see what it calls wrong in them. `--mark` then shows
+  in the diff which false reports are gone:
+  ```sh
+  python3 tools/false_errors.py path/to/luve
+  ```
 - To see what `analyze` cannot check because a type got lost on the way, count it. Above all, a member of an object that
   is known should have a type:
   ```sh
