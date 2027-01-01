@@ -1,0 +1,115 @@
+namespace luve
+
+@derive(Copy, Eq)
+priv enum RegionKind {
+    /// The body of one branch of an `if`. It goes before whatever fills it.
+    Arm,
+    If,
+    Loop,
+    Function,
+    Assignment,
+}
+
+/// A part of the code that decides which writes can come before a read.
+@derive(Copy)
+priv struct FlowRegion {
+    kind: RegionKind,
+    first: u32,
+    end: u32,
+}
+
+/// Where a variable without a first value can have one.
+@derive(Copy)
+priv struct EarlyWrites {
+    declared: u32,
+    /// The first token after the assignment that writes first.
+    from: u32 = std.u32.MAX,
+    /// All writes so far are in branches of the `if` that ends at `after`, the last one in that which ends at `arm`.
+    arm: u32 = 0,
+    after: u32 = 0,
+    done: bool = false,
+}
+
+/// Reports the first read of each variable in `waiting` that no write can come before. The keys are bindings that
+/// are written somewhere. What a function or a loop around a read has done before is not known, so those are left out.
+priv fn lint_early_reads(mut state: LintState, document: Document, context: LintContext, facts: NativeNameFacts, mut waiting: Map<u32, EarlyWrites>) {
+    if waiting.is_empty() { return }
+    let file = parsed_file(document)
+    let regions = flow_regions(document.tree, context.kinds)
+    let next: u64 = 0
+    let open: Vec<FlowRegion> = []
+    for reference in document.resolution.references {
+        let .Bound(id) = reference.target else { continue }
+        let token = reference.token
+        while next < regions.len() && regions[next].first <= token {
+            close_regions(mut open, regions[next].first)
+            open.push(regions[next])
+            next += 1
+        }
+        let .Some(writes) = waiting.lookup(id.raw) else { continue }
+        if writes.done || facts.sites.prefixes.contains(token) || in_ranges(facts.typeofs, token) { continue }
+        close_regions(mut open, token)
+        let inner: u64 = 0
+        while inner < open.len() && open[inner].first <= writes.declared { inner += 1 }
+        let around = open.view_of()[inner..]
+        if reference.access == .Write {
+            waiting.insert(id.raw, after_write(writes, around, token))
+            continue
+        }
+        if reference.captured || around.any({ area => area.kind is .Loop | .Function }) { continue }
+        if token >= writes.from && !(token >= writes.arm && token < writes.after) { continue }
+        writes.done = true
+        waiting.insert(id.raw, writes)
+        emit_lint(
+            mut state, .UninitializedLocal, token_span(file, token),
+            "Variable ${quoted_name(file, token)} is read before it gets a value, so it is nil here.",
+            .Some(token_span(file, writes.declared)),
+        )
+    }
+}
+
+priv fn close_regions(mut open: Vec<FlowRegion>, token: u32) {
+    while !open.is_empty() && open[open.len() - 1].end <= token { open.truncate(open.len() - 1) }
+}
+
+/// Adds the write at `token`, which is inside the regions `around` that start after the variable.
+priv fn after_write(writes: EarlyWrites, around: [FlowRegion], token: u32) -> EarlyWrites {
+    let from = token
+    for area in around { if area.kind == .Assignment { from = area.end } }
+    let made = writes
+    let is_first = writes.from == std.u32.MAX
+    if around.len() > 1 && around[0].kind == .If && around[1].kind == .Arm && (is_first || writes.after == around[0].end) {
+        if writes.arm != around[1].end { made.from = from }
+        made.arm = around[1].end
+        made.after = around[0].end
+    } else if is_first {
+        made.from = from
+    } else {
+        made.done = true
+    }
+    made
+}
+
+/// In the order of the source, each before those inside it.
+priv fn flow_regions(tree: Tree, kinds: NodeKinds) -> Vec<FlowRegion> {
+    let regions: Vec<FlowRegion> = []
+    for id in nodes_of(kinds, .If) {
+        let node = tree.nodes[id.to_u64()]
+        regions.push(FlowRegion { kind: .If, first: node.first, end: node.end })
+        for part in children_of(tree, node)[1..] {
+            let branch = tree.nodes[part.to_u64()]
+            let body = if branch.kind == .Block { branch } else { last_child(tree, branch) }
+            regions.push(FlowRegion { kind: .Arm, first: body.first, end: body.end })
+        }
+    }
+    for (kind, area) in [
+        (NodeKind.While, RegionKind.Loop), (.Repeat, .Loop), (.For, .Loop), (.ForIn, .Loop), (.FunctionBody, .Function), (.Assign, .Assignment),
+    ] {
+        for id in nodes_of(kinds, kind) {
+            let node = tree.nodes[id.to_u64()]
+            regions.push(FlowRegion { kind: area, first: node.first, end: node.end })
+        }
+    }
+    std.slice.sort_by_key(mut regions, { area => (area.first, std.u32.MAX - area.end, area.kind != .Arm) })
+    regions
+}
