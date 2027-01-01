@@ -1,0 +1,110 @@
+namespace luve
+
+/// `text`, open at `uri`, after the edits that `method` answers with. `.None` if it answers `null`.
+priv fn formatted_by(mut server: Server, uri: str, text: str, method: str, range: str) -> Option<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error, std.json.Bad, std.Malformed }
+{
+    let _ = server.project.documents.remove(uri)
+    insert_document(mut server.project.documents, uri.clone(), 1, text.clone())
+    let out = std.bytes.Bytes.new()
+    let options = "{\"tabSize\":8,\"insertSpaces\":true}"
+    let params = "{\"textDocument\":{\"uri\":\"$uri\"},$range\"options\":$options}"
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/$method\",\"params\":$params}"
+    assert handle_message(std.bytes.of_str(body), mut server, mut out).is_none()
+    let .Result { raw } = lifecycle_outcome(out)? else { assert false }
+    if raw == "null" { return .None }
+    let edits = std.json.decode<Vec<WireTypingEdit>>(raw)?
+    let document = closed_document(std.bytes.Bytes.from_vec(std.bytes.of_str(text)))
+    let left = edits.len()
+    while left > 0 {
+        left -= 1
+        let at = edits[left].range
+        edit_text(mut document, server.project.encoding, at.start, at.end, edits[left].new_text)?
+    }
+    .Some(document.text.to_str()?)
+}
+
+/// Selects from the first `«` of `marked` to the `»`, and gives the text after range formatting.
+priv fn formatted_range(marked: str) -> Option<str>
+    fails { std.sys.IoError, NotFound, jsonrpc.Error, std.json.Bad, std.Malformed }
+{
+    let open = marked.find("«")?
+    let close = marked.find("»")?
+    let text = "${marked[..open]}${marked[open + 2..close]}${marked[close + 2..]}"
+    let server = server_in(.Running)?
+    let starts: Vec<u32> = []
+    let start = std.json.encode(position_at(std.bytes.of_str(text), mut starts, open, server.project.encoding)?)
+    let end = std.json.encode(position_at(std.bytes.of_str(text), mut starts, close - 2, server.project.encoding)?)
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        formatted_by(mut server, DOC, text, "rangeFormatting", "\"range\":{\"start\":$start,\"end\":$end},")?
+    }
+}
+
+test "an editor formats a document as the command does" {
+    for text in [
+        "local x=1\nlocal  y = {a=1,b=2,}\n",
+        "\u{FEFF}#!/usr/bin/env luve\nlocal s='é😀'   ;local t  =  s -- why  \n\n\n\nreturn   t",
+        "if a then\r\n  b()\r\nend\r\n",
+        "x(  )",
+        "  \n",
+        "type T = | A | B\nlocal a = `{ b }`\n",
+    ] {
+        for encoding in [Encoding.Utf8, .Utf16] {
+            let server = server_in(.Running)?
+            server.project.encoding = encoding
+            let source = split_source_text("a", std.bytes.Bytes.from_vec(std.bytes.of_str(text)), .None)?
+            let .Some(wanted) = format_text("a.luau", source)? else { assert false }
+            provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+                let .Some(made) = formatted_by(mut server, DOC, text, "formatting", "")? else { assert false }
+                assert made == wanted.to_str()?
+                assert formatted_by(mut server, DOC, made, "formatting", "")?.is_none()
+            }
+        }
+    }
+}
+
+test "formatting leaves a document with syntax errors alone" {
+    let server = server_in(.Running)?
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        assert formatted_by(mut server, DOC, "local x  = = 1", "formatting", "")?.is_none()
+    }
+}
+
+test "formatting edits only what changes" {
+    let same = "local unchanged = 'this line is long enough to be worth leaving out of the edits that the editor gets'\n"
+    let server = server_in(.Running)?
+    insert_document(mut server.project.documents, DOC.clone(), 1, "local a=1\n$same${same}local b  = 2\n")
+    let out = std.bytes.Bytes.new()
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"$DOC\"}}}"
+    assert lifecycle_send(body, mut server, mut out).is_none()
+    let .Result { raw } = lifecycle_outcome(out)? else { assert false }
+    let edits = std.json.decode<Vec<WireTypingEdit>>(raw)?
+    assert edits.len() == 2
+    assert edits[0].range.end.line == 0
+    assert edits[1].range.start.line == 3
+}
+
+test "formatting a range changes the statements that it touches, and no others" {
+    for (marked, wanted) in [
+        ("local a=1\nlocal «b»=2\nlocal c=3\n", "local a=1\nlocal b = 2\nlocal c=3\n"),
+        ("f( function()\nlocal a=1\n«local b=2»\nend )\n", "f( function()\nlocal a=1\n    local b = 2\nend )\n"),
+        ("do\nlocal a=1\n«end\nlocal b=2»\nlocal c=3", "do\n    local a = 1\nend\nlocal b = 2\nlocal c=3"),
+        ("local a = { b=1,\n«c»=2 }\nlocal d=3\n", "local a = { b = 1, c = 2 }\nlocal d=3\n"),
+    ] {
+        assert formatted_range(marked)? == .Some(wanted.clone())
+    }
+    assert formatted_range("local a=1\n«\n»\nlocal b=2\n")?.is_none()
+}
+
+test "an editor formats in the style of the project, and not what it leaves out" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [("/w/luve.jsonc", r#"{"exclude":["vendor"],"format":{"indent":2}}"#), ("/w/vendor/a.luau", ""), ("/w/a.luau", "")],
+            [],
+        )?
+        let text = "do\nlocal a=1\nend\n"
+        assert formatted_by(mut server, "file:///w/a.luau", text, "formatting", "")? == .Some("do\n  local a = 1\nend\n")
+        assert formatted_by(mut server, "file:///w/vendor/a.luau", text, "formatting", "")?.is_none()
+    }
+}

@@ -1,0 +1,205 @@
+namespace luve
+
+/// An edit costs about this much JSON around its text, so a shorter stretch of unchanged text between
+/// two edits is repeated rather than left out.
+priv const EDIT_COST: u64 = 96
+
+/// New text for the bytes `start..end` of a source, from the bytes `from..to` of what it was formatted to.
+@derive(Copy)
+priv struct FormatEdit {
+    start: u64,
+    end: u64,
+    from: u64,
+    to: u64,
+}
+
+/// The tokens `first..end`.
+@derive(Copy)
+priv struct TokenSpan {
+    first: u64,
+    end: u64,
+}
+
+/// Answers `textDocument/formatting` and, if `ranged`, `textDocument/rangeFormatting`, as `luve format`
+/// would. So the project decides the style, not the options that the client sends. The result is `null`
+/// for a file that the project leaves out, or that has syntax errors, which are reported on their own.
+priv fn respond_formatting(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    ranged: bool,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs, ConfigFiles } {
+    write_formatting(id, mut server, params, ranged, mut out) catch {
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+/// Leaves `out` empty when it fails.
+priv fn write_formatting(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    ranged: bool,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let (uri, range) = try {
+        let range: Option<Range> = if ranged { .Some(std.json.Cursor.new(params).field("range")?.decode<Range>()?) } else { .None }
+        (document_uri(params)?, range)
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid formatting params"),
+    }
+    let style = formatting_style(server, uri)?
+    let encoding = server.project.encoding
+    let .Some(document) = document_tree(mut server.project.documents, uri, parse_mode(uri)) else {
+        fail jsonrpc.RpcError.new(REQUEST_FAILED, "document is not open or is out of sync")
+    }
+    let chosen: Option<(u64, u64)> = if range is .Some(at) {
+        .Some((requested_offset(document, at.start, encoding)?, requested_offset(document, at.end, encoding)?))
+    } else { .None }
+    let edits: Vec<FormatEdit> = []
+    let made = std.bytes.Bytes.new()
+    if style is .Some(wanted) {
+        made = format_document(uri, document, wanted, chosen, mut edits) catch {
+            FormatFault { reason } => fail jsonrpc.RpcError.new(REQUEST_FAILED, reason),
+        }
+    }
+    if edits.is_empty() {
+        jsonrpc.encode_result_null_into(id, mut out)
+        return
+    }
+    let offsets: Vec<u32> = Vec.with_capacity(edits.len() * 2)
+    for edit in edits {
+        offsets.push(edit.start.to_u32())
+        offsets.push(edit.end.to_u32())
+    }
+    let places = positions_at(document.text, document.line_starts, offsets, encoding) catch {
+        std.Malformed { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "edit has no valid position"),
+    }
+    let w = begin_result(id, std.mem.take(mut out))
+    w.begin_array()
+    for i in 0..edits.len() {
+        w.begin_object()
+        w.field("range", Range { start: places[2 * i], end: places[2 * i + 1] })
+        w.field_str("newText", std.text.from_utf8_lossy(made.view_of()[edits[i].from..edits[i].to]))
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+/// How to format the document at `uri`, or `.None` if its project leaves it out. Fails if the settings
+/// cannot be used, rather than format it in a way that nobody asked for.
+priv fn formatting_style(server: Server, uri: str) -> Option<FormatStyle>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let .Some(path) = file_path(uri) else { return .Some(FormatStyle {}) }
+    let .Some(at) = rooted_path(server.project.roots, path) else { return .Some(FormatStyle {}) }
+    let project = load_settings(server.project.documents, at.root, at.path) catch {
+        error => fail jsonrpc.RpcError.new(REQUEST_FAILED, settings_message(error)),
+    }
+    if project.layers.is_empty() { return .Some(FormatStyle {}) }
+    let settings = file_settings(project, at.path)
+    if settings.included && !settings.excluded { .Some(format_style(settings)) } else { .None }
+}
+
+/// Collects the edits that format `document`, and gives the text that they point into. With `chosen`, a
+/// range of bytes, only the statements that it touches change, to what they are in the whole file formatted.
+priv fn format_document(
+    uri: str,
+    document: Document,
+    style: FormatStyle,
+    chosen: Option<(u64, u64)>,
+    mut edits: Vec<FormatEdit>,
+) -> std.bytes.Bytes fails { FormatFault } {
+    let body = source_start(document.text)
+    if body == 0 { return format_file(parsed_file(document), style, chosen, 0, mut edits)? }
+    let source = document.text.view_of()[body..]
+    let tokens = lex(source)
+    let tree = parse(source, tokens, parse_mode(uri))
+    format_file(ParsedFile { source, tokens, tree }, style, chosen, body, mut edits)?
+}
+
+/// `format_document` for the source `file`, which starts at `body` in its document.
+priv fn format_file(
+    file: ParsedFile,
+    style: FormatStyle,
+    chosen: Option<(u64, u64)>,
+    body: u64,
+    mut edits: Vec<FormatEdit>,
+) -> std.bytes.Bytes fails { FormatFault } {
+    if !file.tree.errors.is_empty() { return std.bytes.Bytes.new() }
+    let .Some(made) = format_checked(file, style)? else { return std.bytes.Bytes.new() }
+    let span = TokenSpan { first: 0, end: file.tokens.len() }
+    if chosen is .Some((start, end)) {
+        span = touched_statements(file, start.saturating_sub(body), end.saturating_sub(body))
+    }
+    gap_edits(file, formatted_file(made), span, body, mut edits)
+    move made.source
+}
+
+/// Collects what differs before each token of `span`. Formatting keeps every token but separators, which
+/// count as part of the gap that they are in. `body` is where the source of `before` starts in its document.
+priv fn gap_edits(before: ParsedFile, after: ParsedFile, span: TokenSpan, body: u64, mut edits: Vec<FormatEdit>) {
+    let i = skip_separators(before.tokens, 0)
+    let j = skip_separators(after.tokens, 0)
+    let gap = FormatEdit { start: 0, end: 0, from: 0, to: 0 }
+    while i < span.end {
+        gap.end = before.tokens[i].start.to_u64()
+        gap.to = after.tokens[j].start.to_u64()
+        if i >= span.first && !std.bytes.eq(before.source[gap.start..gap.end], after.source[gap.from..gap.to]) {
+            push_edit(mut edits, FormatEdit {
+                start: body + gap.start,
+                end: body + gap.end,
+                from: gap.from,
+                to: gap.to,
+            })
+        }
+        gap.start = before.tokens[i].start.to_u64() + lasting_text(before, before.tokens[i]).len()
+        gap.from = after.tokens[j].start.to_u64() + lasting_text(after, after.tokens[j]).len()
+        i = skip_separators(before.tokens, i + 1)
+        j = skip_separators(after.tokens, j + 1)
+    }
+}
+
+priv fn push_edit(mut edits: Vec<FormatEdit>, edit: FormatEdit) {
+    if !edits.is_empty() {
+        let last = edits.len() - 1
+        if edit.start - edits[last].end < EDIT_COST {
+            edits[last].end = edit.end
+            edits[last].to = edit.to
+            return
+        }
+    }
+    edits.push(edit)
+}
+
+/// The tokens between the offsets `start` and `end`, and the rest of each statement that they are in. If
+/// they all lie in one block inside a statement, only the statements of that block count.
+priv fn touched_statements(file: ParsedFile, start: u64, end: u64) -> TokenSpan {
+    let span = TokenSpan {
+        first: std.slice.partition_point(file.tokens, { token => token.end.to_u64() <= start }),
+        end: std.slice.partition_point(file.tokens, { token => token.start.to_u64() < end }),
+    }
+    if span.first >= span.end { return TokenSpan { first: 0, end: 0 } }
+    let tree = file.tree
+    let node = tree.nodes[tree.root.to_u64()]
+    let whole = span
+    loop {
+        let inner: Option<Node> = .None
+        for id in children_of(tree, node) {
+            let child = tree.nodes[id.to_u64()]
+            if child.first.to_u64() >= span.end || child.end.to_u64() <= span.first { continue }
+            if node.kind == .Block {
+                whole.first = std.num.min(whole.first, child.first.to_u64())
+                whole.end = std.num.max(whole.end, child.end.to_u64())
+            }
+            if child.first.to_u64() <= span.first && span.end <= child.end.to_u64() { inner = .Some(child) }
+        }
+        let .Some(next) = inner else { return whole }
+        if next.kind == .Block { whole = span }
+        node = next
+    }
+}
