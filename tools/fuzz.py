@@ -6,12 +6,9 @@ The same seed always gives the same program. For each:
   analyze  does not crash or hang, reports the same for the program in one file and split over several that
            require each other, and the same whichever files are named and in whichever order
   format   accepts the program, gives text that it leaves alone when run again, and keeps every token but
-           separators
+           separators, each at one of several line widths
 
 A failure is shrunk and printed, and the exit status is then 1.
-
-One form that the formatter refuses is too rare to turn up: a function as an argument whose first line only
-fits without the block comment after its parameters, if they end in one as well.
 """
 import argparse
 import collections
@@ -26,6 +23,7 @@ import tempfile
 BATCH = 250
 TIMEOUT = 20
 SHOWN = 5
+LINE_WIDTHS = [20, 40, 60, 80, 100, 100]
 
 # ---- Programs that mean something, as statements that belong to modules ----
 
@@ -330,7 +328,8 @@ class Syntax:
 
 def make_layout(rnd):
     syntax = Syntax(rnd)
-    noise = rnd.choice([0, 0.02, 0.08])
+    noise = rnd.choice([0, 0.02, 0.08, 0.3])
+    comment = lambda: f'--[[{"c" * rnd.choice([1, 1, rnd.randrange(1, 40)])}]]'
     pieces = []
     for statement in [syntax.statement(3) for _ in range(rnd.randrange(1, 4))]:
         depth = 0
@@ -349,7 +348,7 @@ def make_layout(rnd):
                 dice = rnd.random()
                 # Holes are few and short, and spaced by rules of their own, so they get more comments.
                 if dice < (noise * 4 if depth else noise):
-                    pieces.append(' --[[c]] ' if depth or dice < noise * 0.7 else ' -- c\n')
+                    pieces.append(f' {comment()} ' if depth or dice < noise * 0.7 else ' -- c\n')
                 else:
                     pieces.append(rnd.choice([' ', ' ', '  '] if depth else [' ', ' ', ' ', '  ', '\n']))
     return pieces
@@ -454,11 +453,12 @@ def tokens(text):
 
 def check_format(binary, batch, root):
     """The failures in a batch of {seed: text}. Raises one that could be of any program."""
-    paths = {f'{seed}.luau': seed for seed in batch}
+    paths = {f'{random.Random(seed).choice(LINE_WIDTHS)}/{seed}.luau': seed for seed in batch}
+    write(root, {f'{width}/luve.jsonc': json.dumps({'format': {'lineWidth': width}}) for width in LINE_WIDTHS})
     write(root, {path: batch[seed] for path, seed in paths.items()})
     failed = {}
     done = run([binary, 'format', '--write', *paths], root)
-    for path, reason in re.findall(r'^error: (\d+\.luau)[:\d]*:? (.*)', done.stderr, re.M):
+    for path, reason in re.findall(r'^error: (\d+/\d+\.luau)[:\d]*:? (.*)', done.stderr, re.M):
         if path in paths:
             failed[paths.pop(path)] = Failure('format: ' + reason, done.stderr)
     if done.returncode != (2 if failed else 0):
@@ -472,9 +472,9 @@ def check_format(binary, batch, root):
         with open(os.path.join(root, path), encoding='utf8', newline='') as file:
             after = file.read()
         if path in unstable.stdout.split('\n'):
-            failed[seed] = Failure('format: not stable', after)
+            failed[seed] = Failure('format: not stable', f'{path} became:\n{after}')
         elif tokens(batch[seed]) != tokens(after):
-            failed[seed] = Failure('format: tokens changed', f'became:\n{after}')
+            failed[seed] = Failure('format: tokens changed', f'{path} became:\n{after}')
     return failed
 
 
