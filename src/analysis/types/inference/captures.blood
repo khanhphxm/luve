@@ -1,11 +1,22 @@
 namespace analysis
 
 /// What inner functions can see in the variables they capture. An inner function can run after any
-/// later write in the function that owns the variable, so it sees every value written there.
+/// later write in the function that owns the variable, so it sees every value written there. Whether it runs
+/// before the first of them, or after the variable was cleared, is not known. So a `nil` that was written as such
+/// only counts if nothing else ever is. Luau counts it always, and reports code that works.
 priv struct Captures {
     /// By binding: its entry in `histories`, or `std.u32.MAX` if no inner function uses it.
     indexes: Vec<u32>,
     histories: Vec<CaptureHistory> = [],
+    /// The variables of the functions being walked that a call can set.
+    settable: Vec<SettableCapture> = [],
+}
+
+@derive(Copy)
+priv struct SettableCapture {
+    id: syntax.BindingId,
+    /// Only a call that ends after this token can run a function that writes it.
+    from: u32,
 }
 
 priv struct CaptureHistory {
@@ -20,6 +31,7 @@ priv struct CaptureHistory {
     after: Vec<Option<TypeId>> = [],
     /// How many plain assignments to it are in inner functions.
     inner_count: u32 = 0,
+    first_inner: u32 = std.u32.MAX,
     /// What those of them that were walked write, by token.
     inner: Map<u32, Option<TypeId>> = [],
 }
@@ -42,6 +54,7 @@ priv fn new_captures(document: project.Document) -> Captures {
             && capture_index(captures, id) is .Some(i)
         {
             captures.histories[i].inner_count += 1
+            captures.histories[i].first_inner = std.num.min(captures.histories[i].first_inner, reference.token)
         }
     }
     captures
@@ -57,6 +70,9 @@ priv fn capture_index(captures: Captures, id: syntax.BindingId) -> Option<u64> {
 priv fn capture_start(mut captures: Captures, id: syntax.BindingId, initial: Option<TypeId>) {
     let .Some(i) = capture_index(captures, id) else { return }
     captures.histories[i].versions[0].ty = initial
+    if captures.histories[i].inner_count > 0 {
+        captures.settable.push(SettableCapture { id, from: captures.histories[i].first_inner })
+    }
 }
 
 priv fn capture_function(mut captures: Captures, id: syntax.BindingId, token: u32) {
@@ -75,30 +91,66 @@ priv fn capture_write(mut facts: Inference, id: syntax.BindingId, token: u32, va
 }
 
 /// Records a write to a captured variable in an inner function.
-priv fn capture_inner_write(mut captures: Captures, id: syntax.BindingId, token: u32, value: Option<TypeId>) {
-    let .Some(i) = capture_index(captures, id) else { return }
-    captures.histories[i].inner.insert(token, value)
+priv fn capture_inner_write(mut facts: Inference, id: syntax.BindingId, token: u32, value: Option<TypeId>) {
+    let .Some(i) = capture_index(facts.captures, id) else { return }
+    facts.captures.histories[i].inner.insert(token, value)
+    // Which other functions exist by now is not known here.
+    if is_plain_nil(facts.types, value) { facts.captures.settable.push(SettableCapture { id, from: 0 }) }
 }
 
-/// Whether the function that owns a local leaves it at `nil`, and only inner functions set it. Luau sees only the
-/// `nil` then, and reports every use.
+priv fn is_plain_nil(types: LocalTypes, ty: Option<TypeId>) -> bool {
+    ty is .Some(known) && types.store.nodes[known.raw.to_u64()] is .Primitive(.Nil)
+}
+
+/// Forgets which variables are `nil` that a call which ends at the token `end` can have set.
+priv fn forget_nils(mut facts: Inference, end: u32) {
+    for i in 0..facts.captures.settable.len() {
+        let capture = facts.captures.settable[i]
+        let at = capture.id.raw.to_u64()
+        if capture.from >= end || facts.annotated[at] || !is_plain_nil(facts.types, facts.flow.slots[at].current) { continue }
+        forget_value(mut facts, capture.id)
+    }
+}
+
+/// Forgets which locals from before the loop `node` are `nil` that the loop sets.
+priv fn forget_looped_nils(mut facts: Inference, document: project.Document, node: syntax.Node) {
+    let references = document.resolution.references.view_of()
+    let first = std.slice.partition_point(references, { reference => reference.token < node.first })
+    for i in first..references.len() {
+        let reference = references[i]
+        if reference.token >= node.end { break }
+        if reference.access != .Write || reference.captured { continue }
+        let .Bound(id) = reference.target else { continue }
+        let at = id.raw.to_u64()
+        let binding = document.resolution.bindings[at]
+        if binding.token < node.first && binding.kind == .Local && !facts.annotated[at] && is_plain_nil(facts.types, facts.flow.slots[at].current) {
+            forget_value(mut facts, id)
+        }
+    }
+}
+
+priv fn forget_value(mut facts: Inference, id: syntax.BindingId) {
+    log_slot(mut facts.flow, id)
+    facts.flow.slots[id.raw.to_u64()].assigned = .None
+    facts.flow.slots[id.raw.to_u64()].current = .None
+}
+
+/// Whether the function that owns a local leaves it at `nil`, and inner functions set it.
 priv fn is_set_inside(facts: Inference, document: project.Document, id: syntax.BindingId, i: u64) -> bool {
     let history: view CaptureHistory = facts.captures.histories[i]
-    history.inner_count > 0 && history.versions.len() == 1 && !facts.annotated[id.raw.to_u64()]
-        && document.resolution.bindings[id.raw.to_u64()].kind == .Local
-        && history.versions[0].ty is .Some(initial)
-        && facts.types.store.nodes[initial.raw.to_u64()] is .Primitive(.Nil)
+    history.inner_count > 0 && !facts.annotated[id.raw.to_u64()] && document.resolution.bindings[id.raw.to_u64()].kind == .Local
+        && history.versions.all({ version => is_plain_nil(facts.types, version.ty) })
 }
 
-/// What the inner functions write to such a local, and the `nil` from before the first of them runs. `.None` if a
-/// value is unknown, or is written in a function that is not walked yet.
-priv fn inner_value(mut facts: Inference, document: project.Document, i: u64) -> Option<TypeId> {
+/// What the inner functions write to such a local. `.None` if a value is unknown, or is written in a function that
+/// is not walked yet.
+priv fn inner_value(mut facts: Inference, document: project.Document, id: syntax.BindingId, i: u64) -> Option<TypeId> {
     if facts.captures.histories[i].inner.len() != facts.captures.histories[i].inner_count.to_u64() { return .None }
     let joined = facts.captures.histories[i].versions[0].ty
     let tokens = facts.captures.histories[i].inner.keys_view().to_vec()
     for token in tokens {
         let written = facts.captures.histories[i].inner.lookup(token)?
-        joined = .Some(flow_union(mut facts, document, joined, .Some(written?))?)
+        joined = .Some(join_versions(mut facts, document, id, joined, .Some(written?))?)
     }
     joined
 }
@@ -109,12 +161,13 @@ priv fn inner_value(mut facts: Inference, document: project.Document, i: u64) ->
 /// the functions in between have checked.
 priv fn capture_value(mut facts: Inference, document: project.Document, id: syntax.BindingId, at: FlowSlot) -> Option<TypeId> {
     let i = capture_index(facts.captures, id)?
-    if at.current == facts.captures.histories[i].versions[0].ty && is_set_inside(facts, document, id, i) {
-        return inner_value(mut facts, document, i)
-    }
+    let is_cleared = at.current.is_none() || is_plain_nil(facts.types, at.current)
+    if is_cleared && is_set_inside(facts, document, id, i) { return inner_value(mut facts, document, id, i) }
     let last = facts.captures.histories[i].versions.len() - 1
     if version_of(facts.captures.histories[i].versions, at.def) is .Some(own)
-        && facts.captures.histories[i].versions[own].ty != at.current {
+        && facts.captures.histories[i].versions[own].ty != at.current
+        && !(at.current.is_none() && is_plain_nil(facts.types, facts.captures.histories[i].versions[own].ty))
+    {
         // A check around the inner function narrowed this one version, and none of the others.
         let ty = at.current
         if own > 0 {
@@ -145,6 +198,10 @@ priv fn join_versions(
     b: Option<TypeId>,
 ) -> Option<TypeId> {
     let at = id.raw.to_u64()
+    if !facts.annotated[at] {
+        if is_plain_nil(facts.types, a) { return b }
+        if is_plain_nil(facts.types, b) { return a }
+    }
     if facts.annotated[at] && document.resolution.bindings[at].kind is .Local | .Parameter
         && facts.types.bindings[at] is .Value(contract)
     {
