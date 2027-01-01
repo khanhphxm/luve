@@ -5,14 +5,15 @@ set -u
 usage() {
     cat <<'END'
 Runs every check that must pass before a change lands: check, lint, all tests, those of the tools, both builds,
-tools/gate, tools/depth.py, luve.schema.json, the 20,000 programs of tools/fuzz.py for today, and the VS Code extension. CI runs
-this script too, so only what depends on the host can fail there alone. Prints one line for each, and more only
+tools/gate, tools/depth.py, luve.schema.json, the 20,000 programs of tools/fuzz.py for today, bundles in luau,
+Lune and Lute if they are on the PATH, and the VS Code extension. CI runs this script too, so only what depends on
+the host can fail there alone. Prints one line for each, and more only
 for what fails.
 
 Usage: tools/check.sh [--only STEPS] [--release BINARY] [--out DIR] [--edit PROJECT]
                       [--against BINARY --projects DIR [--accept CODE]]
 
-  --only STEPS      Only run these of: check lint tests tools dev release schema gate depth fuzz extension. CI divides
+  --only STEPS      Only run these of: check lint tests tools dev release schema gate depth fuzz bundle extension. CI divides
                     the tests into tests-editor, tests-editor-rest, tests-cli and tests-core. schema and what follows it
                     need 'release' as well, or --release
   --release BINARY  Check this release build, and do not make one
@@ -32,7 +33,7 @@ END
 
 stop() { echo "check.sh: $1" >&2; exit 2; }
 
-only='check lint tests tools dev release schema gate depth fuzz extension' release='' out='' edit='' against='' projects='' accept=''
+only='check lint tests tools dev release schema gate depth fuzz bundle extension' release='' out='' edit='' against='' projects='' accept=''
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) usage; exit 0 ;;
@@ -59,11 +60,11 @@ done
 wants() { case " $only " in *" $1 "*) ;; *) return 1 ;; esac; }
 for name in $only; do
     case $name in
-        check | lint | tests | tests-editor | tests-editor-rest | tests-cli | tests-core | tools | dev | release | schema | gate | depth | fuzz | extension) ;;
+        check | lint | tests | tests-editor | tests-editor-rest | tests-cli | tests-core | tools | dev | release | schema | gate | depth | fuzz | bundle | extension) ;;
         *) stop "no step '$name', see --help" ;;
     esac
 done
-for name in schema gate depth fuzz extension; do
+for name in schema gate depth fuzz bundle extension; do
     wants "$name" && [ -z "$release" ] && ! wants release && stop "$name needs the step release, or --release"
 done
 [ -n "$edit$against" ] && [ -z "$release" ] && ! wants release && stop '--edit and --against need the step release, or --release'
@@ -190,6 +191,20 @@ run_gate() {
 run_depth() { python3 tools/depth.py "$release"; }
 run_fuzz() { python3 tools/fuzz.py --count 20000 --seed $(($(date -u +%s) / 86400 * 20000)) "$release"; }
 
+# The random programs differ each day.
+run_bundle() {
+    local luau lune lute missing='' given=() jobs
+    luau=$(command -v luau) || missing=' luau'
+    if lune=$(command -v lune); then given+=(--lune "$lune"); else missing+=' lune'; fi
+    if lute=$(command -v lute); then given+=(--lute "$lute"); else missing+=' lute'; fi
+    if [ -n "$missing" ] && [ -n "${GITHUB_ACTIONS:-}" ]; then echo "not on the PATH:$missing"; return 1; fi
+    if [ -z "$luau" ]; then echo 'not run, since luau is not on the PATH'; return; fi
+    jobs=$(getconf _NPROCESSORS_ONLN)
+    python3 tools/bundle_check.py "$release" "$luau" ${given[@]+"${given[@]}"} --cases --graphs 100 \
+        --seed $(($(date -u +%s) / 86400 * 100)) --jobs $((jobs < 12 ? jobs * 2 : 24)) || return 1
+    echo "bundles do what their files do${missing:+, not run in:$missing}"
+}
+
 run_extension() {
     (cd editors/vscode && npm ci && LUVE=$release npm test && npm run package) && echo 'tests pass, and it can be packaged'
 }
@@ -234,6 +249,7 @@ use_release() {
     if wants depth; then step depth run_depth & fi
     if wants extension; then step extension run_extension & fi
     if wants fuzz; then step fuzz run_fuzz & fi
+    if wants bundle; then step bundle run_bundle & fi
     [ -z "$edit" ] || step edits run_edits &
     [ -z "$against" ] || step compare compare &
     [ -z "$against" ] || step answers compare_answers &
