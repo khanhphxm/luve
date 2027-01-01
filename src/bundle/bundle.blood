@@ -34,6 +34,8 @@ priv struct Bundle {
     code: std.bytes.Bytes,
     /// Where the text of each module is in `code`, in that order.
     modules: Vec<ByteSpan>,
+    /// The fields of the table that has modules, one right after the other.
+    entries: Vec<ByteSpan>,
     /// The bytes of all modules together.
     read: u64,
     inputs: Vec<BundleInput>,
@@ -131,15 +133,35 @@ priv fn bundle_source(
     }
     let _ = module_index(mut b, path)?
     let refusals: Vec<BundleRefusal> = []
-    let next: u64 = 0
-    while next < b.modules.len() && refusals.len() < MAX_BUNDLE_REFUSALS {
-        for outcome in load_modules(mut b, next) {
-            next += 1
+    let first: u64 = 0
+    let prepared = prepare_modules(b, first)
+    while !prepared.is_empty() && refusals.len() != MAX_BUNDLE_REFUSALS {
+        let joined: Vec<Result<JoinedModule, BundleError>> = Vec.with_capacity(prepared.len())
+        let known = std.mem.take(mut prepared)
+        for module in move known {
+            let index = first + joined.len()
+            joined.push(try join_bundled(mut b, index, move module))
+        }
+        let next = first + joined.len()
+        let (following, scans) = scope {
+            let ahead = fork { prepare_modules(b, next) }
+            let scans = scan_joined(joined, first == 0, workers)
+            (std.tasks.Task.join_ok(move ahead), scans)
+        }
+        let at: u64 = 0
+        for module in move joined {
+            let outcome: Result<(), BundleError> = match move module {
+                .Ok(known) => try finish_bundled(mut b, first + at, move known, std.mem.take(mut scans[at])),
+                .Err(error) => .Err(error),
+            }
+            at += 1
             if outcome is .Err(BundleError { refusals: found }) {
                 refusals.append_move(found.clone())
                 if refusals.len() == MAX_BUNDLE_REFUSALS { break }
             }
         }
+        first = next
+        prepared = following
     }
     if !refusals.is_empty() {
         fail BundleError { refusals }
@@ -160,10 +182,10 @@ priv fn bundle_source(
             inputs.push(BundleInput { path: b.noted.keys_view()[i].clone(), file })
         }
     }
-    let modules: Vec<ByteSpan> = []
+    let (modules, entries): (Vec<ByteSpan>, Vec<ByteSpan>) = ([], [])
     let layout = plan_bundle(mut b.modules, entry_use, runtime)
-    let code = write_bundle(b.modules, layout, entry_use, runtime, mut modules)
-    Bundle { code, modules, read: b.size, inputs, left: std.mem.take(mut b.left), computed: std.mem.take(mut b.computed), moved: std.mem.take(mut b.moved) }
+    let code = write_bundle(b.modules, layout, entry_use, runtime, mut modules, mut entries)
+    Bundle { code, modules, entries, read: b.size, inputs, left: std.mem.take(mut b.left), computed: std.mem.take(mut b.computed), moved: std.mem.take(mut b.moved) }
 }
 
 /// The index of the module at `path`, which is read later.
@@ -261,35 +283,13 @@ priv struct JoinedModule {
     is_mapped: bool,
 }
 
-/// Reads modules from the index `first` on, at least one, and replaces what their `require`s load with modules, which
-/// it adds if they are new. What does not depend on the order of the modules is done by several threads.
-priv fn load_modules(mut b: Bundler, first: u64) -> Vec<Result<(), BundleError>>
-    needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, ConfigFiles }
-{
-    let prepared = prepare_modules(b, first)
-    let joined: Vec<Result<JoinedModule, BundleError>> = Vec.with_capacity(prepared.len())
-    for module in move prepared {
-        let index = first + joined.len()
-        joined.push(try join_bundled(mut b, index, move module))
-    }
-    let scans = scan_joined(joined, first == 0, b.workers)
-    let outcomes: Vec<Result<(), BundleError>> = Vec.with_capacity(joined.len())
-    for module in move joined {
-        let at = outcomes.len()
-        outcomes.push(match move module {
-            .Ok(known) => try finish_bundled(mut b, first + at, move known, std.mem.take(mut scans[at])),
-            .Err(error) => .Err(error),
-        })
-    }
-    outcomes
-}
-
 /// How many modules are prepared at a time.
 priv const PREPARED_TOGETHER: u64 = 512
 /// After how many bytes no more of them are, as what is known of their code takes many times that.
 priv const MAX_PREPARED_BYTES: u64 = 4_194_304
 
-/// `prepare_module` for the modules from `first` on, up to one that there is no room for.
+/// `prepare_module` for the modules from `first` on, at least one of those that there are, up to one that there is no
+/// room for.
 priv fn prepare_modules(b: Bundler, first: u64) -> Vec<Result<PreparedModule, BundleError>>
     needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, ConfigFiles }
 {
@@ -319,7 +319,7 @@ priv fn prepare_modules(b: Bundler, first: u64) -> Vec<Result<PreparedModule, Bu
 
 /// Adds the size of the module to `held`.
 priv fn prepare_module(b: Bundler, mut trail: Trail, index: u64, held: std.sync.Atomic<u64>) -> PreparedModule
-    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, ConfigFiles }
     fails { BundleError }
 {
     let (path, label) = (b.modules[index].path.clone(), b.modules[index].label.clone())
@@ -347,9 +347,30 @@ priv fn prepare_module(b: Bundler, mut trail: Trail, index: u64, held: std.sync.
     PreparedModule { file, size, shebang, source }
 }
 
+/// From how many modules in one directory on it is listed, which spares looking for each name that one could have.
+priv const LISTED_FOR: u64 = 16
+
+/// Lists the directories in which the module at `path` requires many others.
+priv fn list_ahead(b: Bundler, path: str, sites: [RequireSite]) needs { std.sys.Fs, ConfigFiles } {
+    if sites.len() < LISTED_FOR { return }
+    let counts: Map<str, u64> = []
+    for site in sites {
+        let .Path(specifier) = site.import else { continue }
+        if !is_relative_path(specifier) { continue }
+        let directory = std.path.parent(specifier) ?? "."
+        counts.insert(directory.clone(), (counts.lookup(directory) ?? 0) + 1)
+    }
+    for i in 0..counts.len() {
+        if counts.values_view()[i] < LISTED_FOR { continue }
+        let directory = std.path.normalize(std.path.join(std.path.parent(path) ?? "/", counts.keys_view()[i]))
+        // Another reason to refuse it is found again for the module that is looked for.
+        let _ = (try list_known(b.roots[0], directory)).is_ok()
+    }
+}
+
 /// The module `label` at `path`, with the Luau source `text`.
 priv fn read_requires(b: Bundler, path: str, label: str, move text: std.bytes.Bytes) -> ModuleSource
-    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, ConfigFiles }
     fails { BundleError }
 {
     let document = closed_document(move text)
@@ -368,12 +389,13 @@ priv fn read_requires(b: Bundler, path: str, label: str, move text: std.bytes.By
         let uses = token_uses(parsed_file(document))
         let found = find_requires(document, mut uses)?
         let importer = file_uri(path)
-        let files: Vec<Option<Result<Option<str>, ConfigError>>> = Vec.with_capacity(found.sites.len())
-        for site in found.sites {
-            files.push(match site.import {
+        list_ahead(b, path, found.sites)
+        let files: Vec<Option<Result<Option<str>, ConfigError>>> = std.tasks.for_n_bounded(found.sites.len(), b.workers) { i =>
+            let file: Option<Result<Option<str>, ConfigError>> = match found.sites[i].import {
                 .Path(specifier) => .Some(try resolve_file(b.roots, b.documents, importer, specifier, true)),
                 _ => .None,
-            })
+            }
+            file
         }
         ModuleSource { document, uses, found, files }
     } catch {
@@ -580,9 +602,10 @@ priv fn read_bundled(mut trail: Trail, root: str, path: str) -> (std.sys.FileId,
     needs { std.sys.Fs, ConfigFiles }
     fails { ModuleError }
 {
-    let entry = find_contained(root, path) catch { _ => fail .Unavailable }
-    let .Some(Contained { target, .. }) = entry else { fail .Unavailable }
-    let opened = open_on_trail(mut trail, root, target ?? path, false) catch { _ => fail .Unavailable }
+    let opened = open_on_trail(mut trail, root, path, false) catch {
+        // A sourcemap can name it through a link.
+        _ => open_module(root, path) catch { _ => fail .Unavailable },
+    }
     let .Some(fd) = move opened else { fail .Unavailable }
     defer std.sys.Fs.close_quiet(move fd)
     let stat = module_stat(fd)?
