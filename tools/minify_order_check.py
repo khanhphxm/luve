@@ -6,7 +6,9 @@ usage: minify_order_check.py LUVE [--rule once|guard|join|literal]... [--count N
 For each rule, runs N random programs before and after minifying, at -O1 and -O2. They are aimed at the code that
 the rule changes, and every step shows: a read, a write, a call, an operator and a comparison each print, can yield,
 can fail, and can change the variables and tables that the code around them uses. Both must print the same, and
-print the same errors but for their line. No result may have more instructions than its source.
+print the same errors but for their line. No result may have more instructions than its source at -O1. At -O2, Luau
+can copy a function that got shorter to where it is called, or a loop that did, which is more code but not more to
+run. Such programs are counted as "copied".
 
 The exit status is 1 if anything differs. A seed always gives the same programs.
 """
@@ -312,6 +314,8 @@ def check(luve, rule, seed, scratch):
             if after.returncode or PLACE.sub('', before.stdout) != PLACE.sub('', after.stdout):
                 return f'DIFFERENT {level} {after.stderr[:300]}', text
             old, new = instructions(path, level), instructions(out, level)
+            if new > old and level == '-O2':
+                return 'copied', text
             if new > old:
                 with open(out) as file:
                     return f'MORE INSTRUCTIONS {level}: {new} for {old}\n{file.read()}', text
@@ -338,7 +342,7 @@ def main():
             for seed, (result, text) in zip(seeds, workers.map(lambda seed: check(luve, rule, seed, scratch), seeds)):
                 what = re.split(r' -O| [0-9]|:|\n| [a-z/]', result)[0]
                 counts[what] += 1
-                if result != 'same':
+                if result not in ('same', 'copied'):
                     failed = True
                     if counts[what] <= 2:
                         print(f'{rule}, seed {seed}: {result}\n{text[len(HEAD):]}')
