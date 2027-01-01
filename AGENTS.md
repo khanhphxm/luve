@@ -41,6 +41,11 @@ Checks beyond the tests. Each takes a `luve` you built, and explains itself with
   ```sh
   python3 tools/oracle.py path/to/luve path/to/project --seeds 200
   ```
+- To see which ordinary mistakes `analyze` misses, plant some in a real project and compare with
+  `luau-analyze` and Luck. `--show all` prints those that only the others find:
+  ```sh
+  python3 tools/mistakes.py path/to/luve path/to/project --luck path/to/luck
+  ```
 - After changing what `lint --fix` does, check that programs still do the same:
   ```sh
   python3 tools/fix_check.py path/to/luve path/to/project
