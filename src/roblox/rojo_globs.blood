@@ -1,0 +1,269 @@
+namespace luve
+
+/// A glob as Rojo reads the ones in a project, which is not how `glob_matches` reads ours: `*` and `?`
+/// also match `/`, and classes, alternatives and escapes count. They see bytes, not characters.
+@derive(Eq)
+priv struct RojoGlob {
+    steps: Vec<GlobStep>,
+    /// What every match ends with or, if nothing, something that is in every match. Most paths fail on this alone.
+    literal: str,
+    ends_with_literal: bool = false,
+}
+
+@derive(Eq)
+priv enum GlobStep {
+    Byte(u8),
+    Any,
+    OneOf(GlobClass),
+    /// Goes on both at the next step and at this one.
+    Fork(u32),
+    Jump(u32),
+}
+
+@derive(Eq)
+priv struct GlobClass {
+    negated: bool,
+    /// The first and the last byte of each range.
+    ranges: Vec<(u8, u8)> = [],
+}
+
+priv enum GlobToken {
+    Byte(u8),
+    Any,
+    OneOf(GlobClass),
+    /// `*`
+    Run,
+    /// `**/` at the start: any directories, or none.
+    Above,
+    /// `/**/`: a separator, with any directories after it.
+    Between,
+    /// `/**` at the end: everything inside.
+    Below,
+    Either(Vec<Vec<GlobToken>>),
+}
+
+/// Fails for a pattern that Rojo refuses, or one that is too long.
+priv fn compile_rojo_glob(pattern: str) -> RojoGlob fails { MapError } {
+    if pattern.len() > MAX_GLOB_BYTES { fail .Limit }
+    let tokens = glob_tokens(pattern)?
+    // Alone it matches everything.
+    if tokens.len() == 1 && tokens[0] is .Above { tokens = [.Run] }
+    let glob = RojoGlob { steps: [], literal: "" }
+    add_glob_steps(mut glob.steps, tokens)
+    let run = std.bytes.Bytes.new()
+    for token in tokens {
+        if token is .Byte(byte) { run.push_byte(byte) } else { run.clear() }
+        if run.len() > glob.literal.len() && (try std.text.from_utf8_slice(run)) is .Ok(text) { glob.literal = text }
+    }
+    if !run.is_empty() && (try std.text.from_utf8_slice(run)) is .Ok(text) {
+        glob.literal = text
+        glob.ends_with_literal = true
+    }
+    glob
+}
+
+/// The rules of `globset`, the library that Rojo uses, for where `**` has a meaning of its own.
+priv fn glob_tokens(pattern: [u8]) -> Vec<GlobToken> fails { MapError } {
+    // The last is being read. Those before it are earlier alternatives, or what surrounds them.
+    let branches: Vec<Vec<GlobToken>> = [[]]
+    // Where the alternatives of each open brace begin in `branches`.
+    let braces: Vec<u64> = []
+    let at: u64 = 0
+    while at < pattern.len() {
+        let byte = pattern[at]
+        at += 1
+        match byte {
+            '?' => push_glob_token(mut branches, .Any),
+            '*' => {
+                if at == pattern.len() || pattern[at] != '*' {
+                    push_glob_token(mut branches, .Run)
+                    continue
+                }
+                at = push_double_star(mut branches, pattern, at - 1)
+            },
+            '[' => {
+                let (class, end) = glob_class(pattern, at)?
+                push_glob_token(mut branches, .OneOf(class))
+                at = end
+            },
+            '{' => {
+                braces.push(branches.len())
+                branches.push([])
+            },
+            '}' => {
+                let .Ok(start) = try braces.pop() else { fail .Invalid }
+                let choices: Vec<Vec<GlobToken>> = []
+                while branches.len() > start {
+                    let choice = branches.pop() ?? []
+                    if !choice.is_empty() { choices.push(move choice) }
+                }
+                if !choices.is_empty() { push_glob_token(mut branches, .Either(move choices)) }
+            },
+            ',' if !braces.is_empty() => branches.push([]),
+            '\\' => {
+                if at == pattern.len() { fail .Invalid }
+                push_glob_token(mut branches, .Byte(pattern[at]))
+                at += 1
+            },
+            _ => push_glob_token(mut branches, .Byte(byte)),
+        }
+    }
+    if !braces.is_empty() { fail .Invalid }
+    branches.pop() ?? []
+}
+
+priv fn push_glob_token(mut branches: Vec<Vec<GlobToken>>, move token: GlobToken) {
+    let last = branches.len() - 1
+    branches[last].push(move token)
+}
+
+/// Adds what the `**` at `at` means, and gives where the pattern goes on.
+priv fn push_double_star(mut branches: Vec<Vec<GlobToken>>, pattern: [u8], at: u64) -> u64 {
+    let end = at + 2
+    let last = branches.len() - 1
+    let at_end = end == pattern.len()
+    let separated = !at_end && pattern[end] == '/'
+    if branches[last].is_empty() {
+        if at_end || separated {
+            branches[last].push(.Above)
+            return if separated { end + 1 } else { end }
+        }
+    } else if pattern[at - 1] == '/' || branches.len() > 1 && (pattern[at - 1] == ',' || pattern[at - 1] == '{') {
+        let closes = at_end || branches.len() > 1 && (pattern[end] == ',' || pattern[end] == '}')
+        if closes || separated {
+            let before = branches[last].pop() ?? .Run
+            branches[last].push(match move before {
+                .Above => .Above,
+                .Below => .Below,
+                _ => if closes { .Below } else { .Between },
+            })
+            return if separated { end + 1 } else { end }
+        }
+    }
+    branches[last].push(.Run)
+    end
+}
+
+/// The class whose first byte is at `from`, and where the pattern goes on after it.
+priv fn glob_class(pattern: [u8], from: u64) -> (GlobClass, u64) fails { MapError } {
+    let at = from
+    let class = GlobClass { negated: at < pattern.len() && (pattern[at] == '!' || pattern[at] == '^') }
+    if class.negated { at += 1 }
+    let in_range = false
+    while at < pattern.len() {
+        let byte = pattern[at]
+        at += 1
+        let count = class.ranges.len()
+        if byte == ']' && count != 0 {
+            if in_range { class.ranges.push(('-', '-')) }
+            return (class, at)
+        }
+        if in_range {
+            if byte < class.ranges[count - 1].0 { fail .Invalid }
+            class.ranges[count - 1].1 = byte
+            in_range = false
+        } else if byte == '-' && count != 0 {
+            in_range = true
+        } else {
+            class.ranges.push((byte, byte))
+        }
+    }
+    fail .Invalid
+}
+
+priv fn add_glob_steps(mut steps: Vec<GlobStep>, tokens: [GlobToken]) {
+    for token in tokens {
+        match token {
+            .Byte(byte) => steps.push(.Byte(byte)),
+            .Any => steps.push(.Any),
+            .OneOf(class) => steps.push(.OneOf(class.clone())),
+            .Run => add_glob_run(mut steps),
+            .Above => add_glob_directories(mut steps),
+            .Between => {
+                steps.push(.Byte('/'))
+                add_glob_directories(mut steps)
+            },
+            .Below => {
+                steps.push(.Byte('/'))
+                add_glob_run(mut steps)
+            },
+            .Either(choices) => {
+                let exits: Vec<u64> = []
+                for i in 0..choices.len() {
+                    let fork = steps.len()
+                    let is_last = i + 1 == choices.len()
+                    if !is_last { steps.push(.Fork(0)) }
+                    add_glob_steps(mut steps, choices[i])
+                    if is_last { break }
+                    exits.push(steps.len())
+                    steps.push(.Jump(0))
+                    steps[fork] = .Fork(steps.len().to_u32())
+                }
+                for exit in exits { steps[exit] = .Jump(steps.len().to_u32()) }
+            },
+        }
+    }
+}
+
+/// Any bytes, or none.
+priv fn add_glob_run(mut steps: Vec<GlobStep>) {
+    let start = steps.len().to_u32()
+    steps.push(.Fork(start + 3))
+    steps.push(.Any)
+    steps.push(.Jump(start))
+}
+
+/// Nothing, or anything that ends with a separator.
+priv fn add_glob_directories(mut steps: Vec<GlobStep>) {
+    steps.push(.Fork(steps.len().to_u32() + 5))
+    add_glob_run(mut steps)
+    steps.push(.Byte('/'))
+}
+
+/// Whether all of `path` matches. Takes at most the length of `path` times that of the pattern.
+priv fn rojo_glob_matches(glob: RojoGlob, path: str) -> bool {
+    let bytes: [u8] = path
+    if !(if glob.ends_with_literal { path.ends_with(glob.literal) } else { path.contains(glob.literal) }) { return false }
+    let end = glob.steps.len()
+    // The byte before which each step was last reached, from 1.
+    let reached = Vec.filled<u64>(end + 1, 0)
+    let current: Vec<u32> = []
+    let next: Vec<u32> = []
+    reach_glob_step(mut current, mut reached, glob.steps, 0, 1)
+    for i in 0..bytes.len() {
+        if current.is_empty() { return false }
+        for step in current {
+            let fits = match glob.steps[step.to_u64()] {
+                .Byte(byte) => byte == bytes[i],
+                .Any => true,
+                .OneOf(class) => class.negated != class.ranges.any({ range => bytes[i] >= range.0 && bytes[i] <= range.1 }),
+                .Fork(_) | .Jump(_) => false,
+            }
+            if fits { reach_glob_step(mut next, mut reached, glob.steps, step + 1, i + 2) }
+        }
+        std.mem.swap(mut current, mut next)
+        next.clear()
+    }
+    reached[end] == bytes.len() + 1
+}
+
+/// Adds the steps that a byte can be matched against once `step` is reached.
+priv fn reach_glob_step(mut found: Vec<u32>, mut reached: Vec<u64>, steps: [GlobStep], step: u32, position: u64) {
+    let at = step
+    loop {
+        if reached[at.to_u64()] == position { return }
+        reached[at.to_u64()] = position
+        if at.to_u64() == steps.len() { return }
+        match steps[at.to_u64()] {
+            .Jump(target) => at = target,
+            .Fork(target) => {
+                reach_glob_step(mut found, mut reached, steps, at + 1, position)
+                at = target
+            },
+            _ => {
+                found.push(at)
+                return
+            },
+        }
+    }
+}

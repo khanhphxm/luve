@@ -6,6 +6,16 @@ priv const MAX_SOURCEMAP_BYTES: u64 = 8 * 1024 * 1024
 /// Config overrides can name many unrelated maps in one workspace. Keep a bounded working set.
 priv const MAX_MAP_SNAPSHOTS: u64 = 32
 
+/// How many instances the maps in it may have together.
+priv const MAX_SNAPSHOT_INSTANCES: u64 = 2 * MAX_INSTANCES
+
+priv const PROJECT_REASON: str = "the Rojo project is invalid or cannot be read"
+
+priv const PROJECT_LIMIT_REASON: str = "the Rojo project is too large for a map, which can have $MAX_INSTANCES instances, $MAX_INSTANCE_DEPTH levels of them, and ${MAX_MAP_TEXT / 1_048_576} MiB of names and paths, so scripts are checked without one; leave out what the scripts do not need with `globIgnorePaths`"
+
+/// How many paths one sentence about a project names.
+priv const MAX_NOTED_PATHS: u64 = 10
+
 priv enum MapState {
     Current(SourceMap),
     /// The last good map, kept while the file holds something else, as in the middle of a write.
@@ -13,13 +23,16 @@ priv enum MapState {
     Failed(MapError),
 }
 
-/// Where the sourcemap for a file lies, and what its relative paths are relative to.
+/// Where the map for a file comes from.
 @derive(Eq)
 priv struct MapLocation {
-    /// Below the workspace root.
+    /// Of the sourcemap, below the workspace root.
     path: str,
-    /// The directory of the Rojo project, relative to the workspace root and empty for the root itself.
+    /// The directory of the Rojo project, relative to the workspace root and empty for the root itself. The
+    /// relative paths in the sourcemap start there.
     base: str,
+    /// The Rojo project that the map is built from instead, as there is no sourcemap.
+    project: Option<str> = .None,
 }
 
 priv struct MapSnapshot {
@@ -28,13 +41,28 @@ priv struct MapSnapshot {
     location: MapLocation,
     /// Tells `root` from another directory put in its place.
     root_directory: std.sys.FileId,
-    /// The same for the directory that holds the file, which can be `root` itself.
-    directory: std.sys.FileId,
-    /// The file as it was just before it was last read, whatever came of that.
-    file: std.sys.Stat,
+    origin: MapOrigin,
     state: MapState,
-    /// The directories that the map names files in, as they were when `SourceMap.linked` was found.
-    directories: Vec<MapDirectory> = [],
+    /// When all of this was last seen to hold. See `project_moment`.
+    checked: Option<(u64, u64)> = .None,
+}
+
+/// What a map came from, whatever came of that.
+priv enum MapOrigin {
+    Sourcemap {
+        /// Tells the directory that holds the file, which can be the root itself, from another in its place.
+        directory: std.sys.FileId,
+        /// The file as it was just before it was last read.
+        file: std.sys.Stat,
+        /// The directories that the map names files in, as they were when `SourceMap.linked` was found.
+        directories: Vec<MapDirectory>,
+    },
+    Project {
+        files: RojoFiles,
+        /// The file to blame if the map is not current.
+        fault: str,
+        notes: RojoNotes,
+    },
 }
 
 @derive(Eq)
@@ -52,6 +80,8 @@ priv struct MapCache {
     studio: Option<StudioModel> = .None,
     /// `studio` with each of the snapshots that a file has needed it with.
     joined: Vec<JoinedMap> = [],
+    /// Whether a Rojo project ever made instances of files that `IGNORED_SUFFIXES` names, or might.
+    maps_ignored: bool = false,
 }
 
 priv fn empty_maps() -> MapCache {
@@ -86,15 +116,45 @@ priv fn map_location(
         let output = item.clone()
         location.path = project_path(project.layers[at.layer.to_u64()].directory, output)
     }
+    let registered: Option<str> = .None
     if settings.project is .Some(at) && source_patch(project, at).project is .Some(item) {
         let name = item.clone()
-        let directory = std.path.parent(project_path(project.layers[at.layer.to_u64()].directory, name)) ?? "/"
+        let full = project_path(project.layers[at.layer.to_u64()].directory, name)
+        let directory = std.path.parent(full) ?? "/"
         if directory != root {
             let start = if root == "/" { 1 } else { root.len() + 1 }
             location.base = directory[start..].clone()
         }
+        registered = .Some(full)
+    }
+    // Whatever is there counts, even if it cannot be used.
+    if entry_stat(location.path)?.is_none() {
+        location.project = if registered.is_some() { registered } else { outermost_project(documents, root, path) }
     }
     .Some(location)
+}
+
+/// The default project highest above the file at `path` that says where to put it, or that cannot be read and so
+/// might. A project further down is most often part of that one, or for a test.
+priv fn outermost_project(documents: std.SecureMap<str, Document>, root: str, path: str) -> Option<str>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let roots = [root.clone()]
+    for end in std.num.max(root.len(), 1)..path.len() {
+        if path.byte(end) != '/' && end != 1 { continue }
+        let directory = path[..end].clone()
+        for name in DEFAULT_ROJO_PROJECTS {
+            let candidate = std.path.join(directory, name)
+            let .Ok(items) = try rojo_paths(documents, root, candidate) else { return .Some(candidate) }
+            for item in items {
+                let .Ok(target) = try settings_path(root, directory, item) else { continue }
+                if path == target || is_below(path, target) || rojo_project_name(target) { return .Some(candidate) }
+                let .Some(real) = follow_links(roots, target) else { continue }
+                if path == real || is_below(path, real) { return .Some(candidate) }
+            }
+        }
+    }
+    .None
 }
 
 priv fn location_error(error: SettingsError) -> ConfigError {
@@ -105,15 +165,17 @@ priv fn location_error(error: SettingsError) -> ConfigError {
     }
 }
 
-/// The map of `root` at `location`, or `.None` if no file is there. `root` is normalized, and may be a
-/// symbolic link. With `strict`, a stale map is an error.
+/// The map of `root` from `location`, or `.None` if no file is there, or a project that is too large: `map_report`
+/// tells of that.
+/// `root` is normalized, and may be a symbolic link. With `strict`, a stale map is an error.
 priv fn current_map(
     mut maps: MapCache,
+    documents: std.SecureMap<str, Document>,
     root: str,
     location: MapLocation,
     strict: bool,
 ) -> Option<view SourceMap> from { maps } needs { std.sys.Fs, ConfigFiles } fails { MapError } {
-    let refreshed = try { refresh_map(mut maps, root, location)? } catch {
+    let refreshed = try { refresh_map(mut maps, documents, root, location)? } catch {
         _ => {
             let _ = take_snapshot(mut maps, root, location)
             fail .Unavailable
@@ -129,7 +191,8 @@ priv fn current_map(
         // Binding the error would copy the state, and `map` could not be returned.
         .Failed(.Invalid) => fail .Invalid,
         .Failed(.Unavailable) => fail .Unavailable,
-        .Failed(.Limit) => fail .Limit,
+        // Nobody asked for the map of a project. Without it, scripts are checked as if there were no project.
+        .Failed(.Limit) => if location.project.is_some() { .None } else { fail .Limit },
     }
 }
 
@@ -142,12 +205,77 @@ priv fn known_map(maps: MapCache, root: str, location: MapLocation) -> Option<vi
     }
 }
 
-/// The index of the snapshot of `location` in `root`, which is read again if the file changed. Fails
-/// only if the file cannot be read safely, and then no earlier map may be used either.
-priv fn refresh_map(mut maps: MapCache, root: str, location: MapLocation) -> Option<u64>
+/// The file to blame for `error`, with which `current_map` failed for `location`, and what is wrong with it.
+priv fn map_problem(maps: MapCache, root: str, location: MapLocation, error: MapError) -> (str, str) {
+    let .Some(project) = location.project else {
+        return (location.path.clone(), match error {
+            .Limit => "the sourcemap is too large",
+            .Invalid => "the sourcemap is invalid",
+            .Unavailable => "the sourcemap cannot be read",
+        })
+    }
+    if snapshot_index(maps, root, location) is .Some(index) && maps.snapshots[index].origin is .Project { fault, .. } && fault != project {
+        let reason = if error == .Limit { "it is too large" } else { "it is invalid or cannot be read" }
+        return (fault.clone(), "$reason, and the Rojo project needs it")
+    }
+    (project.clone(), if error == .Limit { PROJECT_LIMIT_REASON } else { PROJECT_REASON })
+}
+
+/// Whether the Rojo project at `location` was too large for a map.
+priv fn lacks_room(maps: MapCache, root: str, location: MapLocation) -> bool {
+    snapshot_index(maps, root, location) is .Some(index) && maps.snapshots[index].state is .Failed(.Limit)
+}
+
+/// What the map that `location` has of a Rojo project lacks, each kind in one sentence.
+priv fn map_notes(maps: MapCache, root: str, location: MapLocation) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(index) = snapshot_index(maps, root, location) else { return found }
+    let .Project { notes, .. } = maps.snapshots[index].origin else { return found }
+    note_paths(mut found, "these paths leave the workspace, so they are not read, and nothing is known of what is in them", notes.outside.items_view())
+    note_paths(mut found, "these models cannot be used, so nothing is known of what is in them", notes.models.items_view())
+    note_paths(mut found, "these paths lead back to a directory around them, so what is in them is left out", notes.loops.items_view())
+    found
+}
+
+priv fn note_paths(mut found: Vec<str>, reason: str, paths: [str]) {
+    let count = paths.len()
+    if count == 0 { return }
+    let shown = ["`$path`" for path in paths[..std.num.min(count, MAX_NOTED_PATHS)]]
+    let rest = if count > MAX_NOTED_PATHS { " and ${count - MAX_NOTED_PATHS} more" } else { "" }
+    found.push("$reason: ${std.text.join(shown, ", ")}$rest")
+}
+
+/// The files that the last map from `location` came from.
+priv fn map_files(maps: MapCache, root: str, location: MapLocation) -> Vec<str> {
+    if snapshot_index(maps, root, location) is .Some(index) && maps.snapshots[index].origin is .Project { files, .. } {
+        let found: Vec<str> = []
+        files.contents.for_each() { source, _ =>
+            if source.reader != .Directory { found.push(source.path.clone()) }
+        }
+        return found
+    }
+    [location.path.clone()]
+}
+
+/// The index of the snapshot of `location` in `root`, which is made again if a file that it came from
+/// changed. Fails only if one cannot be read safely, and then no earlier map may be used either.
+priv fn refresh_map(
+    mut maps: MapCache, documents: std.SecureMap<str, Document>, root: str, location: MapLocation,
+) -> Option<u64>
     needs { std.sys.Fs, ConfigFiles }
     fails { ConfigError }
 {
+    let moment = project_moment()
+    if snapshot_index(maps, root, location) is .Some(index) && moment.is_some() && maps.snapshots[index].checked == moment {
+        // A change to most files of a project is one to every analysis, so only a sourcemap has to be looked at.
+        if location.project.is_some() { use_unnamed(maps, index) }
+        if location.project.is_some() || !logs_inputs() { return .Some(index) }
+    }
+    if location.project is .Some(project) {
+        let found = refresh_project(mut maps, documents, root, location, project, moment)?
+        if found is .Some(index) { use_unnamed(maps, index) }
+        return found
+    }
     let .Some(entry) = find_contained(root, location.path)? else { return .None }
     let seen = entry.stat
     let place = entry.target ?? location.path
@@ -158,9 +286,9 @@ priv fn refresh_map(mut maps: MapCache, root: str, location: MapLocation) -> Opt
     use_contents(place)
     if snapshot_index(maps, root, location) is .Some(index) {
         if maps.snapshots[index].root_directory == root_directory &&
-            maps.snapshots[index].directory == directory &&
-            maps.snapshots[index].file == seen {
+            maps.snapshots[index].origin is .Sourcemap { directory: old, file, .. } && old == directory && file == seen {
             refresh_links(mut maps, index)
+            maps.snapshots[index].checked = moment
             return .Some(index)
         }
     }
@@ -174,34 +302,125 @@ priv fn refresh_map(mut maps: MapCache, root: str, location: MapLocation) -> Opt
     let previous = take_snapshot(mut maps, root, location)
     let state = match move loaded {
         .Ok(map) => MapState.Current(move map),
-        .Err(error) => failed_state(move previous, root_directory, directory, error),
+        .Err(error) => {
+            // Another directory has no claim to the map that was in the one before.
+            let last: Option<MapState> = if move previous is .Some(known) && known.root_directory == root_directory
+                && known.origin is .Sourcemap { directory: old, .. } && old == directory { .Some(move known.state) } else { .None }
+            failed_state(move last, error)
+        },
     }
-    if maps.snapshots.len() == MAX_MAP_SNAPSHOTS { let _ = maps.snapshots.try_remove(0) }
     maps.revision += 1
-    maps.snapshots.push(MapSnapshot {
+    let index = add_snapshot(mut maps, MapSnapshot {
         revision: maps.revision,
         root: root.clone(),
         location: location.clone(),
         root_directory,
-        directory,
-        file,
+        origin: .Sourcemap { directory, file, directories: [] },
         state,
+        checked: moment,
     })
-    refresh_links(mut maps, maps.snapshots.len() - 1)
-    .Some(maps.snapshots.len() - 1)
+    refresh_links(mut maps, index)
+    .Some(index)
 }
 
-/// Brings up to date which files of the map at `index` lie behind links. Rojo names those by a path
+/// Whether a file may matter to a map though `input_role` says that its contents do not, or nothing of it.
+priv fn maps_any_file(maps: MapCache) -> bool {
+    maps.maps_ignored || maps.snapshots.any({ snapshot => match snapshot.origin {
+        .Project { files, .. } => files.unnamed.any({ path => !data_file_name(path) }),
+        .Sourcemap { .. } => false,
+    } })
+}
+
+/// Logs the files behind the map at `index` that only matter for what a project says of them.
+priv fn use_unnamed(maps: MapCache, index: u64) needs { ConfigFiles } {
+    if maps.snapshots[index].origin is .Project { files, .. } {
+        for path in files.unnamed { use_contents(path) }
+    }
+}
+
+/// `refresh_map` for a map that is built from the Rojo project at `project`.
+priv fn refresh_project(
+    mut maps: MapCache, documents: std.SecureMap<str, Document>, root: str, location: MapLocation, project: str,
+    moment: Option<(u64, u64)>,
+) -> Option<u64> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    // A sourcemap that comes back later starts without the last one.
+    let _ = take_snapshot(mut maps, root, MapLocation { project: .None, ..location.clone() })
+    let root_directory = directory_id(root) ?? fail .Unavailable
+    let physical = resolve_root(root, root_directory)?
+    let files = RojoFiles {}
+    let previous: Option<(u64, MapState)> = .None
+    if move take_snapshot(mut maps, root, location) is .Some(known) && known.root_directory == root_directory {
+        let MapSnapshot { revision, origin, state, .. } = move known
+        if move origin is .Project { files: found, fault, notes } {
+            if rojo_files_hold(found, documents, root, physical) {
+                settle_files(mut found)
+                return .Some(add_snapshot(mut maps, MapSnapshot {
+                    revision, root: root.clone(), location: location.clone(), root_directory, checked: moment,
+                    origin: .Project { files: move found, fault, notes }, state: move state,
+                }))
+            }
+            files = move found
+            previous = .Some((revision, move state))
+        }
+    }
+    let build = RojoBuild {
+        files: move files, map: empty_source_map(), root: root.clone(), physical,
+    }
+    let built: Result<bool, MapError> = try { .Ok(build_rojo_map(mut build, documents, project)?) } catch {
+        MapError.Invalid => .Err(.Invalid),
+        MapError.Limit => .Err(.Limit),
+        _ => fail .Unavailable,
+    }
+    let RojoBuild { files: found, map, fault, notes, .. } = move build
+    note_unnamed(mut found)
+    maps.maps_ignored = maps.maps_ignored || maps_ignored_names(found)
+    maps.revision += 1
+    let revision = maps.revision
+    let state = match built {
+        .Ok(false) => return .None,
+        .Ok(true) => {
+            // Nothing that was found with the same map has to be found again.
+            if previous is .Some((old, .Current(same))) && same == map { revision = old }
+            MapState.Current(move map)
+        },
+        .Err(error) => failed_state(if move previous is .Some((_, old)) { .Some(move old) } else { .None }, error),
+    }
+    .Some(add_snapshot(mut maps, MapSnapshot {
+        revision, root: root.clone(), location: location.clone(), root_directory, checked: moment,
+        origin: .Project { files: move found, fault, notes }, state: move state,
+    }))
+}
+
+priv fn add_snapshot(mut maps: MapCache, move snapshot: MapSnapshot) -> u64 {
+    let held = instance_count(snapshot.state)
+    for known in maps.snapshots { held += instance_count(known.state) }
+    while !maps.snapshots.is_empty() && (maps.snapshots.len() == MAX_MAP_SNAPSHOTS || held > MAX_SNAPSHOT_INSTANCES) {
+        if maps.snapshots.try_remove(0) is .Some(oldest) { held -= instance_count(oldest.state) }
+    }
+    maps.snapshots.push(move snapshot)
+    maps.snapshots.len() - 1
+}
+
+priv fn instance_count(state: MapState) -> u64 {
+    match state {
+        .Current(map) | .Stale(map) => map.nodes.len(),
+        .Failed(_) => 0,
+    }
+}
+
+/// Brings up to date which files of the sourcemap at `index` lie behind links. Rojo names those by a path
 /// through the link, but a module goes by the path that it really has.
 priv fn refresh_links(mut maps: MapCache, index: u64) needs { std.sys.Fs } {
     let snapshot: view MapSnapshot = maps.snapshots[index]
+    let .Sourcemap { directory, file, directories: known } = snapshot.origin else { return }
     let found: Option<MapLinks> = match snapshot.state {
-        .Current(map) | .Stale(map) => moved_links(snapshot, map),
+        .Current(map) | .Stale(map) => moved_links(snapshot.root, known, map),
         .Failed(_) => .None,
     }
     let .Some(links) = move found else { return }
     let MapLinks { directories, linked, changed } = move links
-    maps.snapshots[index].directories = move directories
+    let origin: MapOrigin = .Sourcemap { directory, file, directories }
+    maps.snapshots[index].origin = move origin
     if !changed { return }
     maps.revision += 1
     maps.snapshots[index].revision = maps.revision
@@ -228,11 +447,11 @@ priv struct MapLinks {
 }
 
 /// `.None` if nothing moved since the last look.
-priv fn moved_links(snapshot: MapSnapshot, map: SourceMap) -> Option<MapLinks> needs { std.sys.Fs } {
-    let roots = [snapshot.root.clone()]
-    let directories = if snapshot.directories.is_empty() { source_directories(map, snapshot.root) } else { snapshot.directories.clone() }
+priv fn moved_links(root: str, known: Vec<MapDirectory>, map: SourceMap) -> Option<MapLinks> needs { std.sys.Fs } {
+    let roots = [root.clone()]
+    let directories = if known.is_empty() { source_directories(map, root) } else { known.clone() }
     for i in 0..directories.len() { directories[i].stat = (try std.sys.Fs.stat(directories[i].path)).ok() }
-    let moved = directories != snapshot.directories
+    let moved = directories != known
     for item in map.linked { moved = moved || really_at(roots, map, item.node) != .Some(item.file.clone()) }
     if !moved { return .None }
     let linked: Vec<LinkedSource> = []
@@ -304,15 +523,9 @@ priv fn resolve_root(root: str, directory: std.sys.FileId) -> str
 }
 
 /// Waiting for a write to end cannot bring a map back under the limits, so `.Limit` keeps nothing.
-priv fn failed_state(
-    move previous: Option<MapSnapshot>,
-    root_directory: std.sys.FileId,
-    directory: std.sys.FileId,
-    error: MapError,
-) -> MapState {
-    if !(error is .Limit) && move previous is .Some(snapshot) &&
-        snapshot.root_directory == root_directory && snapshot.directory == directory {
-        match move snapshot.state {
+priv fn failed_state(move previous: Option<MapState>, error: MapError) -> MapState {
+    if !(error is .Limit) && move previous is .Some(state) {
+        match move state {
             .Current(map) | .Stale(map) => return .Stale(move map),
             .Failed(_) => {},
         }
