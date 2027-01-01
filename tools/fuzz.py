@@ -36,6 +36,16 @@ class Statement:
         self.module, self.text, self.name, self.needs, self.loose = module, text, name, set(needs), loose
 
 
+# Each has a line that only reports something while the type of the function is known. No caller can change that.
+OPEN = {
+    'wrap': '(x)\n\treturn { value = x }\nend\nlocal _NAME: never = NAME',
+    'same': '(x)\n\treturn x\nend\nlocal _NAME: never = NAME',
+    'apply': '(g, x)\n\treturn g(x)\nend',
+    'first': '(a, _b)\n\treturn a\nend\nlocal _NAME: never = NAME',
+}
+OPEN_CALL = re.compile(rf'\b[ABC]\.((?:{"|".join(OPEN)})\d+)\(')
+
+
 class Library:
 
     def __init__(self, rnd):
@@ -45,6 +55,8 @@ class Library:
         self.classes = []  # (module, name, value type, methods as (name, parameter type))
         self.records = []  # (module, name, field names and types)
         self.users = []  # (module, name) of functions whose parameter has no type
+        self.open = {kind: [] for kind in OPEN}  # (module, name) of functions without any types
+        self.kept = {}  # The name of each module's table that its functions fill
         self.count = 0
 
     def fresh(self, prefix):
@@ -68,8 +80,13 @@ class Library:
         return self.r.choice(['number', 'string', 'boolean', '{number}', 'number?', '(number) -> string'])
 
     def define(self, m):
-        shape = self.r.randrange(5)
-        if shape == 0:
+        shape = self.r.randrange(7)
+        if shape > 4:
+            kind = self.r.choice(list(OPEN))
+            name = self.fresh(kind)
+            self.add(m, f'local function {name}{OPEN[kind].replace("NAME", name)}\n{m}.{name} = {name}', name)
+            self.open[kind].append((m, name))
+        elif shape == 0:
             self.define_class(m)
         elif shape == 1:
             name = self.fresh('Record')
@@ -121,11 +138,49 @@ class Library:
             return 'p.field'
         return self.value(self.kind() if dice < 0.5 else kind)
 
+    def result(self, needs, item):
+        """A value that went through functions without types. What is kept is of one kind, as two kinds make the table one of any."""
+        value = self.r.choice([item, '1'])
+        for _ in range(self.r.randrange(1, 3)):
+            kind = self.r.choice([kind for kind, known in self.open.items() if known] or [None])
+            if not kind:
+                return value
+            owner, name = self.r.choice(self.open[kind])
+            needs.append(name)
+            value = {
+                'wrap': f'{owner}.{name}({value}).value',
+                'same': f'{owner}.{name}({value})',
+                'apply': f'{owner}.{name}(function(_z) return {value} end, {value})',
+                'first': f'{owner}.{name}({value}, {item})',
+            }[kind]
+        return value
+
+    def fill(self, m, lines, needs):
+        if m not in self.kept:
+            self.kept[m] = self.fresh('kept')
+            self.add(m, f'local {self.kept[m]} = {{}}', self.kept[m])
+        table = self.kept[m]
+        needs.append(self.kept[m])
+        shape = self.r.randrange(4)
+        if shape == 0:
+            lines.append(f'{table}.k{self.r.randrange(3)} = {self.result(needs, "1")}')
+        elif shape == 1:
+            lines.append(f'table.insert({table}, {self.result(needs, "1")})')
+        else:
+            lines.append(f'for _, i in {table} do local _ = {self.result(needs, "i")} end')
+
     def use(self, m):
         lines, needs = [], []
         for _ in range(self.r.randrange(1, 5)):
-            shape = self.r.randrange(5)
-            if shape == 0 and self.functions:
+            shape = self.r.randrange(8)
+            if shape == 7:
+                field = self.r.choice(['field', 'other'])
+                lines.append(f'p.{field} = {self.r.choice(["{}", "1"])}')
+                for _ in range(self.r.randrange(1, 4)):
+                    lines.append(f'p.{field} = {self.r.choice(["p.make()", "p.more", "1"])} {self.r.choice(["or", "and"])} p.{field}')
+            elif shape > 4:
+                self.fill(m, lines, needs)
+            elif shape == 0 and self.functions:
                 owner, name, kinds, repeats = self.r.choice(self.functions)
                 given = [self.argument(kind) for kind in kinds]
                 change = self.r.random()
@@ -169,7 +224,9 @@ class Library:
                            else f'\t{line}\n' for line in lines)
             name = self.fresh('use')
             self.add(m, f'function {m}.{name}(p)\n{body}end', name, needs, loose=True)
-            self.users.append((m, name))
+            # Whether a call misses a field of such a parameter still depends on where the function is.
+            if 'p.field = ' not in body and 'p.other = ' not in body:
+                self.users.append((m, name))
 
 
 def make_modules(rnd):
@@ -194,7 +251,9 @@ def one_file(statements):
             seen.append(statement.module)
             lines.append(f'local {statement.module} = {{}}')
             places.append(None)
-        for at, line in enumerate(TYPE_NAME.sub(r'\1_\2', statement.text).replace('export type', 'type').split('\n')):
+        # Inference follows a local function further than one that a field holds.
+        text = OPEN_CALL.sub(r'\1(', statement.text)
+        for at, line in enumerate(TYPE_NAME.sub(r'\1_\2', text).replace('export type', 'type').split('\n')):
             lines.append(line)
             places.append((number, at))
     return {'one.luau': '\n'.join(lines) + '\n'}, {'one.luau': places}
@@ -389,6 +448,9 @@ def analyze(binary, cwd, paths):
     found = {path: [] for path in paths}
     for file in json.loads(done.stdout)['files']:
         for report in file['diagnostics']:
+            if report['code'] == 'incomplete-analysis':
+                # Programs as small as these never reach a limit, so inference has left something unsolved.
+                raise Failure('incomplete-analysis', f'{file["path"]}: {report["message"]}')
             found[file['path']].append((report['range']['start']['line'], report['code'], report['message']))
     return {path: sorted(reports) for path, reports in found.items()}
 
