@@ -50,7 +50,8 @@ priv fn prepare_rename(
         let graph = empty_graph()
         let files = HierarchyFiles { purpose: .References }
         let remaining = MAX_SEARCH_BYTES
-        let found = shared_name_at(mut server.project, mut graph, mut files, mut remaining, request.uri, offset)?
+        let reason = ""
+        let found = shared_name_at(mut server.project, mut graph, mut files, mut remaining, mut reason, request.uri, offset)?
         if found is .Some(shared) { .Some(shared.range) } else { .None }
     } else {
         .None
@@ -77,36 +78,50 @@ priv struct SharedName {
     range: Range,
 }
 
-/// What the name or string at `offset` declares or uses. `.None` if the workspace has no certain
-/// source declaration of it, or if the string spells the name with escapes or as a long string.
+/// What the name or string at `offset` declares or uses. `.None` if it cannot be renamed, and then
+/// `reason` says why.
 priv fn shared_name_at(
     mut project: Project,
     mut graph: ModuleGraph,
     mut files: HierarchyFiles,
     mut remaining: u64,
+    mut reason: str,
     uri: str,
     offset: u64,
 ) -> Option<SharedName> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
     let document = requested_document(mut project.documents, uri)?
+    reason = "nothing at this position can be renamed"
+    if first_error_line(document) is .Some(line) {
+        reason = "the syntax error on line $line has to be mended first"
+        return .None
+    }
+    if !document.resolution.errors.is_empty() {
+        reason = "the declaration error on line ${line_of(document, document.resolution.errors[0].token)} has to be mended first"
+        return .None
+    }
     // Modules are not renamed, so whether an import path resolves must not matter.
-    if !document.tree.errors.is_empty()
-        || !document.resolution.errors.is_empty()
-        || require_at(document, offset).is_some()
-    {
+    if require_at(document, offset).is_some() {
+        reason = "the path of a module cannot be renamed"
         return .None
     }
     let .Some(path) = file_path(uri) else { return .None }
     if workspace_path(project.roots, path).is_none() {
+        reason = "this file is not in the workspace"
         return .None
     }
+    let named = member_key_at(document, offset)
     let origin: Option<MemberOrigin> = .None
     let target: Option<ReferenceTarget> = .None
     match move member_to_rename(mut files, mut project, uri, offset, mut remaining)? {
-        .Refused => return .None,
+        .Refused(why) => {
+            reason = why
+            return .None
+        }
         .Export => target = reference_target(mut project, mut graph, uri, offset)?,
         .Member(member) => {
             let .Some(path) = file_path(member.uri) else { return .None }
             if workspace_path(project.roots, path).is_none() {
+                reason = "'${member.name}' is declared outside the workspace"
                 return .None
             }
             target = .Some(ReferenceTarget {
@@ -116,9 +131,15 @@ priv fn shared_name_at(
             origin = .Some(move member)
         },
     }
-    let .Some(target) = move target else { return .None }
+    let .Some(target) = move target else {
+        if named is .Some((_, name)) {
+            reason = "it is not certain where '$name' is declared"
+        }
+        return .None
+    }
     let .Some(key) = target.member else { return .None }
     if path_mode(target.path) == .Definition {
+        reason = "'${key.name}' is declared in a definition file"
         return .None
     }
     let name: [u8] = key.name
@@ -129,7 +150,10 @@ priv fn shared_name_at(
         let quote: u64 = if document.tokens[token.to_u64()].kind == .Name { 0 } else { 1 }
         if text[quote..text.len() - quote] == name { .Some((token, quote.to_u32())) } else { .None }
     }
-    let .Some((token, quote)) = spelled else { return .None }
+    let .Some((token, quote)) = spelled else {
+        reason = "'${key.name}' is written with escapes or as a long string here"
+        return .None
+    }
     let cursor = TEXT_START
     let range = name_range(document, encoding, token, mut cursor)?
     range.start.character += quote
@@ -141,7 +165,8 @@ priv enum RenameMember {
     Member(MemberOrigin),
     /// If anything, it is a type or an export that no key declares.
     Export,
-    Refused,
+    /// For this reason.
+    Refused(str),
 }
 
 /// The member whose key in the file `uri` holds `offset`.
@@ -155,7 +180,7 @@ priv fn member_to_rename(
     let found = member_origin_at(mut files, mut project, uri, offset, mut remaining)?
     let .Some(origin) = move found else { return .Export }
     let opened = analyzed_source(mut files, mut project, origin.uri, mut remaining)?
-    let .Some(index) = opened else { return .Refused }
+    let .Some(index) = opened else { return .Refused("${origin.uri} cannot be read or is out of sync") }
     let document = hierarchy_source(files.closed[index], project.documents, origin.uri)
     // `export` also binds the name in its file, where the uses of that are no keys.
     if binding_at(document.resolution, origin.token).is_some() {
@@ -163,11 +188,11 @@ priv fn member_to_rename(
     }
     // Luau itself looks these up.
     if is_class_hook(origin.name) {
-        return .Refused
+        return .Refused("Luau itself looks up '${origin.name}'")
     }
     let repeated = declared_again(mut files.facts[index], document, origin)
     check_analyzed(files, index)?
-    if repeated { .Refused } else { .Member(move origin) }
+    if repeated { .Refused("'${origin.name}' is set more than once (${origin.uri}, line ${origin.range.start.line + 1})") } else { .Member(move origin) }
 }
 
 /// Whether `origin` is a member of the module itself that `declared_exports` leaves out because the
@@ -245,10 +270,9 @@ priv fn start_workspace_rename(
     let graph = empty_graph()
     let files = HierarchyFiles { purpose: .References }
     let remaining = MAX_SEARCH_BYTES
-    let found = shared_name_at(mut server.project, mut graph, mut files, mut remaining, request.uri, offset)?
-    let .Some(shared) = move found else {
-        fail jsonrpc.RpcError.new(REQUEST_FAILED, "nothing at this position can be renamed")
-    }
+    let reason = ""
+    let found = shared_name_at(mut server.project, mut graph, mut files, mut remaining, mut reason, request.uri, offset)?
+    let .Some(shared) = move found else { fail jsonrpc.RpcError.new(REQUEST_FAILED, reason) }
     let SharedName { target, origin, .. } = move shared
     if target.member is .Some(key) {
         check_export_name(request.new_name, key.space)?
