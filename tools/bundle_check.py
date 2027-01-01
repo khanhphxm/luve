@@ -4,14 +4,17 @@
 usage: bundle_check.py LUVE LUAU [--cases] [--graphs N] [--seed N] [--conformance DIR] [--corpus DIR]... [--jobs N]
 
 Each entry runs on its own and as a bundle made with every combination of options. The output, the exit status and
-the error must be the same, apart from addresses, and from names and lines of chunks. The entries are:
+the error must be the same, apart from addresses, and from names and lines of chunks. What runs for too long is
+stopped, and counted as 'same-so-far' if both wrote the same until then. The entries are:
 
   --cases         Small programs written by hand, one for each rule that a bundle could break
   --graphs N      N random sets of modules that require each other, also in cycles, late, and under pcall
+  --lune LUNE     Programs for Lune, and N random sets for it, run by this program instead of luau
   --conformance   The files of Luau's tests/conformance, each cut into modules at its top-level statements
   --corpus        Every file below DIR with a 'require'. What only runs in Roblox must still compile
 
-With --corpus it also counts why entries are refused. The exit status is 1 if anything differs.
+With --corpus it also counts why entries are refused. The exit status is 1 if anything differs
+or if a case or a graph is refused.
 """
 import argparse
 import collections
@@ -28,7 +31,19 @@ import tempfile
 
 MODES = [(), ('--minify', '--keep-names', '--keep-types'), ('--minify', '--keep-types'), ('--minify',)]
 ADDRESS = re.compile(r'0x[0-9a-f]{6,}')
-CHUNK = re.compile(r'(?:\[string "[^"]*"\]|[\w./@ -]*\.(?:luau|lua)):\d+')
+CHUNK = re.compile(r'(?:\[string "[^"]*"\]|[\w./@-]*\.(?:luau|lua)):\d+')
+# Lune calls a module by its absolute path without the suffix.
+LUNE_CHUNK = re.compile(r'(?:/[\w.@-]+)+:\d+')
+# What Lune adds to an error: the calls that led to it, which have the functions of the loader.
+LUNE_STACK = re.compile(r'(?ms)^\[Stack Begin\]\n.*?^\[Stack End\]\n|^stack traceback:\n(?:\t[^\n]*\n)*')
+# Lune gives this to all but one of the threads that wait for a module. In a bundle all get the module.
+INTERRUPTED = 'require process was interrupted'
+# Luau cuts an error of a module off here.
+MAX_ERROR = 511
+# A program that goes on for longer is compared as far as it got.
+SECONDS = 10
+# No cycle reaches the limit of C calls before this many lines: each level prints one, and takes two calls at most.
+LINES_BEFORE_LIMIT = 80
 
 
 # How luau ends what needs the globals or the instances of Roblox, or an alias that only Lute has. A bundle finds
@@ -36,61 +51,103 @@ CHUNK = re.compile(r'(?:\[string "[^"]*"\]|[\w./@ -]*\.(?:luau|lua)):\d+')
 ELSEWHERE = re.compile(r'attempt to (?:index nil|call a nil value)|error requiring module')
 
 
-def run(command, cwd):
-    """The exit status and both outputs. A command that takes too long has the status 'late'."""
-    try:
-        done = subprocess.run(command, cwd=cwd, capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        return 'late', '', ''
-    return done.returncode, done.stdout.decode(errors='replace'), done.stderr.decode(errors='replace')
+def run(command, cwd, seconds=SECONDS):
+    """The exit status and both outputs. A command that takes too long has the status 'late', and what it wrote."""
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as error:
+        try:
+            status = subprocess.run(command, cwd=cwd, stdout=out, stderr=error, timeout=seconds, stdin=subprocess.DEVNULL).returncode
+        except subprocess.TimeoutExpired:
+            status = 'late'
+        texts = []
+        for file in (out, error):
+            file.seek(0)
+            texts.append(file.read(1 << 24).decode(errors='surrogateescape'))
+    return status, *texts
 
 
-def shown(result):
-    """What must be the same. A stack trace has the functions of the loader, so only its first line counts.
-    Luau cuts long errors off, where depends on the names in them."""
-    status, out, error = result
-    error = error.split('\nstacktrace:')[0]
-    texts = (CHUNK.sub('CHUNK', ADDRESS.sub('ADDRESS', text)) for text in (out, error))
-    return status, *(re.sub(r'(?m)((?:error while running module:\s*CHUNK:\s*){5}).*', r'\1', text) for text in texts)
+def shown(text):
+    """The text without what a bundle cannot keep: addresses, and names and lines of chunks."""
+    return LUNE_CHUNK.sub('CHUNK', CHUNK.sub('CHUNK', ADDRESS.sub('ADDRESS', text)))
 
 
-def equal(alone, bundled):
+def lines_of(result):
+    """The lines of both outputs. A stack trace has the functions of the loader, so only what is before it counts."""
+    _, out, error = result
+    return [LUNE_STACK.sub('', text).split('\n') for text in (out, error.split('\nstacktrace:')[0])]
+
+
+def same_line(alone, bundled):
+    """Where a long error is cut off depends on the names of the chunks in it."""
+    a, b = shown(alone), shown(bundled)
+    if a == b:
+        return True
+    marker = 'error while running module: '
+    if marker not in alone or marker not in bundled or max(len(alone), len(bundled)) < MAX_ERROR:
+        return False
+    # The last name can be cut in two.
+    shorter, longer = sorted((a, b), key=len)
+    start = shorter.rfind(marker)
+    return shorter.count(marker) > 4 and longer.startswith(shorter[:start])
+
+
+def equal(alone, bundled, is_cyclic=False):
     """A cycle that is followed at once goes on until Luau has no room for another C call. In a bundle that is one
-    call sooner, since pcall then calls a Luau function. What comes long before must still be the same."""
-    out_of_room = any('C stack overflow' in text or text.count('error while running module:') > 4 or text.count('\n') > 80 for text in (*alone[1:], *bundled[1:]))
-    alone, bundled = shown(alone), shown(bundled)
-    if out_of_room:
-        return alone[0] == bundled[0] and alone[1].split('\n')[:80] == bundled[1].split('\n')[:80]
-    return alone == bundled
+    call sooner, since pcall then calls a Luau function. What comes long before must still be the same. Of programs
+    that were stopped, what both wrote must be, and neither may end before the other got as far.
+    `is_cyclic` is for programs that can catch that error and say nothing of it."""
+    at_limit = any('C stack overflow' in text or text.count('error while running module:') > 4 for text in (*alone[1:], *bundled[1:]))
+    at_limit = at_limit or is_cyclic
+    if 'late' not in (alone[0], bundled[0]) and alone[0] != bundled[0]:
+        return False
+    for ours, theirs in zip(lines_of(alone), lines_of(bundled)):
+        count = max(len(ours), len(theirs))
+        # The last line of a program that was stopped can be half a line.
+        if alone[0] == 'late':
+            count = min(count, len(ours) - 1)
+        if bundled[0] == 'late':
+            count = min(count, len(theirs) - 1)
+        if at_limit:
+            count = min(count, LINES_BEFORE_LIMIT)
+        if len(ours) < count or len(theirs) < count or not all(map(same_line, ours[:count], theirs[:count])):
+            return False
+    return True
 
 
-def compare(luve, luau, directory, entry, options=(), modes=MODES, in_corpus=False):
-    """'same', 'refused: REASON', 'late' or 'DIFFERENT ...'. The bundle is written beside the entry."""
-    alone = run([luau, entry], directory)
-    if alone[0] == 'late':
-        return 'late'
+def compare(luve, runtime, directory, entry, options=(), modes=MODES, in_corpus=False, seconds=SECONDS, is_cyclic=False, for_lune=False):
+    """'same', 'same-so-far' if it was stopped, 'refused: REASON' or 'DIFFERENT ...', and for Lune also 'interrupted' by
+    its error for threads that wait, or 'reordered' if threads that are ready at the same time took other turns. The
+    bundle is written beside the entry. `runtime` is the command that runs a file."""
+    alone = run([*runtime, entry], directory, seconds)
+    stopped = alone[0] == 'late'
     stem = os.path.join(os.path.dirname(entry), f'.bundle-{os.getpid()}-{random.randrange(1 << 40):x}.luau')
     try:
         for mode in modes:
             made = run([luve, 'bundle', *mode, *options, entry, '-o', stem], directory)
             if made[0] != 0:
                 return 'refused: ' + made[2]
-            bundled = run([luau, stem], directory)
-            if not equal(alone, bundled):
+            bundled = run([*runtime, stem], directory, seconds)
+            stopped = stopped or bundled[0] == 'late'
+            if not equal(alone, bundled, is_cyclic):
                 if in_corpus and ELSEWHERE.search(alone[2]) and (bundled[0] == 0 or ELSEWHERE.search(bundled[2])):
                     return 'for another runtime'
+                if INTERRUPTED in alone[1] + alone[2]:
+                    return 'interrupted'
+                if for_lune and alone[0] == bundled[0] and all(sorted(map(shown, a)) == sorted(map(shown, b)) for a, b in zip(lines_of(alone), lines_of(bundled))):
+                    return 'reordered'
                 return difference(mode, alone, bundled)
     finally:
         if os.path.exists(os.path.join(directory, stem)):
             os.remove(os.path.join(directory, stem))
-    return 'same'
+    if stopped and not any(len(lines) > 1 for lines in lines_of(alone)):
+        return 'late'
+    return 'same-so-far' if stopped else 'same'
 
 
 def difference(mode, alone, bundled):
     """The first lines that differ."""
-    texts = ['\n'.join(map(str, shown(result))).split('\n') for result in (alone, bundled)]
+    texts = [[str(result[0])] + [shown(line) for lines in lines_of(result) for line in lines[:5000]] for result in (alone, bundled)]
     lines = list(difflib.unified_diff(*texts, 'alone', 'bundled', lineterm='', n=1))
-    return f'DIFFERENT {" ".join(mode)}\n' + '\n'.join(line[:300] for line in lines[:14])
+    return f'DIFFERENT {" ".join(mode)}\n' + '\n'.join(ascii(line[:300])[1:-1] for line in lines[:14])
 
 
 def write(directory, files):
@@ -121,6 +178,10 @@ CASES = {
         'a.luau': 'return 7', 'b.luau': 'error("b")'},
     'another name for require': {
         'main.luau': 'local load = require local again: any = require print(load("./a"), load "./a", (require :: any)("./a"), again("./a"))', 'a.luau': 'return 7'},
+    'a function that is given require': {
+        'main.luau': 'local function f(req, x) return req("./a"), x, pcall(req, "./d/b") end local g = function(x, req: any) return req "./a" end '
+                     'print(f(require, 1)) print(f(require, 2)) print(g(1, require), (function(req) return req("./a") end)(require))',
+        'a.luau': 'print("a") return 7', 'd/b.luau': 'return (function(load) return load("../a") end)(require) + 1'},
     'a path in a local': {'main.luau': 'local path = "./a" local same = path print(require(same), same)', 'a.luau': 'return 7'},
     'more arguments than require takes': {'main.luau': 'print(require("./a", print("argument")))', 'a.luau': 'return select("#", ...)'},
     'a require that is never reached': {'main.luau': 'if _G.x then require("./a") end print("end")', 'a.luau': 'print("ran") error("ran")'},
@@ -132,6 +193,22 @@ CASES = {
         'packages/lib/a.luau': 'print("once") return require("./b")', 'packages/lib/b.luau': 'return 3'},
     'one name in several directories': {
         'main.luau': 'print(require("./x/m"), require("./y/m"), require("./m"))', 'm.luau': 'return "m"', 'x/m.luau': 'return "x"', 'y/m.luau': 'return "y"'},
+    'an alias that several configurations give': {
+        '.luaurc': '{"aliases":{"lib":"./one","only":"./only"}}', 'sub/.luaurc': '{"aliases":{"lib":"./two","deep":"@only/more"}}', 'one/.luaurc': '{"aliases":{"lib":"./three"}}',
+        'main.luau': 'print(require("@lib/a"), require("./sub/m"), require("./p"))', 'one/a.luau': 'return "one" .. require("@lib/a")', 'one/three/a.luau': 'return "three"',
+        'sub/two/a.luau': 'return "two"', 'sub/m.luau': 'return require("@lib/a") .. require("@only/a") .. require("@deep/a") .. require("./in/n")', 'sub/in/n.luau': 'return require("@lib/a")',
+        'only/a.luau': 'return "only" .. require("@lib/a")', 'only/more/a.luau': 'return "more"', 'p/.luaurc': '{"aliases":{"lib":"./gone"}}', 'p/init.luau': 'return require("@lib/a")'},
+    '@self in paths': {
+        '.luaurc': '{"aliases":{"self":"./gone"}}', 'main.luau': 'print(require("./p"))', 'p/init.luau': 'return require("@self/a") .. require("@self/../q") .. require("@SELF/./q")',
+        'p/a.luau': 'return "a"', 'p/q.luau': 'return "in"', 'q.luau': 'return "out"'},
+    'directives': {
+        'main.luau': '--!strict\n--!native\n--!optimize 0\nlocal x: number = "a" print(x, require("./a"), require("./b"))', 'a.luau': '--!native\n--!optimize 2\nreturn math.sin(1) / 3',
+        'b.luau': '-- b\n--!nonstrict\nreturn 0.1 + 0.2'},
+    'almost all registers': {
+        'main.luau': ''.join(f'local n{i} = #_VERSION ' for i in range(100)) + 'print(require("./a"), select("#", ' + ', '.join(f'n{i % 100}' for i in range(148)) + '))', 'a.luau': 'return 1'},
+    '199 upvalues': {
+        'main.luau': ''.join(f'local a{i} = #_VERSION ' for i in range(99)) + 'local function f() ' + ''.join(f'local b{i} = #_VERSION ' for i in range(100)) +
+                     'return function() return require("./a") + ' + ' + '.join([f'a{i}' for i in range(99)] + [f'b{i}' for i in range(100)]) + ' end end print(f()())', 'a.luau': 'return 1'},
     'names of the bundle': {
         'main.luau': 'local __bundle_require, modules, loaded = 1, 2, 3 print(require("./a"), __bundle_require, modules, loaded, __bundle_exports)',
         'a.luau': 'return tostring(__bundle_outside) .. tostring(loaded) .. tostring(create)'},
@@ -191,7 +268,7 @@ def check_case(luve, luau, name):
         files = CASES[name]
         write(directory, files)
         if 'run.luau' not in files:
-            return compare(luve, luau, directory, 'main.luau')
+            return compare(luve, [luau], directory, 'main.luau')
         # The bundle is a library, so it takes the place of the entry for the program that uses it.
         alone = run([luau, 'run.luau'], directory)
         text = open(os.path.join(directory, 'main.luau')).read()
@@ -258,15 +335,53 @@ def check_roblox_case(luve, luau, name):
             with open(os.path.join(directory, 'out.luau')) as file:
                 write(directory, {'run.luau': SCHEDULER.replace('BUNDLE', file.read())})
             got = run([luau, 'run.luau'], directory)
-            if shown(got) != (0, wanted, ''):
+            if (got[0], shown(got[1]), got[2]) != (0, wanted, ''):
                 return difference(mode, (0, wanted, ''), got)
     return 'same'
+
+
+LUNE_MODULES = {
+    'fails.luau': 'print("fails") error("no")', 'throws.luau': 'print("throws") error({})', 'outer.luau': 'print("outer") require("./fails")',
+    'nothing.luau': 'print("nothing")', 'nil.luau': 'print("nil") return nil', 'two.luau': 'print("two") return 1, 2', 'false.luau': 'print("false") return false',
+    'slow.luau': 'local task = require("@lune/task") print("slow") task.wait(0.05) return "value"',
+    'slowfails.luau': 'local task = require("@lune/task") print("slowfails") task.wait(0.1) error("late")',
+    'itself.luau': 'print("itself") print(pcall(require, "./itself")) return 1', 'one.luau': 'print("one") print(pcall(require, "./other")) return 1',
+    'other.luau': 'print("other") print(pcall(require, "./one")) return 1', 'yields.luau': 'print("yields") coroutine.yield() return 1',
+    'defers.luau': 'local task = require("@lune/task") task.defer(function() print("second") end) return 1',
+    **{f'm{i}.luau': f'return require("./m{i + 1}") + 1' for i in range(300)}, 'm300.luau': 'return 0',
+    'sets.luau': 'print(shared_name) shared_name = "module" print(getfenv().shared_name) return function() return shared_name end',
+}
+LUNE_HEAD = ('local task = require("@lune/task") local function show(name, ok, v) print(name, ok, typeof(v), (string.split(tostring(v), "\\n")[1])) end '
+             'task.defer(function() print("deferred") end)\n')
+
+# What only differs in Lune, where a module runs in a thread of its own. The entry starts with LUNE_HEAD.
+LUNE_CASES = {
+    'a module that failed runs again': 'for _ = 1, 2 do show("fails", pcall(require, "./fails")) show("throws", pcall(require, "./throws")) show("outer", pcall(require, "./outer")) end',
+    'an error ends the program': 'print(1) require("./fails") print(2)',
+    'xpcall': 'show("handled", xpcall(require, function(e) return e end, "./fails"))',
+    'what modules may return': 'for _ = 1, 2 do show("nothing", pcall(require, "./nothing")) show("nil", pcall(require, "./nil")) show("two", pcall(require, "./two")) show("false", pcall(require, "./false")) end',
+    'a module that waits': 'show("slow", pcall(require, "./slow")) show("slow", pcall(require, "./slow")) for _ = 1, 2 do show("slowfails", pcall(require, "./slowfails")) end',
+    'threads that need the same module': 'for i = 1, 2 do task.spawn(function() show(i, pcall(require, "./slow")) end) task.spawn(function() show(i, pcall(require, "./slowfails")) end) end print("spawned") task.wait(0.3) show("slow", pcall(require, "./slow"))',
+    'a module that needs itself': 'task.spawn(function() print(pcall(require, "./itself")) end) task.wait(0.1) print("main")',
+    'a cycle': 'task.spawn(function() print(pcall(require, "./one")) end) task.wait(0.1) print("main")',
+    'a module that yields': 'print("main") require("./yields")',
+    'all modules have the same globals': 'shared_name = "main" local f = require("./sets") print(shared_name) shared_name = "again" print(f())',
+    'threads that a module defers': 'local a = require("./defers") print("first") task.wait(0.1)',
+    '300 modules in a row': 'print(require("./m0"))',
+    'a require in a coroutine': 'local thread = coroutine.create(function() print(require("./two")) end) print(coroutine.resume(thread)) print(coroutine.status(thread)) task.wait(0.1) print(coroutine.status(thread))',
+}
+
+
+def check_lune_case(luve, lune, name):
+    with tempfile.TemporaryDirectory() as directory:
+        write(directory, {**LUNE_MODULES, 'main.luau': LUNE_HEAD + LUNE_CASES[name]})
+        return compare(luve, [lune, 'run'], directory, 'main.luau', seconds=2)
 
 
 class Graph:
     """Random modules. Every one prints when it starts and ends, and what it gets from the others."""
 
-    def __init__(self, seed):
+    def __init__(self, seed, for_lune=False):
         self.r = random.Random(seed)
         count = self.r.choice([2, 3, 4, 6, 9, 14])
         names = []
@@ -282,6 +397,10 @@ class Graph:
         self.exports = {n for n in names if self.r.random() < 0.25}
         self.globals = self.r.random() < 0.5
         self.environments = self.r.random() < 0.15
+        self.for_lune = for_lune
+        if for_lune:
+            # Lune 0.11 cannot read exported values.
+            self.exports, self.environments = set(), False
         self.files = {'.luaurc': '{"aliases":{"far":"./x","top":"./"}}'}
         for i, name in enumerate(names):
             path = name + ('/init.luau' if name in self.index_files else '.luau')
@@ -312,6 +431,11 @@ class Graph:
             lines.append(r.choice([f'flag = (flag or 0) + {i + 2}', 'print("flag", flag)', f'function helper() return "{name}" end print(helper())', 'print("helper", helper)']))
         if self.environments and r.random() < 0.5:
             lines.append(r.choice(['print(getfenv().flag, getfenv(0) == getfenv(1))', 'print(loadstring("return flag")())', 'setfenv(1, setmetatable({ flag = "own" }, { __index = getfenv(1) }))']))
+        if self.for_lune:
+            lines.append('local task = require("@lune/task")')
+            if r.random() < 0.3:
+                # No two modules wait for the same time, since nothing says which would go on first.
+                lines.append(f'task.wait({(i + 2) * 0.007:.3f})')
         if exports:
             lines.append(f'export local value = {i + 2}')
             lines.append('export function read() return value end')
@@ -321,7 +445,7 @@ class Graph:
                 break
             target = r.choice(later)
             path = self.path_to(name, target)
-            kind = r.randrange(9)
+            kind = r.randrange(10 if self.for_lune else 9)
             local = f'v{len(lines)}'
             if kind < 3:
                 lines.append(f'local {local} = {self.call(name, target)}')
@@ -340,6 +464,8 @@ class Graph:
             elif kind == 7:
                 lines.append(f'local load = require local {local} = load("{path}")')
                 locals_.append(local)
+            elif kind == 9:
+                lines.append(f'task.{r.choice(["spawn", "defer"])}(function() print("thread", pcall(require, "{path}")) end)')
             else:
                 lines.append(f'print("error", select(2, xpcall(require, function(e) return "!" .. tostring(e) end, "{path}")))')
         for local in locals_:
@@ -355,10 +481,11 @@ class Graph:
         return '\n'.join(body) + '\n'
 
 
-def check_graph(luve, luau, seed):
+def check_graph(luve, runtime, seed, for_lune=False):
     with tempfile.TemporaryDirectory() as directory:
-        write(directory, Graph(seed).files)
-        result = compare(luve, luau, directory, 'main.luau')
+        graph = Graph(seed, for_lune)
+        write(directory, graph.files)
+        result = compare(luve, runtime, directory, 'main.luau', seconds=2 if for_lune else SECONDS, is_cyclic=graph.cyclic, for_lune=for_lune)
         if result[0].isupper() or result.startswith('refused'):
             kept = os.path.join(tempfile.gettempdir(), f'bundle-graph-{seed}')
             shutil.rmtree(kept, ignore_errors=True)
@@ -379,7 +506,7 @@ def check_conformance(luve, luau, path):
         for name, part in files.items():
             with open(os.path.join(directory, name), 'w', encoding='latin-1') as file:
                 file.write(part)
-        return compare(luve, luau, directory, 'main.luau')
+        return compare(luve, [luau], directory, 'main.luau')
 
 
 def split_program(text):
@@ -433,7 +560,7 @@ def check_corpus(luve, luau, root, pool, limit):
             if name.endswith(('.lua', '.luau')) and not name.startswith('.bundle-') and re.search(r'\brequire\b', open(path, errors='replace').read()):
                 entries.append(os.path.relpath(path, root))
     counts, reasons, different = collections.Counter(), collections.Counter(), []
-    results = pool.map(lambda entry: compare(luve, luau, root, entry, ('--root', '.'), MODES[:limit], True), entries)
+    results = pool.map(lambda entry: compare(luve, [luau], root, entry, ('--root', '.'), MODES[:limit], True), entries)
     for entry, result in zip(entries, results):
         kind = result.split(':')[0].split(' ')[0] if result != 'for another runtime' else result
         counts[kind] += 1
@@ -454,6 +581,7 @@ def main():
     parser.add_argument('--cases', action='store_true')
     parser.add_argument('--graphs', type=int, default=0)
     parser.add_argument('--seed', type=int, default=0)
+    parser.add_argument('--lune')
     parser.add_argument('--conformance')
     parser.add_argument('--corpus', action='append', default=[])
     parser.add_argument('--corpus-modes', type=int, default=len(MODES), help='how many of the combinations of options to try there')
@@ -464,21 +592,26 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(given.jobs) as pool:
         groups = []
         if given.cases:
-            groups.append(('cases', list(CASES), check_case))
-            groups.append(('Roblox cases', list(ROBLOX_CASES), check_roblox_case))
+            groups.append(('cases', list(CASES), lambda name: check_case(luve, luau, name)))
+            groups.append(('Roblox cases', list(ROBLOX_CASES), lambda name: check_roblox_case(luve, luau, name)))
+        seeds = range(given.seed, given.seed + given.graphs)
         if given.graphs:
-            groups.append(('graphs', range(given.seed, given.seed + given.graphs), check_graph))
+            groups.append(('graphs', seeds, lambda seed: check_graph(luve, [luau], seed)))
+        if given.lune:
+            lune = os.path.abspath(given.lune)
+            groups.append(('Lune cases', list(LUNE_CASES), lambda name: check_lune_case(luve, lune, name)))
+            groups.append(('Lune graphs', seeds, lambda seed: check_graph(luve, [lune, 'run'], seed, True)))
         if given.conformance:
             tests = sorted(os.path.join(given.conformance, name) for name in os.listdir(given.conformance)
                            if name.endswith(('.lua', '.luau')) and name.split('.')[0] not in UNSTABLE)
-            groups.append(('conformance', tests, check_conformance))
+            groups.append(('conformance', tests, lambda path: check_conformance(luve, luau, path)))
         for what, items, check in groups:
             counts = collections.Counter()
-            for item, result in zip(items, pool.map(lambda item: check(luve, luau, item), items)):
+            for item, result in zip(items, pool.map(check, items)):
                 kind = re.split(r'[:\s]', result)[0]
                 counts[kind] += 1
-                if kind != 'same':
-                    failed = failed or kind == 'DIFFERENT'
+                if kind not in ('same', 'same-so-far', 'interrupted', 'reordered'):
+                    failed = failed or kind == 'DIFFERENT' or kind == 'refused' and what != 'conformance'
                     if counts[kind] <= 8:
                         print(f'{what} {item}: {result}')
             print(what, dict(counts), flush=True)
