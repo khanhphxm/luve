@@ -9,7 +9,7 @@ tools/gate, tools/depth.py, luve.schema.json, the 20,000 programs of tools/fuzz.
 Lune and Lute if they are on the PATH. CI runs this script too, so only what depends on the host can fail there alone.
 Prints one line for each, and more only for what fails.
 
-Usage: tools/check.sh [--only STEPS] [--release BINARY] [--quick] [--out DIR] [--edit PROJECT]
+Usage: tools/check.sh [--only STEPS] [--release BINARY] [--quick | --profiled] [--out DIR] [--edit PROJECT]
                       [--against BINARY --projects DIR [--accept CODE]]
 
   --only STEPS      Only run these of: check lint tests tools dev release schema gate depth fuzz bundle. CI divides the
@@ -17,6 +17,8 @@ Usage: tools/check.sh [--only STEPS] [--release BINARY] [--quick] [--out DIR] [-
                     need 'release' as well, or --release
   --release BINARY  Check this release build, and do not make one
   --quick           Make the release build without --lto full, which takes about half as long
+  --profiled        Make the release build that is published, with tools/profiled_release.py. 2 to 6% faster, and takes
+                    about four times as long to make
   --out DIR         Keep the builds 'luve-dev' and 'luve-release', and the output of each step, in DIR
   --edit PROJECT    Also edit this project with tools/oracle.py, and compare what the language server answers
                     with a new one and with analyze. About a minute if it has some hundred files
@@ -33,11 +35,12 @@ END
 
 stop() { echo "check.sh: $1" >&2; exit 2; }
 
-only='check lint tests tools dev release schema gate depth fuzz bundle' release='' out='' edit='' against='' projects='' accept='' lto='--lto full'
+only='check lint tests tools dev release schema gate depth fuzz bundle' release='' out='' edit='' against='' projects='' accept='' lto='--lto full' profiled=''
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) usage; exit 0 ;;
         --quick) lto=''; shift; continue ;;
+        --profiled) profiled=1; shift; continue ;;
         --only | --release | --out | --edit | --against | --projects | --accept) [ $# -gt 1 ] || stop "$1 needs a value" ;;
         *) stop "unknown argument '$1', see --help" ;;
     esac
@@ -176,8 +179,13 @@ build_dev() {
 
 build_release() {
     # With the relative relocations of today's linkers it needs glibc 2.36, and does not start on Ubuntu 22.04 or RHEL 9.
-    # shellcheck disable=SC2086
-    BLOOD_NO_RELR=1 BLOOD_CPU=$cpu blood build luve.main --release $lto -o "$release" && "$release" --version
+    local -x BLOOD_NO_RELR=1 BLOOD_CPU=$cpu
+    if [ -n "$profiled" ]; then
+        python3 tools/profiled_release.py "$release"
+    else
+        # shellcheck disable=SC2086
+        blood build luve.main --release $lto -o "$release"
+    fi && "$release" --version
 }
 
 run_schema() {
