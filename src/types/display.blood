@@ -4,6 +4,11 @@ namespace luve
 /// short reads as a different type.
 priv const MAX_DISPLAY_BYTES: u64 = 4096
 
+/// Stands in a description for a type that is not known. The stars keep it apart from `unknown` and
+/// `any`, which are types that the source can mean.
+priv const UNRESOLVED_TYPE: str = "*unresolved*"
+priv const LONG_TYPE: str = "*too long to show*"
+
 /// A description passes `MAX_DISPLAY_BYTES`, or nests more than `MAX_TYPE_DEPTH` types.
 @derive(Copy)
 priv struct DisplayLimit {}
@@ -56,21 +61,52 @@ priv struct TypeNames {
     types: view LocalTypes,
 }
 
-/// Luau text for what is known about a binding, such as `name: string` or `type Id = number`. It
-/// is plain text that can hold any character of a string literal, so Markdown has to escape it.
-priv fn describe_type(document: Document, types: LocalTypes, id: BindingId, fact: BindingType) -> Option<str> {
-    describe(document, types, .Binding(id, fact))
+/// What to show for the name `token`. Unlike `describe`, tells a reader if nothing is known.
+priv fn describe_name(document: Document, types: LocalTypes, token: u32, subject: Described) -> str {
+    if describe(document, types, subject) is .Some(text) { return move text }
+    let missing = if has_description(types, subject) { LONG_TYPE } else { UNRESOLVED_TYPE }
+    let name = name_text(parsed_file(document), token)
+    if subject is .Binding(id, _) && missing == UNRESOLVED_TYPE && written_annotation(document, id) is .Some(written) {
+        return "${std.text.from_utf8_lossy(name)}: $written\n-- Unresolved type"
+    }
+    let is_type = if subject is .Binding(id, _) { type_symbol(types.store, document.resolution.bindings, id).kind == .Alias } else { false }
+    let shown = std.text.from_utf8_lossy(name)
+    if is_type { "type $shown = $missing" } else { "$shown: $missing" }
 }
 
-/// Luau text for a field or a callee named by `token`, with a comment if its call does not select
-/// one overload.
-priv fn describe_site(document: Document, types: LocalTypes, token: u32, site: TypedSite) -> Option<str> {
-    describe(document, types, .Site(token, site))
+/// The annotation of the variable `id` as the file has it, if that is on one line.
+priv fn written_annotation(document: Document, id: BindingId) -> Option<str> {
+    if id.raw.to_u64() >= document.resolution.bindings.len() { return .None }
+    let token = document.resolution.bindings[id.raw.to_u64()].token
+    for node in document.tree.nodes {
+        if node.kind != .Binding || node.first != token || node.child_count < 2 { continue }
+        let span = node_span(document, last_child(document.tree, node))
+        if span.end <= span.start { return .None }
+        let text = std.text.from_utf8_lossy(document.text.view_of()[span.start.to_u64()..span.end.to_u64()])
+        return if text.contains("\n") { .None } else { .Some(text) }
+    }
+    .None
 }
 
-/// Writes the text once, or twice if a type holds itself: which types need a name, and which
-/// names are free, is known only at the end of the text.
+/// Whether anything is known about `subject`.
+priv fn has_description(types: LocalTypes, subject: Described) -> bool {
+    match subject {
+        .Binding(_, .Unavailable) => false,
+        .Binding(_, .Alias(index)) => is_resolved(types, types.store.aliases[index.to_u64()].body),
+        .Binding(_, .Value(ty)) | .Detail(ty) => is_resolved(types, ty),
+        .Site(_, site) => is_resolved(types, site.ty),
+    }
+}
+
+/// Luau text for what is known, such as `name: string` or `type Id = number`. It can hold any character of a
+/// string literal, so Markdown has to escape it. `.None` if nothing is known about the subject itself, or if
+/// the text is too long. Writes the text
+/// once, or twice if a type holds itself: which types need a name, and which names are free, is known
+/// only at the end of the text.
 priv fn describe(document: Document, types: LocalTypes, subject: Described, limit: u64 = MAX_DISPLAY_BYTES) -> Option<str> {
+    let generic = subject is .Binding(id, _)
+        && type_symbol(types.store, document.resolution.bindings, id).kind is .Generic | .GenericPack
+    if !generic && !has_description(types, subject) { return .None }
     let names = TypeNames {
         file: parsed_file(document),
         bindings: document.resolution.bindings,
@@ -87,20 +123,15 @@ priv fn describe(document: Document, types: LocalTypes, subject: Described, limi
     finish_text(move out)
 }
 
-/// Returns false if nothing is known or the text passes a limit.
+/// Returns false if the text passes a limit.
 priv fn write_described(mut out: TypeText, names: TypeNames, subject: Described) -> bool {
     try {
         match subject {
             .Binding(id, fact) => write_binding(mut out, names, id, fact)?,
-            .Detail(ty) => {
-                write_whole(mut out, names, ty)?
-                true
-            }
-            .Site(token, site) => {
-                write_site(mut out, names, token, site)?
-                true
-            }
+            .Detail(ty) => write_whole(mut out, names, ty)?,
+            .Site(token, site) => write_site(mut out, names, token, site)?,
         }
+        true
     } catch {
         DisplayLimit { .. } => false,
     }
@@ -163,39 +194,72 @@ priv fn variable_name(index: u64) -> str {
     name
 }
 
-/// Returns false if nothing is known about the binding.
+/// Whether anything is known about the type itself. What it holds can still be unresolved.
+priv fn is_resolved(types: LocalTypes, ty: TypeId) -> bool {
+    !(types.store.nodes[ty.raw.to_u64()] is .Pending(_) | .Unavailable)
+}
+
+priv fn is_resolved_pack(types: LocalTypes, id: PackId) -> bool {
+    let pack = types.store.packs.at(id.raw.to_u64())
+    for item in pack.head {
+        if is_resolved(types, item.ty) { return true }
+    }
+    !(pack.tail is .Pending(_) | .Unavailable) && pack.head.len() != 1
+}
+
 priv fn write_binding(
     mut out: TypeText,
     names: TypeNames,
     id: BindingId,
     known: BindingType,
-) -> bool fails { DisplayLimit } {
+) fails { DisplayLimit } {
     if type_symbol(names.types.store, names.bindings, id).kind is .Generic | .GenericPack {
         write_binding_name(mut out, names, id)?
-        return true
+        return
     }
     match known {
-        .Unavailable => return false,
+        .Unavailable => {}
         .Value(ty) => {
             write_binding_name(mut out, names, id)?
             write_text(mut out, ": ")?
             write_whole(mut out, names, ty)?
         }
-        .Alias(index) => {
+        .Alias(own) => {
+            let (shown, index) = named_alias(names, id, own)
             let alias: view AliasType = names.types.store.aliases[index.to_u64()]
             if names.types.store.nodes[alias.body.raw.to_u64()] is .Extern(_) {
                 write_text(mut out, "extern type ")?
-                write_binding_name(mut out, names, id)?
-                return true
+                write_binding_name(mut out, names, shown)?
+                return
             }
             write_text(mut out, "type ")?
-            write_binding_name(mut out, names, id)?
+            write_binding_name(mut out, names, shown)?
             write_generics(mut out, names, alias.generics, [], [], 0)?
             write_text(mut out, " = ")?
             write_whole(mut out, names, alias.body)?
         }
     }
-    true
+}
+
+/// The alias that says what `id` is, if `id` only gives the name of that one again, as in
+/// `type Lanes = Types.Lanes`.
+priv fn named_alias(names: TypeNames, id: BindingId, index: u32) -> (BindingId, u32) {
+    let found = (id, index)
+    for _ in 0..MAX_TYPE_DEPTH {
+        let next = match names.types.store.nodes[names.types.store.aliases[found.1.to_u64()].body.raw.to_u64()] {
+            .Named(alias) => alias,
+            .Applied(at) => names.types.store.applications[at.to_u64()].alias,
+            _ => break,
+        }
+        let .Alias(other) = names.types.bindings[next.raw.to_u64()] else { break }
+        if alias_name_of(names, next) != alias_name_of(names, id) { break }
+        found = (next, other)
+    }
+    found
+}
+
+priv fn alias_name_of(names: TypeNames, id: BindingId) -> [u8] from { names } {
+    type_label(names.types.store, names.file, type_symbol(names.types.store, names.bindings, id).token)
 }
 
 /// Writes a type and then the types that it only names, as in `{t1} where t1 = { next: t1 }`.
@@ -222,7 +286,7 @@ priv fn write_type(mut out: TypeText, names: TypeNames, id: TypeId, depth: u64) 
     }
     let inner = depth + 1
     match names.types.store.nodes[id.raw.to_u64()] {
-        .Pending(_) | .Unavailable => fail DisplayLimit {},
+        .Pending(_) | .Unavailable => write_text(mut out, UNRESOLVED_TYPE)?,
         .Primitive(kind) => write_text(mut out, primitive_text(kind))?,
         .Extern(index) => {
             write_text(mut out, names.types.store.classes[index.to_u64()].name)?
@@ -303,11 +367,12 @@ priv fn write_type(mut out: TypeText, names: TypeNames, id: TypeId, depth: u64) 
 }
 
 /// The text of a suppressed type that does not read as a union. `any` already takes in errors,
-/// and `never` adds nothing to them.
+/// and `never` adds nothing to them. `any` without nil, as in a loop over `any`, is still anything.
 priv fn lone_suppressed(names: TypeNames, ty: TypeId) -> Option<str> {
     match names.types.store.nodes[ty.raw.to_u64()] {
         .Primitive(.Any) => .Some("any"),
         .Primitive(.Never) => .Some("*error-type*"),
+        .Negation(part) if names.types.store.nodes[part.raw.to_u64()] == .Primitive(.Nil) => .Some("any"),
         _ => .None,
     }
 }
@@ -563,7 +628,10 @@ priv fn write_tail(
     depth: u64,
 ) fails { DisplayLimit } {
     match tail {
-        .Pending(_) | .Unavailable => fail DisplayLimit {},
+        .Pending(_) | .Unavailable => {
+            write_text(mut out, "...")?
+            write_text(mut out, UNRESOLVED_TYPE)?
+        }
         .Closed | .HiddenAny(_) => {}
         .Variadic(ty) => {
             write_text(mut out, "...")?
