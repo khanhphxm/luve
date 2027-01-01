@@ -13,7 +13,7 @@ without an optimizer are the worst, so this is for development builds as well. T
 import argparse
 import concurrent.futures
 import os
-import resource
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -134,14 +134,17 @@ def main():
     parser.add_argument('--jobs', type=int, default=os.cpu_count(), help='how many programs at the same time')
     options = parser.parse_args()
     luve = os.path.abspath(options.luve)
-    # Programs that are started from here get the same limit.
-    resource.setrlimit(resource.RLIMIT_STACK, (options.stack * 1024, resource.getrlimit(resource.RLIMIT_STACK)[1]))
     failed = 0
-    with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
-        for form, (levels, found) in zip(FORMS, pool.map(lambda form: failures(luve, form), FORMS)):
-            failed += bool(found)
-            for failure in found:
-                print(f'{levels} levels of {form[1] + "..." + form[3]!r}: {failure}')
+    with tempfile.TemporaryDirectory() as folder:
+        # A shell sets the limit, because macOS refuses it to a program with a stack of its own size, as some builds of Python.
+        limited = Path(folder, 'luve')
+        limited.write_text(f'#!/bin/bash\nulimit -S -s {options.stack} && exec {shlex.quote(luve)} "$@"\n')
+        limited.chmod(0o755)
+        with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
+            for form, (levels, found) in zip(FORMS, pool.map(lambda form: failures(str(limited), form), FORMS)):
+                failed += bool(found)
+                for failure in found:
+                    print(f'{levels} levels of {form[1] + "..." + form[3]!r}: {failure}')
     print(f'{len(FORMS)} programs, {failed} of them fail with {options.stack} KB of stack')
     return failed > 0
 
