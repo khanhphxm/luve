@@ -133,7 +133,7 @@ priv fn shorten_literal(mut s: Shortener, id: u32, node: Node) {
         return
     }
     let old = name_text(s.file, node.first)
-    if (if token.kind == .Number { is_shortest_number(old) } else { is_shortest_string(old) }) || s.edits[node.first.to_u64()].dropped {
+    if (if token.kind == .Number { is_shortest_number(old) } else { is_shortest_string(old) || has_placeholder(old) }) || s.edits[node.first.to_u64()].dropped {
         return
     }
     let start = s.made.text.len()
@@ -209,7 +209,8 @@ priv fn touches_comment(file: ParsedFile, node: Node) -> bool {
 
 priv fn shorten_index(mut s: Shortener, id: u32, node: Node) {
     let children = children_of(s.file.tree, node)
-    if s.file.tree.nodes[kept_part(s.file, s.edits, s.made, children[1]).to_u64()].kind != .String || is_assigned(s.file.tree, id) {
+    let key = s.file.tree.nodes[kept_part(s.file, s.edits, s.made, children[1]).to_u64()]
+    if key.kind != .String || is_assigned(s.file.tree, id) || !is_plain_local(s.file, s.literals.resolution, s.edits, s.made, children[0]) {
         return
     }
     let bracket = skip_comments(s.file.tokens, s.file.tree.nodes[children[0].to_u64()].end.to_u64()).to_u32()
@@ -222,6 +223,41 @@ priv fn shorten_index(mut s: Shortener, id: u32, node: Node) {
 priv fn is_gone(file: ParsedFile, edits: [TokenEdit], at: u32) -> bool {
     edits[at.to_u64()].dropped
         || file.tokens[at.to_u64()].kind is .Comment | .BlockComment && !comment_stays(file, at.to_u64())
+}
+
+/// Whether the expression `id` is a local variable of the same function of which Luau knows no value. From any other, `t.a` can have
+/// another bytecode than `t["a"]`: that of an import, a builtin function or other registers.
+priv fn is_plain_local(file: ParsedFile, resolution: Resolution, edits: [TokenEdit], made: Rewrites, id: u32) -> bool {
+    let base = kept_part(file, edits, made, id)
+    let name = file.tree.nodes[base.to_u64()]
+    name.kind == .Name && reference_at(resolution, name.first) is .Some(reference) && !reference.captured && !is_known_path(file, resolution, base)
+}
+
+/// Whether `id` is a global, a local variable that starts as one, or a field of these. Luau reads `t.a` from one
+/// when it loads the code, and calls what it knows by such a path in another way.
+priv fn is_known_path(file: ParsedFile, resolution: Resolution, id: u32) -> bool {
+    let tree = file.tree
+    let root = bare_value(tree, tree.nodes[id.to_u64()])
+    while root.kind is .Member | .Index {
+        root = bare_value(tree, first_child(tree, root))
+    }
+    if root.kind != .Name {
+        return false
+    }
+    let .Some(reference) = reference_at(resolution, root.first) else { return true }
+    let .Bound(target) = reference.target else { return true }
+    let binding = resolution.bindings[target.raw.to_u64()]
+    if binding.kind != .Local {
+        return false
+    }
+    let statement = tree.nodes[local_statement(tree, binding.token).to_u64()]
+    let .Some(values) = find_child(tree, statement, .Values) else { return false }
+    for value in children_of(tree, values) {
+        if is_known_path(file, resolution, value) {
+            return true
+        }
+    }
+    false
 }
 
 /// Takes the brackets off the keys of a table.
@@ -284,7 +320,7 @@ priv fn keeps_order(file: ParsedFile, table: Node) -> bool {
 priv fn is_name_string(file: ParsedFile, node: Node) -> bool {
     let token = file.tokens[node.first.to_u64()]
     let .Some(name) = literal_bytes(file.source, token) else { return false }
-    token.kind != .InterpStringSimple && is_identifier(name) && name_kind(name) == .Name
+    token.kind != .InterpStringSimple && !has_placeholder(name_text(file, node.first)) && is_identifier(name) && name_kind(name) == .Name
 }
 
 /// Arithmetic and `..` can call a metamethod that gives nil.
@@ -472,13 +508,15 @@ priv fn is_needless(s: Shortener, id: u32, node: Node) -> bool {
     if hold.form == .Other || changes_table_size(s.file, id, tree.nodes[part.to_u64()]) {
         return false
     }
-    if hold.form == .Chain {
-        return true
-    }
     let before: TokenKind = if kept_before(s, node.first) is .Some(i) { s.file.tokens[i.to_u64()].kind } else { .Semicolon }
     let next = kept_from(s.file, s.edits, node.end)
     let after = s.file.tokens[next.to_u64()].kind
     let suffixed = after is .Dot | .Colon | .LBracket | .LParen | .LBrace | .QuotedString | .RawString | .DoubleColon
+    if hold.form == .Chain {
+        let starts_local = before is .Assign | .Comma && tree.nodes[around.to_u64()].kind == .Values
+            && tree.nodes[parent_of(tree, around).to_u64()].kind == .Local
+        return !starts_local && !(after is .Dot | .LParen | .LBrace | .QuotedString | .RawString) || !is_known_path(s.file, s.literals.resolution, part)
+    }
     let is_operand = before is .ReservedNot | .Hash || precedence(before).0 != 0
     match hold.form {
         .Call | .Vararg => is_operand
@@ -520,7 +558,7 @@ priv fn is_constant_value(s: Shortener, id: u32) -> bool {
         node = s.file.tree.nodes[at.to_u64()]
     }
     match node.kind {
-        .Number | .String | .Boolean | .Nil => true,
+        .Number | .Boolean | .Nil => true,
         .Unary | .Binary => {
             let i = std.slice.partition_point(s.made.constants, { entry => entry < at })
             i < s.made.constants.len() && s.made.constants[i] == at
@@ -533,7 +571,7 @@ priv fn is_constant_value(s: Shortener, id: u32) -> bool {
 @inline(always)
 priv fn starts_constant(s: Shortener, node: Node) -> bool {
     match s.file.tree.nodes[s.file.tree.children[node.child_start.to_u64()].to_u64()].kind {
-        .Number | .String | .Boolean | .Nil | .Group | .Cast => true,
+        .Number | .Boolean | .Nil | .Group | .Cast => true,
         .Unary | .Binary => !s.made.constants.is_empty(),
         _ => false,
     }
