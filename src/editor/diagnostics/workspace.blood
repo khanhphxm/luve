@@ -8,7 +8,11 @@ priv const MAX_HOLD_MS: u64 = 10_000
 /// doubt on every file that imports the document.
 priv const EDIT_PAUSE_MS: u64 = 1_000
 
-/// A `workspace/diagnostic` that has no answer yet. The server works on it one file at a time while no
+/// How many files, and about how much text, are prepared before any of them is inferred.
+priv const MAX_AHEAD_FILES: u64 = 32
+priv const MAX_AHEAD_BYTES: u64 = 512 * 1024
+
+/// A `workspace/diagnostic` that has no answer yet. The server works on it in short steps while no
 /// message waits. Once nothing is left to tell the client, the request stays open for a while, as a
 /// client asks again two seconds after every answer.
 priv struct WorkspacePull {
@@ -25,11 +29,18 @@ priv struct WorkspacePull {
     answer: std.json.Writer,
     /// Whether `answer` tells the client anything it does not have.
     news: bool = false,
-    /// How often the next file made way for a message while its modules were solved, and whether they
-    /// all are.
+    /// How often a file made way for a message while its modules were solved, since one was done.
     stops: u64 = 0,
-    prepared: bool = false,
-    ahead: Option<AheadFile> = .None,
+    /// Files that only have to be inferred themselves, which several threads do for all of them at once.
+    ahead: Vec<AheadFile> = [],
+    /// How many files `ahead` may have, and the next of `KnownReports.uris` that could come to it.
+    room: u64 = MAX_AHEAD_FILES,
+    reach: u64 = 0,
+    /// The first request of `TypedWorkspace` for one of them.
+    needed_from: u64 = 0,
+    /// Files that were told before their turn, and those that have to wait for it.
+    told: Set<str> = Set.new(),
+    alone: Set<str> = Set.new(),
     /// When to answer whether or not there is news. Set once the first pass begins.
     until: u64 = 0,
 }
@@ -39,12 +50,11 @@ priv struct AheadFile {
     uri: str,
     prepared: PreparedProblems,
     imports: ReportInputs,
-    /// `WorkspacePull.remaining` without the file.
-    remaining: u64,
+    /// What it takes of `WorkspacePull.remaining`.
+    spent: u64,
     seen: project.SeenInputs,
-    /// When it was prepared, and what `TypedWorkspace.released` was then.
+    /// When it was prepared.
     moment: project.LinkMoment,
-    released: u64,
 }
 
 @derive(Copy, Eq)
@@ -124,7 +134,7 @@ priv fn end_pull(mut waiting: Option<WorkspacePull>, target: Option<jsonrpc.Id>,
 
 /// Checks at most one file of the open pull. Writes the answer to `out` once there is one.
 priv fn advance_pull(mut server: Server, mut out: std.bytes.Bytes, input_ready: () -> bool)
-    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, project.ConfigFiles }
+    needs { std.sys.Random, std.sys.Fs, FileWorkers, std.sys.Clock, project.ConfigFiles }
 {
     let .Some(pull) = std.mem.take(mut server.reports.pull) else { return }
     match try step_pull(mut pull, mut server, input_ready) {
@@ -142,7 +152,7 @@ priv fn advance_pull(mut server: Server, mut out: std.bytes.Bytes, input_ready: 
 
 /// Returns true once `pull.answer` is complete.
 priv fn step_pull(mut pull: WorkspacePull, mut server: Server, input_ready: () -> bool) -> bool
-    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, project.ConfigFiles }
+    needs { std.sys.Random, std.sys.Fs, FileWorkers, std.sys.Clock, project.ConfigFiles }
     fails { jsonrpc.RpcError }
 {
     if pull.until == 0 { pull.until = now_ms() + MAX_HOLD_MS }
@@ -157,6 +167,10 @@ priv fn step_pull(mut pull: WorkspacePull, mut server: Server, input_ready: () -
         list_reports(mut server, pull.disk)?
         pull.stage = .Checking
         pull.next = 0
+        pull.reach = 0
+        pull.ahead = []
+        pull.told = Set.new()
+        pull.alone = Set.new()
         pull.remaining = analysis.MAX_SEARCH_BYTES
         let held = pull.held.values_view_mut()
         for i in 0..held.len() { held[i].met = false }
@@ -198,19 +212,21 @@ priv fn list_reports(mut server: Server, disk: bool)
     }
 }
 
+/// Notes that the pass has come to the file `uri`. Returns whether the client holds a report of it, and its id.
+priv fn meet_report(mut pull: WorkspacePull, uri: str) -> (bool, Option<u64>) {
+    let .Some(at) = pull.held.index_of_opt(report_key(uri)) else { return (false, .None) }
+    let held = pull.held.values_view_mut()
+    held[at].met = true
+    (true, held[at].id)
+}
+
 /// Writes what the client needs to know about one file. Returns whether that took more than a lookup.
 priv fn advance_file(mut pull: WorkspacePull, mut server: Server, uri: str, input_ready: () -> bool) -> bool
-    needs { std.sys.Random, std.sys.Fs, project.ConfigFiles }
+    needs { std.sys.Random, std.sys.Fs, FileWorkers, project.ConfigFiles }
     fails { jsonrpc.RpcError }
 {
-    let had: Option<u64> = .None
-    let told = false
-    if pull.held.index_of_opt(report_key(uri)) is .Some(at) {
-        let held = pull.held.values_view_mut()
-        held[at].met = true
-        had = held[at].id
-        told = true
-    }
+    if pull.told.remove(uri) { return false }
+    let (_, had) = meet_report(mut pull, uri)
     let open = server.project.documents.index_of_str_opt(uri)
     let looked = pull.disk
     if server.reports.files.get_view_str(uri) is .Some(before) {
@@ -229,26 +245,38 @@ priv fn advance_file(mut pull: WorkspacePull, mut server: Server, uri: str, inpu
             return looked
         }
     }
-    if !pull.prepared && open.is_none() {
-        // The file itself comes with the next step.
-        solve_ahead(mut pull, mut server, uri, input_ready)
+    if open.is_none() && !pull.alone.contains(uri) {
+        // Its turn comes again after a step for it and those that follow.
         pull.next -= 1
+        if pull.ahead.is_empty() {
+            pull.reach = pull.next
+            pull.needed_from = server.types.solved.request + 1
+        }
+        // What the files need has to stay until they are inferred.
+        server.types.solved.keep_from(pull.needed_from)
+        let step = try advance_ahead(mut pull, mut server, input_ready)
+        server.types.solved.keep_from(std.u64.MAX)
+        step?
         return true
     }
-    pull.prepared = false
-    pull.stops = 0
-    let (checked, seen) = if take_ahead(mut pull, mut server, uri)? is .Some(made) { move made } else {
-        let mark = project.mark_inputs()
-        let fresh = try check_file(mut pull, mut server, uri, open)
-        let looks = project.seen_since(mark)
-        (move fresh?, looks)
-    }
+    let mark = project.mark_inputs()
+    let fresh = try check_file(mut pull, mut server, uri, open)
+    let seen = project.seen_since(mark)
+    tell_report(mut pull, mut server, uri, fresh?, seen)?
+    true
+}
+
+/// Writes the report of the file `uri`, or that there is none any more, and remembers it.
+priv fn tell_report(mut pull: WorkspacePull, mut server: Server, uri: str, move checked: Option<Problems>, move seen: project.SeenInputs)
+    fails { jsonrpc.RpcError }
+{
+    let (told, had) = meet_report(mut pull, uri)
     let .Some(problems) = move checked else {
         if told {
             write_cleared(mut pull.answer, uri)?
             pull.news = true
         }
-        return true
+        return
     }
     let related = server.client.related_information
     let tags = client_tags(server)
@@ -263,54 +291,145 @@ priv fn advance_file(mut pull: WorkspacePull, mut server: Server, uri: str, inpu
     server.reports.files.insert(uri.clone(), KnownReport {
         id: .Some(id), clean, seen, imports: move problems.imports,
     })
-    true
 }
 
-/// Prepares the closed file at `uri`, unless `input_ready` stops it between two of the modules that it needs.
-priv fn solve_ahead(mut pull: WorkspacePull, mut server: Server, uri: str, input_ready: () -> bool)
+/// Whether the client needs the whole report of a closed file, even if the one that is known still holds.
+priv fn must_tell(pull: WorkspacePull, uri: str, known: KnownReport) -> bool {
+    if known.clean { return false }
+    let .Some(held) = pull.held.get_view_str(report_key(uri)) else { return true }
+    held.id != known.id
+}
+
+/// Prepares one more file for `pull.ahead`, or infers those once there is no room or no other.
+priv fn advance_ahead(mut pull: WorkspacePull, mut server: Server, input_ready: () -> bool)
+    needs { std.sys.Random, std.sys.Fs, FileWorkers, project.ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let bytes: u64 = 0
+    for file in pull.ahead { bytes += file.spent }
+    while pull.ahead.len() < pull.room && bytes < MAX_AHEAD_BYTES && pull.reach < server.reports.uris.len() {
+        let uri = server.reports.uris[pull.reach].clone()
+        // The turn of a file with a known report may find that the client needs no other. But the file whose turn
+        // it is found that it does, and the pass cannot go on without it.
+        let waits = pull.alone.contains(uri) || pull.told.contains(uri) || server.project.documents.index_of_str_opt(uri).is_some()
+            || (server.reports.files.get_view_str(uri) is .Some(known) && !must_tell(pull, uri, known))
+        if pull.reach != pull.next && waits {
+            pull.reach += 1
+            continue
+        }
+        match solve_ahead(mut pull, mut server, uri, bytes, input_ready) {
+            .Later => {}
+            .Full => break,
+            .Alone => {
+                let _ = pull.alone.insert(uri)
+                pull.reach += 1
+            }
+            .Ready(file) => {
+                pull.ahead.push(move file)
+                pull.reach += 1
+                pull.stops = 0
+            }
+        }
+        return
+    }
+    finish_ahead(mut pull, mut server)?
+}
+
+priv enum AheadStep {
+    Ready(AheadFile),
+    /// A message waits.
+    Later,
+    /// The files before it have to be done first.
+    Full,
+    Alone,
+}
+
+/// Prepares the closed file at `uri`, unless `input_ready` stops it between two of the modules that it needs. The
+/// files before it take `bytes` of `pull.remaining`.
+priv fn solve_ahead(mut pull: WorkspacePull, mut server: Server, uri: str, bytes: u64, input_ready: () -> bool) -> AheadStep
     needs { std.sys.Random, std.sys.Fs, project.ConfigFiles }
 {
-    pull.prepared = true
-    let .Some(path) = project.file_path(uri) else { return }
+    let .Some(path) = project.file_path(uri) else { return .Alone }
     // Messages in between can push modules out again. Each stop comes after one was solved, so more
     // stops than there are modules would mean that this gets nowhere.
     let may_stop = pull.stops <= server.types.solved.entries.len()
-    let remaining = pull.remaining
+    let before = pull.remaining - std.num.min(bytes, pull.remaining)
+    let remaining = before
+    server.types.solved.clear_starved()
     let mark = project.mark_inputs()
     let moment = project.link_moment(server.types.solved.told)
     let made: Option<PreparedProblems> = try prepare_problems(mut server, path, uri, mut remaining, { => may_stop && input_ready() })
     let seen = project.seen_since(mark)
-    // What is wrong with the file itself is found again and reported in the next step.
-    let .Some(prepared) = move made else { return }
+    // What is wrong with the file itself is found again and reported at its turn.
+    let .Some(prepared) = move made else { return .Alone }
     if prepared is .Unfinished {
         pull.stops += 1
-        pull.prepared = false
-        return
+        return .Later
     }
+    // The others may have taken the room that it needs, so it gets another try without them.
+    if !pull.ahead.is_empty() && server.types.solved.is_starved() { return .Full }
     // So that the first search finds them.
     if prepared is .Solved(file) {
         project.learn_words(file.document)
         learn_imports(mut server.project.uses, file.document)
     }
-    let .Some(now) = moment else { return }
+    let .Some(now) = moment else { return .Alone }
     let imports = prepared_imports(server.types.solved, prepared)
-    pull.ahead = .Some(AheadFile { uri: uri.clone(), prepared, imports, remaining, seen, moment: now, released: server.types.solved.released })
+    .Ready(AheadFile { uri: uri.clone(), prepared, imports, spent: before - remaining, seen, moment: now })
 }
 
-/// The problems of what `solve_ahead` prepared and what they rest on, or `.None` if that may not hold any more.
-priv fn take_ahead(mut pull: WorkspacePull, mut server: Server, uri: str) -> Option<(Option<Problems>, project.SeenInputs)>
-    needs { project.ConfigFiles }
+/// Infers the files in `pull.ahead` and tells what was found. Those that made way for a message are prepared again.
+priv fn finish_ahead(mut pull: WorkspacePull, mut server: Server)
+    needs { FileWorkers, project.ConfigFiles }
     fails { jsonrpc.RpcError }
 {
-    let .Some(ahead) = std.mem.take(mut pull.ahead) else { return .None }
-    let AheadFile { uri: name, prepared, imports, remaining, seen, moment, released } = move ahead
+    let files = std.mem.take(mut pull.ahead)
     let mark = project.mark_inputs()
     let now = project.link_moment(server.types.solved.told)
     let _ = project.seen_since(mark)
-    if name != uri || now != .Some(moment) || released != server.types.solved.released { return .None }
-    if prepared is .Solved(file) && !analysis.has_profile(server.types.solved.environments, file.inputs.settings.profile) { return .None }
-    pull.remaining = remaining
-    .Some((finish_problems(mut server, uri, move prepared, move imports)?, seen))
+    let holds = files.all({ file =>
+        now == .Some(file.moment) && !(file.prepared is .Solved(solved) && !analysis.has_profile(server.types.solved.environments, solved.inputs.settings.profile))
+    })
+    if !holds {
+        // A message came in between. With fewer files at once, they are done before the next one.
+        pull.room = std.num.max(pull.room / 2, 1)
+        if files.len() == 1 { let _ = pull.alone.insert(files[0].uri.clone()) }
+        return
+    }
+    let found = FileWorkers.check(server.types.solved, server.project.maps, server.project.encoding, files, pull.room > 1)
+    let count = files.len()
+    let (at, done): (u64, u64) = (0, 0)
+    let results = move found
+    for file in move files {
+        let result = std.mem.take(mut results[at])
+        at += 1
+        let .Some(checked) = move result else { continue }
+        let AheadFile { uri, imports, spent, seen, .. } = move file
+        let problems = with_imports((move checked)?, move imports)
+        pull.remaining -= std.num.min(spent, pull.remaining)
+        tell_report(mut pull, mut server, uri, move problems, move seen)?
+        let _ = pull.told.insert(uri)
+        done += 1
+    }
+    server.types.solved.inferences += done
+    pull.room = if done == count { std.num.min(pull.room * 2, MAX_AHEAD_FILES) } else if done == 0 { std.num.max(pull.room / 2, 1) } else { pull.room }
+}
+
+/// The report of a file that `solve_ahead` prepared. `.None` if `stop` held before it was done.
+priv fn ahead_problems(
+    typed: analysis.TypedWorkspace, maps: project.SourcemapCache, encoding: syntax.Encoding, file: AheadFile, stop: () -> bool,
+) -> Option<Option<Problems>>
+    fails { jsonrpc.RpcError }
+{
+    match file.prepared {
+        .Missing | .Unfinished => .Some(.None),
+        .Found(problems, _) => .Some(.Some(problems.clone())),
+        .Solved(solved) => {
+            if stop() { return .None }
+            let problems = solved_problems(typed, maps, encoding, file.uri, solved, stop)?
+            if problems is .Some(_) { .Some(move problems) } else { .None }
+        }
+    }
 }
 
 priv fn check_file(mut pull: WorkspacePull, mut server: Server, uri: str, open: Option<u64>) -> Option<Problems>
@@ -384,11 +503,16 @@ priv fn finish_problems(mut server: Server, uri: str, move prepared: PreparedPro
         .Found(problems, _) => .Some(move problems),
         .Solved(file) => {
             server.types.solved.inferences += 1
-            let problems = solved_problems(server.types.solved, server.project.maps, server.project.encoding, uri, file)?
-            problems.imports = move imports
-            .Some(problems)
+            let problems = solved_problems(server.types.solved, server.project.maps, server.project.encoding, uri, file, { => false })?
+            with_imports(move problems, move imports)
         },
     }
+}
+
+priv fn with_imports(move found: Option<Problems>, move imports: ReportInputs) -> Option<Problems> {
+    let .Some(problems) = move found else { return .None }
+    problems.imports = move imports
+    .Some(move problems)
 }
 
 /// How far `prepare_problems` got with a file.
@@ -441,15 +565,17 @@ pub fn prepare_problems(mut server: Server, path: str, uri: str, mut remaining: 
     .Found(Problems { version: .None, diagnostics, positions, imports }, .Some(move closed))
 }
 
-/// The rest of `disk_problems`, which several threads can do for different files.
-pub fn solved_problems(typed: analysis.TypedWorkspace, maps: project.SourcemapCache, encoding: syntax.Encoding, uri: str, file: SolvedFile) -> Problems
+/// The rest of `disk_problems`, which several threads can do for different files. `.None` once `stop` holds.
+pub fn solved_problems(
+    typed: analysis.TypedWorkspace, maps: project.SourcemapCache, encoding: syntax.Encoding, uri: str, file: SolvedFile, stop: () -> bool,
+) -> Option<Problems>
     fails { jsonrpc.RpcError }
 {
     let document: view project.Document = file.document
-    let solved = analysis.infer_document(typed, maps, document, uri, file.inputs.clone())
+    let solved = analysis.infer_document(typed, maps, document, uri, file.inputs.clone(), stop)?
     let diagnostics = analysis.document_report(document, solved_findings(typed, solved, document, file.policy), file.policy)
     let positions = report_positions(document.text, document.line_starts, diagnostics, encoding)?
-    Problems { version: .None, diagnostics, positions }
+    .Some(Problems { version: .None, diagnostics, positions })
 }
 
 pub fn unread_reason(error: project.ModuleError) -> str {

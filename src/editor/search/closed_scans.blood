@@ -3,6 +3,8 @@ namespace editor
 /// How many threads look at files at the same time.
 priv const SCAN_THREADS: u64 = 8
 priv const LOOK_THREADS: u64 = 8
+/// Each thread keeps about 2.5 MiB, and more than these save little time.
+priv const CHECK_THREADS: u64 = 4
 
 /// How many files to read before looking for a message, unless they are large.
 priv const SCANS_PER_STEP: u64 = 64
@@ -20,10 +22,14 @@ priv shareable service FileWorkers {
     fn list(search: project.SourceSearch) -> Vec<Result<Option<project.ListedDirectory>, project.ConfigError>>;
     /// `look_at` for each of `doubts`.
     fn look(doubts: [project.PathDoubt]);
+    /// `ahead_problems` for each of `files`. With `may_stop`, those that are not done once a message waits are `.None`.
+    fn check(
+        typed: analysis.TypedWorkspace, maps: project.SourcemapCache, encoding: syntax.Encoding, files: [AheadFile], may_stop: bool,
+    ) -> Vec<Option<Result<Option<Problems>, jsonrpc.RpcError>>>;
 }
 
 // `pub` because a `priv` layer can only be provided in the file that declares it.
-pub layer FileWorkers.Pool: FileWorkers needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, project.ConfigFiles } {
+pub layer FileWorkers.Pool: FileWorkers needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, std.os.Libc, project.ConfigFiles } {
     fn scan(roots: [str], encoding: syntax.Encoding, query: UseQuery, uris: [str]) -> Vec<Option<ScannedFile>> {
         std.tasks.for_n_bounded(uris.len(), SCAN_THREADS) { i => scan_closed(roots, encoding, query, uris[i]) }
     }
@@ -36,6 +42,13 @@ pub layer FileWorkers.Pool: FileWorkers needs { std.sys.Random, std.sys.Fs, std.
     fn look(doubts: [project.PathDoubt]) {
         let _ = std.tasks.for_n_bounded((doubts.len() + LOOKS_PER_TASK - 1) / LOOKS_PER_TASK, LOOK_THREADS) { task =>
             look_at_all(doubts[task * LOOKS_PER_TASK..std.num.min((task + 1) * LOOKS_PER_TASK, doubts.len())])
+        }
+    }
+    fn check(
+        typed: analysis.TypedWorkspace, maps: project.SourcemapCache, encoding: syntax.Encoding, files: [AheadFile], may_stop: bool,
+    ) -> Vec<Option<Result<Option<Problems>, jsonrpc.RpcError>>> {
+        std.tasks.for_n_bounded(files.len(), CHECK_THREADS) { i =>
+            checked_ahead(typed, maps, encoding, files[i], { => may_stop && std.os.term_poll(0, std.os.POLLIN, 0) > 0 })
         }
     }
 }
@@ -51,6 +64,20 @@ pub layer FileWorkers.Inline: FileWorkers needs { std.sys.Random, std.sys.Fs, pr
         [try project.list_pending(search, mut trail, i) for i in 0..search.pending.len()]
     }
     fn look(doubts: [project.PathDoubt]) { look_at_all(doubts) }
+    fn check(
+        typed: analysis.TypedWorkspace, maps: project.SourcemapCache, encoding: syntax.Encoding, files: [AheadFile], may_stop: bool,
+    ) -> Vec<Option<Result<Option<Problems>, jsonrpc.RpcError>>> {
+        [checked_ahead(typed, maps, encoding, file, { => false }) for file in files]
+    }
+}
+
+priv fn checked_ahead(
+    typed: analysis.TypedWorkspace, maps: project.SourcemapCache, encoding: syntax.Encoding, file: AheadFile, stop: () -> bool,
+) -> Option<Result<Option<Problems>, jsonrpc.RpcError>> {
+    match try ahead_problems(typed, maps, encoding, file, stop) {
+        .Ok(found) => if move found is .Some(problems) { .Some(.Ok(move problems)) } else { .None },
+        .Err(error) => .Some(.Err(move error)),
+    }
 }
 
 priv fn look_at_all(doubts: [project.PathDoubt]) needs { std.sys.Fs, project.ConfigFiles } {
