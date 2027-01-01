@@ -35,6 +35,12 @@ priv struct SourceSearch {
     /// Whether a directory that cannot be read is only in `unread`, unless the search starts there.
     keeps_unread: bool = false,
     unread: Vec<UnreadPath> = [],
+    /// Whether what is not the user's own is left out, other than where the search starts and what the settings name.
+    only_own: bool = false,
+    /// How many files and directories were left out for that.
+    foreign: u64 = 0,
+    ignore_files: Vec<IgnoreFile> = [],
+    named: Vec<NamedPlace> = [],
     /// See `open_project_directories`. Empty unless `heeds_settings`.
     open_projects: Vec<Option<std.sys.FileId>>,
     policies: Vec<SourcePolicy> = [],
@@ -60,6 +66,8 @@ priv struct PendingDirectory {
     depth: u64,
     /// Whether links inside the root may lead to it. They may only where a search starts.
     is_start: bool,
+    /// Those of the directory above, unless `is_start`.
+    rules: OwnRules,
 }
 
 /// `roots` is how many there are.
@@ -79,7 +87,7 @@ priv fn new_search(documents: std.SecureMap<str, Document>, roots: u64, heeds_se
 
 /// Every Luau file on disk below `roots`, which are normalized, in no particular order, except those
 /// that the project configurations, on disk or open, leave out. Hidden files and those that Git
-/// ignores count, but `.git` directories do not. A root may be a symbolic link, but links below it are
+/// ignores count unless `only_own`, but `.git` directories do not. A root may be a symbolic link, but links below it are
 /// not followed. A root that is not on disk holds nothing, and one that lies in an excluded directory
 /// is still scanned. Fails rather than leave out what it could not read or settle. A directory that
 /// several roots reach by different paths is listed under each.
@@ -91,13 +99,15 @@ priv fn workspace_sources(
 }
 
 /// `workspace_sources`, but project configurations are not read and leave nothing out if not
-/// `heeds_settings`. With `keeps_unread`, the answer says which directories it goes without.
+/// `heeds_settings`. With `keeps_unread`, the answer says which directories it goes without. With `only_own`, packages
+/// that were installed and what Git ignores are left out.
 priv fn search_sources(
     documents: std.SecureMap<str, Document>,
     roots: [str],
     heeds_settings: bool,
     forgives_settings: bool = false,
     keeps_unread: bool = false,
+    only_own: bool = false,
 ) -> SourceSearch needs { std.sys.Fs, ConfigFiles } fails { ConfigError, SettingsError } {
     let ordered: Vec<str> = []
     for root in roots {
@@ -108,6 +118,7 @@ priv fn search_sources(
     let search = new_search(documents, ordered.len(), heeds_settings)
     search.is_lenient = forgives_settings
     search.keeps_unread = keeps_unread
+    search.only_own = only_own
     for i in 0..ordered.len() {
         if search.reached[i] {
             continue
@@ -232,9 +243,10 @@ priv fn note_configured(mut search: SourceSearch, directory: str, entries: [std.
 
 /// Puts `directory`, which lies `depth` levels below its root, up for `find_sources`. `above` is the policy
 /// of the directory that holds it.
-priv fn start_search(mut search: SourceSearch, move above: SourcePolicy, directory: str, depth: u64) {
+priv fn start_search(mut search: SourceSearch, move above: SourcePolicy, directory: str, depth: u64) needs { std.sys.Fs, ConfigFiles } {
+    let rules = if search.only_own { rules_above(mut search.ignore_files, above.root, directory) } else { OwnRules { skips_packages: false } }
     search.policies.push(move above)
-    search.pending.push(PendingDirectory { path: directory.clone(), policy: search.policies.len() - 1, depth, is_start: true })
+    search.pending.push(PendingDirectory { path: directory.clone(), policy: search.policies.len() - 1, depth, is_start: true, rules })
 }
 
 /// Adds the files below the directories that are pending.
@@ -292,7 +304,7 @@ priv fn list_tree(search: SourceSearch, mut trail: Trail, policy: SourcePolicy, 
     let listed = ListedDirectory { listing: known_listing(move listing), unnamed, id }
     let entries = listed.listing.entries.view_of()
     // Settings in the directory itself can leave out some of those below.
-    if pending.depth == MAX_SOURCE_DEPTH || room == 0 || search.heeds_settings && may_hold_settings(search.open_projects, id, entries) {
+    if pending.depth == MAX_SOURCE_DEPTH || room == 0 || search.only_own && may_change_rules(pending, entries) || search.heeds_settings && may_hold_settings(search.open_projects, id, entries) {
         std.sys.Fs.close_quiet(move directory)
         return .Some(move listed)
     }
@@ -302,12 +314,17 @@ priv fn list_tree(search: SourceSearch, mut trail: Trail, policy: SourcePolicy, 
         if room == 0 { break }
         if entry.kind != .Dir || entry.name == ".git" { continue }
         let path = "${if pending.path == "/" { "" } else { pending.path }}/${entry.name}"
-        if excludes_directory(policy.project, path) { continue }
-        let next = PendingDirectory { path, policy: pending.policy, depth: pending.depth + 1, is_start: false }
+        if excludes_directory(policy.project, path) || is_foreign(search, pending.rules, path, true) { continue }
+        let next = PendingDirectory { path, policy: pending.policy, depth: pending.depth + 1, is_start: false, rules: pending.rules }
         below.push((entry.name.clone(), try list_tree(search, mut trail, policy, next, mut room)))
     }
     listed.below = move below
     .Some(move listed)
+}
+
+/// Whether the directory at `pending`, with `entries` in it, may have other rules than `pending.rules`, or is left out.
+priv fn may_change_rules(pending: PendingDirectory, entries: [std.sys.DirEntry]) -> bool {
+    entries.any({ entry => entry.name == ".git" || entry.name == ".gitignore" }) || pending.rules.skips_packages && holds_installed(pending.path, entries)
 }
 
 /// Adds the files in `directories`, for each of which `level` has the answer of `list_pending`, and makes those
@@ -365,12 +382,19 @@ priv fn add_listed(
         search.policies.push(started)
     }
     note_configured(mut search, path, entries)
+    let rules = pending.rules
+    if rules.skips_packages && !pending.is_start && holds_installed(path, entries) {
+        let project = search.policies[pending.policy].project.clone()
+        let .Some(place) = foreign_place(mut search, project, rules, path, true) else { return keep_listing(path, move listing) }
+        rules = OwnRules { skips_packages: false, named: .Some(place) }
+    }
+    if search.only_own && rules.named.is_none() { rules = rules_in(mut search.ignore_files, rules, path, entries) }
     let prefix: view str = if path == "/" { "" } else { path }
     for entry in unnamed {
         let shown = "$prefix/${entry.name}"
         let is_directory = entry.kind == .Dir
         let policy: view SourcePolicy = search.policies[at]
-        let is_left_out = if is_directory { excludes_directory(policy.project, shown) } else { !discovers_file(policy.project, shown) }
+        let is_left_out = if is_directory { excludes_directory(policy.project, shown) } else { !discovers_file(policy.project, shown) } || is_foreign(search, rules, shown, is_directory)
         if is_left_out { continue }
         count_path(mut search, shown)?
         search.unread.push(UnreadPath { path: shown, is_directory, is_unnamed: true })
@@ -388,6 +412,13 @@ priv fn add_listed(
                 search.passed_over += 1
                 continue
             }
+            if is_foreign(search, rules, source, false) {
+                let project = search.policies[at].project.clone()
+                if foreign_place(mut search, project, rules, source, false).is_none() { continue }
+            } else if rules.named is .Some(place) && !is_brought_back(search.policies[at].project, search.named[place], .Some(source.clone())) {
+                search.foreign += 1
+                continue
+            }
             count_path(mut search, source)?
             search.paths.push(source)
         } else if entry.kind == .Dir && entry.name != ".git" {
@@ -398,8 +429,14 @@ priv fn add_listed(
             if pending.depth == MAX_SOURCE_DEPTH {
                 fail ConfigError.Limit
             }
+            let rules_below = rules
+            if is_foreign(search, rules, below, true) {
+                let project = search.policies[at].project.clone()
+                let .Some(place) = foreign_place(mut search, project, rules, below, true) else { continue }
+                rules_below = OwnRules { skips_packages: false, named: .Some(place) }
+            }
             count_path(mut search, below)?
-            let next = PendingDirectory { path: move below, policy: at, depth: pending.depth + 1, is_start: false }
+            let next = PendingDirectory { path: move below, policy: at, depth: pending.depth + 1, is_start: false, rules: rules_below }
             if !known.is_empty() && known[known.len() - 1].0 == entry.name {
                 let .Some((_, answer)) = known.try_pop() else { assert false }
                 add_level(mut search, documents, roots, [next], [move answer])?
@@ -410,7 +447,7 @@ priv fn add_listed(
             search.passed_over += 1
             if entry.kind == .Symlink {
                 let link = "$prefix/${entry.name}"
-                if excludes_directory(search.policies[at].project, link) { continue }
+                if excludes_directory(search.policies[at].project, link) || is_foreign(search, rules, link, true) { continue }
                 count_path(mut search, link)?
                 search.links.push(link)
             }

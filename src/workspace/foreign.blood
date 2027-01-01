@@ -1,0 +1,244 @@
+namespace luve
+
+// Which files are not the user's own: what a package manager installed, and what Git is told to ignore. As in Git, a
+// `.gitignore` only counts in a repository, for what is below it there, and the last rule that fits decides. What Git
+// tracks all the same is left out too, as in ripgrep and the tools built on it, for its index would have to be read.
+
+/// The rules of one `.gitignore`.
+priv struct IgnoreFile {
+    directory: str,
+    rules: Vec<IgnoreRule>,
+    /// In the list that holds this one, the file whose rules count where none of these fits.
+    above: Option<u64>,
+}
+
+@derive(Eq, Show)
+priv struct IgnoreRule {
+    /// For a rule with a `/`, a path below its directory. Otherwise a name, wherever it is.
+    pattern: str,
+    kind: IgnoreKind,
+    /// Whether it takes back what an earlier one ignores.
+    keeps: bool,
+    directories_only: bool,
+}
+
+@derive(Copy, Eq, Show)
+priv enum IgnoreKind {
+    Name,
+    /// `*` and then the pattern.
+    Ending,
+    Wildcards,
+    Path,
+}
+
+priv fn parse_gitignore(text: [u8]) -> Vec<IgnoreRule> {
+    let rules: Vec<IgnoreRule> = []
+    let source = std.text.from_utf8_lossy(text)
+    if source.starts_with("\u{FEFF}") { source = source[3..].clone() }
+    for line in source.split("\n") {
+        if ignore_rule(line) is .Some(rule) { rules.push(rule) }
+    }
+    rules
+}
+
+priv fn ignore_rule(line: str) -> Option<IgnoreRule> {
+    let end = line.len()
+    if end > 0 && line.byte(end - 1) == '\r' { end -= 1 }
+    while end > 0 && line.byte(end - 1) == ' ' && !(end > 1 && line.byte(end - 2) == '\\') { end -= 1 }
+    let start: u64 = 0
+    if end == 0 || line.byte(0) == '#' { return .None }
+    let keeps = line.byte(0) == '!'
+    if keeps { start = 1 }
+    let directories_only = end > start && line.byte(end - 1) == '/'
+    if directories_only { end -= 1 }
+    if start >= end || end - start > MAX_GLOB_BYTES { return .None }
+    let pattern = line[start..end].clone()
+    if !pattern.contains("/") {
+        let plain = !has_wildcard(pattern)
+        let kind = if plain { IgnoreKind.Name } else if pattern.byte(0) == '*' && !has_wildcard(pattern[1..]) { IgnoreKind.Ending } else { IgnoreKind.Wildcards }
+        return .Some(IgnoreRule { pattern: if kind == .Ending { pattern[1..].clone() } else { pattern }, kind, keeps, directories_only })
+    }
+    if pattern.byte(0) == '/' { pattern = pattern[1..].clone() }
+    // No path has an empty name in it.
+    if pattern.is_empty() || pattern.byte(0) == '/' || pattern.ends_with("/") || pattern.contains("//") { return .None }
+    while pattern.contains("***") { pattern = pattern.replace("***", "**") }
+    // What is in the directory, and not the directory itself.
+    if pattern == "**" || pattern.ends_with("/**") { pattern.push("/*") }
+    .Some(IgnoreRule { pattern, kind: .Path, keeps, directories_only })
+}
+
+priv fn has_wildcard(pattern: str) -> bool {
+    for i in 0..pattern.len() { if pattern.byte(i) is '*' | '?' | '[' | '\\' { return true } }
+    false
+}
+
+/// What the rules in `files`, from the one at `from` on, say of the file or directory at `path`.
+priv fn is_git_ignored(files: [IgnoreFile], from: Option<u64>, path: str, is_directory: bool) -> bool {
+    let slash = std.bytes.rfind_byte(path, '/') ?? return false
+    let next = from
+    while next is .Some(at) {
+        let file: view IgnoreFile = files[at]
+        let left = file.rules.len()
+        while left > 0 {
+            left -= 1
+            let rule: view IgnoreRule = file.rules[left]
+            if rule.directories_only && !is_directory { continue }
+            let fits = match rule.kind {
+                .Name => path[slash + 1..] == rule.pattern,
+                .Ending => path.len() - slash - 1 >= rule.pattern.len() && path.ends_with(rule.pattern),
+                .Wildcards => glob_segment_matches(rule.pattern, 0, rule.pattern.len(), path, slash + 1, path.len()),
+                .Path => glob_matches(rule.pattern, path_below(file.directory, path), false),
+            }
+            if fits { return !rule.keeps }
+        }
+        next = file.above
+    }
+    false
+}
+
+/// A name that no rule is likely to be about, for what is said of all in a directory.
+priv const ANY_NAME: str = "\x01"
+
+/// Whether all that is in `directory` is ignored, by itself or one after the other.
+priv fn ignores_whole(files: [IgnoreFile], from: Option<u64>, directory: str) -> bool {
+    is_git_ignored(files, from, directory, true) || is_git_ignored(files, from, child_path(directory, ANY_NAME), false)
+}
+
+/// Adds the rules of the `.gitignore` in `directory`, and gives where a search goes on from there.
+priv fn add_ignore_file(mut files: Vec<IgnoreFile>, directory: str, above: Option<u64>) -> Option<u64>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let rules = gitignore_rules(child_path(directory, ".gitignore"))
+    if rules.is_empty() { return above }
+    files.push(IgnoreFile { directory: directory.clone(), rules, above })
+    .Some(files.len() - 1)
+}
+
+/// None if the file cannot be read, as then nobody says what to leave out.
+priv fn gitignore_rules(path: str) -> Vec<IgnoreRule> needs { std.sys.Fs, ConfigFiles } {
+    use_contents(path)
+    let opened = (try open_path(path, .ReadNonBlock)).ok() ?? .None
+    let .Some(fd) = move opened else { return [] }
+    defer std.sys.Fs.close_quiet(move fd)
+    if fd_kind(fd) != .Some(.File) { return [] }
+    let .Ok(text) = try read_config(fd) else { return [] }
+    parse_gitignore(text)
+}
+
+/// How a search tells in a directory what is the user's own.
+@derive(Copy)
+priv struct OwnRules {
+    /// The rules of Git that count there, in `SourceSearch.ignore_files`.
+    ignores: Option<u64> = .None,
+    /// Whether a `.gitignore` there counts.
+    in_repository: bool = false,
+    /// Whether folders of packages are left out.
+    skips_packages: bool = true,
+    /// The place around it in `SourceSearch.named`, where no rule counts.
+    named: Option<u64> = .None,
+}
+
+/// The rules for `directory`, which a search starts at, so that it is looked at whoever it belongs to. Adds those of Git
+/// from the directories above it.
+priv fn rules_above(mut files: Vec<IgnoreFile>, root: str, directory: str) -> OwnRules needs { std.sys.Fs, ConfigFiles } {
+    let found = OwnRules {}
+    if directory != root { found.skips_packages = !in_package_folder(path_below(root, directory)) }
+    let around: Vec<str> = []
+    let at = directory.clone()
+    while !found.in_repository {
+        if (try std.sys.Fs.lstat(child_path(at, ".git"))).is_ok() {
+            found.in_repository = true
+            continue
+        }
+        let .Ok(above) = try std.path.parent(at) else { return found }
+        if above == at { return found }
+        around.push(above.clone())
+        at = above
+    }
+    while around.try_pop() is .Some(above) {
+        found.ignores = add_ignore_file(mut files, above, found.ignores)
+        let next: view str = if around.is_empty() { directory } else { around[around.len() - 1] }
+        if is_git_ignored(files, found.ignores, next, true) { return OwnRules { skips_packages: found.skips_packages } }
+    }
+    if is_git_ignored(files, found.ignores, child_path(directory, ANY_NAME), false) { return OwnRules { skips_packages: found.skips_packages } }
+    found
+}
+
+priv fn in_package_folder(path: str) -> bool { path.split("/").any({ name => is_package_folder(name) }) }
+
+/// A file or directory that is not the user's own, but that the settings name.
+priv struct NamedPlace {
+    path: str,
+    /// Whether all beside it is not the user's own either, so that the name of the directory around it will do.
+    with_siblings: bool,
+}
+
+/// Whether the settings say by name to look at `place`: a pattern of `include` that only has wildcards there does not.
+/// With `file`, which is `place` or below it, whether such a pattern has that.
+priv fn is_brought_back(project: ProjectSettings, place: NamedPlace, file: Option<str>) -> bool {
+    let left = project.layers.len()
+    while left > 0 {
+        left -= 1
+        let layer: view ProjectLayer = project.layers[left]
+        let .Some(patterns) = layer.file.settings.include else { continue }
+        if !is_below(place.path, layer.directory) { return false }
+        let path = path_below(layer.directory, place.path).clone()
+        for pattern in patterns {
+            if !names_place(pattern, path, place.with_siblings) { continue }
+            let .Some(wanted) = file else { return true }
+            if glob_matches(pattern, path_below(layer.directory, wanted)) { return true }
+        }
+        return false
+    }
+    false
+}
+
+/// Whether the start of `pattern` up to a name without wildcards leads to `place`, or `with_siblings` to what is around it.
+priv fn names_place(pattern: str, place: str, with_siblings: bool) -> bool {
+    let above = if std.bytes.rfind_byte(place, '/') is .Some(slash) { place[..slash].clone() } else { "" }
+    let from = glob_start(pattern)
+    while from < pattern.len() {
+        let end = glob_segment_end(pattern, from)
+        if end > from && !has_wildcard(pattern[from..end]) {
+            let start = pattern[..end].clone()
+            if glob_matches(start, place) && (with_siblings || above.is_empty() || !glob_matches(start, above)) { return true }
+        }
+        from = end + 1
+    }
+    false
+}
+
+/// Whether the file or directory at `path` is the user's own by `rules`, and not in a place that the settings name.
+priv fn is_foreign(search: SourceSearch, rules: OwnRules, path: str, is_directory: bool) -> bool {
+    if is_directory && rules.skips_packages && is_always_installed(path) { return true }
+    rules.ignores.is_some() && is_git_ignored(search.ignore_files, rules.ignores, path, is_directory)
+}
+
+/// Where `search.named` has `path`, if the settings in `project` name it. Otherwise it counts as left out. It is not the
+/// user's own, and in a directory with `rules`.
+priv fn foreign_place(mut search: SourceSearch, project: ProjectSettings, rules: OwnRules, path: str, is_directory: bool) -> Option<u64> {
+    let sibling = "${path[..(std.bytes.rfind_byte(path, '/') ?? 0)]}/$ANY_NAME"
+    let place = NamedPlace { path: path.clone(), with_siblings: is_git_ignored(search.ignore_files, rules.ignores, sibling, is_directory) }
+    if is_brought_back(project, place, if is_directory { .None } else { .Some(path.clone()) }) {
+        search.named.push(place)
+        return .Some(search.named.len() - 1)
+    }
+    search.foreign += 1
+    .None
+}
+
+/// The rules in a directory that holds `entries`, where `above` are those of the one around it.
+priv fn rules_in(mut files: Vec<IgnoreFile>, above: OwnRules, directory: str, entries: [std.sys.DirEntry]) -> OwnRules
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let rules = above
+    // A repository in another one has only its own rules.
+    if entries.any({ entry => entry.name == ".git" }) {
+        rules.in_repository = true
+        rules.ignores = .None
+    }
+    if rules.in_repository && entries.any({ entry => entry.name == ".gitignore" }) {
+        rules.ignores = add_ignore_file(mut files, directory, rules.ignores)
+    }
+    rules
+}
