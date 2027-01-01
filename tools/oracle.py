@@ -7,9 +7,10 @@
 A seed gives files that require each other, and edits: typing, pasting, deleting, commenting out, renaming, moving,
 changing types, unfinished syntax, undoing, saving, closing, removing files. With --git, half of the seeds replay a
 commit of that clone of the project. Each answer after an edit must equal that of a new server with the same text,
-asked in another order, and diagnostics also those of 'luve analyze'. Not compared are the folder, `resultId`,
+asked in another order, and diagnostics also those of 'luve analyze', which must refuse the same files. Not compared are the folder, `resultId`,
 `version`, files without diagnostics, as a removed file gets an empty report, and `unknown-loader` and broken settings,
 which 'analyze' reports once for all files. Of the differences that look alike, one is shrunk. '--first N' starts there.
+In --settings percent of the seeds, settings and type files are also broken, repaired and removed between the edits.
 
 --latency types names into so many files of each size, or into the file with that path. B is from sending a keystroke
 to having the completions for the text after it, and A asks again once its diagnostics were answered. An answer fails
@@ -42,6 +43,17 @@ ASKED = {'completion': 6, 'diagnostic': 5, 'hover': 4, 'definition': 4, 'signatu
          'workspace/symbol': .5, 'workspace/willRenameFiles': .3}
 SETTINGS = ['{}', '{ "environment": "standard" }', '{ "environment": "roblox" }', '{ "exclude": ["src/*/src/Client"] }',
             '{ "diagnostics": { "severity": { "unused-variable": "off", "unknown-global": "warning" } } }']
+# What people have in files that decide how others are checked, whole and broken. None is the text of the project.
+CONFIG_TEXTS = {
+    'luve.jsonc': [None, *SETTINGS, '{', '{ "environment": "robloks" }', '{ "extends": "./none.jsonc" }', '{ "types": { "definitions": ["host.d.luau"] } }',
+                   '{ "types": { "definitions": ["none.d.luau", "host.d.luau"] } }', '{ "roblox": { "sourcemap": { "project": "none.project.json" } } }'],
+    '.luaurc': [None, '{}', '{', '{ "languageMode": "strict" }', '{ "languageMode": "nochek" }', '{ "aliases": { "here": "./", "up": 1 } }',
+                '{ "aliases": { "here": "./" } }', '{ "globals": ["game", "host"], "lint": { "LocalUnused": false } }', '{ "lint": { "Nope": true } }',
+                '{ "languageMode": "strict", "lintErrors": true '],
+    '.config.luau': ['return {}', 'return {', 'return { luau = { languagemode = "strict" } }', 'return { luau = { aliases = { here = "./" } } }',
+                     'return { luau = { languagemode = mode, globals = { "game" } } }', 'local luau = {} return { luau = luau }'],
+    'host.d.luau': ['declare host: { size: number }', 'declare host: {', 'declare host: Missing', 'declare game: any\ntype Item = number'],
+}
 # `analyze` says these once for all files.
 NOTES = ('Modules loaded by name', 'No .luaurc here defines the alias', 'Install your packages')
 WAYS = ['type', 'type', 'paste', 'delete', 'cut', 'comment', 'rename', 'move', 'retype', 'retype', 'break']
@@ -163,14 +175,17 @@ def compare(got, new, ask):
         return ('history', got, want) if got != want or want.startswith(('no answer', 'the server ended')) else None
     answers = [json.loads(got), json.loads(want)]
     # An editor also shows the problems of an open file that the settings exclude.
-    if "This file wasn't checked" not in want and '"exclude"' not in str(new.state.get('luve.jsonc')):
+    if '"exclude"' not in str(new.state.get('luve.jsonc')):
         command = [BINARY, 'analyze', '--output-format', 'json', *([ask[1]] if ask[2] != ALL else [])]
         ran = subprocess.run(command, cwd=new.folder, capture_output=True)
         if ran.returncode not in (0, 1, 2):
             return 'analyze', want, f'it ended with status {ran.returncode}: {ran.stderr.decode()}'
         said = json.loads((ran.stdout or b'{"files": []}').decode().replace(str(new.folder), ''))['files']
+        refused = {file for report in said for file in report.get('unchecked', ())}
+        if ask[2] != ALL and (ask[1] in refused) != ("This file wasn't checked" in want):
+            return 'refused', want, json.dumps(said)
         answers += [{report['path']: report['diagnostics'] for report in said if report['path'].endswith(LUAU if ask[2] == ALL else ask[1])}
-                    ] if not any(report.get('unchecked') for report in said) else []
+                    ] if not refused else []
     for how, *pair in zip(('history', 'analyze'), answers, answers[1:]):
         # An editor gets those of closed configurations apart.
         answer, right = ({file: kept for file, items in each.items() if (kept := [item for item in items if how == 'history' or not (
@@ -240,6 +255,14 @@ def scenario(seed, length):
         texts = {file: TEXTS.get(file, '{}') for file in names}
     state = {file: [None if file not in TEXTS and file == 'luve.jsonc' else file == names[0] or r.random() < .7, text]
                      for file, text in texts.items()}
+    configs = []
+    if r.random() < SETTINGS_SHARE:
+        folders = ['', *(str(each) + '/' for each in [*Path(names[0]).parents][:-1])]
+        configs = sorted({r.choice(folders) + name for name in r.choices([*CONFIG_TEXTS], [3, 3, 2, 0], k=3)} | {'luve.jsonc', 'host.d.luau'})
+        for file in configs:
+            texts[file] = TEXTS.get(file, CONFIG_TEXTS[Path(file).name][1])
+            state.setdefault(file, [False if file in TEXTS else None, texts[file]])
+        names += [file for file in configs if file not in names]
     old = twin = None
     if r.random() < .3:
         old = r.choice([name for name in names if name.endswith(LUAU)])
@@ -253,15 +276,23 @@ def scenario(seed, length):
         elif r.random() < .25:
             way, changed = None, [(file, text) for text in undo[file][-2::-1][:count]]
             undo[file] = undo[file][:max(1, len(undo[file]) - count)]
+        elif configs and r.random() < .3:
+            file = r.choice(configs)
+            if state[file][0] is not None and r.random() < .25:
+                way, changed = None, [(file, None)]
+            else:
+                text = r.choice(CONFIG_TEXTS[Path(file).name])
+                changed = [(file, TEXTS.get(file, '{}') if text is None else text)]
         elif file == 'luve.jsonc' and r.random() < .7:
             changed = [(file, r.choice(SETTINGS))]
         else:
             changed = edits(r, way, {name: undo[name][-1] for name in names}, r.choice(names[1:] or names) if way == 'retype' else file)
         for file, text in changed:
+            removed, text = text is None, state[file][1] if text is None else text
             undo[file] += [text] if way else []
             near = text.count('\n', 0, common(state[file][1], text))
-            step = [['edit', file, text, 'full' if r.random() < .1 else 'lines' if way in ('rename', 'comment') else 'range']]
-            step += [[r.choice(['save', 'close', 'remove']) if state[file][0] else 'open', file]] if r.random() < .08 else []
+            step = [['remove', file]] if removed else [['edit', file, text, 'full' if r.random() < .1 else 'lines' if way in ('rename', 'comment') else 'range']]
+            step += [] if removed else [[r.choice(['save', 'close', 'remove']) if state[file][0] else 'open', file]] if r.random() < .08 else []
             state = after(state, step)
             pair = r.sample([old, twin], 2) if names[-1] == twin and r.random() < .1 else ()
             if pair and state[pair[0]][0] is not None:  # It moves, in place of what may be there.
@@ -380,9 +411,10 @@ def latency(files, counts):
     return any(sample[4] for sample in samples)
 
 
-def prepare(binary, project, clone):
-    global BINARY, PROJECT, CLONE, FILES, CONFIGS, TEXTS, COMMITS, COPIES, TOUCHED
+def prepare(binary, project, clone, share=20):
+    global SETTINGS_SHARE, BINARY, PROJECT, CLONE, FILES, CONFIGS, TEXTS, COMMITS, COPIES, TOUCHED
     BINARY, PROJECT, CLONE, TOUCHED, COPIES = os.path.abspath(binary), Path(project), clone, set(), tempfile.TemporaryDirectory()
+    SETTINGS_SHARE = share / 100
     found = [path for path in sorted(PROJECT.rglob('*')) if path.is_file() and re.fullmatch(r'(?!.*\.d\.).*\.luau?|.luaurc|luve.jsonc', path.name)]
     TEXTS = {str(path.relative_to(PROJECT)): path.read_bytes().decode(errors='replace') for path in found}
     FILES = {Path(file).stem: file for file in TEXTS if file.endswith(LUAU) and len(TEXTS[file]) < SIZES[-1]}
@@ -396,10 +428,10 @@ def prepare(binary, project, clone):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name, default in {'binary': '', 'project': '', '--git': '', '--latency': '', '--counts': '',
-                          '--first': 0, '--seeds': 1000, '--edits': 100, '--jobs': os.cpu_count() // 3}.items():
+                          '--first': 0, '--seeds': 1000, '--edits': 100, '--settings': 20, '--jobs': os.cpu_count() // 3}.items():
         parser.add_argument(name, type=type(default), default=default, help=f'{default} if omitted' if default else None)
     args = parser.parse_args()
-    setup, started, kinds = (args.binary, args.project, args.git), time.monotonic(), {}
+    setup, started, kinds = (args.binary, args.project, args.git, args.settings), time.monotonic(), {}
     if args.latency:
         prepare(*setup)
         files = [] if args.latency.isdigit() else [args.latency]
