@@ -1,0 +1,317 @@
+namespace luve
+
+/// A change on disk: `path` gets `text`, or what is at `from`, or is removed.
+priv struct DiskChange {
+    path: str,
+    text: Option<str> = .None,
+    from: Option<str> = .None,
+}
+
+priv fn apply_change(change: DiskChange) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if change.from is .Some(from) {
+        std.sys.Fs.rename(from, change.path)?
+    } else if change.text is .Some(text) {
+        std.sys.write_text(change.path, text)?
+    } else {
+        std.sys.Fs.remove(change.path)?
+    }
+}
+
+/// What a client shows: the codes in each file that has any problem.
+priv struct ShownReports {
+    ids: Map<str, str> = [],
+    codes: std.BTreeMap<str, str> = std.BTreeMap.new(),
+}
+
+priv fn show_answer(mut shown: ShownReports, out: std.bytes.Bytes) fails { jsonrpc.Error, std.json.Bad } {
+    for report in pulled(out)? {
+        let _ = shown.ids.remove(report.uri)
+        if report.resultId is .Some(id) { shown.ids.insert(report.uri.clone(), id.clone()) }
+        let .Some(items) = report.items else { continue }
+        let _ = shown.codes.remove(report.uri)
+        if !items.is_empty() {
+            shown.codes.insert(report.uri.clone(), std.text.join(["${item.code} ${item.message}" for item in items], ", "))
+        }
+    }
+}
+
+priv fn shown_lines(shown: ShownReports) -> str {
+    let lines: Vec<str> = []
+    shown.codes.for_each { uri, codes => lines.push("$uri $codes") }
+    std.text.join(lines, "\n")
+}
+
+/// Starts a pull with what `shown` holds.
+priv fn begin_pass(mut server: Server, shown: ShownReports) fails { jsonrpc.RpcError } {
+    let held: Vec<str> = []
+    shown.ids.for_each { uri, id => held.push("{\"uri\":\"$uri\",\"value\":\"$id\"}") }
+    start_pull(mut server, .Int(2), std.bytes.of_str("{\"previousResultIds\":[${std.text.join(held, ",")}]}"))?
+}
+
+/// Works on the open pull for at most `steps`, or until it is answered.
+priv fn continue_pass(mut server: Server, mut shown: ShownReports, mut out: std.bytes.Bytes, steps: u64) -> bool
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, ConfigFiles }
+    fails { jsonrpc.Error, std.json.Bad }
+{
+    for _ in 0..steps {
+        let .Some(pull) = server.reports.pull else { break }
+        // With nothing new to tell, the answer waits for its time.
+        if pull.stage == .Parked { std.sys.Clock.Test.advance(std.time.millis(MAX_HOLD_MS.to_i64())) }
+        advance_pull(mut server, mut out, { => false })
+    }
+    if server.reports.pull.is_some() { return false }
+    if !out.is_empty() { show_answer(mut shown, out)? }
+    out.clear()
+    true
+}
+
+priv const LABELS: str = "--!strict\nlocal _label: string = require('./Mid').value"
+priv const NAMES: str = r#"return { value = "x" }"#
+priv const NUMBERS: str = "return { value = 1 }"
+
+priv const DIRECT: str = "return require('./Api')"
+priv const GLOBAL: str = "return { value = given }"
+
+priv fn mapped_modules(api: str) -> str {
+    r#"{"name":"w","className":"Folder","children":[{"name":"Mid","className":"ModuleScript","filePaths":["Mid.luau"]},{"name":"Api","className":"ModuleScript","filePaths":["API"]}]}"#
+        .replace("API", api)
+}
+
+/// Each is a name, the files beside `One` and `Two`, which use `Mid`, and a change. It decides what is
+/// wrong with `One` and `Two`, without a change to them or to `Mid`.
+priv fn disk_changes() -> Vec<(str, Vec<(str, str)>, Vec<DiskChange>)> {
+    let definitions = r#"{"types":{"definitions":["names.d.luau"]}}"#
+    let project = r#"{"name":"w","tree":{"$className":"Folder","Mid":{"$path":"Mid.luau"},"Api":{"$path":"Names.luau"}}}"#
+    [
+        ("changed", [("/w/Mid.luau", DIRECT), ("/w/Api.luau", NAMES)], [DiskChange { path: "/w/Api.luau", text: .Some(NUMBERS) }]),
+        ("created", [("/w/Mid.luau", DIRECT)], [DiskChange { path: "/w/Api.luau", text: .Some(NUMBERS) }]),
+        ("deleted", [("/w/Mid.luau", DIRECT), ("/w/Api.luau", NUMBERS)], [DiskChange { path: "/w/Api.luau" }]),
+        (
+            "moved", [("/w/Mid.luau", DIRECT), ("/w/Api.luau", NAMES), ("/w/Next.luau", NUMBERS)],
+            [DiskChange { path: "/w/Last.luau", from: .Some("/w/Api.luau") }, DiskChange { path: "/w/Api.luau", from: .Some("/w/Next.luau") }],
+        ),
+        (
+            "settings",
+            [
+                ("/w/luve.jsonc", definitions.clone()), ("/w/names.d.luau", "declare given: string"), ("/w/numbers.d.luau", "declare given: number"),
+                ("/w/Mid.luau", GLOBAL),
+            ],
+            [DiskChange { path: "/w/luve.jsonc", text: .Some(definitions.replace("names", "numbers")) }],
+        ),
+        (
+            "definitions",
+            [("/w/luve.jsonc", definitions.clone()), ("/w/names.d.luau", "declare given: string"), ("/w/Mid.luau", GLOBAL)],
+            [DiskChange { path: "/w/names.d.luau", text: .Some("declare given: number") }],
+        ),
+        (
+            "settings of a module",
+            [
+                ("/w/lib/luve.jsonc", definitions.replace("names", "../names")), ("/w/names.d.luau", "declare given: string"),
+                ("/w/numbers.d.luau", "declare given: number"), ("/w/lib/Api.luau", GLOBAL), ("/w/Mid.luau", "return require('./lib/Api')"),
+            ],
+            [DiskChange { path: "/w/lib/luve.jsonc", text: .Some(definitions.replace("names", "../numbers")) }],
+        ),
+        (
+            "alias",
+            [
+                ("/w/.luaurc", r#"{"aliases":{"api":"./Names"}}"#), ("/w/Names.luau", NAMES), ("/w/Numbers.luau", NUMBERS),
+                ("/w/Mid.luau", "return require('@api')"),
+            ],
+            [DiskChange { path: "/w/.luaurc", text: .Some(r#"{"aliases":{"api":"./Numbers"}}"#) }],
+        ),
+        (
+            "sourcemap",
+            [
+                ("/w/sourcemap.json", mapped_modules("Names.luau")), ("/w/Names.luau", NAMES), ("/w/Numbers.luau", NUMBERS),
+                ("/w/Mid.luau", "return require(script.Parent.Api)"),
+            ],
+            [DiskChange { path: "/w/sourcemap.json", text: .Some(mapped_modules("Numbers.luau")) }],
+        ),
+        (
+            "project",
+            [
+                ("/w/default.project.json", project.clone()), ("/w/Names.luau", NAMES), ("/w/Numbers.luau", NUMBERS),
+                ("/w/Mid.luau", "return require(script.Parent.Api)"),
+            ],
+            [DiskChange { path: "/w/default.project.json", text: .Some(project.replace("Names", "Numbers")) }],
+        ),
+    ]
+}
+
+/// What a server that starts now shows.
+priv fn fresh_reports(open: [(str, str)]) -> str
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, ConfigFiles }
+    fails { std.sys.IoError, std.NotFound, jsonrpc.Error, jsonrpc.RpcError, std.json.Bad }
+{
+    let server = searched_server([], [])?
+    server.client.pull_diagnostics = true
+    for (uri, text) in open { insert_document(mut server.project.documents, uri.clone(), 1, text.clone()) }
+    let shown = ShownReports {}
+    let out = std.bytes.Bytes.new()
+    begin_pass(mut server, shown)?
+    assert continue_pass(mut server, mut shown, mut out, std.u64.MAX)?
+    shown_lines(shown)
+}
+
+test "a change on disk at any point of a pass is in the next answer, without an event" {
+    for (name, files, changes) in disk_changes() {
+        let over = false
+        for steps in 0..32 {
+            if over { break }
+            provide { std.sys.Random.Fixed, std.sys.Clock.Test, std.sys.MemFs, ConfigFiles.Memory } {
+                let memory = new_project_memory()
+                defer std.sync.Shared.release_mutex(move memory)
+                let all: Vec<(str, str)> = [("/w/One.luau", LABELS.clone()), ("/w/Two.luau", LABELS.clone())]
+                for file in files { all.push(file.clone()) }
+                let server = searched_server(all, [])?
+                server.client.pull_diagnostics = true
+                let before = fresh_reports([])?
+                let shown = ShownReports {}
+                provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+                    let out = std.bytes.Bytes.new()
+                    start_epoch()
+                    begin_pass(mut server, shown)?
+                    over = continue_pass(mut server, mut shown, mut out, steps)?
+                    for change in changes { apply_change(change)? }
+                    if !over { assert continue_pass(mut server, mut shown, mut out, std.u64.MAX)? }
+                    start_epoch()
+                    begin_pass(mut server, shown)?
+                    assert continue_pass(mut server, mut shown, mut out, std.u64.MAX)?
+                }
+                let after = fresh_reports([])?
+                assert "$name: $before" != "$name: $after"
+                assert "$name after $steps steps: ${shown_lines(shown)}" == "$name after $steps steps: $after"
+            }
+        }
+    }
+}
+
+test "an edit at any point of a pass is in the next answer, even if one read brings both" {
+    let definitions = r#"{"types":{"definitions":["names.d.luau"]}}"#
+    let cases: Vec<(str, Vec<(str, str)>, str, str)> = [
+        ("module", [("/w/Mid.luau", DIRECT), ("/w/Api.luau", NAMES)], "/w/Api.luau", NUMBERS),
+        ("definitions", [("/w/luve.jsonc", definitions), ("/w/names.d.luau", "declare given: string"), ("/w/Mid.luau", GLOBAL)],
+            "/w/names.d.luau", "declare given: number"),
+    ]
+    for (name, files, path, text) in cases {
+        for together in [false, true] {
+            let over = false
+            for steps in 0..32 {
+                if over { break }
+                provide { std.sys.Random.Fixed, std.sys.Clock.Test, std.sys.MemFs, ConfigFiles.Memory } {
+                    let memory = new_project_memory()
+                    defer std.sync.Shared.release_mutex(move memory)
+                    let all: Vec<(str, str)> = [("/w/One.luau", LABELS.clone()), ("/w/Two.luau", LABELS.clone())]
+                    for file in files { all.push(file.clone()) }
+                    let server = searched_server(all, [path.clone()])?
+                    server.client.pull_diagnostics = true
+                    let shown = ShownReports {}
+                    provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+                        let out = std.bytes.Bytes.new()
+                        start_epoch()
+                        begin_pass(mut server, shown)?
+                        over = continue_pass(mut server, mut shown, mut out, steps)?
+                        if !together { start_epoch() }
+                        let edit = did_change("file://$path", 2, text)
+                        assert handle_message(std.bytes.of_str(edit), mut server, mut out).is_none()
+                        if !over { assert continue_pass(mut server, mut shown, mut out, std.u64.MAX)? }
+                        if !together { start_epoch() }
+                        begin_pass(mut server, shown)?
+                        assert continue_pass(mut server, mut shown, mut out, std.u64.MAX)?
+                    }
+                    let after = fresh_reports([("file://$path", text.clone())])?
+                    assert after.contains("type-mismatch")
+                    assert "$name after $steps steps: ${shown_lines(shown)}" == "$name after $steps steps: $after"
+                }
+            }
+        }
+    }
+}
+
+test "a pass uses nothing that an earlier message of the same read found" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, std.sys.MemFs, ConfigFiles.Memory } {
+        let memory = new_project_memory()
+        defer std.sync.Shared.release_mutex(move memory)
+        let server = searched_server(
+            [
+                ("/w/luve.jsonc", STUDIO_SETTINGS.clone()), ("/w/One.luau", LABELS.clone()), ("/w/Two.luau", LABELS.clone()),
+                ("/w/Mid.luau", "return { value = game:GetService('ReplicatedStorage').FromStudio }"),
+            ],
+            [],
+        )?
+        server.project.roots = ["/w"]
+        server.client.pull_diagnostics = true
+        let shown = ShownReports {}
+        let out = std.bytes.Bytes.new()
+        provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+            begin_pass(mut server, shown)?
+            assert continue_pass(mut server, mut shown, mut out, std.u64.MAX)?
+            assert !shown_lines(shown).contains("got 'Folder'")
+            let place = studio_place(studio_json("FromStudio", "Folder", ""))
+            let full = "{\"jsonrpc\":\"2.0\",\"method\":\"$$/plugin/full\",\"params\":$place}"
+            assert handle_message(std.bytes.of_str(full), mut server, mut out).is_none()
+            begin_pass(mut server, shown)?
+            assert continue_pass(mut server, mut shown, mut out, std.u64.MAX)?
+        }
+        assert std.text.split(shown_lines(shown), "got 'Folder'").len() == 3
+    }
+}
+
+test "a pass does not trust what was found without collecting what it looked at" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, std.sys.MemFs, ConfigFiles.Memory } {
+        let memory = new_project_memory()
+        defer std.sync.Shared.release_mutex(move memory)
+        let server = searched_server(
+            [("/w/Mid.luau", DIRECT), ("/w/Api.luau", NAMES), ("/w/One.luau", LABELS.clone()), ("/w/Two.luau", LABELS.clone())], [],
+        )?
+        server.client.pull_diagnostics = true
+        let shown = ShownReports {}
+        let out = std.bytes.Bytes.new()
+        let one = "file:///w/One.luau"
+        provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+            let closed = closed_document(std.bytes.Bytes.from_vec(std.bytes.of_str(LABELS)))
+            let _ = cached_resolution(mut closed, parse_mode(one), false)?
+            let faults: Vec<ModuleFault> = []
+            let _ = resolve_inputs(
+                mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, one, typed_sites(closed), mut faults,
+            )
+            begin_pass(mut server, shown)?
+            assert continue_pass(mut server, mut shown, mut out, std.u64.MAX)?
+            std.sys.write_text("/w/Api.luau", NUMBERS)?
+            start_epoch()
+            begin_pass(mut server, shown)?
+            assert continue_pass(mut server, mut shown, mut out, std.u64.MAX)?
+        }
+        assert shown_lines(shown) == fresh_reports([])?
+    }
+}
+
+test "a file that its own imports lead back to, or to a missing module, is reported as if it was the only one" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, std.sys.MemFs, ConfigFiles.Memory } {
+        let typed = "--!strict\nlocal _label: string = require('./MODULE').value\n"
+        let server = searched_server(
+            [
+                ("/w/Api.luau", NUMBERS), ("/w/Broken.luau", "return { value = require('./Gone') }"),
+                ("/w/Left.luau", "${typed.replace("MODULE", "Right")}return { value = 1 }"),
+                ("/w/Right.luau", "${typed.replace("MODULE", "Left")}return { value = 1 }"),
+                ("/w/UsesApi.luau", typed.replace("MODULE", "Api")), ("/w/UsesApiToo.luau", typed.replace("MODULE", "Api")),
+                ("/w/UsesBroken.luau", typed.replace("MODULE", "Broken")), ("/w/UsesBrokenToo.luau", typed.replace("MODULE", "Broken")),
+                ("/w/UsesLeft.luau", typed.replace("MODULE", "Left")), ("/w/UsesRight.luau", typed.replace("MODULE", "Right")),
+            ],
+            [],
+        )?
+        server.client.pull_diagnostics = true
+        let memory = new_project_memory()
+        defer std.sync.Shared.release_mutex(move memory)
+        let shown = ShownReports {}
+        provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+            let out = std.bytes.Bytes.new()
+            begin_pass(mut server, shown)?
+            assert continue_pass(mut server, mut shown, mut out, std.u64.MAX)?
+        }
+        // Without a memory of the disk nothing is shared between files.
+        let alone = fresh_reports([])?
+        assert shown_lines(shown) == alone
+        assert alone.contains("Left.luau cyclic-require") && alone.contains("UsesApi.luau type-mismatch")
+    }
+}

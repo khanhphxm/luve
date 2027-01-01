@@ -17,8 +17,10 @@ priv struct TypedWorkspace {
     holder: Option<str> = .None,
     held: u64 = 0,
     free: Vec<u32> = [],
-    /// Whether no file, setting or open document changes between requests, as in one run of `analyze`.
-    steady: bool = false,
+    /// Moves whenever the client tells something, whatever it is. See `LinkMoment`.
+    told: u64 = 0,
+    /// As of the last request. `.None` if nothing tells when a file changed.
+    moment: Option<LinkMoment> = .None,
     /// How many entries were released. An index into `entries` means the same until the next one.
     released: u64 = 0,
     /// Requests from this one on still need their modules and profiles. The latest one always does.
@@ -62,32 +64,35 @@ priv struct TypedModule {
     /// The last request of an open document that needed the module.
     held: u64 = 0,
     profile: ProfileId = ProfileId {},
-    /// In a steady workspace, the modules that its imports load, as of when `released` was this.
+    /// The modules that its imports load. See `links_settled`.
     links: Option<ModuleLinks> = .None,
 }
 
 priv struct ModuleLinks {
     deps: Vec<Option<u32>>,
+    /// When they were found, and what `TypedWorkspace.released` was then.
+    moment: LinkMoment,
     released: u64,
-    /// What was looked at to learn this, if `begin_watch` had to know. Settings are not in it: when one
-    /// changes, a cache drops all its reports.
+    /// What was looked at to learn this, if `begin_watch` had to know.
     seen: Vec<u32>,
 }
 
 /// Keeps what `graph` found about each module that could be used.
 priv fn settle_links(mut typed: TypedWorkspace, graph: InputGraph) {
+    let .Some(moment) = typed.moment else { return }
     for index in graph.nodes.keys_view() {
         if links_settled(typed, index) { continue }
         let .Some(node) = graph.nodes.get_view(index) else { assert false }
         if node.fault.is_some() { continue }
-        typed.entries[index.to_u64()].links = .Some(ModuleLinks { deps: node.deps.clone(), released: typed.released, seen: node.seen.clone() })
+        typed.entries[index.to_u64()].links = .Some(ModuleLinks { deps: node.deps.clone(), moment, released: typed.released, seen: node.seen.clone() })
     }
 }
 
-/// Whether what the module at `index` imports, and all else about it, is known for good.
+/// Whether what the module at `index` imports, and all else about it, was found at this moment.
 priv fn links_settled(typed: TypedWorkspace, index: u32) -> bool {
     let entry: view TypedModule = typed.entries[index.to_u64()]
     entry.stamp.is_some() && entry.links is .Some(links) && links.released == typed.released
+        && typed.moment == .Some(links.moment)
 }
 
 /// All that the importers of a module take from it.
@@ -181,8 +186,9 @@ priv fn type_settings(
     uri: str,
 ) -> TypeSettings needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
     typed.request += 1
+    typed.moment = link_moment(typed.told)
     // A document without a path is in no project, and gets the standard environment.
-    let profile = profile_for(mut typed.environments, mut maps, documents, roots, document.path ?? "", typed.request)
+    let profile = profile_for(mut typed.environments, mut maps, documents, roots, document.path ?? "", typed.request, typed.moment)
     let options = diagnostic_options(documents, roots, document)
     let mode = if !document.tree.errors.is_empty() || parse_mode(uri) == .Definition {
         CheckMode.Nocheck
@@ -480,17 +486,22 @@ priv fn resolve_until(
 ) -> Vec<Option<u32>> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
     hold_interfaces(mut typed, documents, uri)
     if sites.is_empty() { return [] }
+    typed.moment = link_moment(typed.told)
     let graph = input_graph(mut typed, mut maps, roots, documents, uri, sites)
     // Modules in the same directory are below the same configurations.
-    let declared: Map<str, DiagnosticOptions> = []
-    for index in graph.nodes.keys_view() {
+    let declared: Map<str, (DiagnosticOptions, Vec<u32>)> = []
+    for place in 0..graph.nodes.len() {
+        let index = graph.nodes.keys_view()[place]
         let at = index.to_u64()
         if links_settled(typed, index) && use_profile(mut typed.environments, typed.entries[at].profile, typed.request) {
             if typed.held == typed.request { typed.entries[at].held = typed.held }
             continue
         }
         let path = typed.entries[at].path.clone()
-        let selected = profile_for(mut typed.environments, mut maps, documents, roots, path, typed.request)
+        let seen: Vec<u32> = []
+        let watch = begin_watch()
+        let selected = profile_for(mut typed.environments, mut maps, documents, roots, path, typed.request, typed.moment)
+        end_watch(watch, mut seen)
         if typed.entries[at].profile != selected {
             typed.entries[at].profile = selected
             typed.entries[at].stamp = .None
@@ -498,14 +509,20 @@ priv fn resolve_until(
         let directory = std.path.parent(path) ?? "/"
         if !declared.contains(directory) {
             // What a module gives does not depend on its mode, so there is none to look for.
-            let found = configured_options(documents, roots, path, .Some(.Nocheck))
-            declared.insert(directory.clone(), move found)
+            let looks: Vec<u32> = []
+            let options_watch = begin_watch()
+            let options = configured_options(documents, roots, path, .Some(.Nocheck))
+            end_watch(options_watch, mut looks)
+            declared.insert(directory.clone(), (options, looks))
         }
-        let .Some(options) = declared.get_view(directory) else { assert false }
-        typed.entries[at].doubt = options.doubt.clone()
+        let .Some(known) = declared.get_view(directory) else { assert false }
+        seen.append_copy(known.1)
+        let nodes = graph.nodes.values_view_mut()
+        nodes[place].seen.append_copy(seen)
+        typed.entries[at].doubt = known.0.doubt.clone()
         if typed.held == typed.request { typed.entries[at].held = typed.held }
-        if typed.entries[at].globals != options.globals {
-            typed.entries[at].globals = options.globals.clone()
+        if typed.entries[at].globals != known.0.globals {
+            typed.entries[at].globals = known.0.globals.clone()
             typed.entries[at].stamp = .None
         }
     }
@@ -541,7 +558,7 @@ priv fn resolve_until(
             }
         }
     }
-    if typed.steady { settle_links(mut typed, graph) }
+    settle_links(mut typed, graph)
     faults = module_faults(graph, typed, sites)
     // An active document may itself belong to the cycle. Use the same visible inputs
     // here as when producing its interface, independent of which member was opened first.
