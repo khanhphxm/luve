@@ -1,0 +1,482 @@
+namespace luve
+
+/// The most lines of a message about what was left alone. The rest is counted.
+priv const MAX_MOVE_NOTES: u64 = 10
+
+/// Something about a move that the user has to look at.
+priv struct MoveNote {
+    /// By where the file will be.
+    path: str,
+    /// From 1, or 0 for the file itself.
+    line: u32 = 0,
+    reason: str,
+}
+
+priv struct MovedFile {
+    uri: str,
+    path: str,
+    /// `.None` for an open document.
+    closed: Option<Document>,
+    calls: Vec<MovedCall>,
+}
+
+/// The edits to one file.
+priv struct MovedEdits {
+    uri: str,
+    version: Option<i32>,
+    edits: Vec<(Range, str)>,
+}
+
+/// What a client asks for before it moves files.
+priv struct MoveJob {
+    moves: Vec<PathMove>,
+    /// Every Luau file of the project.
+    uris: Vec<str>,
+    /// The same on disk, sorted.
+    sources: Vec<str>,
+    configs: Vec<str>,
+    projects: Vec<RojoFolder>,
+    targets: MovedTargets = MovedTargets {},
+    next: u64 = 0,
+    /// Those that load something that moves, or that move themselves.
+    files: Vec<MovedFile> = [],
+    /// Each source map that they have a place in, and its root.
+    maps: Vec<(str, MapLocation)> = [],
+    /// Whether a symbolic link moves. Then what loads a module by way of it cannot be told from the module.
+    has_links: bool = false,
+    notes: Vec<MoveNote> = [],
+}
+
+/// What a client has to ask about before it moves it. A configuration that moves on its own is not among these: that
+/// changes on purpose what the files around it mean.
+priv fn write_move_filters(mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("filters")
+    w.begin_array()
+    for (glob, kind) in [("**/*.{luau,lua}", "file"), ("**", "folder")] {
+        w.begin_object()
+        w.field_str("scheme", "file")
+        w.key("pattern")
+        w.begin_object()
+        w.field_str("glob", glob)
+        w.field_str("matches", kind)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// The moves that `params` of `workspace/willRenameFiles` name, as far as they are in the project.
+priv fn read_moves(roots: [str], params: [u8]) -> Vec<PathMove> needs { std.sys.Fs } fails { std.json.Bad } {
+    let moves: Vec<PathMove> = []
+    let files = std.json.Cursor.new(params).field("files")?
+    while files.next_elem()? is .Some(file) {
+        let .Some(from) = entry_path(roots, file.field("oldUri")?.as_str()?) else { continue }
+        let .Some(to) = entry_path(roots, file.field("newUri")?.as_str()?) else { continue }
+        if from == to || enclosing_root(roots, from).is_none() || roots.any({ root => root == from }) { continue }
+        let item = PathMove { from, to }
+        if !moves.contains(item) { moves.push(item) }
+    }
+    moves
+}
+
+/// The path of a file or folder, which may be a link itself. Outside the project it stays as it is.
+priv fn entry_path(roots: [str], uri: str) -> Option<str> needs { std.sys.Fs } {
+    let path = file_path(uri)?
+    let folder = std.path.parent(path) ?? return .None
+    let inside = workspace_path(roots, folder) ?? folder
+    .Some(child_path(inside, std.path.file_name_view(path)?))
+}
+
+priv fn start_moves(mut server: Server, params: [u8]) -> MoveJob needs { std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let roots = server.project.roots.clone()
+    let moves = read_moves(roots, params) catch { _ => fail jsonrpc.RpcError.invalid_params("invalid willRenameFiles params") }
+    moves.retain() { item => preferences_for(server, file_uri(item.from)).move_requires }
+    let job = MoveJob { moves: move moves, uris: [], sources: [], configs: [], projects: [] }
+    leave_taken(mut job)
+    if job.moves.is_empty() { return job }
+    for item in job.moves { if disk_entry(item.from) is .Link { job.has_links = true } }
+    let at = list_sources(mut server.project, false, false) catch {
+        ConfigError.Limit => fail jsonrpc.RpcError.new(REQUEST_FAILED, "the project has too many files to update requires in"),
+        _ => fail jsonrpc.RpcError.new(REQUEST_FAILED, "a workspace folder cannot be read, so requires are not updated"),
+    }
+    let KnownSources { paths, unread: passed, configs, rojo, .. } = server.project.listings[at].clone()
+    // What the settings leave out is known to hold nothing that matters.
+    let heeded: Option<u64> = if passed.is_empty() { .None } else { try list_sources(mut server.project, true, true) }
+    let documents: view std.SecureMap<str, Document> = server.project.documents
+    for unread in passed {
+        if heeded is .Some(other) && !server.project.listings[other].unread.contains(unread) { continue }
+        // The shown name of what is not UTF-8 is no path, so nothing says where that will be.
+        let reason = if unread.is_unnamed { "its name is not UTF-8, so luve cannot check the requires in it" } else { "it cannot be read, so the requires in it are not checked" }
+        job.notes.push(MoveNote { path: if unread.is_unnamed { unread.path.clone() } else { new_place(job.moves, unread.path) }, reason })
+    }
+    job.sources = paths
+    job.configs = configs
+    for source in job.sources {
+        match file_overlay(documents, source) {
+            .Open(uri) => job.uris.push(uri),
+            .Absent => job.uris.push(file_uri(source)),
+            .Unavailable => job.notes.push(MoveNote { path: new_place(job.moves, source), reason: "the editor and luve disagree about its text, so its requires are not checked" }),
+        }
+    }
+    for i in 0..documents.len() {
+        let .Some(path) = documents.values_view()[i].path else { continue }
+        if !source_file_name(path) || !documents.values_view()[i].synced || job.uris.contains(documents.keys_view()[i]) { continue }
+        if workspace_path(roots, path).is_some() && disk_entry(path) is .Absent { job.uris.push(documents.keys_view()[i].clone()) }
+    }
+    let pending: Vec<str> = []
+    for folder in rojo.items_view() {
+        for name in DEFAULT_ROJO_PROJECTS { pending.push(child_path(folder, name)) }
+    }
+    for item in job.moves {
+        let root = roots[enclosing_root(roots, item.from) ?? continue]
+        let location: Option<Option<MapLocation>> = try map_location(documents, root, item.from)
+        if location is .Some(.Some(known)) && known.project is .Some(project) { pending.push(project.clone()) }
+    }
+    while pending.try_pop() is .Some(file) {
+        if job.projects.any({ known => known.file == file }) { continue }
+        let root = roots[enclosing_root(roots, file) ?? continue]
+        let .Some(project) = rojo_folder(documents, root, file) else { continue }
+        for target in project.targets { if rojo_project_name(target) { pending.push(project_path(project.directory, target)) } }
+        job.projects.push(project)
+    }
+    job.targets = moved_targets(job.moves, job.projects)
+    for (file, target) in job.targets.doubled {
+        job.notes.push(MoveNote { path: new_place(job.moves, file), reason: "it names ${std.path.file_name_view(target) ?? ""}, which moves into another folder that it names, so it has to change by hand" })
+    }
+    job
+}
+
+/// Leaves out the moves to a place where something else stays.
+priv fn leave_taken(mut job: MoveJob) needs { std.sys.Fs } {
+    let at: u64 = 0
+    while at < job.moves.len() {
+        let PathMove { from, to } = job.moves[at].clone()
+        let taken = false
+        for i in 0..job.moves.len() { taken = taken || i != at && job.moves[i].to == to && job.moves[i].from != from }
+        if new_place(job.moves, to) == to && (try std.sys.Fs.stat(to)) is .Ok(there) {
+            // On some disks another spelling is the same file.
+            let same = (try std.sys.Fs.stat(from)) is .Ok(own) && own.file_id().is_some() && own.file_id() == there.file_id()
+            taken = taken || !same
+        }
+        if !taken {
+            at += 1
+            continue
+        }
+        job.notes.push(MoveNote { path: to, reason: "the name is taken, so nothing is changed for ${std.path.file_name_view(from) ?? ""}" })
+        let _ = job.moves.try_remove(at)
+        // Another may have counted on this one.
+        at = 0
+    }
+}
+
+/// Reads one more file. True once there is none.
+priv fn advance_moves(mut job: MoveJob, mut project: Project) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    if job.moves.is_empty() || job.next == job.uris.len() { return true }
+    let uri = job.uris[job.next].clone()
+    job.next += 1
+    let .Some(path) = file_path(uri) else { return false }
+    path = workspace_path(project.roots, path) ?? path
+    let place = new_place(job.moves, path)
+    let closed: Option<Document> = .None
+    if project.documents.get_view_str(uri) is .Some(open) {
+        if !possible_consumer(open.text, .None) { return false }
+        let ready: Option<bool> = try { resolved_document(mut project.documents, uri, parse_mode(uri))?.is_some() }
+        if ready != .Some(true) { return false }
+    } else {
+        if place == path && is_unmoved(job, mut project, uri, path) { return false }
+        let read: Option<Option<Document>> = try listed_document(project.roots, path)
+        let .Some(.Some(document)) = move read else {
+            job.notes.push(MoveNote { path: place, reason: "it cannot be read, so its requires are not checked" })
+            return false
+        }
+        learn_words(document)
+        if !possible_consumer(document.text, .None) { return false }
+        if (try cached_resolution(mut document, parse_mode(uri), true)).is_err() { return false }
+        learn_imports(mut project.uses, document)
+        closed = .Some(move document)
+    }
+    let calls: Vec<MovedCall> = []
+    {
+        let document: view Document = if closed is .Some(own) { own } else { project.documents.get_view_str(uri) ?? return false }
+        find_moved_calls(mut job, document, project.documents, project.roots, mut project.maps, uri, path, mut calls)
+    }
+    if !calls.is_empty() { job.files.push(MovedFile { uri, path, closed: move closed, calls }) }
+    false
+}
+
+/// Whether the closed file at `path` is known to load only what stays where it is, so that it need not be read.
+priv fn is_unmoved(job: MoveJob, mut project: Project, uri: str, path: str) -> bool needs { std.sys.Fs, ConfigFiles } {
+    if !may_have_names(path, ["require"]) { return true }
+    if job.has_links { return false }
+    let .Some(imports) = file_imports(project.uses, path) else { return false }
+    imports.is_whole && imports.sites.all() { site =>
+        loaded_file(mut project.maps, project.roots, project.documents, uri, site.import) is .Some(now) && new_place(job.moves, now) == now
+    }
+}
+
+/// Adds the calls in `document` that load something that moves, and if it moves itself all whose path can be followed.
+priv fn find_moved_calls(
+    mut job: MoveJob, document: Document, documents: std.SecureMap<str, Document>, roots: [str], mut maps: SourcemapCache,
+    uri: str, path: str, mut calls: Vec<MovedCall>,
+) needs { std.sys.Fs, ConfigFiles } {
+    let moves_itself = new_place(job.moves, path) != path
+    let mapped: Option<bool> = .None
+    for (token, argument) in import_calls(document) {
+        if is_written(document, token, .Global) { continue }
+        let .Some(site) = import_site(document, token, argument) else {
+            if mapped.is_none() { mapped = .Some(note_map(mut job, mut maps, documents, roots, path)) }
+            let .Some(folder) = folder_of_computed(maps, roots, documents, uri, document, argument) else { continue }
+            let splits = job.moves.any({ item => item.from == folder || is_below(item.from, folder) }) && new_place(job.moves, folder) == folder
+            if moves_itself || splits || folder.starts_with("#") {
+                calls.push(MovedCall { token, argument, import: .None, wanted: if splits { "" } else { new_place(job.moves, folder) } })
+            }
+            continue
+        }
+        let .Some(now) = loaded_file(mut maps, roots, documents, uri, site.import) else {
+            if site.import is .InstancePath(steps) && may_lead_to_moved(job.moves, path, steps) {
+                if mapped.is_none() { mapped = .Some(note_map(mut job, mut maps, documents, roots, path)) }
+                if mapped == .Some(false) { note_call(mut job, document, path, token, .Unmapped) }
+            }
+            if site.import is .Path(name) && module_name_in(site.import).is_some() {
+                let import = Import.Path("./$name")
+                let .Some(beside) = loaded_file(mut maps, roots, documents, uri, import) else { continue }
+                let wanted = new_place(job.moves, beside)
+                if moves_itself || wanted != beside { calls.push(MovedCall { token, argument, import: .Some(import), wanted, assumed: true }) }
+            }
+            continue
+        }
+        let wanted = new_place(job.moves, now)
+        if !moves_itself && wanted == now && !job.has_links { continue }
+        if mapped.is_none() { mapped = .Some(note_map(mut job, mut maps, documents, roots, path)) }
+        calls.push(MovedCall { token, argument, import: .Some(site.import.clone()), wanted, climbs: climbs_too_far(maps, roots, documents, site.import, path, now), names_holder: names_holding_folder(site.import, path, now) })
+    }
+}
+
+/// Whether a source map has a place for the file at `path`. Keeps that map in `job`.
+priv fn note_map(mut job: MoveJob, mut maps: SourcemapCache, documents: std.SecureMap<str, Document>, roots: [str], path: str) -> bool
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let root = roots[enclosing_root(roots, path) ?? return false]
+    let .Ok(.Some(location)) = try map_location(documents, root, path) else { return false }
+    let known: Option<bool> = try { current_map(mut maps, documents, root, location, false)?.is_some() }
+    if known != .Some(true) { return false }
+    if !job.maps.any({ known => known.0 == root && same_location(known.1, location) }) { job.maps.push((root.clone(), location)) }
+    place_on_map(maps, roots, documents, path).is_some()
+}
+
+/// Whether an instance that no source map knows could be one that moves, going by its name, or is looked for from a
+/// file that moves on its own.
+priv fn may_lead_to_moved(moves: [PathMove], path: str, steps: [InstanceStep]) -> bool {
+    moves.any() { item =>
+        let name = if stands_for_folder(item.from) { (std.path.file_name_view(std.path.parent(item.from) ?? "/") ?? "").to_owned() } else { script_at(item.from).0 }
+        item.from == path || steps.any({ step => step is .Child(child) && child == name })
+    }
+}
+
+priv fn note_call(mut job: MoveJob, document: Document, path: str, token: u32, fault: MoveFault) {
+    let start = document.tokens[token.to_u64()].start
+    let line = std.slice.partition_point(document.line_starts, { at => at <= start }).to_u32()
+    job.notes.push(MoveNote { path: new_place(job.moves, path), line, reason: match fault {
+        .Computed => "the path is computed",
+        .Unmapped => "no sourcemap or Rojo project says where this instance is",
+        .Unreachable => "no path is certain to lead to the new place",
+    } })
+}
+
+/// What to change for all requires to lead where they did, in files as they are before the move.
+priv fn finish_moves(mut job: MoveJob, mut project: Project) -> Vec<MovedEdits>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { std.sys.IoError }
+{
+    let found: Vec<MovedEdits> = []
+    if job.moves.is_empty() { return found }
+    let after = Project { documents: std.SecureMap.new<str, Document>()?, maps: empty_maps(ROBLOX), graph: empty_graph(), encoding: project.encoding }
+    for root in project.roots { after.roots.push(new_place(job.moves, root)) }
+    for i in 0..project.documents.len() {
+        let open: view Document = project.documents.values_view()[i]
+        let .Some(path) = open.path else { continue }
+        let text = if config_file_name(std.path.file_name_view(path) ?? "") { open.text.clone() } else { std.bytes.Bytes.new() }
+        let now = workspace_path(project.roots, path)
+        open_after(mut after, project.documents.keys_view()[i], new_place(job.moves, now ?? path.clone()), move text, open.synced)
+    }
+    for path in job.configs { if path.ends_with("/.luaurc") || path.ends_with("/.config.luau") { move_config(mut after, mut found, project, job, path) } }
+    for known in job.projects { move_config(mut after, mut found, project, job, known.file) }
+    for (root, location) in job.maps { move_map(mut after, project, job, root, location) }
+    let moves = job.moves.clone()
+    let physical = physical_moves(moves)
+    let memory = new_project_memory()
+    defer std.sync.Shared.release_mutex(move memory)
+    provide { ConfigFiles.Moved(physical.clone()) } {
+        provide { std.sys.Fs.Moved(physical.clone()) } {
+            provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+                for (root, location) in job.maps { align_map(mut after, project, job, root, location) }
+                for item in moves { note_rival(mut job, after, item) }
+                let files = std.mem.take(mut job.files)
+                for file in files {
+                    let .Some(document) = moved_document(file, project.documents) else { continue }
+                    let place = new_place(moves, file.path)
+                    let uri = if place == file.path { file.uri.clone() } else { file_uri(place) }
+                    let MovedCalls { edits, faults } = repair_calls(document, file.calls, mut after, project.maps, moves, uri)
+                    for (token, fault) in faults { note_call(mut job, document, file.path, token, fault) }
+                    if edits.is_empty() { continue }
+                    let version: Option<i32> = if file.closed.is_some() { .None } else { .Some(document.version) }
+                    if placed_edits(document.text, document.line_starts, edits, project.encoding) is .Some(placed) {
+                        found.push(MovedEdits { uri: file.uri.clone(), version, edits: placed })
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn moved_document(file: MovedFile, documents: std.SecureMap<str, Document>) -> Option<view Document> from { file, documents } {
+    if file.closed is .Some(own) { return .Some(own) }
+    documents.get_view_str(file.uri)
+}
+
+priv fn open_after(mut after: Project, uri: str, path: str, move text: std.bytes.Bytes, synced: bool) {
+    let document = closed_document(move text)
+    document.synced = synced
+    let place = if file_path(uri) == .Some(path.clone()) { uri.clone() } else { file_uri(path) }
+    document.path = .Some(path.clone())
+    after.documents.insert(place, move document)
+}
+
+/// Corrects the configuration at `path`: the aliases in it, or what a Rojo project names.
+priv fn move_config(mut after: Project, mut found: Vec<MovedEdits>, project: Project, job: MoveJob, path: str)
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let .Some(at) = enclosing_root(project.roots, path) else { return }
+    let .Ok(source) = try find_config(project.documents, project.roots[at], path) else { return }
+    defer close_source(move source)
+    let uri = open_config(source) ?? file_uri(path)
+    let .Some(text) = read_config_source(project.documents, source) else { return }
+    let moves: [PathMove] = job.moves
+    let corrected = if rojo_project_name(path) { moved_project(text, path, moves, job.targets.followed) } else { moved_config(text, path, moves) }
+    let .Some(changed) = move corrected else { return }
+    let starts: Vec<u32> = []
+    ensure_line_starts(text, mut starts)
+    let .Some(placed) = placed_edits(text, starts, changed.edits, project.encoding) else { return }
+    let version: Option<i32> = if project.documents.get_view_str(uri) is .Some(open) { .Some(open.version) } else { .None }
+    open_after(mut after, uri, new_place(moves, path), std.text.into_bytes(changed.text), true)
+    found.push(MovedEdits { uri, version, edits: placed })
+}
+
+priv fn move_map(mut after: Project, project: Project, job: MoveJob, root: str, location: MapLocation) needs { std.sys.Fs } {
+    let .Some(index) = snapshot_index(project.maps, root, location) else { return }
+    let .Some(map) = snapshot_map(project.maps, index) else { return }
+    let now: view MapSnapshot = project.maps.snapshots[index]
+    let .Sourcemap { directory, file, .. } = now.origin else { return }
+    after.maps.snapshots.push(MapSnapshot {
+        revision: now.revision,
+        root: new_place(job.moves, root),
+        location: location.clone(),
+        root_directory: now.root_directory,
+        origin: .Sourcemap { directory, file, directories: [] },
+        state: .Current(moved_map(map, root, job.moves, job.projects, job.targets, job.sources)),
+    })
+}
+
+/// Puts the map that the project at `location` will have in `after`, with the indices of the one that it has. To be
+/// called with the file system as it will be.
+priv fn align_map(mut after: Project, project: Project, job: MoveJob, root: str, location: MapLocation) needs { std.sys.Fs, ConfigFiles } {
+    if location.project.is_none() { return }
+    let .Some(before) = known_map(project.maps, root, location) else { return }
+    let place = moved_location(location, job.moves, root)
+    let top = new_place(job.moves, root)
+    let built: Option<Option<SourceMap>> = try {
+        match current_map(mut after.maps, after.documents, top, place, false)? {
+            .Some(map) => .Some(aligned_map(before, map, root, job.moves, job.projects)),
+            .None => .None,
+        }
+    }
+    let .Some(.Some(map)) = move built else { return }
+    let .Some(index) = snapshot_index(after.maps, top, place) else { return }
+    after.maps.snapshots[index].state = .Current(move map)
+}
+
+/// Notes that another file goes by the same name where `item` arrives, so that nothing can load either.
+priv fn note_rival(mut job: MoveJob, after: Project, item: PathMove) needs { std.sys.Fs, ConfigFiles } {
+    let .Some(at) = enclosing_root(after.roots, item.to) else {
+        job.notes.push(MoveNote { path: item.to.clone(), reason: "it leaves the project, so nothing in it can load this" })
+        return
+    }
+    let module = module_path(item.to) ?? item.to
+    if module == after.roots[at] { return }
+    if (try locate(after.roots, after.documents, after.roots[at], module, false)) is .Ok(.None) && source_file_name(item.to) {
+        job.notes.push(MoveNote { path: item.to.clone(), reason: "another file or folder there has the same name, so no require can lead to it" })
+    }
+}
+
+priv fn placed_edits(text: [u8], line_starts: [u32], edits: [SourceEdit], encoding: Encoding) -> Option<Vec<(Range, str)>> {
+    let offsets: Vec<u32> = []
+    for edit in edits {
+        offsets.push(edit.start)
+        offsets.push(edit.end)
+    }
+    let .Ok(positions) = try positions_at(text, line_starts, offsets, encoding) else { return .None }
+    .Some([(Range { start: positions[2 * i], end: positions[2 * i + 1] }, edits[i].text.clone()) for i in 0..edits.len()])
+}
+
+/// Writes a `WorkspaceEdit`, or `null` if nothing changes.
+priv fn write_moves(mut w: std.json.Writer, files: [MovedEdits], document_changes: bool) fails { jsonrpc.RpcError } {
+    if files.is_empty() {
+        w.null()
+        return
+    }
+    w.begin_object()
+    if document_changes {
+        w.key("documentChanges")
+        w.begin_array()
+    } else {
+        w.key("changes")
+        w.begin_object()
+    }
+    for file in files {
+        if document_changes {
+            w.begin_object()
+            w.key("textDocument")
+            w.begin_object()
+            w.field_str("uri", file.uri)
+            if file.version is .Some(number) { w.field_i64("version", number.to_i64()) } else { w.field_null("version") }
+            w.end_object()
+            w.key("edits")
+        } else {
+            w.key(file.uri)
+        }
+        w.begin_array()
+        for (range, text) in file.edits {
+            w.begin_object()
+            w.field("range", range)
+            w.field_str("newText", text)
+            w.end_object()
+        }
+        w.end_array()
+        if document_changes { w.end_object() }
+        check_response_size(w, 8)?
+    }
+    if document_changes { w.end_array() } else { w.end_object() }
+    w.end_object()
+}
+
+/// Tells the user in one message what was left alone.
+priv fn write_move_notes(roots: [str], notes: [MoveNote], mut out: std.bytes.Bytes) {
+    if notes.is_empty() { return }
+    let text = "Not every require could be updated for the move. Look at these yourself:"
+    for i in 0..std.num.min(notes.len(), MAX_MOVE_NOTES) {
+        let note: view MoveNote = notes[i]
+        let shown = if enclosing_root(roots, note.path) is .Some(at) && roots[at] != note.path { path_below(roots[at], note.path).to_owned() } else { note.path.clone() }
+        text.push("\n$shown${if note.line == 0 { "" } else { ":${note.line}" }}: ${note.reason}")
+    }
+    if notes.len() > MAX_MOVE_NOTES { text.push("\nand ${notes.len() - MAX_MOVE_NOTES} more") }
+    let w = begin_notification("window/showMessage", std.mem.take(mut out))
+    w.begin_object()
+    w.field_u64("type", MESSAGE_WARNING)
+    w.field_str("message", text)
+    w.end_object()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}

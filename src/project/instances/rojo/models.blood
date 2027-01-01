@@ -1,0 +1,226 @@
+namespace luve
+
+/// The largest model file that is read.
+priv const MAX_MODEL_BYTES: u64 = 64 * 1024 * 1024
+
+/// The most instances that are taken from one model.
+priv const MAX_MODEL_INSTANCES: u64 = 131_072
+
+/// How many bytes may be unpacked and copied for one binary model in all, which a small file could otherwise ask for
+/// without end. All work and memory for it is in proportion to this.
+priv const MAX_MODEL_WORK: u64 = 4 * MAX_MODEL_BYTES
+
+/// The start of every `.rbxm`, with the version.
+priv const BINARY_MODEL_START: [u8; 16] = b"<roblox!\x89\xFF\r\n\x1A\n\0\0"
+
+/// How a part starts that is packed with Zstandard. All others that are packed are LZ4 blocks.
+priv const ZSTD_START: [u8; 4] = b"\x28\xB5\x2F\xFD"
+
+/// Reads the numbers and strings of an `.rbxm`. All of it fails at the end of `bytes`.
+@derive(Copy)
+priv struct ModelReader {
+    bytes: [u8],
+    at: u64 = 0,
+}
+
+priv fn take_model_bytes(mut r: ModelReader, count: u64) -> [u8] from { r } fails { SourcemapError } {
+    let from = r.at
+    if count > r.bytes.len() - from { fail .Invalid }
+    r.at += count
+    r.bytes[from..from + count]
+}
+
+priv fn take_model_number(mut r: ModelReader) -> u64 fails { SourcemapError } {
+    let bytes = take_model_bytes(mut r, 4)?
+    bytes[0].to_u64() | bytes[1].to_u64() << 8 | bytes[2].to_u64() << 16 | bytes[3].to_u64() << 24
+}
+
+priv fn take_model_text(mut r: ModelReader) -> str fails { SourcemapError } {
+    let count = take_model_number(mut r)?
+    std.text.from_utf8_lossy(take_model_bytes(mut r, count)?)
+}
+
+/// The numbers that tell instances apart. Each is the difference from the one before, with its sign in
+/// the lowest bit. The highest bytes of all come first, then the next ones.
+priv fn take_references(mut r: ModelReader, count: u64) -> Vec<i64> fails { SourcemapError } {
+    if count > MAX_MODEL_INSTANCES { fail .Limit }
+    let bytes = take_model_bytes(mut r, 4 * count)?
+    let found: Vec<i64> = Vec.with_capacity<i64>(count)
+    let last: i64 = 0
+    for i in 0..count {
+        let word = bytes[i].to_u64() << 24 | bytes[count + i].to_u64() << 16
+            | bytes[2 * count + i].to_u64() << 8 | bytes[3 * count + i].to_u64()
+        let size = (word >> 1).to_i64()
+        last += if word & 1 == 1 { -size - 1 } else { size }
+        found.push(last)
+    }
+    found
+}
+
+/// The instances of an `.rbxm`, without their properties. Like Rojo, only takes a model with one root. Fails once more
+/// than `work` bytes would be unpacked or copied.
+priv fn parse_binary_model(bytes: [u8], work: u64 = MAX_MODEL_WORK) -> Vec<ModelInstance> fails { SourcemapError } {
+    let r = ModelReader { bytes }
+    if take_model_bytes(mut r, 16)? != BINARY_MODEL_START[..] { fail .Invalid }
+    // How many classes and instances there are, and eight bytes without a meaning.
+    let _ = take_model_bytes(mut r, 16)?
+    let instances: Vec<ModelInstance> = []
+    let indices: Map<i64, u32> = []
+    // The first instance of each class and how many there are, by the number of the class.
+    let classes: Map<u64, (u64, u64)> = []
+    let children: Vec<Vec<u32>> = []
+    let roots: Vec<u32> = []
+    let has_parents = false
+    let left = work
+    loop {
+        let name = take_model_bytes(mut r, 4)?.to_vec()
+        let packed = take_model_number(mut r)?
+        let size = take_model_number(mut r)?
+        let _ = take_model_number(mut r)?
+        let stored = take_model_bytes(mut r, if packed == 0 { size } else { packed })?
+        if name == b"END\0" { break }
+        if name != b"INST" && name != b"PROP" && name != b"PRNT" { continue }
+        spend_model_work(mut left, size)?
+        let unpacked: Vec<u8> = if packed == 0 { [] } else { unpack_part(stored, size)? }
+        let part = ModelReader { bytes: if packed == 0 { stored } else { unpacked } }
+        if name == b"INST" {
+            let class = take_model_number(mut part)?
+            let class_name = take_model_text(mut part)?
+            let _ = take_model_bytes(mut part, 1)?
+            let count = take_model_number(mut part)?
+            if instances.len() + count > MAX_MODEL_INSTANCES || classes.len() == MAX_MODEL_INSTANCES { fail .Limit }
+            spend_model_work(mut left, 2 * count * class_name.len())?
+            classes.insert(class, (instances.len(), count))
+            for reference in take_references(mut part, count)? {
+                indices.insert(reference, instances.len().to_u32())
+                instances.push(ModelInstance { name: class_name.clone(), class_name: class_name.clone(), parent: .None })
+                children.push([])
+            }
+        } else if name == b"PROP" {
+            let class = take_model_number(mut part)?
+            if take_model_text(mut part)? != "Name" { continue }
+            let .Some((first, count)) = classes.lookup(class) else { fail .Invalid }
+            // What kind of value it is. Names are always text.
+            let _ = take_model_bytes(mut part, 1)?
+            for i in first..first + count { instances[i].name = take_model_text(mut part)? }
+        } else {
+            // An instance has one parent, so a second list could only repeat or contradict the first.
+            if has_parents { fail .Invalid }
+            has_parents = true
+            let _ = take_model_bytes(mut part, 1)?
+            let count = take_model_number(mut part)?
+            if count > instances.len() { fail .Invalid }
+            let placed = Vec.filled<bool>(instances.len(), false)
+            let nodes = take_references(mut part, count)?
+            let parents = take_references(mut part, count)?
+            for i in 0..count {
+                let .Some(node) = indices.lookup(nodes[i]) else { fail .Invalid }
+                if placed[node.to_u64()] { fail .Invalid }
+                placed[node.to_u64()] = true
+                if parents[i] == -1 {
+                    roots.push(node)
+                    continue
+                }
+                let .Some(parent) = indices.lookup(parents[i]) else { fail .Invalid }
+                children[parent.to_u64()].push(node)
+            }
+        }
+    }
+    if roots.len() != 1 { fail .Invalid }
+    parents_first(instances, children, roots[0])?
+}
+
+priv fn spend_model_work(mut left: u64, bytes: u64) fails { SourcemapError } {
+    if bytes > left { fail .Limit }
+    left -= bytes
+}
+
+priv fn unpack_part(stored: [u8], size: u64) -> Vec<u8> fails { SourcemapError } {
+    if size > MAX_MODEL_BYTES { fail .Limit }
+    let unpacked = try {
+        if stored.starts_with(ZSTD_START) { std.compress.zstd.decompress(stored, size)? } else { lz4.decompress_block(stored, size)? }
+    } catch {
+        _ => fail .Invalid,
+    }
+    if unpacked.len() != size { fail .Invalid }
+    unpacked
+}
+
+/// `root` and what is below it, each followed by its `children`.
+priv fn parents_first(instances: [ModelInstance], children: [Vec<u32>], root: u32) -> Vec<ModelInstance>
+    fails { SourcemapError }
+{
+    let found: Vec<ModelInstance> = Vec.with_capacity<ModelInstance>(instances.len())
+    let pending: Vec<(u32, Option<u32>)> = [(root, .None)]
+    while (try pending.pop()) is .Ok((node, parent)) {
+        // An instance with two parents, or its own ancestor.
+        if found.len() == instances.len() { fail .Invalid }
+        let index = found.len().to_u32()
+        let instance: view ModelInstance = instances[node.to_u64()]
+        found.push(ModelInstance { name: instance.name.clone(), class_name: instance.class_name.clone(), parent })
+        let below: view Vec<u32> = children[node.to_u64()]
+        for i in 0..below.len() { pending.push((below[below.len() - 1 - i], .Some(index))) }
+    }
+    found
+}
+
+/// The instances of an `.rbxmx`, without their properties. Like Rojo, only takes a model with one root.
+priv fn parse_xml_model(bytes: [u8]) -> Vec<ModelInstance> fails { SourcemapError } {
+    let found: Vec<ModelInstance> = []
+    try {
+        let limit = bytes.len() + 1
+        let s = xml.Scanner.with_options(xml.Options { max_token_bytes: limit, max_buffer_bytes: 2 * limit, ..xml.Options.standard() })
+        s.push(bytes)
+        s.finish()
+        // The instances that are open, and how many other elements are inside the last one.
+        let open: Vec<u32> = []
+        let inner: u64 = 0
+        let in_name = false
+        let name = std.bytes.Bytes.new()
+        loop {
+            let .Token(token) = s.next()? else { break }
+            let buffer = s.buffer()
+            match token.kind {
+                .StartTag | .EmptyTag => {
+                    let is_open = token.kind == .StartTag
+                    if token.named(buffer, "Item") {
+                        if found.len() == MAX_MODEL_INSTANCES { fail SourcemapError.Limit }
+                        let .Some(class) = token.attr(buffer, "class") else { fail SourcemapError.Invalid }
+                        let class_name = class.value(buffer)
+                        let parent: Option<u32> = if open.is_empty() { .None } else { .Some(open[open.len() - 1]) }
+                        if parent.is_none() && !found.is_empty() { fail SourcemapError.Invalid }
+                        if is_open { open.push(found.len().to_u32()) }
+                        found.push(ModelInstance { name: class_name.clone(), class_name, parent })
+                        inner = 0
+                    } else if !open.is_empty() && is_open {
+                        inner += 1
+                        // Right inside `<Properties>`.
+                        if inner == 2 && token.attr(buffer, "name") is .Some(property) && property.value(buffer) == "Name" {
+                            in_name = true
+                            name.clear()
+                        }
+                    }
+                },
+                .EndTag => {
+                    if token.named(buffer, "Item") {
+                        let _ = open.pop() catch { NotFound { .. } => fail SourcemapError.Invalid }
+                        inner = 0
+                    } else if inner > 0 {
+                        inner -= 1
+                        if in_name { found[open[open.len() - 1].to_u64()].name = name.to_str()? }
+                        in_name = false
+                    }
+                },
+                .Text if in_name => xml.decode_into(token.content(buffer), mut name),
+                .Cdata if in_name => name.push_bytes(token.content(buffer)),
+                _ => {},
+            }
+        }
+        if !open.is_empty() { fail SourcemapError.Invalid }
+    } catch {
+        SourcemapError.Limit => fail .Limit,
+        _ => fail .Invalid,
+    }
+    if found.is_empty() { fail .Invalid }
+    found
+}

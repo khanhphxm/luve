@@ -1,0 +1,215 @@
+namespace luve
+
+/// What the configuration of one directory says about checking a document.
+priv struct ConfigSettings {
+    mode: Option<CheckMode> = .None,
+    globals: Vec<str> = [],
+    /// Whether `globals` takes the place of those from the directories above.
+    replaces_globals: bool = false,
+    /// Whether Luau rejects a setting that was read, in which case others may not count for it.
+    rejected: bool = false,
+    lint: NativeConfig = NativeConfig {},
+    /// As `rejected`, for a setting that only the lints after it depend on here.
+    lint_rejected: bool = false,
+    /// The first reason why the configuration cannot be used, if its text has one.
+    fault: Option<ConfigFault> = .None,
+}
+
+priv struct ConfigFault {
+    /// The name of the file at fault.
+    source: str = ".luaurc",
+    reason: str,
+    span: ByteSpan = ByteSpan { start: 0, end: 0 },
+    start: Position = Position { line: 0, character: 0 },
+    end: Position = Position { line: 0, character: 0 },
+}
+
+/// The aliases of a `.luaurc` file. Accepts the syntax of Luau's own parser, which is not quite
+/// JSON: it takes `//` comments, trailing commas and single quotes, keeps backslashes in strings
+/// as written, and has no numbers, `null`, `--` comments, or arrays of anything but strings.
+/// An unknown setting is invalid, but a wrong value of a setting other than an alias is not.
+priv fn parse_luaurc(text: [u8]) -> Vec<Alias> fails { ConfigError } {
+    let settings = ConfigSettings {}
+    read_luaurc_settings(text, mut settings)?
+}
+
+/// As `parse_luaurc`, and reads the other settings into `settings`, which must be new. As in Luau, the
+/// last mode wins, but none counts after one that is not a mode. Lints are read in order too, so `*`
+/// overrides those before it, and none counts after a wrong value. When this fails, `settings` is what
+/// the text before the fault says.
+priv fn read_luaurc_settings(text: [u8], mut settings: ConfigSettings) -> Vec<Alias> fails { ConfigError } {
+    if text.len() > MAX_CONFIG_BYTES {
+        settings.fault = .Some(ConfigFault { reason: LARGE_CONFIG })
+        fail .Limit
+    }
+    let aliases: Vec<Alias> = []
+    let at: u64 = 0
+    expect_config_token(mut settings, text, mut at, .LBrace, "'{'")?
+    let depth: u64 = 1
+    let in_array = false
+    let section = ""
+    let key = ""
+    let token = next_config_token(text, mut at)
+    let named = token
+    let section_at = token
+    loop {
+        if in_array && token.kind == .RBracket {
+            in_array = false
+        } else if !in_array && token.kind == .RBrace {
+            depth -= 1
+            if depth == 0 {
+                expect_config_token(mut settings, text, mut at, .Eof, "the end of the file")?
+                return aliases
+            }
+        } else {
+            if !in_array {
+                named = token
+                key = config_string(mut settings, text, token, "the name of a setting in quotes")?
+                if depth == 1 {
+                    section = key.clone()
+                    section_at = token
+                }
+                expect_config_token(mut settings, text, mut at, .Colon, "':'")?
+                token = next_config_token(text, mut at)
+                if token.kind == .LBrace || token.kind == .LBracket {
+                    if token.kind == .LBrace {
+                        depth += 1
+                    } else {
+                        in_array = true
+                    }
+                    token = next_config_token(text, mut at)
+                    continue
+                }
+            }
+            let value = match token.kind {
+                .ReservedTrue if !in_array => "true",
+                .ReservedFalse if !in_array => "false",
+                _ => config_string(mut settings, text, token, if in_array { "a string" } else { "a string, true or false" })?,
+            }
+            if depth == 2 && section == "aliases" {
+                add_alias(mut aliases, key, value) catch {
+                    error => {
+                        let reason = if error == .Limit { "there are more than $MAX_CONFIG_ALIASES aliases" } else { "the alias `$key` has a name or path that Luau refuses" }
+                        note_config_fault(mut settings, text, named, reason)
+                        fail error
+                    },
+                }
+            } else if depth == 1 && key == "languageMode" {
+                let mode = language_mode(value)
+                if mode.is_none() {
+                    settings.rejected = true
+                    note_config_fault(mut settings, text, token, "`languageMode` must be \"strict\", \"nonstrict\" or \"nocheck\"")
+                }
+                if !settings.rejected {
+                    settings.mode = mode
+                }
+            } else if depth == 1 && key == "globals" {
+                settings.globals.push(move value)
+            } else if depth == 2 && section == "lint" || depth == 1 && key is "lintErrors" | "typeErrors" {
+                read_lint_setting(mut settings, key, value, depth == 1)
+            } else {
+                let reason = if section is "languageMode" | "lint" | "lintErrors" | "typeErrors" | "globals" | "aliases" { "`$section` cannot have this value" } else { "Luau has no setting `$section`" }
+                note_config_fault(mut settings, text, section_at, reason)
+                fail .Invalid
+            }
+        }
+        token = next_config_token(text, mut at)
+        if token.kind == .Comma {
+            token = next_config_token(text, mut at)
+        } else if token.kind != (if in_array { TokenKind.RBracket } else { TokenKind.RBrace }) {
+            note_config_fault(mut settings, text, token, if in_array { "expected ',' or ']'" } else { "expected ',' or '}'" })
+            fail .Invalid
+        }
+    }
+}
+
+/// `outer` tells `lintErrors` and `typeErrors` from the names of lints.
+priv fn read_lint_setting(mut settings: ConfigSettings, key: str, value: str, outer: bool) {
+    if settings.rejected || settings.lint_rejected { return }
+    let .Some(enabled) = config_flag(value) else {
+        settings.lint_rejected = true
+        return
+    }
+    if !outer {
+        settings.lint_rejected = !set_native_lint(mut settings.lint, key, enabled)
+    } else if key == "lintErrors" {
+        settings.lint.errors = .Some(enabled)
+    }
+}
+
+/// The mode that a configuration file or a mode comment calls `name`.
+priv fn language_mode(name: [u8]) -> Option<CheckMode> {
+    if name == b"strict" {
+        .Some(.Strict)
+    } else if name == b"nonstrict" {
+        .Some(.Nonstrict)
+    } else if name == b"nocheck" {
+        .Some(.Nocheck)
+    } else {
+        .None
+    }
+}
+
+priv const LARGE_CONFIG: str = "it is larger than ${MAX_CONFIG_BYTES / 1024} KiB"
+
+priv fn note_config_fault(mut settings: ConfigSettings, text: [u8], token: Token, reason: str) {
+    if settings.fault.is_some() { return }
+    settings.fault = .Some(placed_fault(".luaurc", text, ByteSpan { start: token.start, end: token.end }, reason))
+}
+
+/// The fault at `span` of `text`, which is that of the file `source`.
+priv fn placed_fault(source: str, text: [u8], span: ByteSpan, reason: str) -> ConfigFault {
+    let fault = ConfigFault { source: source.clone(), reason: reason.clone(), span }
+    let line_starts: Vec<u32> = []
+    ensure_line_starts(text, mut line_starts)
+    // Text that is not UTF-8 may have no such positions.
+    if (try positions_at(text, line_starts, [span.start, span.end], .Utf16)) is .Ok(found) {
+        fault.start = found[0]
+        fault.end = found[1]
+    }
+    fault
+}
+
+priv fn expect_config_token(
+    mut settings: ConfigSettings, text: [u8], mut at: u64, kind: TokenKind, expected: str,
+) fails { ConfigError } {
+    let token = next_config_token(text, mut at)
+    if token.kind != kind {
+        note_config_fault(mut settings, text, token, "expected $expected")
+        fail .Invalid
+    }
+}
+
+/// Skips `//` comments by line rather than by token, since their text need not be valid Luau.
+priv fn next_config_token(text: [u8], mut at: u64) -> Token {
+    // Only an interpolated string adds to this, and no caller reads past one.
+    let braces: Vec<bool> = []
+    loop {
+        while std.bytes.is_space(byte_at(text, at)) {
+            at += 1
+        }
+        let start = at
+        let kind = if at < text.len() { scan(text, mut at, mut braces) } else { TokenKind.Eof }
+        if kind != .FloorDiv {
+            return Token { kind, start: start.to_u32(), end: at.to_u32() }
+        }
+        at = std.bytes.find_byte3(text, at, text.len(), '\r', '\n', 0)
+    }
+}
+
+/// The text between the quotes, with its backslashes, as Luau reads it.
+priv fn config_string(mut settings: ConfigSettings, text: [u8], token: Token, expected: str) -> str fails { ConfigError } {
+    if token.kind != .QuotedString {
+        note_config_fault(mut settings, text, token, "expected $expected")
+        fail .Invalid
+    }
+    std.text.from_utf8_slice(text[token.start.to_u64() + 1..token.end.to_u64() - 1]) catch {
+        std.Malformed { .. } => {
+            note_config_fault(mut settings, text, token, "invalid UTF-8")
+            fail .Invalid
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum CheckMode { Strict, Nonstrict, Nocheck }

@@ -1,0 +1,205 @@
+namespace luve
+
+/// LSP `uinteger` stops at 2^31 - 1.
+priv const POSITION_MAX: u64 = 2_147_483_647
+
+@derive(Copy, Eq)
+priv enum Encoding {
+    Utf8,
+    Utf16,
+}
+
+/// Zero-based; `character` counts code units of the session's `Encoding`.
+@derive(Copy, Eq, Ord, Show, std.Json)
+priv struct Position {
+    line: u32,
+    character: u32,
+}
+
+/// Fills `starts` with the offset of each line of `text`. An empty index means it is stale,
+/// because even an empty document has one line.
+priv fn ensure_line_starts(text: [u8], mut starts: Vec<u32>) {
+    if !starts.is_empty() {
+        return
+    }
+    starts.push(0)
+    let at: u64 = 0
+    while at + 64 <= text.len() {
+        let block = std.simd.u8x64.load(text, at)
+        let ends = (block == std.simd.u8x64.splat('\n')).bitmask() | (block == std.simd.u8x64.splat('\r')).bitmask()
+        while ends != 0 {
+            push_line_start(text, at + ends.trailing_zeros(), mut starts)
+            ends &= ends - 1
+        }
+        at += 64
+    }
+    for i in at..text.len() {
+        if text[i] == '\n' || text[i] == '\r' {
+            push_line_start(text, i, mut starts)
+        }
+    }
+}
+
+/// Adds the line that starts after the line ending at `end`, unless a `\n` after it is part of that.
+@inline
+priv fn push_line_start(text: [u8], end: u64, mut starts: Vec<u32>) {
+    if text[end] == '\n' || end + 1 == text.len() || text[end + 1] != '\n' {
+        starts.push((end + 1).to_u32())
+    }
+}
+
+/// Where the content of `line` ends, before its line ending.
+priv fn line_end(text: [u8], starts: [u32], line: u64) -> u64 {
+    if line + 1 == starts.len() {
+        return text.len()
+    }
+    let end = starts[line + 1].to_u64() - 1
+    if text[end] == '\n' && end > starts[line].to_u64() && text[end - 1] == '\r' {
+        end - 1
+    } else {
+        end
+    }
+}
+
+priv fn inside_scalar(text: [u8], at: u64) -> bool {
+    at < text.len() && text[at] & 0xC0 == 0x80
+}
+
+/// A character past the end of its line means the end of that line, as LSP requires. Fails for a
+/// line that does not exist, a value above the LSP limit, and a position inside a character.
+/// `starts` must already be filled for `text`.
+priv fn indexed_offset(
+    text: [u8],
+    starts: [u32],
+    pos: Position,
+    encoding: Encoding,
+) -> u64 fails { std.Malformed } {
+    let line = pos.line.to_u64()
+    let character = pos.character.to_u64()
+    if line >= starts.len() || line > POSITION_MAX || character > POSITION_MAX {
+        fail std.Malformed { at: text.len() }
+    }
+    let start = starts[line].to_u64()
+    let end = line_end(text, starts, line)
+    match encoding {
+        .Utf8 => {
+            let at = std.num.min(start + character, end)
+            if inside_scalar(text, at) {
+                fail std.Malformed { at: at }
+            }
+            at
+        }
+        .Utf16 => {
+            let at = start
+            let units: u64 = 0
+            while at < end && units < character {
+                let len = std.text.scalar_len(text[at])
+                units += if len == 4 { 2 } else { 1 }
+                if units > character {
+                    fail std.Malformed { at: at }
+                }
+                at += len
+            }
+            at
+        }
+    }
+}
+
+/// A converted offset. `at` is where `position` points, which is before the line ending for an
+/// offset inside one.
+@derive(Copy)
+priv struct PositionCursor {
+    at: u64,
+    position: Position,
+}
+
+priv const TEXT_START: PositionCursor = PositionCursor {
+    at: 0,
+    position: Position { line: 0, character: 0 },
+}
+
+/// An offset between `\r` and `\n` means the end of the line they terminate. Fails for an offset
+/// past the end of `text` or inside a character, and for a result above the LSP limit.
+priv fn position_at(
+    text: [u8],
+    mut starts: Vec<u32>,
+    offset: u64,
+    encoding: Encoding,
+) -> Position fails { std.Malformed } {
+    ensure_line_starts(text, mut starts)
+    move_cursor(text, starts, TEXT_START, offset, encoding)?.position
+}
+
+/// Converts `offsets`, in any order, by the rules of `position_at`. The result keeps their order.
+/// `starts` must already be filled for `text`.
+priv fn positions_at(
+    text: [u8],
+    starts: [u32],
+    offsets: [u32],
+    encoding: Encoding,
+) -> Vec<Position> fails { std.Malformed } {
+    if encoding == .Utf8 {
+        let positions: Vec<Position> = Vec.with_capacity(offsets.len())
+        for offset in offsets {
+            positions.push(move_cursor(text, starts, TEXT_START, offset.to_u64(), encoding)?.position)
+        }
+        return positions
+    }
+    // Visited in ascending order, so a long line is counted once and not once per offset. Each
+    // entry is an offset above its index.
+    let order: Vec<u64> = Vec.with_capacity(offsets.len())
+    for i in 0..offsets.len() {
+        order.push(offsets[i].to_u64() << 32 | i)
+    }
+    order.sort_u64()
+    let positions = Vec.filled(offsets.len(), TEXT_START.position)
+    let cursor = TEXT_START
+    for entry in order {
+        cursor = move_cursor(text, starts, cursor, entry >> 32, encoding)?
+        positions[entry & 0xFFFF_FFFF] = cursor.position
+    }
+    positions
+}
+
+/// Counts from `cursor` when it is earlier on the line of `offset`, and from the line's start
+/// otherwise.
+priv fn move_cursor(
+    text: [u8],
+    starts: [u32],
+    cursor: PositionCursor,
+    offset: u64,
+    encoding: Encoding,
+) -> PositionCursor fails { std.Malformed } {
+    if offset > text.len() || inside_scalar(text, offset) {
+        fail std.Malformed { at: std.num.min(offset, text.len()) }
+    }
+    let line = std.slice.partition_point(starts, { s => s.to_u64() <= offset }) - 1
+    let start = starts[line].to_u64()
+    let at = std.num.min(offset, line_end(text, starts, line))
+    let character: u64 = match encoding {
+        .Utf8 => at - start,
+        .Utf16 => {
+            let resumes = cursor.position.line.to_u64() == line && cursor.at <= at
+            let from = if resumes { cursor.at } else { start }
+            let units: u64 = if resumes { cursor.position.character.to_u64() } else { 0 }
+            for b in text[from..at] {
+                if b & 0xC0 != 0x80 {
+                    units += if b >= 0xF0 { 2 } else { 1 }
+                }
+            }
+            units
+        }
+    }
+    if line > POSITION_MAX || character > POSITION_MAX {
+        fail std.Malformed { at: offset }
+    }
+    PositionCursor { at, position: Position { line: line.to_u32(), character: character.to_u32() } }
+}
+
+priv fn line_breaks(source: [u8], start: u32, end: u32) -> u64 {
+    let count: u64 = 0
+    for byte in source[start.to_u64()..end.to_u64()] {
+        if byte == '\n' { count += 1 }
+    }
+    count
+}

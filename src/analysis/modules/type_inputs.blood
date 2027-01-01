@@ -1,0 +1,171 @@
+namespace luve
+
+/// What all interfaces may take before those that no request needs make room. Nevermore, with 845
+/// modules, takes half of it.
+priv const MAX_INTERFACES_BYTES: u64 = 16 * 1024 * 1024
+
+/// What the interfaces that one request needs may take together.
+priv const MAX_REQUEST_BYTES: u64 = 268_435_456
+
+/// Only the reachable syntax needed to solve a request can be here. A cached module
+/// retains its public graph and import sites, never its syntax tree.
+priv struct InputGraph {
+    nodes: Map<u32, InputNode> = [],
+    roots: Vec<Option<u32>> = [],
+    /// The place of the document that the graph starts from, if a module leads back to it.
+    active: Option<u32> = .None,
+    /// What is wrong with the imports of the document that the graph starts from.
+    errors: Vec<ModuleFault> = [],
+    remaining: u64 = MAX_SEARCH_BYTES,
+    retained: u64 = 0,
+}
+
+priv struct InputNode {
+    uri: str,
+    deps: Vec<Option<u32>> = [],
+    stamp: Option<ModuleStamp> = .None,
+    source: Option<Document> = .None,
+    /// Why the module cannot be used, once that is known.
+    fault: Option<ModuleError> = .None,
+    /// As in `ModuleLinks`.
+    seen: Vec<u32> = [],
+}
+
+priv fn typed_slot(mut typed: TypedWorkspace, move path: str) -> Option<u32> {
+    if typed.modules.get_cloned(path) is .Some(index) {
+        typed.entries[index.to_u64()].touched = typed.request
+        return .Some(index)
+    }
+    if typed.free.is_empty() && typed.entries.len() == MAX_GRAPH_MODULES && !evict_interface(mut typed) {
+        typed.starved = true
+        return .None
+    }
+    typed.bytes += path.len() * 2 + std.mem.size_of<TypedModule>()
+    let index = typed.free.try_pop() ?? typed.entries.len().to_u32()
+    typed.modules.insert(path.clone(), index)
+    let fresh = TypedModule { path, stamp: .None, public: empty_interface(), generation: 0, touched: typed.request }
+    if index.to_u64() == typed.entries.len() { typed.entries.push(move fresh) } else { typed.entries[index.to_u64()] = move fresh }
+    .Some(index)
+}
+
+/// Makes room for `bytes` more. Must run once the whole dependency walk is done: before, an entry
+/// that the request still needs may not be pinned yet. False if the request itself needs too much.
+priv fn reserve_interface(mut typed: TypedWorkspace, bytes: u64) -> bool {
+    while typed.bytes + bytes > MAX_INTERFACES_BYTES && evict_interface(mut typed) {}
+    let fits = typed.bytes + bytes <= MAX_REQUEST_BYTES
+    if !fits { typed.starved = true }
+    fits
+}
+
+/// Notes that the document `uri` needs the modules of this request, if it is open. They then stay
+/// until it is closed or another open document has a request.
+priv fn hold_interfaces(mut typed: TypedWorkspace, documents: std.SecureMap<str, Document>, uri: str) {
+    if documents.index_of_str_opt(uri).is_none() { return }
+    typed.holder = .Some(uri.clone())
+    typed.held = typed.request
+}
+
+/// Brings the interfaces back to `MAX_INTERFACES_BYTES`, as far as the open document that had the last
+/// request does not need more. To be called between requests.
+priv fn trim_interfaces(mut typed: TypedWorkspace, documents: std.SecureMap<str, Document>) {
+    let holding = typed.holder is .Some(uri) && documents.index_of_str_opt(uri).is_some()
+    for i in 0..typed.entries.len() {
+        if typed.bytes <= MAX_INTERFACES_BYTES { return }
+        if typed.entries[i].path.is_empty() || holding && typed.entries[i].held == typed.held { continue }
+        release_typed_slot(mut typed, i.to_u32())
+    }
+}
+
+/// Releases one entry, or returns false if the request needs all of them. An entry is pinned from
+/// the first edge that reaches it until the request finishes, which keeps indices valid.
+priv fn evict_interface(mut typed: TypedWorkspace) -> bool {
+    if typed.pinned == typed.request { return false }
+    for _ in 0..typed.entries.len() {
+        let at = typed.hand
+        typed.hand = (at + 1) % typed.entries.len()
+        if typed.entries[at].touched < oldest_request(typed) && !typed.entries[at].path.is_empty() {
+            release_typed_slot(mut typed, at.to_u32())
+            return true
+        }
+    }
+    typed.pinned = typed.request
+    false
+}
+
+priv fn release_typed_slot(mut typed: TypedWorkspace, index: u32) {
+    typed.kept = .None
+    forget_interface(mut typed, index)
+    let path = std.mem.take(mut typed.entries[index.to_u64()].path)
+    let _ = typed.modules.remove(path)
+    typed.bytes -= path.len() * 2 + std.mem.size_of<TypedModule>()
+    typed.free.push(index)
+    typed.released += 1
+}
+
+/// The environment of the module at `index`, whose source is `document`, before its imports.
+priv fn module_arena(document: Document, typed: TypedWorkspace, maps: SourcemapCache, index: u32) -> LocalTypes {
+    let entry: view TypedModule = typed.entries[index.to_u64()]
+    let types = environment_arena(typed.environments, entry.profile, document, maps, entry.path)
+    declare_globals(mut types, entry.globals)
+    types
+}
+
+/// If the interface `refers`, only `typed.entries` can hold it.
+priv fn solve_with(
+    document: Document, typed: TypedWorkspace, maps: SourcemapCache, index: u32, deps: [Option<u32>], refers: bool,
+) -> ModuleInterface {
+    let types = module_arena(document, typed, maps, index)
+    install_inputs(mut types, document, typed, typed.entries[index.to_u64()].sites, deps)
+    place_imports(mut types, document, maps)
+    module_interface(document, infer_types(document, move types), refers)
+}
+
+/// A change to the document stamp only invalidates the producer. Its callers depend
+/// on the published interface, not the producer's edit number or internal positions.
+priv fn store_solution(
+    mut typed: TypedWorkspace,
+    index: u32,
+    move stamp: ModuleStamp,
+    move public: ModuleInterface,
+    move inputs: Vec<u64>,
+    cycle: u64,
+) fails { ModuleError } {
+    let at = index.to_u64()
+    let entry: view TypedModule = typed.entries[at]
+    let cost = public.bytes + inputs.cap() * 8 + entry.sites.cap() * std.mem.size_of<ImportSite>()
+    for site in entry.sites { cost += import_bytes(site) }
+    for name in entry.globals { cost += std.mem.size_of<str>() + name.len() }
+    if stamp is .Editor { uri, .. } { cost += uri.len() }
+    let previous = entry.bytes
+    let changed = entry.generation == 0 || !same_interface(entry.public, public)
+    if cost > previous && !reserve_interface(mut typed, cost - previous) { fail .Limit }
+    if changed {
+        typed.generation += 1
+        typed.entries[at].generation = typed.generation
+        typed.entries[at].public = move public
+    }
+    typed.entries[at].inputs = move inputs
+    typed.entries[at].stamp = .Some(move stamp)
+    typed.entries[at].cycle = cycle
+    typed.entries[at].bytes = cost
+    typed.bytes = typed.bytes - previous + cost
+}
+
+priv fn forget_interface(mut typed: TypedWorkspace, index: u32) {
+    let at = index.to_u64()
+    typed.bytes -= typed.entries[at].bytes
+    typed.entries[at].sites = []
+    typed.entries[at].inputs = []
+    typed.entries[at].globals = []
+    typed.entries[at].value_state = .Unknown
+    typed.entries[at].stamp = .None
+    typed.entries[at].public = empty_interface()
+    typed.entries[at].generation = 0
+    typed.entries[at].cycle = 0
+    typed.entries[at].joint = false
+    typed.entries[at].bytes = 0
+    typed.entries[at].links = .None
+}
+
+/// Source bytes inspected across the workspace, including open documents.
+priv const MAX_SEARCH_BYTES: u64 = 128 * 1024 * 1024

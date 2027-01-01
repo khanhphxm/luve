@@ -1,0 +1,147 @@
+namespace luve
+
+/// The deepest level of nested symbols. A level adds two levels of JSON, so positions at this one
+/// are 125 deep, and JSON readers commonly stop at 128. Deeper symbols become siblings here.
+priv const MAX_SYMBOL_LEVEL: u8 = 60
+
+/// Answers `textDocument/documentSymbol` with `DocumentSymbol[]` if `hierarchical`, otherwise with
+/// `SymbolInformation[]`. `object_kind` tells whether the client knows `SymbolKind.Object`.
+priv fn respond_document_symbols(
+    id: jsonrpc.Id,
+    mut documents: std.SecureMap<str, Document>,
+    encoding: Encoding,
+    hierarchical: bool,
+    object_kind: bool,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) {
+    let .Some(uri) = (try document_uri(params)).ok().filter { uri => !uri.is_empty() } else {
+        let error = jsonrpc.RpcError.invalid_params("textDocument.uri must be a non-empty string")
+        jsonrpc.encode_error_into(id, error, mut out)
+        return
+    }
+    let .Some(document) = document_tree(mut documents, uri, parse_mode(uri)) else {
+        let error = jsonrpc.RpcError.new(REQUEST_FAILED, "document is not open or is out of sync")
+        jsonrpc.encode_error_into(id, error, mut out)
+        return
+    }
+    let symbols = outline(document.text.view_of(), document.tokens, document.tree)
+    let positions = symbol_positions(document, symbols, encoding, hierarchical) catch {
+        std.Malformed { .. } => {
+            let error = jsonrpc.RpcError.new(REQUEST_FAILED, "document symbols have no valid positions")
+            jsonrpc.encode_error_into(id, error, mut out)
+            return
+        },
+    }
+    let w = begin_result(id, std.mem.take(mut out))
+    w.begin_array()
+    if hierarchical {
+        write_symbol_tree(mut w, symbols, positions, object_kind)
+    } else {
+        write_symbol_list(mut w, symbols, positions, object_kind, uri)
+    }
+    w.end_array()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+/// The start and end of each symbol's selection, preceded by those of its range if `ranges`.
+priv fn symbol_positions(
+    document: Document,
+    symbols: [Symbol],
+    encoding: Encoding,
+    ranges: bool,
+) -> Vec<Position> fails { std.Malformed } {
+    let offsets: Vec<u32> = Vec.with_capacity(symbols.len() * if ranges { 4 } else { 2 })
+    for symbol in symbols {
+        if ranges {
+            offsets.push(symbol.range.start)
+            offsets.push(symbol.range.end)
+        }
+        offsets.push(symbol.selection.start)
+        offsets.push(symbol.selection.end)
+    }
+    positions_at(document.text.view_of(), document.line_starts, offsets, encoding)?
+}
+
+// `symbols` is in preorder, so the next symbol's level tells which arrays to open or close.
+priv fn write_symbol_tree(mut w: std.json.Writer, symbols: [Symbol], positions: [Position], object_kind: bool) {
+    let levels: Vec<u8> = Vec.with_capacity(symbols.len())
+    for symbol in symbols {
+        let level: u8 = if symbol.parent is .Some(parent) {
+            std.num.min(levels[parent.to_u64()] + 1, MAX_SYMBOL_LEVEL)
+        } else {
+            0
+        }
+        levels.push(level)
+    }
+    for i in 0..symbols.len() {
+        w.begin_object()
+        w.field_str("name", symbols[i].name)
+        if !symbols[i].detail.is_empty() {
+            w.field_str("detail", symbols[i].detail)
+        }
+        w.field_u64("kind", lsp_symbol_kind(symbols[i].kind, object_kind))
+        w.field("range", Range { start: positions[i * 4], end: positions[i * 4 + 1] })
+        w.field("selectionRange", Range { start: positions[i * 4 + 2], end: positions[i * 4 + 3] })
+        let next: u8 = if i + 1 < levels.len() { levels[i + 1] } else { 0 }
+        if next > levels[i] {
+            w.key("children")
+            w.begin_array()
+        } else {
+            w.end_object()
+            for _ in next..levels[i] {
+                w.end_array()
+                w.end_object()
+            }
+        }
+    }
+}
+
+priv fn write_symbol_list(
+    mut w: std.json.Writer,
+    symbols: [Symbol],
+    positions: [Position],
+    object_kind: bool,
+    uri: str,
+) {
+    for i in 0..symbols.len() {
+        w.begin_object()
+        w.field_str("name", symbols[i].name)
+        w.field_u64("kind", lsp_symbol_kind(symbols[i].kind, object_kind))
+        w.key("location")
+        write_location(mut w, uri, Range { start: positions[i * 2], end: positions[i * 2 + 1] })
+        if symbols[i].parent is .Some(parent) {
+            w.field_str("containerName", symbols[parent.to_u64()].name)
+        }
+        w.end_object()
+    }
+}
+
+priv fn lsp_symbol_kind(kind: OutlineKind, object_kind: bool) -> u64 {
+    match kind {
+        .Class => 5,
+        .Method => 6,
+        .Field => 8,
+        .Interface => 11,
+        .Function => 12,
+        .Variable => 13,
+        .Constant => 14,
+        // Clients that list no kinds only promise to know those up to `Array`, 18.
+        .Object => if object_kind { SYMBOL_KIND_OBJECT } else { 13 },
+    }
+}
+
+/// An open document with `tree` parsed from its current text in `mode`, or `.None` if it is
+/// closed or out of sync. Nodes index `tokens`, which index `text`, so one borrow lends all three:
+/// a separate `document_tokens` call could not run while the tree is in use. `line_starts` is
+/// filled for the same reason.
+priv fn document_tree(
+    mut documents: std.SecureMap<str, Document>,
+    uri: str,
+    mode: ParseMode,
+) -> Option<view Document> from { documents } {
+    let .Some(index) = documents.index_of_str_opt(uri) else { return .None }
+    let open = documents.values_view_mut()
+    cached_tree(mut open[index], mode)
+}

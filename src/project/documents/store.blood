@@ -1,0 +1,233 @@
+namespace luve
+
+/// The most bytes of text a document can hold. Offsets are `u32`, and a scope open at the end of
+/// the file ends one past the text, so that offset has to fit too.
+priv const MAX_TEXT_BYTES: u64 = 4_294_967_294
+
+/// An open document. Once a change to it cannot be applied, `synced` is false and `text` is
+/// empty until the client sends the whole text again. `line_starts`, `tokens`, `tree` and
+/// `resolution` are empty until they are needed, and so are `summary` and `hash`. `path` is the local file its
+/// URI names, if any. `published` is what the client was last sent.
+priv struct Document {
+    version: i32,
+    synced: bool,
+    text: std.bytes.Bytes,
+    line_starts: Vec<u32>,
+    tokens: Vec<Token>,
+    tree: Tree,
+    resolution: Resolution,
+    path: Option<str> = .None,
+    summary: Option<ModuleSummary> = .None,
+    /// See `text_hash`.
+    hash: Option<u64> = .None,
+    /// How the file was before it was read, for one that no client has open, if anything is remembered of files.
+    stamp: Option<std.sys.Stat> = .None,
+    published: Vec<PublishedIssue> = [],
+}
+
+/// The current text of an open document, or `.None` if it is closed or out of sync.
+priv fn document_text(documents: std.SecureMap<str, Document>, uri: str) -> Option<[u8]> from { documents } {
+    let .Some(document) = documents.get_view_str(uri) else { return .None }
+    if document.synced { .Some(document.text.view_of()) } else { .None }
+}
+
+/// The tokens of an open document's current text, or `.None` if it is closed or out of sync.
+priv fn document_tokens(mut documents: std.SecureMap<str, Document>, uri: str) -> Option<[Token]> from { documents } {
+    let .Some(index) = documents.index_of_str_opt(uri) else { return .None }
+    let open = documents.values_view_mut()
+    cached_tokens(mut open[index])
+}
+
+priv fn cached_tokens(mut document: Document) -> Option<[Token]> from { document } {
+    if !document.synced {
+        return .None
+    }
+    // `lex` always ends with an `Eof`, so an empty list has not been lexed.
+    if document.tokens.is_empty() {
+        document.tokens = lex(document.text)
+    }
+    .Some(document.tokens.view_of())
+}
+
+priv fn cached_tree(mut document: Document, mode: ParseMode) -> Option<view Document> from { document } {
+    let .Some(tokens) = cached_tokens(mut document) else { return .None }
+    // `parse` always emits a root, so a tree without nodes has not been parsed.
+    if document.tree.nodes.is_empty() || document.tree.mode != mode {
+        document.tree = parse(document.text, tokens, mode)
+        document.resolution = empty_resolution()
+        document.summary = .None
+    }
+    ensure_line_starts(document.text, mut document.line_starts)
+    .Some(document)
+}
+
+/// `document_tree` with `resolution` built from that tree.
+priv fn resolved_document(
+    mut documents: std.SecureMap<str, Document>,
+    uri: str,
+    mode: ParseMode,
+) -> Option<view Document> from { documents } needs { std.sys.Random } fails { std.sys.IoError } {
+    let .Some(index) = documents.index_of_str_opt(uri) else { return .None }
+    let open = documents.values_view_mut()
+    cached_resolution(mut open[index], mode, true)?
+}
+
+/// Leaves `resolution` as it is if the text has syntax errors, unless `even_broken`.
+priv fn cached_resolution(
+    mut document: Document,
+    mode: ParseMode,
+    even_broken: bool,
+) -> Option<view Document> from { document } needs { std.sys.Random } fails { std.sys.IoError } {
+    let .Some(parsed) = cached_tree(mut document, mode) else { return .None }
+    let wanted = even_broken || parsed.tree.errors.is_empty()
+    // `resolve` always opens the chunk's scope, so a resolution without scopes has not been built.
+    if wanted && document.resolution.scopes.is_empty() {
+        document.resolution = resolve(document.text, document.tokens, document.tree)?
+    }
+    .Some(document)
+}
+
+/// What an open document's current text exports, or `.None` if it is closed or out of sync.
+/// `encoding` must be the same in every call, because the summary is kept until the text changes.
+priv fn document_summary(
+    mut documents: std.SecureMap<str, Document>,
+    uri: str,
+    encoding: Encoding,
+) -> Option<view ModuleSummary> from { documents }
+    needs { std.sys.Random }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let .Some(index) = documents.index_of_str_opt(uri) else { return .None }
+    let open = documents.values_view_mut()
+    cached_document_summary(mut open[index], parse_mode(uri), encoding)?
+}
+
+priv fn cached_document_summary(
+    mut document: Document,
+    mode: ParseMode,
+    encoding: Encoding,
+) -> Option<view ModuleSummary> from { document }
+    needs { std.sys.Random }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let .Some(resolved) = cached_resolution(mut document, mode, true)? else { return .None }
+    if resolved.summary.is_none() {
+        document.summary = .Some(summarize(document, encoding)?)
+    }
+    match document.summary {
+        .Some(summary) => .Some(summary),
+        .None => .None,
+    }
+}
+
+priv fn parsed_file(document: Document) -> ParsedFile from { document } {
+    ParsedFile { source: document.text, tokens: document.tokens, tree: document.tree }
+}
+
+priv fn unparsed() -> Tree {
+    Tree { nodes: [], children: [], errors: [], root: 0, mode: .Source }
+}
+
+/// A document for text that no client has open, to be dropped once it has been analyzed.
+priv fn closed_document(move text: std.bytes.Bytes) -> Document {
+    Document {
+        version: 0,
+        synced: true,
+        text: move text,
+        line_starts: [],
+        tokens: [],
+        tree: unparsed(),
+        resolution: empty_resolution(),
+    }
+}
+
+// The tree indexes the tokens and the resolution indexes both, so none outlives a change to the text.
+priv fn drop_syntax(mut document: Document) {
+    document.tokens = []
+    document.tree = unparsed()
+    document.resolution = empty_resolution()
+    document.summary = .None
+    document.hash = .None
+}
+
+/// Opens a document. Ignored if it is already open, unless it is out of sync.
+priv fn insert_document(
+    mut documents: std.SecureMap<str, Document>,
+    move uri: str,
+    version: i32,
+    move text: str,
+) {
+    if document_text(documents, uri).is_some() {
+        return
+    }
+    let document = Document {
+        version,
+        synced: false,
+        text: std.bytes.Bytes.new(),
+        line_starts: [],
+        tokens: [],
+        tree: unparsed(),
+        resolution: empty_resolution(),
+        path: file_path(uri),
+    }
+    replace_text(mut document, move text) catch {
+        std.Malformed { .. } => desync(mut document),
+    }
+    documents.insert(move uri, move document)
+}
+
+priv fn replace_text(mut document: Document, move text: str) fails { std.Malformed } {
+    if text.len() > MAX_TEXT_BYTES {
+        fail std.Malformed { at: 0 }
+    }
+    document.text = std.text.into_bytes(move text)
+    document.line_starts.clear()
+    drop_syntax(mut document)
+    document.synced = true
+}
+
+priv fn desync(mut document: Document) {
+    document.synced = false
+    document.text = std.bytes.Bytes.new()
+    document.line_starts = []
+    drop_syntax(mut document)
+}
+
+/// While a document is out of sync, imports cannot find it, so no report shows that it uses it.
+priv fn any_out_of_sync(documents: std.SecureMap<str, Document>) -> bool {
+    for document in documents.values_view() {
+        if !document.synced { return true }
+    }
+    false
+}
+
+/// Counted from 1, as editors show it.
+priv fn line_of(document: Document, token: u32) -> u64 {
+    line_of_byte(document, document.tokens[token.to_u64()].start)
+}
+
+/// The line that holds the byte at `start`, counted from 1.
+priv fn line_of_byte(document: Document, start: u32) -> u64 {
+    std.slice.partition_point(document.line_starts.view_of(), { first => first <= start })
+}
+
+/// The line of the first syntax error, counted from 1.
+priv fn first_error_line(document: Document) -> Option<u64> {
+    if document.tree.errors.is_empty() {
+        return .None
+    }
+    .Some(line_of_byte(document, document.tree.errors[0].start))
+}
+
+/// All of a diagnostic that the client can see. A changed dependency can change only the reported
+/// type, leaving the range and code intact.
+@derive(Eq)
+priv struct PublishedIssue {
+    start: u32,
+    end: u32,
+    code: str,
+    level: Severity,
+    message: str,
+    related: Option<ByteSpan>,
+    help: Option<str>,
+}

@@ -1,0 +1,388 @@
+namespace luve
+
+/// What the project configuration says about the problems of one file. By default, all of them are
+/// reported as errors.
+priv struct ReportPolicy {
+    project: ProjectSettings = ProjectSettings {},
+    file: FileSettings = FileSettings {},
+    luau: NativeConfig = NativeConfig {},
+    /// The most problems of one file, and of one rule in it.
+    limit: u64 = MAX_DIAGNOSTICS,
+}
+
+/// The policy for the file at `path`, which is the default one if no root holds it. Fails rather
+/// than guess when its project configuration cannot be used.
+priv fn report_policy(
+    documents: std.SecureMap<str, Document>,
+    roots: [str],
+    path: str,
+) -> ReportPolicy needs { std.sys.Fs, ConfigFiles } fails { SettingsError } {
+    let .Some(at) = rooted_path(roots, path) else { return ReportPolicy {} }
+    let project = load_settings(documents, at.root, at.path)?
+    let file = file_settings(project, at.path)
+    let luau = if file.ignored { NativeConfig {} } else { native_config(documents, at.root, at.path) }
+    ReportPolicy { project, file, luau }
+}
+
+priv fn reported_severity(policy: ReportPolicy, code: str, fallback: Severity) -> Severity {
+    chosen_severity(policy, code) ?? fallback
+}
+
+/// The severity that the project configuration itself gives `code`.
+priv fn chosen_severity(policy: ReportPolicy, code: str) -> Option<Severity> {
+    set_severity(policy.project, policy.file, code)
+}
+
+/// What is wrong with one configuration.
+priv struct ConfigReport {
+    /// Absolute.
+    path: str,
+    problems: Vec<SettingProblem>,
+}
+
+/// What is wrong with the configuration at `config` and with those that it extends, or if they cannot be
+/// used, with the one at fault.
+priv fn config_reports(mut environments: EnvironmentStore, documents: std.SecureMap<str, Document>, root: str, config: str) -> Vec<ConfigReport>
+    needs { std.sys.Fs, std.sys.Random, ConfigFiles }
+{
+    let project = load_project(documents, root, config) catch { error => {
+        let found = broken_reports(mut environments, documents, root, config)
+        if found.any({ report => report.problems.any({ problem => problem.level == .Error }) }) { return found }
+        if error is .Invalid { problems, file } {
+            let path = if file is .Some(name) { child_path(root, name) } else { config.clone() }
+            return [ConfigReport { path, problems: problems.clone() }]
+        }
+        return [ConfigReport { path: config.clone(), problems: [SettingProblem { message: settings_message(error) }] }]
+    } }
+    chain_reports(mut environments, documents, root, project)
+}
+
+/// All that is wrong with a configuration that cannot be used and those that it extends, as far as they can be read.
+priv fn broken_reports(mut environments: EnvironmentStore, documents: std.SecureMap<str, Document>, root: str, config: str) -> Vec<ConfigReport>
+    needs { std.sys.Fs, std.sys.Random, ConfigFiles }
+{
+    let .Ok(project) = try read_chain(documents, root, config, true) else { return [] }
+    chain_reports(mut environments, documents, root, project)
+}
+
+priv fn chain_reports(mut environments: EnvironmentStore, documents: std.SecureMap<str, Document>, root: str, project: ProjectSettings) -> Vec<ConfigReport>
+    needs { std.sys.Fs, std.sys.Random, ConfigFiles }
+{
+    let found = [ConfigReport { path: project.layers[i].path.clone(), problems: layer_problems(mut environments, documents, root, project, i) } for i in 0..project.layers.len()]
+    for i in 0..project.layers.len() {
+        for j in 0..=project.layers[i].file.overrides.len() {
+            let origin = SettingSource { layer: i.to_u32(), patch: j.to_u32() }
+            let .Ok(sources) = try definition_sources(documents, root, project, FileSettings { definitions: [origin] }) else { continue }
+            for source in sources {
+                // Nobody can edit the copy of a download.
+                if is_cached_copy(root, source_patch(project, origin).definitions ?? [], source.path) || found.any({ known => known.path == source.path }) { continue }
+                if old_class_report(source) is .Some(report) { found.push(report) }
+            }
+        }
+    }
+    found
+}
+
+/// What to write for the extern types in `source` that have the former syntax.
+priv fn old_class_report(source: DefinitionSource) -> Option<ConfigReport> {
+    let text: view [u8] = source.text.view_of()
+    if !has_text(text, OLD_EXTERN) { return .None }
+    let tokens = lex(text)
+    let tree = parse(text, tokens, .Definition)
+    let file = ParsedFile { source: text, tokens, tree }
+    let places: Vec<u32> = []
+    for node in tree.nodes {
+        if node.kind != .DeclareExtern { continue }
+        let at = node.first + 1
+        while tokens[at.to_u64()].kind is .Comment | .BlockComment { at += 1 }
+        if name_text(file, at) == std.bytes.of_str(OLD_EXTERN) { places.push(at) }
+    }
+    if places.is_empty() { return .None }
+    places.sort()
+    let token = tokens[places[0].to_u64()]
+    let others = places.len() - 1
+    let rest = if others == 0 { "" } else { " This file has $others more." }
+    let problem = SettingProblem {
+        message: "Luau no longer reads `declare class Name`, though luve does. Write `declare extern type Name with`, or with a parent `declare extern type Name extends Parent with`.$rest",
+        level: .Warning,
+    }
+    let line_starts: Vec<u32> = []
+    ensure_line_starts(text, mut line_starts)
+    if (try positions_at(text, line_starts, [token.start, token.end], .Utf16)) is .Ok(found) {
+        problem.place = SettingPlace { span: ByteSpan { start: token.start, end: token.end }, start: found[0], end: found[1] }
+    }
+    .Some(ConfigReport { path: source.path.clone(), problems: [problem] })
+}
+
+/// The `.luaurc` and `.config.luau` files that Luau does without, from the directory of the file at `path` up to `root`.
+priv fn ignored_configs(documents: std.SecureMap<str, Document>, root: str, path: str) -> Vec<ConfigReport>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let found: Vec<ConfigReport> = []
+    let directory = path.clone()
+    while directory != root {
+        directory = std.path.parent(directory) ?? root.clone()
+        let DirectorySettings { settings, usable } = directory_settings(documents, root, directory)
+        if !usable { continue }
+        let .Some(fault) = settings.fault else { continue }
+        found.push(ConfigReport { path: child_path(directory, fault.source), problems: [fault_problem(fault)] })
+    }
+    found
+}
+
+/// The `.luaurc` or `.config.luau` that leaves open how Luau checks the file at `at`, if one does.
+priv fn doubtful_config(documents: std.SecureMap<str, Document>, roots: [str], at: RootedPath) -> Option<ConfigReport>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let directory = configured_options(documents, roots, at.path, .Some(.Nocheck)).doubt?
+    .Some(native_report(documents, at.root, directory))
+}
+
+/// Why the `.luaurc` or `.config.luau` in `directory` cannot be used.
+priv fn native_report(documents: std.SecureMap<str, Document>, root: str, directory: str) -> ConfigReport
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let luau = child_path(directory, ".config.luau")
+    let is_luaurc = !may_exist(documents, luau)
+    let path = if is_luaurc { child_path(directory, ".luaurc") } else { luau }
+    let problem = if directory_settings(documents, root, directory).settings.fault is .Some(fault) { fault_problem(fault) } else {
+        SettingProblem { message: if is_luaurc { "it ${read_problem(path)}" } else { "it is invalid, or cannot be read without running it" } }
+    }
+    ConfigReport { path, problems: [problem] }
+}
+
+priv fn fault_problem(fault: ConfigFault) -> SettingProblem {
+    SettingProblem { message: fault.reason.clone(), place: SettingPlace { span: fault.span, start: fault.start, end: fault.end } }
+}
+
+priv fn may_exist(documents: std.SecureMap<str, Document>, path: str) -> bool needs { std.sys.Fs, ConfigFiles } {
+    !(file_overlay(documents, path) is .Absent) || !((try entry_stat(path)) is .Ok(.None))
+}
+
+/// What is wrong with the layer at `index` of `project`, and with the files that its settings name.
+priv fn layer_problems(
+    mut environments: EnvironmentStore, documents: std.SecureMap<str, Document>, root: str, project: ProjectSettings, index: u64,
+) -> Vec<SettingProblem>
+    needs { std.sys.Fs, std.sys.Random, ConfigFiles }
+{
+    let layer: view ProjectLayer = project.layers[index]
+    let problems: Vec<SettingProblem> = []
+    for j in 0..=layer.file.overrides.len() {
+        let origin = SettingSource { layer: index.to_u32(), patch: j.to_u32() }
+        let patch: view SettingsPatch = source_patch(project, origin)
+        let docs = doc_inputs(documents, root, project, origin, mut problems)
+        for source in docs {
+            let read = documentation([source.clone()])
+            let message = read.issue ?? ""
+            // A download is refused for this, so a copy that the project brought along is too.
+            if message.is_empty() && read.entries.is_empty() && is_cached_copy(root, patch.documentation ?? [], source.path) {
+                message = "the cached copy of a remote file documents nothing; run `luve fetch`"
+            }
+            if !message.is_empty() {
+                problems.push(SettingProblem { message, place: documentation_place(root, layer, patch, source.path), level: .Warning })
+            }
+        }
+        if patch.environment != .Some(.Standard) {
+            let settings = FileSettings { project: if patch.project.is_some() { .Some(origin) } else { .None } }
+            if missing_project(documents, project, settings) is .Some((_, problem)) { problems.push(problem) }
+        }
+        let .Some(items) = patch.definitions else { continue }
+        for i in 0..items.len() {
+            if !items[i].starts_with("https://") { continue }
+            if (try read_remote(root, items[i])) is .Err(error) {
+                problems.push(SettingProblem {
+                    message: remote_problem(items[i], error), place: setting_place(patch, "types.definitions[$i]"), level: remote_level(error),
+                })
+            }
+        }
+        let own = definition_sources(documents, root, project, FileSettings { definitions: [origin] }) catch {
+            SettingsError.Invalid { problems: found, .. } => {
+                for problem in found { problems.push(problem.clone()) }
+                continue
+            },
+            error => {
+                problems.push(SettingProblem { message: settings_message(error), place: setting_place(patch, "types.definitions") })
+                continue
+            },
+        }
+        if own.is_empty() { continue }
+        let is_hosted = selects_host(patch) || patch.environment.is_none() && selects_host(layer.file.settings)
+        // The files of an override can use what those before it declare.
+        let before = if j == 0 { [] } else { definitions_before(project, index) }
+        let earlier = if before.is_empty() { [] } else {
+            (try definition_sources(documents, root, project, FileSettings { definitions: before.clone() })).ok() ?? []
+        }
+        before.push(origin)
+        let all = (try definition_sources(documents, root, project, FileSettings { definitions: before })).ok() ?? move own
+        let known: Option<DefinitionIssue> = if earlier.is_empty() { .None } else { definitions_issue(mut environments, move earlier, is_hosted) }
+        if definitions_issue(mut environments, move all, is_hosted) is .Some(issue) && known != .Some(issue.clone()) {
+            problems.push(SettingProblem { message: issue_text(issue), place: setting_place(patch, "types.definitions") })
+        }
+    }
+    // What the text itself has wrong is not worth a second complaint.
+    let told = [problem.clone() for problem in layer.file.problems]
+    told.append_move([problem.clone() for problem in problems if !layer.file.problems.any({ known => known.place == problem.place })])
+    told.sort_by() { a, b => std.Ord.cmp(a.place.span.start, b.place.span.start) }
+    told
+}
+
+/// The definitions that a file has from the layers up to `index` if no override matches it.
+priv fn definitions_before(project: ProjectSettings, index: u64) -> Vec<SettingSource> {
+    let last = index
+    loop {
+        if project.layers[last].file.settings.definitions.is_some() { return [SettingSource { layer: last.to_u32(), patch: 0 }] }
+        if last == 0 { return [] }
+        last -= 1
+    }
+}
+
+/// Whether `path` is where the copy of a URL in `items` belongs.
+priv fn is_cached_copy(root: str, items: [str], path: str) -> bool {
+    items.any({ item => item.starts_with(HTTPS_PREFIX) && remote_path(root, item) == path })
+}
+
+/// The place of the item that led to the file at `path`.
+priv fn documentation_place(root: str, layer: ProjectLayer, patch: SettingsPatch, path: str) -> SettingPlace {
+    let items = patch.documentation ?? []
+    for i in 0..items.len() {
+        let full = if items[i].starts_with("https://") { remote_path(root, items[i]) } else { project_path(layer.directory, items[i]) }
+        if full == path { return setting_place(patch, "types.documentation[$i]") }
+    }
+    setting_place(patch, "types.documentation")
+}
+
+/// What is wrong with the sourcemap or Rojo project of the file at `path`. An error means that the file is not checked.
+priv fn map_report(mut maps: SourcemapCache, documents: std.SecureMap<str, Document>, root: str, path: str) -> Option<ConfigReport>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let .Ok(.Some(location)) = try map_location(documents, root, path) else { return .None }
+    let error = (try current_map(mut maps, documents, root, location, true)).err()
+    if error is .Some(reason) {
+        let (place, message) = map_problem(maps, root, location, reason)
+        let problem = if location.is_named { SettingProblem { message } } else {
+            SettingProblem { message: "$message, so nothing is known of the instances that scripts use", level: .Warning }
+        }
+        return .Some(ConfigReport { path: place, problems: [problem] })
+    }
+    let project = location.project.clone()?
+    let notes = map_notes(maps, root, location)
+    if notes.is_empty() { return .None }
+    .Some(ConfigReport { path: project, problems: [SettingProblem { message: message.clone(), level: .Warning } for message in notes] })
+}
+
+/// What is wrong with the aliases that the `.luaurc` or `.config.luau` in `directory` defines. See `dead_aliases` for `told`.
+priv fn alias_report(
+    documents: std.SecureMap<str, Document>, roots: [str], root: str, directory: str, mut told: Set<str>,
+) -> Option<ConfigReport>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let dead = dead_aliases(roots, documents, root, directory, mut told)
+    if dead.is_empty() { return .None }
+    for name in [".luaurc", ".config.luau"] {
+        let path = child_path(directory, name)
+        let .Ok(.Some(text)) = try configuration_text(documents, root, path) else { continue }
+        let places = alias_places(text, name == ".config.luau", dead)
+        let line_starts: Vec<u32> = []
+        ensure_line_starts(text, mut line_starts)
+        let problems: Vec<SettingProblem> = []
+        for i in 0..dead.len() {
+            let message = "`${dead[i].target}` was not found, so what is required through `@${dead[i].name}` is unknown. If a tool installs or creates it, run that."
+            let problem = SettingProblem { message, level: .Warning }
+            if places[i] is .Some(token) && (try positions_at(text, line_starts, [token.start, token.end], .Utf16)) is .Ok(found) {
+                problem.place = SettingPlace { span: ByteSpan { start: token.start, end: token.end }, start: found[0], end: found[1] }
+            }
+            problems.push(problem)
+        }
+        return .Some(ConfigReport { path, problems })
+    }
+    .None
+}
+
+/// The source of the setting that names a Rojo project which is not there. A sourcemap may be missing, as the map is
+/// built from the project then.
+priv fn missing_project(documents: std.SecureMap<str, Document>, project: ProjectSettings, settings: FileSettings) -> Option<(SettingSource, SettingProblem)>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let at = settings.project?
+    let item = source_patch(project, at).project.clone()?
+    let path = project_path(project.layers[at.layer.to_u64()].directory, item)
+    if !(file_overlay(documents, path) is .Absent) || !((try entry_stat(path)) is .Ok(.None)) { return .None }
+    .Some((at, SettingProblem {
+        message: "`$item` was not found", place: setting_place(source_patch(project, at), "roblox.sourcemap.project"),
+    }))
+}
+
+priv fn config_diagnostic(problem: SettingProblem) -> Diagnostic {
+    Diagnostic {
+        span: problem.place.span,
+        code: "invalid-config",
+        severity: problem.level,
+        message: problem.message.clone(),
+        related: .None,
+    }
+}
+
+/// Where the target of each of `aliases` stands in `text`, the configuration that they are from.
+priv fn alias_places(text: [u8], is_luau: bool, aliases: [Alias]) -> Vec<Option<Token>> {
+    let targets = alias_targets(text, is_luau)
+    let found: Vec<Option<Token>> = []
+    for alias in aliases {
+        let at = targets.find_index { item => item.1 == alias.target }
+        found.push(if at is .Some(index) { .Some(targets[index].0) } else { .None })
+    }
+    found
+}
+
+/// How many paths one sentence about a project names.
+priv const MAX_NOTED_PATHS: u64 = 10
+
+/// What the map that `location` has of a Rojo project lacks, each kind in one sentence.
+priv fn map_notes(maps: SourcemapCache, root: str, location: MapLocation) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(index) = snapshot_index(maps, root, location) else { return found }
+    let .Project { notes, .. } = maps.snapshots[index].origin else { return found }
+    note_paths(mut found, "these paths leave the workspace, so they are not read, and nothing is known of what is in them", notes.outside.items_view())
+    note_paths(mut found, "these models cannot be used, so nothing is known of what is in them", notes.models.items_view())
+    note_paths(mut found, "these paths lead back to a directory around them, so what is in them is left out", notes.loops.items_view())
+    note_paths(mut found, "the Rojo project names these paths, and nothing is there, so what scripts require from them is unknown; if a tool installs or creates them, run that", notes.missing.items_view())
+    found
+}
+
+priv fn note_paths(mut found: Vec<str>, reason: str, paths: [str]) {
+    let count = paths.len()
+    if count == 0 { return }
+    let shown = ["`$path`" for path in paths[..std.num.min(count, MAX_NOTED_PATHS)]]
+    let rest = if count > MAX_NOTED_PATHS { " and ${count - MAX_NOTED_PATHS} more" } else { "" }
+    found.push("$reason: ${std.text.join(shown, ", ")}$rest")
+}
+
+/// The severity that the settings give `code`, if they name it.
+priv fn set_severity(project: ProjectSettings, settings: FileSettings, code: str) -> Option<Severity> {
+    let left = settings.rules.len()
+    while left > 0 {
+        left -= 1
+        if source_patch(project, settings.rules[left]).severity.lookup(code) is .Some(level) { return .Some(level) }
+    }
+    .None
+}
+
+/// Reads the configurations from the directory of the file at `path` up to `root`. For each lint, and
+/// for `lintErrors`, the nearest one that sets it decides. Of one that is faulty, what comes before
+/// the fault counts, as in Luau.
+priv fn native_config(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+) -> NativeConfig needs { std.sys.Fs, ConfigFiles } {
+    let result = NativeConfig {}
+    let directory = path.clone()
+    while directory != root && !(result.errors.is_some() && result.enabled.all({ set => set.is_some() })) {
+        directory = std.path.parent(directory) ?? root.clone()
+        let found = directory_settings(documents, root, directory).settings.lint
+        for i in 0..NATIVE_COUNT {
+            if result.enabled[i].is_none() { result.enabled[i] = found.enabled[i] }
+        }
+        if result.errors.is_none() { result.errors = found.errors }
+    }
+    result
+}

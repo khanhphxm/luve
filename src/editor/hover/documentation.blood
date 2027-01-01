@@ -1,0 +1,314 @@
+namespace luve
+
+priv const MAX_DOC_TEXT: u64 = 8192
+
+priv fn completion_markup(capabilities: std.json.Cursor) -> MarkupKind {
+    try {
+        let formats = capabilities.field("textDocument")?.field("completion")?.field("completionItem")?.field("documentationFormat")?
+        while formats.next_elem()? is .Some(item) {
+            let kind = item.as_str_raw()?
+            if kind == b"markdown" { return .Markdown }
+            if kind == b"plaintext" { return .Plaintext }
+        }
+        .Plaintext
+    } catch { std.json.Bad { .. } => .Plaintext }
+}
+
+/// Documentation comes from untrusted workspace data. Only code, the link we validate and the
+/// headings and lists we construct may introduce active Markdown syntax.
+priv fn rendered_docs(entry: Documentation, format: MarkupKind) -> str {
+    let text = shown_text(entry.summary, format)
+    if entry.link is .Some(link) && link.len() <= MAX_URL_BYTES && (try remote_host(link)).is_ok() {
+        add_paragraph(mut text, if format == .Markdown { "[Learn more]($link)" } else { link })
+    }
+    if entry.sample is .Some(code) {
+        let sample: view str = code[..code.floor_char_boundary(std.num.min(code.len(), MAX_DOC_TEXT))]
+        add_paragraph(mut text, if format == .Markdown { fenced_luau(sample) } else { sample.to_owned() })
+    }
+    text
+}
+
+/// `rendered_docs` of the symbol `key` with what the index says of its results, or `.None` if it
+/// says nothing of the symbol.
+priv fn external_docs(docs: DocIndex, key: str, format: MarkupKind) -> Option<str> {
+    let text: str = if docs.entries.get_view(key) is .Some(entry) { rendered_docs(entry, format) } else { "" }
+    let results: Vec<DocItem> = []
+    while results.len() < MAX_DOC_ITEMS && docs.entries.get_view("$key/return/${results.len()}") is .Some(entry) {
+        results.push(DocItem { text: entry.summary.clone() })
+    }
+    add_items(mut text, "Returns", results, format)
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+/// Whether the index says anything of the symbol `key`, its first parameter or its first result.
+priv fn documents_symbol(docs: DocIndex, key: str) -> bool {
+    docs.entries.contains(key) || docs.entries.contains("$key/param/0") || docs.entries.contains("$key/return/0")
+}
+
+/// What documentation files say of the parameter at `index`, which counts a `self`.
+priv fn external_parameter(docs: DocIndex, key: str, index: u64, format: MarkupKind) -> Option<str> {
+    .Some(rendered_docs(docs.entries.get_view("$key/param/$index")?, format))
+}
+
+/// Documentation files have no field for this, so the text says it.
+priv fn says_deprecated(entry: Documentation) -> bool {
+    entry.summary.contains("**Deprecated**") || entry.summary.contains("@deprecated")
+}
+
+priv fn rendered_source(doc: SourceDoc, format: MarkupKind) -> str {
+    let text = ""
+    let markdown = format == .Markdown
+    if doc.deprecated is .Some(advice) {
+        text.push(if markdown { "**Deprecated**" } else { "Deprecated" })
+        if !advice.is_empty() { text.push(" ${shown_text(advice, format)}") }
+    }
+    if !doc.marks.is_empty() {
+        let marks = std.text.join(doc.marks, ", ")
+        add_paragraph(mut text, if markdown { "**$marks**" } else { marks })
+    }
+    if doc.since is .Some(version) {
+        add_paragraph(mut text, if markdown { "**Since** ${shown_text(version, format)}" } else { "Since $version" })
+    }
+    add_paragraph(mut text, shown_text(doc.summary, format))
+    add_items(mut text, "Fields", doc.fields, format)
+    add_items(mut text, "Parameters", doc.params, format)
+    add_items(mut text, "Returns", doc.returns, format)
+    add_items(mut text, "Errors", doc.errors, format)
+    text
+}
+
+/// The text on the parameter `name` alone. Its type is left to the label of the signature.
+priv fn source_parameter(doc: SourceDoc, name: str, format: MarkupKind) -> Option<str> {
+    for item in doc.params {
+        if item.name == name { return if item.text.is_empty() { .None } else { .Some(shown_text(item.text, format)) } }
+    }
+    .None
+}
+
+priv fn add_paragraph(mut text: str, more: str) {
+    if more.is_empty() { return }
+    if !text.is_empty() { text.push("\n\n") }
+    text.push(more)
+}
+
+priv fn add_items(mut text: str, title: str, items: [DocItem], format: MarkupKind) {
+    if !items.any({ item => !(item.name.is_empty() && item.ty.is_empty() && item.text.is_empty()) }) { return }
+    let markdown = format == .Markdown
+    add_paragraph(mut text, if markdown { "**$title**\n" } else { "$title:" })
+    for item in items {
+        text.push("\n-")
+        add_doc_word(mut text, item.name, markdown)
+        add_doc_word(mut text, item.ty, markdown)
+        // An item is one line, so what it holds cannot start a block.
+        let line = item.text.replace("\n", " ")
+        if !line.is_empty() {
+            if !item.ty.is_empty() { text.push(" --") }
+            text.push(" ${shown_text(line, format)}")
+        }
+    }
+}
+
+priv fn add_doc_word(mut text: str, word: str, markdown: bool) {
+    if word.is_empty() { return }
+    text.push(" ")
+    text.push(if markdown { code_span(word) } else { word })
+}
+
+priv fn shown_text(text: str, format: MarkupKind) -> str {
+    let kept: view str = text[..text.floor_char_boundary(std.num.min(text.len(), MAX_DOC_TEXT))]
+    if format == .Markdown { safe_markdown(kept) } else { kept.to_owned() }
+}
+
+/// `text` as Markdown in which only code and emphasis are active.
+priv fn safe_markdown(text: str) -> str {
+    let clean = std.bytes.Bytes.with_capacity(text.len())
+    let lines = text.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0 { clean.push_byte('\n') }
+        if closed_block(lines, i) is .Some(end) {
+            // The language is not kept. The fence is made again, so the code cannot close it.
+            clean.push_str(fenced_luau(std.text.join(lines.slice(i + 1, end), "\n")))
+            i = end + 1
+            continue
+        }
+        push_safe_line(mut clean, lines[i])
+        i += 1
+    }
+    let .Ok(safe) = try std.bytes.Bytes.into_str(move clean) else { assert false }
+    safe
+}
+
+/// The line that closes the code block which the line `at` opens.
+priv fn closed_block(lines: [str], at: u64) -> Option<u64> {
+    let opening: view str = lines[at].trim()
+    if !opening.starts_with("```") { return .None }
+    let width = run_length(opening, 0)
+    if opening[width..].contains("`") { return .None }
+    for i in at + 1..lines.len() {
+        let line: view str = lines[i].trim()
+        if line.starts_with("```") && run_length(line, 0) == line.len() && line.len() >= width { return .Some(i) }
+    }
+    .None
+}
+
+priv fn push_safe_line(mut clean: std.bytes.Bytes, line: str) {
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        let run = if c is '`' | '~' { run_length(line, i) } else { 1 }
+        if c == '`' && run == 1 {
+            let end = line.find_from("`", i + 1) ?? line.len()
+            if end < line.len() && run_length(line, end) == 1 {
+                let code = line[i + 1..end]
+                if plain_code(code) {
+                    clean.push_str(line[i..end + 1])
+                } else {
+                    clean.push_str("\\`")
+                    push_safe_line(mut clean, code)
+                    clean.push_str("\\`")
+                }
+                i = end + 1
+                continue
+            }
+        }
+        match c {
+            // Not every client reads the backslashes that make the brackets before it plain text.
+            '(' if i > 0 && line.byte(i - 1) == ']' => clean.push_str("\\("),
+            '<' => clean.push_str("&lt;"),
+            '>' => clean.push_str("&gt;"),
+            '&' => clean.push_str("&amp;"),
+            '\r' => clean.push_byte(' '),
+            // `~~~` opens a block that a later fence of ours would close.
+            '[' | ']' | '!' | '\\' | '`' | '~' => {
+                for _ in 0..run {
+                    clean.push_byte('\\')
+                    clean.push_byte(c)
+                }
+            }
+            _ => clean.push_byte(c),
+        }
+        i += run
+    }
+}
+
+priv fn run_length(line: str, at: u64) -> u64 {
+    let end = at
+    while end < line.len() && line.byte(end) == line.byte(at) { end += 1 }
+    end - at
+}
+
+/// Whether nothing in `code` becomes active if it is between two backticks. A `|` can split them
+/// into the cells of a table, and then the rest must be harmless without them.
+priv fn plain_code(code: str) -> bool {
+    let split = false
+    let active = false
+    for i in 0..code.len() {
+        let c = code.byte(i)
+        if c is '`' | '\r' | '\n' { return false }
+        if c == '|' { split = true }
+        if c is '<' | '>' | '&' | '[' | ']' | '!' | '\\' | '~' { active = true }
+    }
+    !code.is_empty() && !(split && active)
+}
+
+priv fn code_span(text: str) -> str {
+    if plain_code(text) { "`$text`" } else { safe_markdown(text) }
+}
+
+/// The documentation of the name at `token`: that of the environment, or else that at its declaration,
+/// or else what Roblox says of it or of its class.
+priv fn name_documentation(mut server: Server, uri: str, token: u32) -> Option<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+{
+    if environment_documentation(server, uri, token) is .Some(text) { return .Some(move text) }
+    if source_documentation(mut server, uri, token) is .Some(doc) {
+        let text = rendered_source(doc, server.client.hover_format)
+        if !text.is_empty() { return .Some(move text) }
+    }
+    let .Some(cache) = server.types.active else { return .None }
+    if cache.uri != uri { return .None }
+    let document = server.project.documents.get_view_str(uri)?
+    let symbol = roblox_symbol(cache.types, document, token)
+    if symbol.is_none() { symbol = roblox_value_symbol(cache.types, document, token) }
+    roblox_documentation(server, symbol?)
+}
+
+/// The documentation of the class that the string at `token` names in a call such as `GetService`.
+priv fn string_documentation(mut server: Server, uri: str, token: u32) -> Option<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+{
+    let symbol = {
+        let document = server.project.documents.get_view_str(uri)?
+        // No other string needs the types.
+        if string_argument(document.tree, token).is_none() { return .None }
+        let types = active_types(mut server.types.active, mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, document, uri)
+        class_name_symbol(types, document, token)?
+    }
+    roblox_documentation(server, symbol)
+}
+
+/// What documentation files say of `symbol`, a name of the built-in API, or else what Roblox says.
+priv fn roblox_documentation(server: Server, symbol: str) -> Option<str> {
+    if profile_docs(server.types.solved.environments, server.types.active) is .Some(docs)
+        && external_docs(docs, symbol, server.client.hover_format) is .Some(text)
+    {
+        return .Some(move text)
+    }
+    .Some(credited_roblox(bundled_roblox_documentation(symbol)?, server.client.hover_format))
+}
+
+/// `server` must have just given the types of the document `uri`.
+priv fn environment_documentation(server: Server, uri: str, token: u32) -> Option<str> {
+    let docs = profile_docs(server.types.solved.environments, server.types.active)?
+    let .Some(cache) = server.types.active else { return .None }
+    if cache.uri != uri { return .None }
+    let document = server.project.documents.get_view_str(uri)?
+    external_docs(docs, hover_symbol(cache.types, document, token)?, server.client.hover_format)
+}
+
+priv fn write_documentation(mut w: std.json.Writer, docs: DocIndex, key: str, format: MarkupKind) {
+    if external_docs(docs, key, format) is .Some(content) { write_markup(mut w, content, format) }
+}
+
+/// Leaves out what would make the response too large.
+priv fn write_markup(mut w: std.json.Writer, content: str, format: MarkupKind) {
+    if content.is_empty() || w.len() + 6 * content.len() + 256 > jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES { return }
+    w.key("documentation")
+    w.begin_object()
+    w.field_str("kind", if format == .Markdown { "markdown" } else { "plaintext" })
+    w.field_str("value", content)
+    w.end_object()
+}
+
+priv fn profile_docs(store: EnvironmentStore, active: Option<FocusedTypes>) -> Option<view DocIndex> from { store } {
+    let entry = active_profile(store, active)?
+    let docs = store.docs.get_view(entry.docs_key)?
+    if docs.entries.is_empty() { return .None }
+    .Some(docs)
+}
+
+/// The key of the class, datatype or enum of the value at `token`, if that is a type of the built-in
+/// API. `.None` for a type name, and for a value that can have one of several types.
+priv fn roblox_value_symbol(types: LocalTypes, document: Document, token: u32) -> Option<str> {
+    if types.store.host.is_none() { return .None }
+    let name = engine_class(types, present_part(types, name_value_type(types, document, token)?))?
+    if name == "Enums" { return .Some("global/Enum") }
+    if !name.starts_with("Enum.") { return .Some("globaltype/$name") }
+    let end = if name.ends_with(".Items") { name.len() - 6 } else { name.len() }
+    .Some("enum/${name[5..end]}")
+}
+
+/// The type of the value that the name at `token` declares or reads.
+priv fn name_value_type(types: LocalTypes, document: Document, token: u32) -> Option<TypeId> {
+    let bound = binding_at(document.resolution, token)
+    if bound is .Some(id) {
+        if document.resolution.bindings[id.raw.to_u64()].space != .Value { return .None }
+    } else if target_at(document, token) is .Some(.UnresolvedType | .UnresolvedPack | .Forbidden(_)) {
+        return .None
+    }
+    if types.sites.lookup(token) is .Some(site) { return .Some(site.ty) }
+    if target_at(document, token) == .Some(Target.Global) { return ambient_value(types, document, token) }
+    let .Value(ty) = type_at_token(types, bound?, token) else { return .None }
+    .Some(ty)
+}

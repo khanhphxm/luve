@@ -1,0 +1,181 @@
+namespace luve
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct DidOpenParams {
+    text_document: TextDocumentItem,
+}
+
+@derive(std.Json)
+priv struct TextDocumentItem {
+    uri: str,
+    version: i32,
+    text: str,
+}
+
+// `FieldPatch` tells a missing range, which replaces the whole text, from an invalid null one.
+@derive(std.Json)
+priv struct ContentChange {
+    range: std.FieldPatch<Range> = .Unchanged,
+    text: str,
+}
+
+/// Applies a text document notification and returns the URI of the document whose diagnostics it
+/// made out of date, if any. Notifications have no reply, so one that does not identify a
+/// document is dropped.
+priv fn sync_document(
+    mut documents: std.SecureMap<str, Document>,
+    encoding: Encoding,
+    method: Method,
+    params: [u8],
+) -> Option<str> {
+    try {
+        match method {
+            .DidOpen => open_document(mut documents, params)?,
+            .DidChange => change_document(mut documents, encoding, params)?,
+            .DidClose => close_document(mut documents, params)?,
+            _ => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn open_document(
+    mut documents: std.SecureMap<str, Document>,
+    params: [u8],
+) -> Option<str> fails { std.json.Bad } {
+    let item = std.json.decode_bytes<DidOpenParams>(params)?.text_document
+    if document_text(documents, item.uri).is_some() {
+        return .None
+    }
+    let uri = item.uri.clone()
+    insert_document(mut documents, move item.uri, item.version, move item.text)
+    .Some(move uri)
+}
+
+priv fn close_document(
+    mut documents: std.SecureMap<str, Document>,
+    params: [u8],
+) -> Option<str> fails { std.json.Bad } {
+    let uri = document_uri(params)?
+    if documents.remove(uri).is_none() {
+        return .None
+    }
+    .Some(move uri)
+}
+
+priv fn change_document(
+    mut documents: std.SecureMap<str, Document>,
+    encoding: Encoding,
+    params: [u8],
+) -> Option<str> fails { std.json.Bad } {
+    let uri = document_uri(params)?
+    let .Some(index) = documents.index_of_str_opt(uri) else { return .None }
+    let open = documents.values_view_mut()
+    let was_synced = open[index].synced
+    let accepted = apply_changes(mut open[index], encoding, params) catch {
+        std.json.Bad { .. } | std.Malformed { .. } => {
+            desync(mut open[index])
+            true
+        },
+    }
+    // An edit to a document that stays out of sync changes nothing the client can see.
+    if accepted && (was_synced || open[index].synced) { .Some(move uri) } else { .None }
+}
+
+priv fn document_uri(params: [u8]) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(params).field("textDocument")?.field("uri")?.as_str()?
+}
+
+// Returns false for a stale batch. Can fail with only some of the changes applied. The caller then
+// discards the text.
+priv fn apply_changes(
+    mut document: Document,
+    encoding: Encoding,
+    params: [u8],
+) -> bool fails { std.json.Bad, std.Malformed } {
+    let cursor = std.json.Cursor.new(params)
+    let version = cursor.field("textDocument")?.field("version")?.decode<i32>()?
+    // Checked before the changes are decoded, so a malformed stale batch is ignored too.
+    if !advance_version(mut document, version) {
+        return false
+    }
+    let changes = cursor.field("contentChanges")?.decode<Vec<ContentChange>>()?
+    // Changes before the last whole replacement have no effect on the result.
+    let first: u64 = 0
+    for i in 0..changes.len() {
+        match changes[i].range {
+            .Unchanged => first = i,
+            .Clear => fail std.Malformed { at: 0 },
+            .Set(_) => {},
+        }
+    }
+    for i in first..changes.len() {
+        if changes[i].range is .Set(range) {
+            edit_text(mut document, encoding, range.start, range.end, changes[i].text)?
+        } else {
+            replace_text(mut document, std.mem.take(mut changes[i].text))?
+        }
+    }
+    true
+}
+
+priv fn byte_offset(
+    text: [u8],
+    mut starts: Vec<u32>,
+    pos: Position,
+    encoding: Encoding,
+) -> u64 fails { std.Malformed } {
+    ensure_line_starts(text, mut starts)
+    indexed_offset(text, starts, pos, encoding)?
+}
+
+/// Takes `version` if it is newer than the document's. Otherwise the change it came with is stale.
+priv fn advance_version(mut document: Document, version: i32) -> bool {
+    if version <= document.version {
+        return false
+    }
+    document.version = version
+    true
+}
+
+/// Replaces the text from `start` to `end`. Ignored while out of sync, when there is no text to edit.
+priv fn edit_text(
+    mut document: Document,
+    encoding: Encoding,
+    start: Position,
+    end: Position,
+    text: str,
+) fails { std.Malformed } {
+    if !document.synced {
+        return
+    }
+    // Compared before conversion, which clamps columns past the end of a line to one offset.
+    let same_line = start.line == end.line
+    if start.line > end.line || (same_line && start.character > end.character) {
+        fail std.Malformed { at: 0 }
+    }
+    let at = byte_offset(document.text, mut document.line_starts, start, encoding)?
+    let old_tail = if end == start {
+        at
+    } else {
+        byte_offset(document.text, mut document.line_starts, end, encoding)?
+    }
+    let old_len = document.text.len()
+    let tail = at + text.len()
+    let new_len = tail + (old_len - old_tail)
+    if new_len > MAX_TEXT_BYTES {
+        fail std.Malformed { at: at }
+    }
+    if new_len > old_len {
+        document.text.resize(new_len, 0)
+    }
+    if tail != old_tail {
+        document.text.copy_within(tail, old_tail, old_len - old_tail)
+    }
+    document.text.copy_from_str(at, text, 0, text.len())
+    document.text.truncate(new_len)
+    document.line_starts.clear()
+    drop_syntax(mut document)
+}

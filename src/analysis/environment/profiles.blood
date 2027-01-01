@@ -1,0 +1,399 @@
+namespace luve
+
+/// What one set of declarations may take, and what all profiles may keep together.
+priv const MAX_ENVIRONMENT_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_PROFILES: u64 = 256
+
+priv struct EnvironmentStore {
+    /// What a project gets that selects the host.
+    host: Host,
+    standard: Option<DefinitionBundle> = .None,
+    /// What `standard` alone gives to a document without tokens or bindings.
+    plain: Option<LocalTypes> = .None,
+    plain_globals: Globals = Globals {},
+    profiles: Vec<Profile> = [],
+    serial: u64 = 0,
+    bytes: u64 = 0,
+    /// The documentation files that profiles use, by `docs_key`, as profiles that differ otherwise often share them.
+    docs: Map<u64, DocIndex> = [],
+    /// The cost of profiles that did not fit, by `profile_key`, so that none is built again in vain.
+    refused: Map<u64, u64> = [],
+    /// What is wrong with the definition files of each `definitions_key` read so far.
+    issues: Map<u64, Option<DefinitionIssue>> = [],
+    checked: Option<CheckedDefinitions> = .None,
+    /// `answers` has what `profile_for` found at this moment for each `profile_question`.
+    moment: Option<LinkMoment> = .None,
+    /// As in `TypedWorkspace`.
+    kept_from: u64 = std.u64.MAX,
+    starved: bool = false,
+    answers: Map<str, KnownProfile> = [],
+}
+
+/// What `profile_for` found, and what was looked at for it, as `end_watch` gives it.
+priv struct KnownProfile {
+    id: ProfileId,
+    seen: Vec<u32>,
+}
+
+/// Definition files that were read to check them, for the profile that is mostly asked for next.
+priv struct CheckedDefinitions {
+    key: u64,
+    /// The only profile that can have them. See `ClassFile`.
+    revision: u64,
+    bundle: DefinitionBundle,
+}
+
+priv struct Profile {
+    revision: u64,
+    sources: Vec<DefinitionSource>,
+    /// About what the profile keeps allocated, which it adds to `bytes` in the store. It leaves out
+    /// paths: whether a project fits must not depend on where it is.
+    cost: u64,
+    /// What the profile gives to a document without tokens or bindings.
+    types: LocalTypes,
+    /// The first error in a definition file.
+    issue: Option<DefinitionIssue>,
+    /// See `EnvironmentStore.docs`.
+    docs_key: u64 = 0,
+    /// Where its definition files declare what they do. See `DeclaredPlace`.
+    places: Map<str, DeclaredPlace> = [],
+    globals: Globals = Globals {},
+    host: Option<Host>,
+    disabled: Vec<str>,
+    touched: u64,
+}
+
+/// An entry of `profiles` that holds its slot but nothing else.
+priv fn released_profile(touched: u64) -> Profile {
+    Profile { revision: 0, sources: [], cost: 0, types: empty_interface().types, issue: .None, host: .None, disabled: [], touched }
+}
+
+@derive(Copy, Eq)
+priv struct ProfileId {
+    reliable: bool = true,
+    /// Not reliable because the request needs more than all profiles may take together.
+    crowded: bool = false,
+    /// The revision of the sourcemap, or 0 without one.
+    map: u64 = 0,
+    /// The revision of the instances from Studio, or 0 without any.
+    studio: u64 = 0,
+    strict: bool = false,
+    /// Whether no setting says what scripts may use.
+    guessed_level: bool = false,
+    slot: u32 = 0,
+    revision: u64 = 0,
+}
+
+/// Standard declarations are parsed once per server, not once per document. Slot zero
+/// selects the unmodified standard environment.
+priv fn prepare_standard(mut store: EnvironmentStore) needs { std.sys.Random } {
+    if store.standard.is_some() { return }
+    let source = DefinitionSource { path: "<standard>", text: std.bytes.Bytes.from_vec(std.bytes.of_str(STANDARD_DEFINITIONS)) }
+    let standard = definitions([move source])
+    tag_builtins(mut standard.public)
+    let empty = DefinitionBundle { public: empty_interface() }
+    let places: Map<str, DeclaredPlace> = []
+    let plain = installed_environment(mut places, standard, empty, [], .None, 0).clone()
+    store.plain_globals = environment_globals(plain, standard.issue.is_some(), .Some(store.host.clone()))
+    store.plain = .Some(move plain)
+    store.standard = .Some(move standard)
+}
+
+/// `moment` is now, or `.None` to look at every file again.
+priv fn profile_for(
+    mut store: EnvironmentStore,
+    mut maps: SourcemapCache,
+    documents: std.SecureMap<str, Document>,
+    roots: [str],
+    path: str,
+    request: u64,
+    moment: Option<LinkMoment>,
+) -> ProfileId needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    if store.moment != moment {
+        store.moment = moment
+        store.answers.clear()
+    }
+    prepare_standard(mut store)
+    let .Some(logical) = workspace_path(roots, path) else { return ProfileId {} }
+    let .Some(i) = enclosing_root(roots, logical) else { return ProfileId {} }
+    let .Ok(project) = try load_settings(documents, roots[i], logical) else { return ProfileId { reliable: false } }
+    let settings = file_settings(project, logical)
+    let roblox = host_project(mut maps, roots, documents, roots[i], logical, project, settings)
+    let hosted = roblox == .Some(true)
+    let id = ProfileId { reliable: roblox.is_some(), strict: settings.strict_data_model_types, guessed_level: settings.security_level.is_none() }
+    if hosted {
+        id.map = script_revision(mut maps, documents, roots[i], logical)
+        id.studio = studio_revision(mut maps, roots[i], id.map)
+    }
+    let question = if store.moment.is_some() { profile_question(project, settings, hosted, id.reliable) } else { "" }
+    if store.moment.is_some() && store.answers.index_of_str_opt(question) is .Some(at) {
+        let known = store.answers.values_view()[at].id
+        if use_profile(mut store, known, request) {
+            reuse_inputs(store.answers.values_view()[at].seen)
+            return ProfileId { map: id.map, studio: id.studio, strict: id.strict, guessed_level: id.guessed_level, ..known }
+        }
+    }
+    let seen: Vec<u32> = []
+    let watch = begin_watch()
+    let inputs = profile_inputs(documents, roots[i], project, settings)
+    end_watch(watch, mut seen)
+    if !inputs.complete { id.reliable = false }
+    if hosted {
+        inputs.host = .Some(store.host.clone())
+        inputs.level = security_rank(settings.security_level ?? .PluginSecurity)
+    } else if inputs.disabled.is_empty() && inputs.sources.is_empty() && inputs.texts.is_empty() {
+        return ProfileId { reliable: id.reliable }
+    }
+    let .Some(slot) = profile_slot(mut store, move inputs, request) else {
+        store.starved = true
+        return ProfileId { reliable: false, crowded: true }
+    }
+    id.slot = slot.to_u32() + 1
+    id.revision = store.profiles[slot].revision
+    if store.moment.is_some() { store.answers.insert(move question, KnownProfile { id, seen }) }
+    id
+}
+
+/// Everything that decides which profile a file gets, if no file changes. `sound` is whether the settings
+/// say what the file runs in.
+priv fn profile_question(project: ProjectSettings, settings: FileSettings, hosted: bool, sound: bool) -> str {
+    let question = "$sound"
+    if hosted { question.push(" ${security_rank(settings.security_level ?? .PluginSecurity)}") }
+    for at in settings.definitions { question.push("\n${at.patch} ${project.layers[at.layer.to_u64()].path}") }
+    for origin in [settings.documentation, settings.disabled_globals] {
+        question.push("\n")
+        if origin is .Some(at) { question.push("${at.patch} ${project.layers[at.layer.to_u64()].path}") }
+    }
+    question
+}
+
+/// Whether the store still has the profile `id`, which `request` then needs.
+priv fn use_profile(mut store: EnvironmentStore, id: ProfileId, request: u64) -> bool {
+    if id.slot == 0 { return !id.crowded }
+    let at = id.slot.to_u64() - 1
+    if store.profiles[at].revision != id.revision { return false }
+    store.profiles[at].touched = request
+    true
+}
+
+/// All that a profile is made of, and that tells it from another.
+priv struct ProfileInputs {
+    host: Option<Host> = .None,
+    /// See `TypeStore.level`.
+    level: u8 = 0,
+    disabled: Vec<str> = [],
+    sources: Vec<DefinitionSource> = [],
+    texts: Vec<DefinitionSource> = [],
+    /// The hash of `texts`, or 0 without any.
+    docs_key: u64 = 0,
+    /// Whether every configured definition file could be read.
+    complete: bool,
+}
+
+priv fn profile_inputs(
+    documents: std.SecureMap<str, Document>, root: str, project: ProjectSettings, settings: FileSettings,
+) -> ProfileInputs needs { std.sys.Fs, ConfigFiles } {
+    let read = try definition_sources(documents, root, project, settings)
+    let inputs = ProfileInputs { complete: read.is_ok() }
+    inputs.sources = read.ok() ?? []
+    if settings.disabled_globals is .Some(at) { inputs.disabled = source_patch(project, at).disabled_globals.clone() ?? [] }
+    if settings.documentation is .Some(at) {
+        // The configuration itself has the report of what is left out.
+        let unused: Vec<SettingProblem> = []
+        inputs.texts = doc_inputs(documents, root, project, at, mut unused)
+        if !inputs.texts.is_empty() { inputs.docs_key = files_key(inputs.texts, 0) | 1 }
+    }
+    // A URL that is not in the cache is left out of `sources` without an error.
+    let left_out = listed_definitions(project, settings).any({ file =>
+        file.starts_with("https://") && !inputs.sources.any({ s => s.path == remote_path(root, file) })
+    })
+    if left_out { inputs.complete = false }
+    inputs
+}
+
+/// The index of the profile for `inputs`, which is built if there is none yet. `.None` if this request
+/// needs more than all profiles may take together.
+priv fn profile_slot(mut store: EnvironmentStore, move inputs: ProfileInputs, request: u64) -> Option<u64> needs { std.sys.Random } {
+    let oldest = std.num.min(request, store.kept_from)
+    let needed: u64 = 0
+    let slots: u64 = 0
+    for at in 0..store.profiles.len() {
+        let entry: view Profile = store.profiles[at]
+        if entry.revision == 0 { continue }
+        if has_inputs(entry, inputs) {
+            store.profiles[at].touched = request
+            return .Some(at)
+        }
+        if entry.touched >= oldest {
+            needed += entry.cost
+            slots += 1
+        }
+    }
+    if slots >= MAX_PROFILES { return .None }
+    let key = profile_key(inputs)
+    if store.refused.lookup(key) is .Some(known) && needed + known > MAX_ENVIRONMENT_BYTES { return .None }
+    let profile = build_profile(mut store, move inputs, request)
+    let cost = profile.cost
+    if needed + cost > MAX_ENVIRONMENT_BYTES {
+        if store.refused.len() == MAX_PROFILES { store.refused.clear() }
+        store.refused.insert(key, cost)
+        return .None
+    }
+    if store.bytes + cost > MAX_ENVIRONMENT_BYTES || store.profiles.len() >= MAX_PROFILES {
+        // Keep slot identities for all profiles in this traversal. Older consumers use
+        // generation numbers, never the slot after the traversal has ended.
+        for i in 0..store.profiles.len() {
+            if store.profiles[i].touched < oldest { store.profiles[i] = released_profile(store.profiles[i].touched) }
+        }
+        store.bytes = needed
+    }
+    let slot = for i in 0..store.profiles.len() {
+        if store.profiles[i].revision == 0 { break i }
+    } else { store.profiles.len() }
+    store.bytes += cost
+    store.serial = profile.revision
+    if slot == store.profiles.len() { store.profiles.push(move profile) } else { store.profiles[slot] = move profile }
+    .Some(slot)
+}
+
+/// The first error in `sources`, which are read only if nothing asked about them before.
+priv fn definitions_issue(mut store: EnvironmentStore, move sources: Vec<DefinitionSource>, hosted: bool) -> Option<DefinitionIssue>
+    needs { std.sys.Random }
+{
+    let key = definitions_key(sources, hosted)
+    if store.issues.lookup(key) is .Some(known) { return known }
+    prepare_standard(mut store)
+    let host: Option<Host> = if hosted { .Some(store.host.clone()) } else { .None }
+    let bundle = read_definitions(mut store, move sources, host, key)
+    let issue = bundle.issue.clone()
+    store.checked = .Some(CheckedDefinitions { key, revision: store.serial + 1, bundle })
+    issue
+}
+
+/// `sources` for the next profile. `key` is their `definitions_key`.
+priv fn read_definitions(mut store: EnvironmentStore, move sources: Vec<DefinitionSource>, host: Option<Host>, key: u64) -> DefinitionBundle
+    needs { std.sys.Random }
+{
+    let revision = store.serial + 1
+    if std.mem.take(mut store.checked) is .Some(checked) && checked.key == key && checked.revision == revision {
+        return move checked.bundle
+    }
+    let bundle = profile_definitions(move sources, store.standard, host, revision, .Some(store.host.clone()))
+    if store.issues.len() == MAX_PROFILES { store.issues.clear() }
+    store.issues.insert(key, bundle.issue.clone())
+    bundle
+}
+
+priv fn build_profile(mut store: EnvironmentStore, move inputs: ProfileInputs, request: u64) -> Profile needs { std.sys.Random } {
+    let ProfileInputs { host, level, disabled, sources, texts, docs_key, .. } = move inputs
+    let revision = store.serial + 1
+    let bundle = read_definitions(mut store, sources.clone(), host, definitions_key(sources, host.is_some()))
+    let .Some(standard) = store.standard else { assert false }
+    let places: Map<str, DeclaredPlace> = []
+    // The copies have no spare capacity.
+    let types = installed_environment(mut places, standard, bundle, disabled, host, level).clone()
+    places = places.clone()
+    let issue = bundle.issue.clone()
+    let globals = environment_globals(types, issue.is_some() || standard.issue.is_some(), .Some(store.host.clone()))
+    let cost = arena_bytes(types) - class_file_bytes(types.store) + globals_bytes(globals) + map_bytes(places) + keys_bytes(places.keys_view())
+    for file in sources { cost += file.text.len() }
+    for name in disabled { cost += name.len() }
+    if docs_key != 0 && !store.docs.contains(docs_key) {
+        for key in store.docs.keys_view().to_vec() {
+            if !store.profiles.any({ entry => entry.revision != 0 && entry.docs_key == key }) { let _ = store.docs.remove(key) }
+        }
+        store.docs.insert(docs_key, documentation(texts))
+    }
+    Profile { sources, disabled, cost, docs_key, places, globals, types, issue, host, revision, touched: request }
+}
+
+/// All profiles of a store have the same host, if any.
+priv fn has_inputs(entry: Profile, inputs: ProfileInputs) -> bool {
+    entry.host.is_some() == inputs.host.is_some() && entry.types.store.level == inputs.level && entry.disabled == inputs.disabled
+        && same_sources(entry.sources, inputs.sources) && entry.docs_key == inputs.docs_key
+}
+
+/// `inputs` as a hash.
+priv fn profile_key(inputs: ProfileInputs) -> u64 {
+    let key: u64 = if inputs.host.is_some() { inputs.level.to_u64() + 1 } else { 0 }
+    for name in inputs.disabled { key = std.hash.xxh64(name, key) }
+    files_key(inputs.sources, key ^ inputs.docs_key)
+}
+
+/// Definition files and whether they see the host, as a hash.
+priv fn definitions_key(sources: [DefinitionSource], hosted: bool) -> u64 {
+    files_key(sources, if hosted { 1 } else { 0 })
+}
+
+priv fn files_key(files: [DefinitionSource], seed: u64) -> u64 {
+    let key = std.hash.xxh64("${files.len()}", seed)
+    for file in files { key = std.hash.xxh64(file.text, std.hash.xxh64(file.path, key)) }
+    key
+}
+
+priv fn same_sources(a: [DefinitionSource], b: [DefinitionSource]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].path != b[i].path || a[i].text.view_of() != b[i].text.view_of() { return false }
+    }
+    true
+}
+
+/// Gives each of `names` the type `any`, except those that the environment declares or disables.
+priv fn declare_globals(mut types: LocalTypes, names: [str]) {
+    for name in names {
+        if types.environment.values.contains(name) || types.environment.hidden.contains(name) { continue }
+        let any = primitive_type(mut types.store, .Any)
+        types.environment.values.insert(name.clone(), any)
+    }
+}
+
+priv fn environment_arena(store: EnvironmentStore, id: ProfileId, document: Document, maps: SourcemapCache, path: str) -> LocalTypes {
+    let types = profile_arena(store, id, document, maps, path)
+    types.store.module = source_key(path)
+    types
+}
+
+priv fn profile_arena(store: EnvironmentStore, id: ProfileId, document: Document, maps: SourcemapCache, path: str) -> LocalTypes {
+    let .Some(standard) = store.standard else { return local_arena(document) }
+    let .Some(plain) = store.plain else { return local_arena(document) }
+    let reliable = id.reliable && standard.issue.is_none()
+    if id.slot == 0 {
+        let types = rebased_arena(plain, document)
+        types.reliable_globals = reliable
+        return types
+    }
+    let entry: view Profile = store.profiles[id.slot.to_u64() - 1]
+    assert entry.revision == id.revision
+    let types = rebased_arena(entry.types, document)
+    types.reliable_globals = reliable && entry.issue.is_none()
+    let part = part_since(entry.types, empty_part())
+    let own = document.resolution.bindings.len().to_u32()
+    part.bindings = LinkedRange { first: own, end: own + part.bindings.end }
+    types.links.environment = .Some(LinkedEnvironment { source: EnvironmentRef { slot: id.slot, revision: id.revision }, part })
+    if entry.host.is_some() { install_scene(mut types, document, maps, path, id) }
+    types
+}
+
+/// Whether the profile behind `id` is still there, if it has one.
+priv fn has_profile(store: EnvironmentStore, id: ProfileId) -> bool {
+    id.slot == 0 || store.profiles[id.slot.to_u64() - 1].revision == id.revision
+}
+
+/// Keeps the profile behind `id` for the rest of `request`.
+priv fn touch_profile(mut store: EnvironmentStore, id: ProfileId, request: u64) {
+    if id.slot != 0 { store.profiles[id.slot.to_u64() - 1].touched = request }
+}
+
+/// Whether the settings in `patch` themselves ask for Roblox.
+priv fn selects_host(patch: SettingsPatch) -> bool { patch.environment == .Some(.Roblox) }
+
+/// The `TypeStore.level` of scripts with this security level.
+priv fn security_rank(level: SecurityLevel) -> u8 {
+    match level {
+        .None => 0,
+        .LocalUserSecurity => 1,
+        .PluginSecurity => PLUGIN_RANK,
+        .RobloxScriptSecurity => 3,
+    }
+}

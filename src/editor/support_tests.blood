@@ -1,0 +1,372 @@
+namespace luve
+
+/// A project whose tests have more globals than the rest. `testing` needs a type that `common` declares.
+priv fn put_specs(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_input(root, "types/common.d.luau", "export type Shared = { size: number }\ndeclare common: Shared")?
+    save_input(root, "types/testing.d.luau", "declare describe: Shared")?
+    save_input(root, "types/more.d.luau", "declare extra: string")?
+    save_input(root, "configs/base.jsonc", r#"{"types":{"definitions":["../types/common.d.luau"]}}"#)?
+    save_input(root, "luve.jsonc", r#"{"extends":"./configs/base.jsonc","overrides":[
+{"files":["**/*.spec.luau"],"types":{"definitions":["types/testing.d.luau"]}},
+{"files":["deep"],"types":{"definitions":["types/common.d.luau","types/more.d.luau"]}}]}"#)?
+    for name in ["a.luau", "a.spec.luau", "deep/b.luau", "deep/b.spec.luau"] { save_input(root, name, "print(common, describe, extra)")? }
+}
+
+/// The `items` with which a server answers `textDocument/diagnostic` for the file at `path`, opened as
+/// it is on disk.
+priv fn editor_items(path: str) -> str
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, jsonrpc.Error }
+{
+    let server = server_in(.Running)?
+    server.project.roots = ["/w"]
+    server.client.pull_diagnostics = true
+    server.client.related_information = true
+    server.client.diagnostic_unnecessary = true
+    server.client.diagnostic_deprecated = true
+    let uri = file_uri(path)
+    insert_document(mut server.project.documents, uri.clone(), 1, std.sys.Fs.read_text(path)?)
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/diagnostic\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"}}}"
+    let out = std.bytes.Bytes.new()
+    assert handle_message(std.bytes.of_str(body), mut server, mut out).is_none()
+    let .Result { raw } = jsonrpc.parse_response_bytes(out)?.outcome else { assert false }
+    std.text.from_utf8_slice(std.json.Cursor.new(raw).field("items")?.raw()?)?
+}
+
+priv fn save_input(root: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_text("$root/$name", text)?
+}
+
+/// Saves `text` as a file in `directory` whose name has a byte that is not UTF-8.
+priv fn save_unnamed(directory: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.bytes.Bytes.new()
+    path.push_str("$directory/")
+    path.push_byte(0xFF)
+    path.push_str(".luau")
+    std.sys.Fs.write_os(std.path.OsPath.from_owned_bytes(path), std.bytes.of_str(text))?
+}
+
+priv const TYPES_URL: str = "https://a.example/types.d.luau"
+
+/// The issues of `source`, each as its code, the text it points at and its message.
+priv fn argument_issues(mode: str, source: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.RpcError } {
+    let text = "--!$mode\n$source"
+    let found: Vec<str> = []
+    for issue in type_report(text)? {
+        let place = text[issue.span.start.to_u64()..issue.span.end.to_u64()]
+        found.push("${issue.code} [$place] ${issue.message}")
+    }
+    found
+}
+
+/// The codes reported for `uri`, in source order. The server keeps its caches between calls.
+priv fn codes_at(mut server: Server, uri: str) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let .Some(report) = document_problems(
+        mut server.project.documents, server.project.roots, mut server.types.solved, mut server.project.maps, mut server.types.active, server.project.encoding, uri, { => false },
+    )? else { assert false }
+    [item.code.clone() for item in report.diagnostics]
+}
+
+/// The mode of `source`, escaped as in JSON, once it is open at `path` in a client whose only root
+/// is `/w`.
+priv fn mode_at(mut documents: std.SecureMap<str, Document>, path: str, source: str = "return 1") -> CheckMode
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { std.sys.IoError }
+{
+    options_at(mut documents, "/w", path, source)?.mode
+}
+
+/// As `mode_at`, with every option and any root.
+priv fn options_at(
+    mut documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+    source: str = "return 1",
+) -> DiagnosticOptions needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { std.sys.IoError } {
+    let uri = "file://$path"
+    open_as(mut documents, uri, 1, source)
+    let _ = checked_document(mut documents, uri, .Source)?
+    let .Some(document) = documents.get_view_str(uri) else { assert false }
+    diagnostic_options(documents, [root.clone()], document)
+}
+
+/// The operator issues of `source` in strict mode, each as its code and the source text it covers.
+priv fn operator_issues(source: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.RpcError } {
+    let text = "--!strict\n$source"
+    let issues: Vec<str> = []
+    for issue in type_report(text)? {
+        if issue.code is "invalid-operation" | "unrelated-comparison" | "optional-value" {
+            issues.push("${issue.code}: ${text[issue.span.start.to_u64()..issue.span.end.to_u64()]}")
+        }
+    }
+    issues
+}
+
+priv fn property_issues(source: str, settings: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.RpcError } {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        server.project.roots = ["/w"]
+        std.sys.Fs.make_dir_all("/w")?
+        if !settings.is_empty() { std.sys.write_text("/w/luve.jsonc", settings)? }
+        insert_document(mut server.project.documents, TYPE_MAIN.clone(), 1, source.clone())
+        let .Some(report) = document_problems(
+            mut server.project.documents, server.project.roots, mut server.types.solved, mut server.project.maps, mut server.types.active, server.project.encoding, TYPE_MAIN, { => false },
+        )? else { assert false }
+        [
+            "${issue.code}: ${source[issue.span.start.to_u64()..issue.span.end.to_u64()]}" for issue in report.diagnostics
+        ]
+    }
+}
+
+priv fn strict_issues(source: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.RpcError } {
+    property_issues("--!strict\n$source", "")?
+}
+
+priv fn roblox_issues(source: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.RpcError } {
+    property_issues("--!strict\n$source", r#"{"environment":"roblox"}"#)?
+}
+
+/// Each problem as `line code`, alike in a pull and a push. `severity` is the project's.
+priv fn broken_report(source: str, severity: str = "{}") -> Vec<str>
+    fails { std.sys.IoError, jsonrpc.Error, std.json.Bad }
+{
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        put_text(CONFIG, "{\"diagnostics\": {\"severity\": $severity}}")?
+        let documents = no_documents()?
+        insert_document(mut documents, BROKEN.clone(), 1, source.clone())
+        ["$line $code" for (code, _, line) in reported(mut documents, BROKEN)?]
+    }
+}
+
+/// The issues of `source` in strict mode, each as its code and the source text it points at.
+priv fn return_issues(source: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.RpcError } {
+    let text = "--!strict\n$source"
+    let report = type_report(text)?
+    [
+        "${issue.code}: ${text[issue.span.start.to_u64()..issue.span.end.to_u64()]}" for issue in report
+    ]
+}
+
+/// The code and source of each problem of the open file /w/Main.luau, whose text is `source`, in a
+/// workspace that also has `files`.
+priv fn named_problems(files: [(str, str)], source: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.RpcError } {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        server.project.roots = ["/w"]
+        std.sys.Fs.make_dir_all("/w")?
+        for (path, text) in files {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/w")?
+            std.sys.write_text(path, text)?
+        }
+        insert_document(mut server.project.documents, TYPE_MAIN.clone(), 1, source.clone())
+        let .Some(report) = document_problems(
+            mut server.project.documents, server.project.roots, mut server.types.solved, mut server.project.maps, mut server.types.active, server.project.encoding, TYPE_MAIN, { => false },
+        )? else { assert false }
+        [
+            "${issue.code}: ${source[issue.span.start.to_u64()..issue.span.end.to_u64()]}" for issue in report.diagnostics
+        ]
+    }
+}
+
+/// The issues of `source` in strict mode, each as its code and the source text it points at.
+priv fn literal_issues(source: str) -> Vec<str> fails { std.sys.IoError, jsonrpc.RpcError } {
+    let text = "--!strict\n$source"
+    let report = type_report(text)?
+    [
+        "${issue.code}: ${text[issue.span.start.to_u64()..issue.span.end.to_u64()]}" for issue in report
+    ]
+}
+
+priv fn type_report(source: str) -> Vec<Diagnostic> fails { std.sys.IoError, jsonrpc.RpcError } {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        insert_document(mut server.project.documents, TYPE_MAIN.clone(), 1, source.clone())
+        let .Some(report) = document_problems(
+            mut server.project.documents, server.project.roots, mut server.types.solved, mut server.project.maps, mut server.types.active, server.project.encoding, TYPE_MAIN, { => false },
+        )? else { assert false }
+        report.diagnostics
+    }
+}
+
+priv fn offset_of(text: [u8], line: u32, character: u32, encoding: Encoding) -> Option<u64> {
+    let starts: Vec<u32> = []
+    try {
+        .Some(byte_offset(text, mut starts, Position { line, character }, encoding)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Completion at the `^` in `marked`, the text of the open file at `path`.
+priv fn ambient_completion(path: str, definitions: str, marked: str) -> OfferedList
+    fails { std.sys.IoError, NotFound, jsonrpc.Error, std.json.Bad }
+{
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let (text, place) = split_caret(marked)?
+        let server = searched_server([
+            ("/w/luve.jsonc", AMBIENT_SETTINGS.clone()),
+            ("/w/defs.d.luau", definitions.clone()),
+            (path.clone(), move text),
+        ], [path.clone()])?
+        let position = "{\"line\":${place.line},\"character\":${place.character}}"
+        let .Result { raw } = ask_here(mut server, "completion", "file://$path", position, "null")? else { assert false }
+        std.json.decode<OfferedList>(raw)?
+    }
+}
+
+/// The offers named `name`, each as `kind detail`.
+priv fn ambient_offers(marked: str, name: str) -> Vec<str>
+    fails { std.sys.IoError, NotFound, jsonrpc.Error, std.json.Bad }
+{
+    let list = ambient_completion("/w/Main.luau", AMBIENT_DEFINITIONS, marked)?
+    ["${item.kind} ${item.detail ?? "-"}" for item in list.items if item.label == name]
+}
+
+/// The source text that each finding of `code` covers.
+priv fn flagged(source: str, code: str, roblox: bool = false) -> Vec<str> fails { std.sys.IoError, jsonrpc.RpcError } {
+    let texts: Vec<str> = []
+    for issue in linted(source, code, "", roblox)? {
+        texts.push(source[issue.span.start.to_u64()..issue.span.end.to_u64()].clone())
+    }
+    texts
+}
+
+/// What `code` reports, each as the text it marks and its severity. `levels` are the severities in
+/// the settings.
+priv fn filtered(source: str, code: str, levels: str = "{}") -> str fails { std.sys.IoError, jsonrpc.RpcError } {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        server.project.roots = ["/w"]
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/luve.jsonc", "{\"environment\":\"standard\",\"diagnostics\":{\"severity\":$levels}}")?
+        insert_document(mut server.project.documents, TYPE_MAIN.clone(), 1, source.clone())
+        let .Some(report) = document_problems(
+            mut server.project.documents, server.project.roots, mut server.types.solved, mut server.project.maps, mut server.types.active, server.project.encoding, TYPE_MAIN, { => false },
+        )? else { assert false }
+        let found: Vec<str> = []
+        for item in report.diagnostics {
+            if item.code != reported_code(code) { continue }
+            let text = source[item.span.start.to_u64()..item.span.end.to_u64()].clone()
+            text = text.replace("\n", "/")
+            let level = std.text.show(item.severity).replace("Severity.", "")
+            found.push("$text $level")
+        }
+        std.text.join(found, " | ")
+    }
+}
+
+/// What is reported under the code of the rule `name`. Luau's own rules are on already, and choosing a
+/// severity for their code could put a Selene rule in their place.
+priv fn linted(source: str, name: str, settings: str = "", roblox: bool = false, defs: str = "") -> Vec<Diagnostic> fails { std.sys.IoError, jsonrpc.RpcError } {
+    // Without its twin, which would take its place in a report.
+    if settings.is_empty() && !roblox && rule_from_source(name) is .Some(rule) && native_twin(rule) is .Some(native)
+        && lint_name(native) == lint_name(rule) && !has_exemptions(rule)
+    {
+        return flow_issues(resolved_text(source)?, name)
+    }
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = server_in(.Running)?
+        server.project.roots = ["/w"]
+        std.sys.Fs.make_dir_all("/w")?
+        let profile = if roblox { "roblox" } else { "standard" }
+        let code = reported_code(name)
+        let options = if settings.is_empty() { "" } else { ",\"lint\":{\"$code\":$settings}" }
+        let chosen = if native_named(name).is_some() { "" } else { ",\"$code\":\"warning\"" }
+        let policy = "{\"environment\":\"$profile\",\"diagnostics\":{\"severity\":{\"checked-call\":\"off\"$chosen}},\"types\":{\"definitions\":[\"a.d.luau\"]}$options}"
+        std.sys.write_text("/w/a.d.luau", defs)?
+        std.sys.write_text("/w/luve.jsonc", policy)?
+        insert_document(mut server.project.documents, TYPE_MAIN.clone(), 1, source.clone())
+        let .Some(report) = document_problems(
+            mut server.project.documents, server.project.roots, mut server.types.solved, mut server.project.maps, mut server.types.active, server.project.encoding, TYPE_MAIN, { => false },
+        )? else { assert false }
+        let problems: Vec<Diagnostic> = []
+        for item in move report.diagnostics {
+            if item.code == code { problems.push(move item) }
+        }
+        problems
+    }
+}
+
+/// The text that `code` marks in `source`, and what it says there.
+priv fn roblox_lints(source: str, code: str, defs: str = "") -> Vec<(str, str)> fails { std.sys.IoError, jsonrpc.RpcError } {
+    [
+        (source[item.span.start.to_u64()..item.span.end.to_u64()].clone(), item.message.clone())
+        for item in linted(source, code, "", true, defs)?
+    ]
+}
+
+/// A server where `modules` are open by name. Hovers are asked of `Main`, which each test opens.
+priv fn server_with(modules: [(str, str)]) -> Server fails { std.sys.IoError } {
+    let server = server_in(.Running)?
+    server.project.roots = ["/w"]
+    for (name, text) in modules {
+        insert_document(mut server.project.documents, "file:///w/$name.luau", 1, text.clone())
+    }
+    server
+}
+
+/// What a hover shows for the local that each line of `Main` declares, from `first` to `last`.
+/// An empty string stands for no type.
+priv fn main_types(mut server: Server, first: u32, last: u32) -> Vec<str>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error, std.json.Bad }
+{
+    [imported_hover(mut server, TYPE_MAIN, line, 6)? ?? "" for line in first..=last]
+}
+
+/// The labels offered where `^` stands in `marked`, which has to be ASCII.
+priv fn names_at_caret(marked: str) -> Vec<str> fails { std.sys.IoError, std.json.Bad, NotFound } {
+    let caret = marked.find("^")?
+    let before: view str = marked[0..caret]
+    let after: view str = marked[caret + 1..marked.len()]
+    let row: u32 = 0
+    let col: u32 = 0
+    for i in 0..before.len() {
+        if before.byte(i) == '\n' {
+            row += 1
+            col = 0
+        } else {
+            col += 1
+        }
+    }
+    suggested("$before$after", row, col)?
+}
+
+/// A server for the workspace `/w`, whose sourcemap is `map`.
+priv fn mapped_server(map: str) -> Server needs { std.sys.Fs } fails { std.sys.IoError } {
+    let server = server_in(.Running)?
+    server.project.roots = ["/w"]
+    std.sys.Fs.make_dir_all("/w")?
+    std.sys.write_text("/w/sourcemap.json", map)?
+    server
+}
+
+/// Which of the names in `SITE_NAMES` are offered at `^` in the code after them.
+priv fn offered_at(code: str) -> str fails { std.sys.IoError, std.json.Bad, NotFound } {
+    let names = names_at_caret("$SITE_NAMES$code")?
+    let offered: Vec<str> = []
+    if names.contains("itValue") {
+        offered.push("value")
+    }
+    if names.contains("itType") {
+        offered.push("type")
+    }
+    if names.contains("itField") {
+        offered.push("field")
+    }
+    std.text.join(offered, " ")
+}
+
+/// What a member completion offers at the `^` if the user wants to see data after a colon too.
+priv fn with_properties(setup: SymbolSetup, marked: str) -> str fails { std.sys.IoError, NotFound, SourcemapError } {
+    let found = symbol_case(setup, marked)?
+    let site = completion_site(found.document, found.offset)
+    let .Member(separator) = site.context else { assert false }
+    let .Some(owner) = found.types.receivers.lookup(separator) else { assert false }
+    let list = member_suggestions(found.document, found.types, separator, owner, b"", true)
+    sort_suggestions(mut list)
+    std.text.join([item.name.clone() for item in list.entries], " ")
+}

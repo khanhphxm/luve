@@ -1,0 +1,484 @@
+namespace luve
+
+/// Reads directories through a real descriptor, which `std.sys.Fs` cannot do.
+priv shareable service ConfigFiles {
+    /// What `directory` holds. It must be newly opened from `path`, as this reads it to its end. Fails with `.Limit`
+    /// past `max_entries`.
+    fn list_in(directory: std.os.Fd, path: str, max_entries: u64) -> Listing fails { ConfigError };
+    /// Opens the file or directory at `path`, which is absolute, or gives `.None` if nothing is there.
+    /// Must refuse a link anywhere in `path`, and must not wait for the other end of a FIFO.
+    fn open_real(path: str, directory: bool) -> Option<std.os.Fd> from {} fails { ConfigError };
+    /// Whether `open_in` refuses a link anywhere in a path below `above`, and not only in a single name.
+    fn opens_paths() -> bool { false }
+    /// `open_real` for what the directory open as `above` has as `name`.
+    fn open_in(above: std.os.Fd, name: str, directory: bool) -> Option<std.os.Fd> from {} fails { ConfigError } {
+        fail .Unavailable
+    }
+    /// Whether `std.sys.Fs` has the files that `open_real` opens.
+    fn is_native() -> bool { true }
+    /// What is already known of the project, or `.None` if each look has to see the disk as it is now.
+    fn memory() -> Option<std.sync.Shared<std.sync.Mutex<Vec<ProjectMemory>>>> {
+        .None
+    }
+    /// The time that a file written now gets, in nanoseconds, from a clock that may stand still for
+    /// milliseconds. 0 if file times need no such care, or the clock cannot be read.
+    fn file_clock() -> i64 { 0 }
+}
+
+/// What a directory holds, in no particular order.
+priv struct Listing {
+    entries: Vec<std.sys.DirEntry>,
+    /// The directories and Luau files that no path can name, as their names are not UTF-8. U+FFFD stands for
+    /// what is wrong in them.
+    unnamed: Vec<std.sys.DirEntry> = [],
+}
+
+/// How much of a directory to read at a time.
+priv const LISTING_CHUNK_BYTES: u64 = 16_384
+
+// `pub` because a `priv` layer can only be provided in the file that declares it.
+pub layer ConfigFiles.Host: ConfigFiles needs { std.os.Libc, LinuxFiles } {
+    fn open_real(path: str, directory: bool) -> Option<std.os.Fd> fails { ConfigError } {
+        if std.os.linux() { return open_linux(path, directory)? }
+        let flags = DARWIN_NOFOLLOW_ANY | std.os.O_NONBLOCK
+        if directory { flags |= std.os.o_directory() }
+        try { .Some(std.os.open(path, flags, 0)?) } catch {
+            std.os.Errno { code } => if code == std.os.ENOENT { .None } else { fail .Unavailable },
+        }
+    }
+    fn opens_paths() -> bool { !std.os.linux() }
+    fn open_in(above: std.os.Fd, name: str, directory: bool) -> Option<std.os.Fd> fails { ConfigError } {
+        let flags = std.os.O_NONBLOCK | if std.os.linux() { std.os.o_nofollow() } else { DARWIN_NOFOLLOW_ANY }
+        if directory { flags |= std.os.o_directory() }
+        try { .Some(std.os.openat(above, name, flags, 0)?) } catch {
+            std.os.Errno { code } => if code == std.os.ENOENT { .None } else { fail .Unavailable },
+        }
+    }
+    fn list_in(directory: std.os.Fd, _path: str, max_entries: u64) -> Listing fails { ConfigError } {
+        // Only lent: `into_raw` gives the descriptor up without closing it.
+        let lent = std.os.DirFd.from_raw(directory.borrow().raw_fd())
+        let listing = try read_entries(lent, max_entries)
+        let _ = std.os.DirFd.into_raw(move lent)
+        listing?
+    }
+    fn file_clock() -> i64 {
+        // macOS stamps files to the nanosecond.
+        if !std.os.linux() { return 0 }
+        // A new pipe is stamped like a file, and leaves nothing behind.
+        let ends = std.sys.PipePair { read: -1, write: -1 }
+        if (try LinuxFiles.pipe(mut ends)).is_err() { return 0 }
+        let read = std.os.from_raw(ends.read)
+        let write = std.os.from_raw(ends.write)
+        let stat = try read.fstat()
+        std.os.close_quiet(move read)
+        std.os.close_quiet(move write)
+        let .Ok(found) = stat else { return 0 }
+        let changed = std.sys.stat_ctime(found)
+        changed.sec * 1_000_000_000 + changed.nsec
+    }
+}
+
+/// `O_NOFOLLOW_ANY` of macOS 11 and later: a link anywhere in the path is an error.
+priv const DARWIN_NOFOLLOW_ANY: i32 = 0x2000_0000
+
+/// The `struct open_how` of Linux.
+@repr(C)
+@derive(Copy)
+priv struct LinuxOpenHow {
+    flags: u64,
+    mode: u64 = 0,
+    resolve: u64 = LINUX_RESOLVE_NO_SYMLINKS,
+}
+
+priv const LINUX_RESOLVE_NO_SYMLINKS: u64 = 4
+/// The same on every architecture.
+priv const LINUX_OPENAT2: i64 = 437
+priv const LINUX_CWD: i64 = -100
+priv const LINUX_CLOEXEC: u64 = 0x8_0000
+
+priv shareable extern service LinuxFiles {
+    /// `path` must end with a NUL. A `std.ffi.CStr` would map and unmap a page, for which all threads wait.
+    fn openat2(number: i64, directory: i64, @ptr path: [u8], mut how: LinuxOpenHow, size: u64) -> i64
+        fails { std.os.Errno } = "syscall"
+    fn pipe(mut ends: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe"
+}
+
+/// Linux before 5.6 has no `openat2`, and sandboxes may refuse a call that they do not know.
+priv fn open_linux(path: str, directory: bool) -> Option<std.os.Fd>
+    needs { std.os.Libc, LinuxFiles }
+    fails { ConfigError }
+{
+    if std.bytes.find_byte_opt(path, 0).is_some() { fail .Unavailable }
+    let flags = std.os.O_NONBLOCK
+    if directory { flags |= std.os.o_directory() }
+    let how = LinuxOpenHow { flags: flags.to_u64() | LINUX_CLOEXEC }
+    let name = std.bytes.Bytes.with_capacity(path.len() + 1)
+    name.push_str(path)
+    name.push_byte(0)
+    try {
+        let fd = LinuxFiles.openat2(LINUX_OPENAT2, LINUX_CWD, name, mut how, std.mem.size_of<LinuxOpenHow>())?
+        .Some(std.os.from_raw(fd.to_i32()))
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            if code == std.os.ENOSYS || code == std.os.EPERM { return open_by_steps(path, directory)? }
+            fail .Unavailable
+        },
+    }
+}
+
+/// `ConfigFiles.open_real` for a system without a single call for it. Each component is opened from
+/// the one before, so replacing one with a link meanwhile cannot lead elsewhere.
+priv fn open_by_steps(path: str, directory: bool) -> Option<std.os.Fd> needs { std.os.Libc } fails { ConfigError } {
+    try {
+        let above = std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.o_directory()
+        let fd = std.os.open("/", above, 0)?
+        let from: u64 = 1
+        for end in 2..=path.len() {
+            if end < path.len() && path.byte(end) != '/' { continue }
+            let last = end == path.len()
+            let flags = if last && !directory { std.os.o_nofollow() | std.os.O_NONBLOCK } else { above }
+            let next = try std.os.openat(fd, path[from..end].clone(), flags, 0)
+            std.os.close_quiet(move fd)
+            fd = move next?
+            from = end + 1
+        }
+        .Some(move fd)
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { .None } else { fail .Unavailable },
+    }
+}
+
+priv fn read_entries(directory: std.os.DirFd, max_entries: u64) -> Listing needs { std.os.Libc } fails { ConfigError } {
+    let listing = Listing { entries: [] }
+    let cursor = std.os.DirCursor.new()
+    let chunk = std.bytes.Bytes.zeroed(LISTING_CHUNK_BYTES)
+    let seen: u64 = 0
+    loop {
+        let next = try { cursor.next(directory, mut chunk, LISTING_CHUNK_BYTES)? } catch {
+            std.os.Errno { .. } => fail .Unavailable,
+        }
+        let .Some(raw) = next else { return listing }
+        if seen == max_entries {
+            fail .Limit
+        }
+        seen += 1
+        let bytes = chunk.view_range(raw.name_off, raw.name_off + raw.name_len)
+        let .Some(kind) = entry_kind(directory, bytes, raw.dtype)? else { continue }
+        let name = std.text.from_utf8_slice(bytes) catch {
+            std.Malformed { .. } => {
+                let shown = std.text.from_utf8_lossy(bytes)
+                if kind == .Dir || kind == .File && source_file_name(shown) {
+                    listing.unnamed.push(std.sys.DirEntry { name: shown, kind })
+                }
+                continue
+            },
+        }
+        listing.entries.push(std.sys.DirEntry { name, kind })
+    }
+}
+
+/// `.None` if the entry is gone by now. `dtype` is what the listing says it is, which some file
+/// systems leave open.
+priv fn entry_kind(directory: std.os.DirFd, name: [u8], dtype: u8) -> Option<std.sys.FileKind>
+    needs { std.os.Libc }
+    fails { ConfigError }
+{
+    match dtype {
+        0 => {},
+        4 => return .Some(.Dir),
+        8 => return .Some(.File),
+        10 => return .Some(.Symlink),
+        _ => return .Some(.Other),
+    }
+    let stat = try { directory.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { return .None } else { fail .Unavailable },
+    }
+    .Some(std.sys.stat_meta(stat).kind)
+}
+
+priv linear enum ConfigSource {
+    Missing,
+    /// The URI of an open document, which takes the place of the file on disk.
+    Document(str),
+    File(std.os.Fd),
+}
+
+/// The aliases that `directory` itself defines, in `.luaurc` or `.config.luau`. `directory` is
+/// normalized, and is `root` or below it. Links are followed as `find_contained` does.
+priv fn directory_aliases(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    directory: str,
+) -> Vec<Alias> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let .Aliases(found) = config_answer(documents, root, .Aliases(directory.clone())) else { assert false }
+    found?
+}
+
+priv fn read_directory_aliases(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    directory: str,
+) -> Vec<Alias> needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let prefix = if directory == "/" { "" } else { directory }
+    let luaurc = find_config(documents, root, "$prefix/.luaurc")?
+    defer close_source(move luaurc)
+    let luau = find_config(documents, root, "$prefix/.config.luau")?
+    defer close_source(move luau)
+    if luaurc is .Missing {
+        return parse_config(documents, luau, true)?
+    }
+    if !(luau is .Missing) {
+        fail .Ambiguous
+    }
+    parse_config(documents, luaurc, false)?
+}
+
+priv fn parse_config(
+    documents: std.SecureMap<str, Document>,
+    source: ConfigSource,
+    is_luau: bool,
+) -> Vec<Alias> needs { std.sys.Fs } fails { ConfigError } {
+    match source {
+        .Missing => [],
+        .Document(uri) => {
+            let .Some(text) = document_text(documents, uri) else { fail .Unavailable }
+            if is_luau { parse_luau_config(text)? } else { parse_luaurc(text)? }
+        },
+        .File(fd) => {
+            let text = read_config(fd)?
+            if is_luau { parse_luau_config(text)? } else { parse_luaurc(text)? }
+        },
+    }
+}
+
+priv fn find_config(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+) -> ConfigSource needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    match file_overlay(documents, path) {
+        .Open(uri) => return .Document(uri),
+        .Unavailable => fail .Unavailable,
+        .Absent => {},
+    }
+    if is_below(path, root) && is_known_missing(path) { return .Missing }
+    let .Some(entry) = find_contained(root, path)? else { return .Missing }
+    // As in Luau, a directory with the name of a configuration file is not one.
+    if entry.stat.kind == .Dir { return .Missing }
+    if entry.target is .Some(target) {
+        match file_overlay(documents, target) {
+            .Open(uri) => return .Document(uri),
+            .Unavailable => fail .Unavailable,
+            .Absent => {},
+        }
+    }
+    let .Some(fd) = move open_contained(root, path)? else { return .Missing }
+    match fd_kind(fd) {
+        .Some(.File) => .File(move fd),
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Unavailable
+        },
+    }
+}
+
+priv fn read_config(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Fs } fails { ConfigError } {
+    try {
+        if std.sys.Fs.stat_fd(fd)?.len <= MAX_CONFIG_BYTES {
+            return std.sys.Fs.read_regular_bounded_fd(fd, MAX_CONFIG_BYTES)?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    fail .Limit
+}
+
+/// What is at a path below a root.
+priv struct Contained {
+    stat: std.sys.Stat,
+    /// Where it really is, if the path leads there through links.
+    target: Option<str> = .None,
+}
+
+/// What is at `path`, which is `root` or below it, or `.None` if nothing is. `root` may be a link. Those
+/// below it are followed as long as they stay below it. One that does not is an error, unless it is
+/// the last component: then the link itself is what was found, and cannot be opened.
+priv fn find_contained(root: str, path: str) -> Option<Contained> needs { std.sys.Fs } fails { ConfigError } {
+    if path != root && !is_below(path, root) { fail .Unavailable }
+    let .Some(top) = followed_stat(root)? else { return .None }
+    if top.kind != .Dir { fail .Unavailable }
+    if path == root { return .Some(Contained { stat: top }) }
+    if path.contains("/../") || path.ends_with("/..") { fail .Unavailable }
+    let found = top
+    for end in root.len() + 1..=path.len() {
+        if end < path.len() && path.byte(end) != '/' { continue }
+        let .Some(stat) = entry_stat(path[..end])? else { return .None }
+        found = stat
+        if found.kind == .Symlink {
+            // With its links followed, none is left but one out of the root.
+            if follow_links([root.clone()], path) is .Some(target) {
+                let .Some(entry) = find_contained(root, target)? else { return .None }
+                return .Some(Contained { stat: entry.stat, target: .Some(target) })
+            }
+        }
+        if end < path.len() && found.kind != .Dir { fail .Unavailable }
+    }
+    .Some(Contained { stat: found })
+}
+
+/// What is at `path` itself, a link included.
+priv fn entry_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ConfigError } {
+    if_present(try std.sys.Fs.stat(path))?
+}
+
+/// Opens the file at `path` as `find_contained` finds it. A link that was put on the way since is
+/// refused.
+priv fn open_contained(root: str, path: str) -> Option<std.os.Fd>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let .Some(entry) = find_contained(root, path)? else { return .None }
+    let place = entry.target ?? path
+    use_contents(place)
+    open_physical(root, place, false)?
+}
+
+/// `.None` if `directory` is not on disk, as when only open documents lie in it.
+priv fn open_directory(root: str, directory: str) -> Option<std.os.Fd>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let .Some(entry) = find_contained(root, directory)? else { return .None }
+    open_physical(root, entry.target ?? directory, true)?
+}
+
+/// Opens `path`, which is `root` or below it. A link below the root is refused.
+priv fn open_physical(root: str, path: str, directory: bool) -> Option<std.os.Fd>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let physical = std.sys.Fs.resolve(root) catch {
+        std.sys.IoError { kind, .. } => if kind == .NotFound { return .None } else { fail .Unavailable },
+    }
+    open_below_physical(root, physical, path, directory)?
+}
+
+/// `open_physical` for a caller that knows where the links in `root` lead, which is `physical`.
+priv fn open_below_physical(root: str, physical: str, path: str, directory: bool) -> Option<std.os.Fd>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let opened = if ConfigFiles.is_native() {
+        let below = path[if root == "/" { 0 } else { root.len() }..]
+        ConfigFiles.open_real(if physical == "/" { below.clone() } else { "$physical$below" }, directory)?
+    } else {
+        open_path(path, if path == root { .ReadNonBlock } else { .ReadNonBlockNoFollow })?
+    }
+    // The system itself refuses to open anything else as a directory.
+    if !directory || ConfigFiles.is_native() { return move opened }
+    let .Some(fd) = move opened else { return .None }
+    .Some(require_directory(move fd)?)
+}
+
+priv fn require_directory(move fd: std.os.Fd) -> std.os.Fd needs { std.sys.Fs } fails { ConfigError } {
+    if fd_kind(fd) == .Some(.Dir) {
+        return move fd
+    }
+    std.sys.Fs.close_quiet(move fd)
+    fail .Unavailable
+}
+
+/// What `directory`, newly opened from `path`, holds. Fails if that is more than `max_entries`.
+priv fn list_directory(directory: std.os.Fd, path: str, max_entries: u64) -> Listing
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    // So that an entry that comes or goes is noticed. Nobody else may have looked at the directory itself.
+    if logs_inputs() { let _ = (try std.sys.Fs.stat(path)).is_ok() }
+    use_contents(path)
+    // Only an in-memory file system may look up the path again.
+    if std.sys.Fs.native_fd(directory).is_some() {
+        return ConfigFiles.list_in(directory, path, max_entries)?
+    }
+    let entries = try { std.sys.Fs.list(path)? } catch {
+        std.sys.IoError { .. } => fail .Unavailable,
+    }
+    if entries.len() > max_entries {
+        fail .Limit
+    }
+    Listing { entries }
+}
+
+priv fn open_path(path: str, how: std.sys.OpenHow) -> Option<std.os.Fd>
+    needs { std.sys.Fs }
+    fails { ConfigError }
+{
+    try { .Some(std.sys.Fs.open(path, how)?) } catch {
+        std.sys.IoError { kind, .. } => if kind == .NotFound { .None } else { fail .Unavailable },
+    }
+}
+
+priv fn fd_kind(fd: std.os.Fd) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_fd(fd)?.kind) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn close_source(move source: ConfigSource) needs { std.sys.Fs } {
+    match move source {
+        .File(fd) => std.sys.Fs.close_quiet(move fd),
+        .Missing | .Document(_) => {},
+    }
+}
+
+/// A file as the root that holds it spells it.
+priv struct RootedPath {
+    root: str,
+    path: str,
+}
+
+/// The text of the configuration at `path`, open or not. `.None` if there is no such file.
+priv fn configuration_text(documents: std.SecureMap<str, Document>, root: str, path: str) -> Option<std.bytes.Bytes>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let source = find_config(documents, root, path)?
+    defer close_source(move source)
+    if source is .Missing { return .None }
+    .Some(read_config_source(documents, source) ?? fail .Unavailable)
+}
+
+priv fn rooted_path(roots: [str], path: str) -> Option<RootedPath> needs { std.sys.Fs } {
+    let .Some(spelled) = workspace_path(roots, path) else { return .None }
+    let .Some(index) = enclosing_root(roots, spelled) else { return .None }
+    .Some(RootedPath { root: roots[index].clone(), path: spelled })
+}
+
+/// The text of the closed configuration at `at`.
+priv fn config_text(documents: std.SecureMap<str, Document>, at: RootedPath) -> std.bytes.Bytes
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let source = find_config(documents, at.root, at.path)?
+    defer close_source(move source)
+    if source is .File(fd) { read_config(fd)? } else { fail .Unavailable }
+}
+
+/// The open document that `source` is, if it is one.
+priv fn open_config(source: ConfigSource) -> Option<str> {
+    if source is .Document(uri) { .Some(uri.clone()) } else { .None }
+}
+
+/// `.None` if there is none, or if it cannot be read.
+priv fn read_config_source(documents: std.SecureMap<str, Document>, source: ConfigSource) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    match source {
+        .Missing => .None,
+        .Document(uri) => {
+            let text = std.bytes.Bytes.new()
+            text.push_bytes(document_text(documents, uri)?)
+            .Some(text)
+        },
+        .File(fd) => (try read_config(fd)).ok(),
+    }
+}

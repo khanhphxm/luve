@@ -1,0 +1,192 @@
+namespace luve
+
+@derive(std.Json)
+priv struct OfferedItem {
+    label: str,
+    kind: u32,
+    detail: Option<str> = .None,
+    textEdit: OfferedEdit,
+}
+
+@derive(std.Json)
+priv struct OfferedList {
+    isIncomplete: bool,
+    items: Vec<OfferedItem>,
+}
+
+priv fn complete_at(mut server: Server, row: u32, col: u32) -> OfferedList fails { std.json.Bad } {
+    let place = "{\"line\":$row,\"character\":$col}"
+    let outcome = ask(mut server, "completion", DOC, place, "{\"triggerKind\":1}") catch { _ => assert false }
+    let .Result { raw } = move outcome else { assert false }
+    std.json.decode<OfferedList>(raw)?
+}
+
+priv fn suggested(source: str, row: u32, col: u32) -> Vec<str> fails { std.sys.IoError, std.json.Bad } {
+    let server = server_in(.Running)?
+    insert_document(mut server.project.documents, DOC.clone(), 1, source.clone())
+    let list = complete_at(mut server, row, col)?
+    let labels: Vec<str> = []
+    for item in move list.items { labels.push(move item.label) }
+    labels
+}
+
+test "completion does not access closed documents or malformed positions" {
+    let server = server_in(.Running)?
+    let .Error { error: closed } = ask(mut server, "completion", DOC, FIRST_LOCAL, "null")? else { assert false }
+    assert closed.code == REQUEST_FAILED
+    insert_document(mut server.project.documents, DOC.clone(), 1, "local data = {}")
+    let .Error { error: invalid } = ask(mut server, "completion", DOC, "null", "null")? else { assert false }
+    assert invalid.code == -32602
+    let out = std.bytes.Bytes.new()
+    assert lifecycle_send(r#"{"jsonrpc":"2.0","method":"textDocument/completion","params":{}}"#, mut server, mut out).is_none()
+    assert out.is_empty()
+}
+
+test "a string returned by a call has the same methods as an annotated string" {
+    let methods = names_at_caret("local text = tostring(1)\nlocal s = text:upp^")?
+    assert methods == ["upper"]
+}
+
+test "an unknown annotation does not hide independent member names" {
+    let server = server_in(.Running)?
+    insert_document(mut server.project.documents, DOC.clone(), 1, "local t: { x: number, y: Missing }\nt.")
+    let list = complete_at(mut server, 1, 2)?
+    assert list.items.len() == 2
+    assert list.items[0].label == "x" && list.items[0].detail == .Some("number")
+    assert list.items[1].label == "y" && list.items[1].detail.is_none()
+}
+
+test "a grouped self and a typeof expression can both complete an unfinished field" {
+    assert names_at_caret("local t = { x = 1 }\nfunction t:read() return (self).^ end")?.contains("x")
+    assert names_at_caret("local t = { x = 1 }\ntype A = typeof(t.^)")?.contains("x")
+    assert names_at_caret("local t = { x = 1 }\nlocal v: typeof(t.^)")?.contains("x")
+    assert names_at_caret("local t = { x = 1 }\nfunction t:read() return other(self).^ end")?.is_empty()
+}
+
+test "completion replaces the active word, not its leading trivia or a following identifier" {
+    let server = server_in(.Running)?
+    let source = "local data = { score = 1, visible = true }
+local s = data.scOre
+local v = data.
+print(v)"
+    insert_document(mut server.project.documents, DOC.clone(), 1, source)
+    let partial = complete_at(mut server, 1, 17)?
+    assert !partial.isIncomplete && partial.items.len() == 1
+    let choice: view OfferedItem = partial.items[0]
+    assert choice.label == "score" && choice.kind == 5 && choice.detail == .Some("number")
+    assert choice.textEdit.newText == "score" && choice.textEdit.range == Range { start: at(1, 15), end: at(1, 20) }
+    let empty = complete_at(mut server, 2, 15)?
+    assert empty.items.len() == 2
+    for item in empty.items {
+        assert item.textEdit.range == Range { start: at(2, 15), end: at(2, 15) }
+    }
+}
+
+test "replacement ranges use the negotiated encoding in the middle of a name" {
+    for (encoding, start) in [(Encoding.Utf16, 14u32), (Encoding.Utf8, 16u32)] {
+        let server = server_in(.Running)?
+        server.project.encoding = encoding
+        let source = "local answer = 42\nprint('𐐀',   ansWer)"
+        insert_document(mut server.project.documents, DOC.clone(), 1, source)
+        let list = complete_at(mut server, 1, start + 2)?
+        assert list.items.len() == 1
+        let item: view OfferedItem = list.items[0]
+        assert item.label == "answer" && item.kind == 6 && item.detail == .Some("number")
+        assert item.textEdit.range == Range { start: at(1, start), end: at(1, start + 6) }
+    }
+}
+
+test "a non-identifier field replaces the dot with a quoted index" {
+    let server = server_in(.Running)?
+    insert_document(mut server.project.documents, DOC.clone(), 1, "local rec = { ['a b'] = 42, ['end'] = false }\nrec.")
+    let list = complete_at(mut server, 1, 4)?
+    assert list.items.len() == 2
+    for item in list.items {
+        assert item.textEdit.newText == "[\"${item.label}\"]"
+        assert item.textEdit.range == Range { start: at(1, 3), end: at(1, 4) }
+    }
+}
+
+test "a completion snapshot follows accepted edits and ignores stale versions" {
+    let server = server_in(.Running)?
+    let out = std.bytes.Bytes.new()
+    let old = "local t = { old = 1 }\\nt."
+    assert lifecycle_send(did_open(DOC, 1, old), mut server, mut out).is_none()
+    assert complete_at(mut server, 1, 2)?.items[0].label == "old"
+    assert lifecycle_send(did_change(DOC, 2, "local t = { new = true }\\nt."), mut server, mut out).is_none()
+    assert lifecycle_send(did_change(DOC, 1, old), mut server, mut out).is_none()
+    let fresh = complete_at(mut server, 1, 2)?
+    assert fresh.items.len() == 1 && fresh.items[0].label == "new" && fresh.items[0].detail == .Some("boolean")
+    let .Some(hover) = hover_at(mut server, at(0, 6))? else { assert false }
+    assert hover.contents.value == "t: { new: boolean }"
+}
+
+test "truncated suggestions advertise that a narrower request can find other names" {
+    let server = server_in(.Running)?
+    let source = ""
+    for i in 0..640 { source.push("local wide$i = $i\n") }
+    source.push("return wide603")
+    insert_document(mut server.project.documents, DOC.clone(), 1, source)
+    let broad = complete_at(mut server, 640, 11)?
+    assert broad.isIncomplete && broad.items.len() > 0
+    let narrow = complete_at(mut server, 640, 14)?
+    assert !narrow.isIncomplete && narrow.items.len() == 1 && narrow.items[0].label == "wide603"
+}
+
+/// Each word offered at the `^` in `marked`, with what the whole text becomes if it is taken.
+priv fn comment_words(marked: str) -> Vec<(str, str)> fails { std.sys.IoError, std.json.Bad, NotFound, std.Malformed } {
+    let caret = marked.find("^")?
+    let source = "${marked[..caret]}${marked[caret + 1..]}"
+    let server = server_in(.Running)?
+    insert_document(mut server.project.documents, DOC.clone(), 1, source.clone())
+    let starts: Vec<u32> = []
+    ensure_line_starts(source, mut starts)
+    let row = line_at(starts, caret.to_u32())
+    let found: Vec<(str, str)> = []
+    for item in complete_at(mut server, row.to_u32(), caret.to_u32() - starts[row])?.items {
+        let detail = item.detail ?? ""
+        assert detail.ends_with(".")
+        let start = byte_offset(source, mut starts, item.textEdit.range.start, .Utf16)?
+        let end = byte_offset(source, mut starts, item.textEdit.range.end, .Utf16)?
+        found.push((item.label.clone(), "${source[..start]}${item.textEdit.newText}${source[end..]}"))
+    }
+    found
+}
+
+test "the words of comments that luve and Luau read are completed" {
+    for (marked, label, expected) in [
+        ("--!^\nprint(1)", "strict", "--!strict\nprint(1)"),
+        ("-- About.\n--!non^strict", "nocheck", "-- About.\n--!nocheck"),
+        ("--!nolint ^", "LocalUnused", "--!nolint LocalUnused"),
+        ("--!nolint Loc^al", "LocalShadow", "--!nolint LocalShadow"),
+        ("--!optimize ^", "2", "--!optimize 2"),
+        ("-- luve:^", "ignore", "-- luve: ignore"),
+        ("-- luve: ig^\nprint(1)", "ignore", "-- luve: ignore\nprint(1)"),
+        ("-- luve: ignore ^", "unused-variable", "-- luve: ignore unused-variable"),
+        ("-- luve: ignore ^", "format", "-- luve: ignore format"),
+        ("-- luve: ignore unused-^va, shadowing", "unused-variable", "-- luve: ignore unused-variable, shadowing"),
+        ("-- luve: ignore shadowing,^", "empty-if", "-- luve: ignore shadowing, empty-if"),
+        ("print(1) -- luve: ignore shadowing, e^", "empty-if", "print(1) -- luve: ignore shadowing, empty-if"),
+        ("-- luve: ignore format ^", "format start", "-- luve: ignore format start"),
+    ] {
+        assert comment_words(marked)?.any({ item => item.0 == label && item.1 == expected })
+    }
+    let named = [item.0.clone() for item in comment_words("-- luve: ignore shadowing, ^")?]
+    assert !named.contains("shadowing") && !named.contains("syntax-error") && !named.contains("LocalShadow")
+    assert comment_words("--!nolint ^")?.len() == NATIVE_COUNT
+}
+
+test "nothing is offered in ordinary comments, or after a space in code" {
+    for marked in [
+        "--^", "-- ^", "-- local^", "-- see luve: ^", "-- lu^ve: ignore", "--[[ ! ^ ]]", "-- !^", "--^!strict", "print(1)\n--!^",
+        "--!strict ^", "--!nolint LocalUnused ^", "-- luve: other ^", "-- luve: ignore shadowing ^", "-- luve: ignore shadowing x^",
+    ] {
+        assert comment_words(marked)?.is_empty()
+    }
+    let server = server_in(.Running)?
+    insert_document(mut server.project.documents, DOC.clone(), 1, "local data = 1\nlocal b = ")
+    for (context, empty) in [("{\"triggerKind\":2,\"triggerCharacter\":\" \"}", true), ("{\"triggerKind\":1}", false)] {
+        let .Result { raw } = ask(mut server, "completion", DOC, "{\"line\":1,\"character\":10}", context)? else { assert false }
+        assert std.json.decode<OfferedList>(raw)?.items.is_empty() == empty
+    }
+}

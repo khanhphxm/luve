@@ -1,0 +1,278 @@
+namespace luve
+
+/// What can be written at a cursor. Only what stands before the cursor decides, since the parser
+/// may have taken the next statement for the part that is still to be typed.
+priv fn completion_site(document: Document, offset: u32) -> CompletionSite {
+    let file = parsed_file(document)
+    let site = CompletionSite { start: offset, end: offset, offset, context: .Silent }
+    let .Some(typed) = typed_word(file, offset) else { return site }
+    if typed.word is .Some(at) {
+        site.start = file.tokens[at.to_u64()].start
+        site.end = file.tokens[at.to_u64()].end
+    }
+    site.context = if typed.before == 0 {
+        .Value
+    } else {
+        context_after(file, (typed.before - 1).to_u32(), site.start, typed.word)
+    }
+    site
+}
+
+/// Where a cursor stands among the tokens.
+@derive(Copy)
+priv struct TypedWord {
+    /// The name or keyword to replace.
+    word: Option<u32>,
+    /// How many tokens end before that name, or before the cursor if there is none. Comments right
+    /// before it do not count.
+    before: u64,
+    /// The first token after the name or the cursor.
+    next: u64,
+}
+
+/// Returns `.None` inside a comment, a string or another token that cannot be completed.
+priv fn typed_word(file: ParsedFile, offset: u32) -> Option<TypedWord> {
+    let first = std.slice.partition_point(file.tokens, { token => token.end < offset })
+    let token = file.tokens[first]
+    let before = first
+    let word: Option<u32> = .None
+    if token.start < offset {
+        if is_word(file.source, token) {
+            word = .Some(first.to_u32())
+        } else if token.end > offset || token.kind is .Comment | .BrokenComment | .BrokenString {
+            return .None
+        } else {
+            before += 1
+            // A name that touches the punctuation before the cursor is the one to replace. After
+            // a space it belongs to what follows.
+            let next = file.tokens[before]
+            if next.start == offset && is_word(file.source, next) {
+                word = .Some(before.to_u32())
+            }
+        }
+    }
+    let next = if word.is_some() { before + 1 } else { before }
+    while before > 0 && file.tokens[before - 1].kind is .Comment | .BlockComment {
+        before -= 1
+    }
+    .Some(TypedWord { word, before, next })
+}
+
+/// The name that can be written at a cursor inside a string argument. An unclosed string goes on
+/// to the end of its line, so the name ends at the first byte that cannot be part of one.
+priv fn quoted_site(document: Document, offset: u32) -> Option<QuotedSite> {
+    let file = parsed_file(document)
+    let at = std.slice.partition_point(file.tokens, { token => token.end < offset })
+    let token = file.tokens[at]
+    if token.start >= offset { return .None }
+    let quote = byte_at(file.source, token.start.to_u64())
+    if quote != '"' && quote != '\'' { return .None }
+    let closing = match token.kind {
+        .QuotedString if offset < token.end => "",
+        .BrokenString => if quote == '"' { "\"" } else { "'" },
+        _ => return .None,
+    }
+    let (arguments, parameter) = if string_argument(file.tree, at.to_u32()) is .Some(arg) {
+        arg
+    } else {
+        // An unfinished bare string is an error expression, not yet a Call node. The
+        // completed callee to its left can still identify the function.
+        if token.kind != .BrokenString { return .None }
+        let method = prior_completion_token(file.tokens, at.to_u32())?
+        if file.tokens[method.to_u64()].kind != .Name { return .None }
+        let before = prior_completion_token(file.tokens, method)?
+        let kind = file.tokens[before.to_u64()].kind
+        if !(kind is .Colon | .Dot) { return .None }
+        (method, if kind == .Colon { 1u32 } else { 0u32 })
+    }
+    let end = offset.to_u64()
+    while end < token.end.to_u64() && is_name_continue(file.source[end]) {
+        end += 1
+    }
+    .Some(QuotedSite { arguments, parameter, start: token.start + 1, end: end.to_u32(), closing })
+}
+
+/// Whether the token is a name or a keyword, which is how a longer name can start.
+priv fn is_word(source: [u8], token: Token) -> bool {
+    is_name_start(byte_at(source, token.start.to_u64()))
+}
+
+/// The context at byte `start`, where `previous` is the last token before it and `word` the name
+/// that is there already.
+priv fn context_after(file: ParsedFile, previous: u32, start: u32, word: Option<u32>) -> CompletionContext {
+    let tree = file.tree
+    let path = path_over(tree, previous)
+    for node in path {
+        // Attributes only take literals.
+        if node.kind == .AttributeList {
+            return .Silent
+        }
+    }
+    let owner = path[path.len() - 1]
+    let end = file.tokens[previous.to_u64()].end.to_u64()
+    let new_line = std.bytes.find_byte(file.source, end, start.to_u64(), '\n') < start.to_u64()
+    if owner.kind is .Member | .Method {
+        return member_context(tree, path, previous, new_line, word)
+    }
+    if owner.kind == .TypeName && file.tokens[previous.to_u64()].kind == .Dot {
+        // A keyword is not the name of a type, but can be the start of one if it touches the dot.
+        if word.is_some() && start.to_u64() > end && child_at(file, owner, 1).kind == .Missing {
+            return if new_line { .Value } else { .Silent }
+        }
+        return .Qualified(owner.first)
+    }
+    let .Some(context) = expected_after(file, path, previous) else {
+        // An operand ends here, so only the next statement can follow.
+        let separate = new_line || word.is_some() && owner.kind != .Error
+        if !separate { return .Silent }
+        let .Some(count) = ends_statement(tree, path, previous) else { return .Silent }
+        return if follows_jump(tree, path[count], previous) { .Silent } else { .Value }
+    }
+    if owner.kind == .Block && follows_jump(tree, owner, previous) { return .Silent }
+    if word is .Some(at) && declares_key(file, owner, at) { .Silent } else { context }
+}
+
+/// The nodes around the token, from the root to the innermost.
+priv fn path_over(tree: Tree, token: u32) -> Vec<Node> {
+    let path: Vec<Node> = [tree.nodes[tree.root.to_u64()]]
+    while child_over(tree, path[path.len() - 1], token) is .Some(child) {
+        path.push(child)
+    }
+    path
+}
+
+/// Whether the last statement of `block` up to the token `previous` is one that ends the block.
+priv fn follows_jump(tree: Tree, block: Node, previous: u32) -> bool {
+    let children = children_of(tree, block)
+    let after = std.slice.partition_point(children, { id => tree.nodes[id.to_u64()].first <= previous })
+    after > 0 && tree.nodes[children[after - 1].to_u64()].kind is .Return | .Break | .Continue
+}
+
+/// The context after the separator of the last node of `path`.
+priv fn member_context(
+    tree: Tree,
+    path: [Node],
+    separator: u32,
+    new_line: bool,
+    word: Option<u32>,
+) -> CompletionContext {
+    let owner = path[path.len() - 1]
+    // The parser leaves out a name that starts the next statement.
+    if word.is_some() && last_child(tree, owner).kind == .Missing {
+        return if new_line { .Value } else { .Silent }
+    }
+    let at = path.len() - 1
+    while path[at].kind is .Member | .Method {
+        at -= 1
+    }
+    if path[at].kind == .Function { .Silent } else { .Member(separator) }
+}
+
+/// What the grammar expects after the token `previous`, whose innermost node ends `path`, or
+/// `.None` if the token ends an operand or a block.
+priv fn expected_after(file: ParsedFile, path: [Node], previous: u32) -> Option<CompletionContext> {
+    let kind = file.tokens[previous.to_u64()].kind
+    match path[path.len() - 1].kind {
+        .Name | .Number | .String | .Boolean | .Nil | .Break | .Continue | .TypeSingleton | .TypeOptional => .None,
+        .Binary | .Unary | .CompoundAssign | .Values => .Some(.Value),
+        .StringPart => if kind == .InterpStringEnd { .None } else { .Some(.Value) },
+        .Block => .Some(if kind == .Semicolon { .Value } else { .Silent }),
+        .Local | .Assign | .Return | .Do | .While | .Repeat | .For | .ForIn | .If | .ElseIf | .Else | .IfExpr => match kind {
+            .ReservedEnd => .None,
+            .ReservedLocal | .ReservedFor | .Name => .Some(.Silent),
+            _ => .Some(.Value),
+        },
+        .Group | .Arguments | .Index | .Table | .Field | .Typeof => match kind {
+            .RParen | .RBracket | .RBrace => .None,
+            .Name => .Some(.Silent),
+            _ => .Some(.Value),
+        },
+        // An assignment lists its targets in the same node as a declaration its names.
+        .Bindings => .Some(if path[path.len() - 2].kind == .Assign { .Value } else { .Silent }),
+        .Parameters => {
+            let opens_body = kind == .RParen && path[path.len() - 2].kind == .FunctionBody
+            .Some(if opens_body { .Value } else { .Silent })
+        }
+        .Vararg => if kind == .Colon { .Some(.Type) } else { .None },
+        .FunctionBody => match kind {
+            .ReservedEnd => .None,
+            .Colon | .SkinnyArrow => .Some(.Type),
+            _ => .Some(.Silent),
+        },
+        .Cast | .Binding | .TypeUnion | .TypeIntersection | .TypeVariadic | .TypeNamedParameter | .TypeFunctionSignature => .Some(.Type),
+        .TypeGroup | .TypePack | .TypeParameterList | .TypeArguments => {
+            if kind is .RParen | .Greater { .None } else { .Some(.Type) }
+        }
+        .TypeTable => match kind {
+            .RBrace => .None,
+            .LBrace => .Some(.Type),
+            _ => .Some(.Silent),
+        },
+        .TypeProperty | .TypeIndexer => .Some(if kind is .LBracket | .Colon { .Type } else { .Silent }),
+        .TypeAlias => .Some(if kind == .Assign { .Type } else { .Silent }),
+        .TypeParameter | .TypeGenericPack => if kind == .Assign { .Some(.Type) } else { .None },
+        .DeclareGlobal | .DeclareFunction | .DeclareMethod => {
+            .Some(if kind is .Colon | .SkinnyArrow { .Type } else { .Silent })
+        }
+        .Error => match kind {
+            // `then` in place of `do`, or the other way round.
+            .ReservedThen | .ReservedDo => .Some(.Value),
+            .LParen | .Comma | .Pipe | .Ampersand => .Some(if in_broken_type(path) { .Type } else { .Silent }),
+            _ => .None,
+        },
+        _ => .Some(.Silent),
+    }
+}
+
+/// Whether the `Error` that ends `path` stands for a type, as for `()` and `A | B & C`.
+priv fn in_broken_type(path: [Node]) -> bool {
+    let at = path.len() - 1
+    while path[at].kind == .Error {
+        at -= 1
+    }
+    match path[at].kind {
+        .Binding | .Cast | .FunctionBody | .DeclareGlobal => true,
+        .TypeAlias | .TypeParameter | .TypeGenericPack | .TypeArguments => true,
+        .TypeGroup | .TypePack | .TypeParameterList | .TypeNamedParameter => true,
+        .TypeProperty | .TypeIndexer | .TypeVariadic | .TypeReturn => true,
+        .TypeUnion | .TypeIntersection => true,
+        _ => false,
+    }
+}
+
+/// How many nodes of `path` enclose the block where a statement can follow the token `previous`.
+/// It can if every node around the token within its block ends there, and none lacks its closing
+/// part.
+priv fn ends_statement(tree: Tree, path: [Node], previous: u32) -> Option<u64> {
+    let at = path.len() - 1
+    while path[at].kind != .Block {
+        let node = path[at]
+        if node.end != previous + 1 || lacks_end(tree, node) {
+            return .None
+        }
+        // The body starts after the return type.
+        if node.kind == .TypeReturn && path[at - 1].kind == .FunctionBody {
+            break
+        }
+        at -= 1
+    }
+    .Some(at)
+}
+
+priv fn lacks_end(tree: Tree, node: Node) -> bool {
+    if node.child_count == 0 { return false }
+    let last = last_child(tree, node)
+    // The parser adds the last branch of an `if` expression even where nothing is written.
+    last.kind == .Missing || node.kind == .IfExpr && lacks_end(tree, last)
+}
+
+/// Whether the name at token `word`, in a list that belongs to `owner`, is the key of a field or
+/// the name of a parameter in a function type.
+priv fn declares_key(file: ParsedFile, owner: Node, word: u32) -> bool {
+    let next = file.tokens[skip_comments(file.tokens, word.to_u64() + 1)].kind
+    match owner.kind {
+        .Table => next == .Assign,
+        .TypeTable | .TypeGroup | .TypePack | .TypeParameterList => next == .Colon,
+        _ => false,
+    }
+}

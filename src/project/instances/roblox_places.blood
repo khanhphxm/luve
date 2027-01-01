@@ -1,0 +1,255 @@
+namespace luve
+
+/// How many projects that others name with `$path` may be read to place one file.
+priv const MAX_NESTED_PROJECTS: u64 = 64
+
+/// Directories for the scripts of other runtimes, where `lune run` and `lute` look for them by name.
+priv const RUNTIME_DIRECTORIES: [str; 4] = [".lune", "lune", ".lute", "lute"]
+
+/// What the files around a script say of it, where no setting does.
+@derive(Copy, Eq, Show)
+priv enum Placement {
+    /// A sourcemap or a `$path` of a Rojo project puts it in the game.
+    Mapped,
+    /// It is Roblox code all the same, such as a test or an example that only another project maps.
+    Beside,
+    Elsewhere,
+}
+
+/// Whether the file at `path`, spelled below `root`, gets the Roblox environment. An explicit setting
+/// decides. Otherwise it is for the files that a Rojo project or a sourcemap maps, those beside them outside
+/// `RUNTIME_DIRECTORIES`, and those that are called like a script. `.None` if nothing that can be read says so,
+/// but a project that the settings name might.
+priv fn host_project(
+    mut maps: SourcemapCache,
+    _roots: [str],
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+    project: ProjectSettings,
+    settings: FileSettings,
+) -> Option<bool> needs { std.sys.Fs, ConfigFiles } {
+    match settings.environment {
+        .Standard => return .Some(false),
+        .Roblox => return .Some(true),
+        .Auto => {},
+    }
+    if !is_below(path, root) {
+        return .Some(false)
+    }
+    placed_in_roblox(roblox_places(mut maps, documents, root, path, project, settings), maps, root, path)
+}
+
+/// Whether the requires in the file at `path` certainly follow files and not instances.
+priv fn follows_files(
+    mut maps: SourcemapCache, documents: std.SecureMap<str, Document>, root: str, path: str, project: ProjectSettings, settings: FileSettings,
+) -> bool needs { std.sys.Fs, ConfigFiles } {
+    match settings.environment {
+        .Standard => true,
+        .Roblox => false,
+        .Auto => {
+            let found = file_placement(roblox_places(mut maps, documents, root, path, project, settings), maps, root, path)
+            found is .Some(.Beside | .Elsewhere)
+        },
+    }
+}
+
+/// What decides whether a file has the Roblox environment. It is the same for all files with the same
+/// settings and the same default Rojo projects above them.
+priv struct RobloxPlaces {
+    /// Of a sourcemap file that is there and was read.
+    map: Option<MapLocation>,
+    /// The files and directories that Rojo projects place, below the root.
+    targets: Vec<str>,
+    /// The directories with a Rojo project or a sourcemap that could be read.
+    around: Vec<str>,
+    /// Those of `targets` outside the root, which is never left to read one.
+    outside: Vec<str>,
+    /// False if a sourcemap or a project that the settings name could not be read.
+    complete: bool,
+}
+
+/// `path` is one of the files.
+priv fn roblox_places(
+    mut maps: SourcemapCache,
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    path: str,
+    project: ProjectSettings,
+    settings: FileSettings,
+) -> RobloxPlaces needs { std.sys.Fs, ConfigFiles } {
+    let places = RobloxPlaces { map: .None, targets: [], around: [], outside: [], complete: true }
+    let added: Option<()> = try add_map(mut places, mut maps, documents, root, path)
+    if added.is_none() { places.complete = false }
+    let projects = candidate_projects(root, path, project, settings, mut places.complete)
+    // The one that the settings name comes first, and what it leads to is named as well.
+    let named: Set<str> = []
+    if settings.project.is_some() { named.insert(projects[0].clone()) }
+    let limit = projects.len() + MAX_NESTED_PROJECTS
+    let next: u64 = 0
+    while next < projects.len() {
+        let current = projects[next].clone()
+        next += 1
+        let directory = std.path.parent(current) ?? "/"
+        let is_named = named.contains(current)
+        let .Ok(items) = try rojo_paths(documents, root, current) else {
+            if is_named { places.complete = false } else { places.targets.push(directory) }
+            continue
+        }
+        if !items.is_empty() { places.around.push(directory.clone()) }
+        for item in items {
+            let .Ok(target) = try settings_path(root, directory, item) else {
+                let outside = project_path(directory, item)
+                if is_named { places.outside.push(outside) } else {
+                    places.targets.push(if rojo_project_name(outside) { directory.clone() } else { outside })
+                }
+                continue
+            }
+            if rojo_project_name(target) && !projects.contains(target) {
+                if projects.len() < limit {
+                    projects.push(target.clone())
+                    if is_named { named.insert(target.clone()) }
+                } else if is_named {
+                    places.complete = false
+                } else {
+                    places.targets.push(directory.clone())
+                }
+            }
+            if follow_links([root.clone()], target) is .Some(real) { places.targets.push(real) }
+            places.targets.push(target)
+        }
+    }
+    places
+}
+
+/// Adds the sourcemap file for the file at `path`, once `maps` has it. A map of a project places nothing that the
+/// paths in the project do not.
+priv fn add_map(mut places: RobloxPlaces, mut maps: SourcemapCache, documents: std.SecureMap<str, Document>, root: str, path: str)
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError, SourcemapError }
+{
+    let .Some(location) = map_location(documents, root, path)? else { return }
+    if location.project.is_some() { return }
+    match try current_map(mut maps, documents, root, location, false) {
+        .Ok(.None) => {},
+        .Ok(.Some(_)) => {
+            places.around.push(if location.base.is_empty() { root.clone() } else { child_path(root, location.base) })
+            places.map = .Some(location)
+        },
+        .Err(error) => if location.is_named { fail error } else { places.targets.push(root.clone()) },
+    }
+}
+
+/// Whether `places` give the file at `path`, spelled below `root`, the Roblox environment. `.None` if
+/// something that is not known might. `maps` must be as `roblox_places` left it.
+priv fn placed_in_roblox(places: RobloxPlaces, maps: SourcemapCache, root: str, path: str) -> Option<bool> {
+    .Some(file_placement(places, maps, root, path)? != .Elsewhere)
+}
+
+/// As `placed_in_roblox`.
+priv fn file_placement(places: RobloxPlaces, maps: SourcemapCache, root: str, path: str) -> Option<Placement> {
+    if places.map is .Some(location) && known_map(maps, root, location) is .Some(map) {
+        // Fails only for a file that the map lists more than once, or beside others for one script.
+        match try mapped_script(map, path_below(root, path).to_owned()) {
+            .Ok(script) if script.is_none() => {},
+            _ => return .Some(.Mapped),
+        }
+    }
+    if places.targets.any({ target => path == target || is_below(path, target) }) { return .Some(.Mapped) }
+    if is_script_name(path) { return .Some(.Beside) }
+    for directory in places.around {
+        if is_below(path, directory) && !is_for_runtime(path_below(directory, path)) { return .Some(.Beside) }
+    }
+    // Nothing outside the root is read, though it can lead back into the root.
+    let complete = places.complete
+        && !places.outside.any({ outside => is_below(path, outside) || rojo_project_name(outside) })
+    if complete { .Some(.Elsewhere) } else { .None }
+}
+
+/// Whether one of the directories in `path` is for the scripts of another runtime.
+priv fn is_for_runtime(path: str) -> bool {
+    for part in std.text.split_views(path, "/") {
+        for name in RUNTIME_DIRECTORIES { if part == name { return true } }
+    }
+    false
+}
+
+/// Whether Rojo would make a script of the file, and not a module.
+priv fn is_script_name(path: str) -> bool {
+    let .Some(module) = module_path(path) else { return false }
+    module.ends_with(".client") || module.ends_with(".server")
+}
+
+/// The registered project, then the default ones from the directory of `path` up to `root`. Clears
+/// `complete` if the registered one is outside `root`.
+priv fn candidate_projects(
+    root: str,
+    path: str,
+    project: ProjectSettings,
+    settings: FileSettings,
+    mut complete: bool,
+) -> Vec<str> {
+    let found: Vec<str> = []
+    if settings.project is .Some(at) && source_patch(project, at).project is .Some(item) {
+        let layer: view ProjectLayer = project.layers[at.layer.to_u64()]
+        let name = item.clone()
+        if (try settings_path(root, layer.directory, name)) is .Ok(registered) {
+            found.push(registered)
+        } else {
+            complete = false
+        }
+    }
+    let directory = std.path.parent(path) ?? "/"
+    loop {
+        for name in DEFAULT_ROJO_PROJECTS {
+            let candidate = child_path(directory, name)
+            if !found.contains(candidate) { found.push(candidate) }
+        }
+        if directory == root || directory == "/" {
+            return found
+        }
+        directory = std.path.parent(directory) ?? "/"
+    }
+}
+
+/// Every `$path` in the Rojo project at `path`, on disk or open. Empty if there is no such file.
+priv fn rojo_paths(documents: std.SecureMap<str, Document>, root: str, path: str) -> Vec<str>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let .Rojo(found) = config_answer(documents, root, .Rojo(path.clone())) else { assert false }
+    found?
+}
+
+priv fn read_rojo_project(documents: std.SecureMap<str, Document>, root: str, path: str) -> Vec<str>
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError }
+{
+    let source = find_config(documents, root, path)?
+    defer close_source(move source)
+    read_rojo_paths(documents, source)?
+}
+
+priv fn read_rojo_paths(documents: std.SecureMap<str, Document>, source: ConfigSource) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { ConfigError }
+{
+    let paths: Vec<str> = []
+    let project = match source {
+        .Missing => return paths,
+        .Document(uri) => {
+            let .Some(text) = document_text(documents, uri) else { fail .Unavailable }
+            try parse_rojo_project(text)
+        },
+        .File(fd) => try parse_rojo_project(read_config(fd)?),
+    }
+    let .Ok(known) = project else { fail .Invalid }
+    add_rojo_paths(mut paths, known.tree)
+    paths
+}
+
+/// Adds every `$path` of `node` and of what is in it.
+priv fn add_rojo_paths(mut paths: Vec<str>, node: RojoNode) {
+    if node.path is .Some(path) { paths.push(path.clone()) }
+    for child in node.children { add_rojo_paths(mut paths, child) }
+}

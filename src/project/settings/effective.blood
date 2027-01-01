@@ -1,0 +1,169 @@
+namespace luve
+
+/// A setting belongs to its declaring file even when another file inherits it. Patch zero
+/// is the file itself; later numbers are overrides in declaration order.
+@derive(Copy, Eq)
+priv struct SettingSource {
+    layer: u32,
+    patch: u32,
+}
+
+priv fn source_patch(project: ProjectSettings, at: SettingSource) -> view SettingsPatch from { project } {
+    let layer: view ProjectLayer = project.layers[at.layer.to_u64()]
+    if at.patch == 0 { return layer.file.settings }
+    let rule: view ProjectOverride = layer.file.overrides[at.patch.to_u64() - 1]
+    rule.settings
+}
+
+@derive(Eq)
+priv struct FileSettings {
+    environment: Environment = .Auto,
+    included: bool = true,
+    excluded: bool = false,
+    ignored: bool = false,
+    /// Whose lists of definitions apply, in this order. Those of an override add to what came before.
+    definitions: Vec<SettingSource> = [],
+    documentation: Option<SettingSource> = .None,
+    disabled_globals: Option<SettingSource> = .None,
+    security_level: Option<SecurityLevel> = .None,
+    strict_data_model_types: bool = false,
+    project: Option<SettingSource> = .None,
+    output: Option<SettingSource> = .None,
+    resolvers: Option<SettingSource> = .None,
+    line_width: u32 = 100,
+    indent: FormatIndent = .Auto,
+    rules: Vec<SettingSource> = [],
+    lint: Vec<SettingSource> = [],
+}
+
+priv fn file_settings(project: ProjectSettings, path: str) -> FileSettings {
+    let result = FileSettings {}
+    for i in 0..project.layers.len() {
+        let layer: view ProjectLayer = project.layers[i]
+        let directory: view str = layer.directory
+        let relative: Option<view str> = if is_below(path, directory) {
+            .Some(path[if directory == "/" { 1 } else { directory.len() + 1 }..])
+        } else { .None }
+        for j in 0..=layer.file.overrides.len() {
+            let patch: view SettingsPatch = if j == 0 {
+                layer.file.settings
+            } else {
+                let .Some(name) = relative else { break }
+                let rule: view ProjectOverride = layer.file.overrides[j - 1]
+                if !matches_path(rule.files, name) { continue }
+                rule.settings
+            }
+            let source = SettingSource { layer: i.to_u32(), patch: j.to_u32() }
+            if patch.environment is .Some(value) { result.environment = value }
+            if patch.include is .Some(list) { result.included = relative is .Some(name) && matches_path(list, name) }
+            if patch.exclude is .Some(list) { result.excluded = relative is .Some(name) && matches_path(list, name) }
+            if patch.ignore is .Some(list) { result.ignored = relative is .Some(name) && matches_path(list, name) }
+            if patch.definitions.is_some() {
+                if j == 0 { result.definitions.clear() }
+                result.definitions.push(source)
+            }
+            if patch.documentation.is_some() { result.documentation = .Some(source) }
+            if patch.disabled_globals.is_some() { result.disabled_globals = .Some(source) }
+            if patch.security_level.is_some() { result.security_level = patch.security_level }
+            if patch.strict_data_model_types is .Some(value) { result.strict_data_model_types = value }
+            if patch.project.is_some() { result.project = .Some(source) }
+            if patch.output.is_some() { result.output = .Some(source) }
+            if patch.resolvers.is_some() { result.resolvers = .Some(source) }
+            if patch.line_width is .Some(value) { result.line_width = value }
+            if patch.indent is .Some(value) { result.indent = value }
+            if !patch.severity.is_empty() { result.rules.push(source) }
+            if patch.lint.is_some() { result.lint.push(source) }
+        }
+    }
+    result
+}
+
+priv fn matches_path(patterns: [str], path: str) -> bool {
+    for pattern in patterns {
+        if glob_matches(pattern, path) { return true }
+    }
+    false
+}
+
+/// Adds to the problems of `file`, the configuration in `directory`, the paths that nothing may be read from.
+priv fn validate_project(mut file: ProjectFile, root: str, directory: str) {
+    let problems: Vec<SettingProblem> = []
+    if file.inherits is .Some(target) {
+        if path_problem(root, directory, target) is .Some(message) {
+            problems.push(SettingProblem { message, place: file.inherits_at })
+        }
+    }
+    validate_patch(mut problems, file.settings, root, directory)
+    for rule in file.overrides { validate_patch(mut problems, rule.settings, root, directory) }
+    if problems.is_empty() { return }
+    file.problems.append_move(move problems)
+    file.problems.sort_by() { a, b => std.Ord.cmp(a.place.span.start, b.place.span.start) }
+}
+
+priv fn validate_patch(mut problems: Vec<SettingProblem>, patch: SettingsPatch, root: str, directory: str) {
+    for (name, list) in [("types.definitions", patch.definitions.clone()), ("types.documentation", patch.documentation.clone())] {
+        let .Some(items) = list else { continue }
+        for item in items {
+            if input_problem(root, directory, item, name == "types.definitions") is .Some(message) {
+                problems.push(SettingProblem { message, place: item_place(patch, name, items, item) })
+            }
+        }
+    }
+    for (name, value) in [("roblox.sourcemap.project", patch.project.clone()), ("roblox.sourcemap.path", patch.output.clone())] {
+        let .Some(item) = value else { continue }
+        if path_problem(root, directory, item) is .Some(message) {
+            problems.push(SettingProblem { message, place: setting_place(patch, name) })
+        }
+    }
+}
+
+priv fn setting_place(patch: SettingsPatch, name: str) -> SettingPlace {
+    patch.places.lookup(name) ?? SettingPlace {}
+}
+
+/// The place of `item` in `items`, the list `name`.
+priv fn item_place(patch: SettingsPatch, name: str, items: [str], item: str) -> SettingPlace {
+    let index = std.slice.find_index(items, { other => other == item }) ?? return setting_place(patch, name)
+    setting_place(patch, "$name[$index]")
+}
+
+/// What is wrong with a path to one file.
+priv fn path_problem(root: str, directory: str, item: str) -> Option<str> {
+    match try settings_path(root, directory, item) {
+        .Ok(full) if full != root => .None,
+        _ => .Some(outside_message(item)),
+    }
+}
+
+priv fn outside_message(item: str) -> str {
+    "`$item` must be a relative path that stays inside the project directory"
+}
+
+priv fn input_problem(root: str, directory: str, item: str, globs: bool) -> Option<str> {
+    if item.starts_with("https://") {
+        return if (try remote_host(item)).is_ok() { .None } else { .Some("`$item` ${url_complaint(item)}") }
+    }
+    if item.contains("://") { return .Some("`$item` must start with https://") }
+    let .Ok(full) = try settings_path(root, directory, item) else { return .Some(outside_message(item)) }
+    if globs && (item.contains("*") || item.contains("?")) {
+        let start = if root == "/" { 1 } else { root.len() + 1 }
+        if full.len() <= start { return .Some(outside_message(item)) }
+        let _ = validate_glob(full[start..]) catch { error => return .Some(settings_message(error)) }
+    }
+    .None
+}
+
+/// Resolving a setting never grants access. A consumer must still open its target through
+/// the workspace root, with no descendant links.
+priv fn settings_path(root: str, directory: str, item: str) -> str fails { SettingsError } {
+    if item.is_empty() || item.starts_with("/") || item.contains("\\") || item.contains(":") || item.contains("\0") {
+        fail .Outside
+    }
+    let full = project_path(directory, item)
+    if full != root && !is_below(full, root) { fail .Outside }
+    full
+}
+
+priv fn project_path(directory: str, item: str) -> str {
+    std.path.normalize(std.path.join(directory, item))
+}

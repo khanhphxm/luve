@@ -1,0 +1,159 @@
+namespace luve
+
+/// What the configuration of one directory says.
+priv struct DirectorySettings {
+    /// What the file says before a fault, if it has one.
+    settings: ConfigSettings,
+    /// False if the configuration cannot be read, or has a fault after which it is unknown what Luau makes of it.
+    /// With a fault, this is true if Luau does without the whole configuration.
+    usable: bool,
+}
+
+/// What `directory` itself configures. Finds the configuration as `directory_aliases` does.
+priv fn directory_settings(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    directory: str,
+) -> DirectorySettings needs { std.sys.Fs, ConfigFiles } {
+    let .Settings(found) = config_answer(documents, root, .Settings(directory.clone())) else { assert false }
+    found
+}
+
+priv fn read_directory_settings(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    directory: str,
+) -> DirectorySettings needs { std.sys.Fs, ConfigFiles } {
+    let settings = ConfigSettings {}
+    let found = try find_directory_settings(documents, root, directory, mut settings)
+    if found == .Err(.Limit) && settings.fault.is_none() { settings.fault = .Some(ConfigFault { reason: LARGE_CONFIG }) }
+    DirectorySettings { settings, usable: found.is_ok() }
+}
+
+/// Reads what `directory` itself configures into `settings`, which must be new. When this fails,
+/// `settings` can still have what the file says before a fault.
+priv fn find_directory_settings(
+    documents: std.SecureMap<str, Document>,
+    root: str,
+    directory: str,
+    mut settings: ConfigSettings,
+) needs { std.sys.Fs, ConfigFiles } fails { ConfigError } {
+    let prefix = if directory == "/" { "" } else { directory }
+    let luaurc = find_config(documents, root, "$prefix/.luaurc")?
+    defer close_source(move luaurc)
+    let luau = find_config(documents, root, "$prefix/.config.luau")?
+    defer close_source(move luau)
+    if luaurc is .Missing {
+        read_source_settings(documents, luau, true, mut settings)?
+    } else if luau is .Missing {
+        read_source_settings(documents, luaurc, false, mut settings)?
+    } else {
+        // As in Luau, which checks the files here with what the directories above say.
+        settings.fault = .Some(ConfigFault { reason: "There is a .config.luau in the same directory, so neither of them is used. Remove one." })
+    }
+}
+
+priv fn read_source_settings(
+    documents: std.SecureMap<str, Document>,
+    source: ConfigSource,
+    is_luau: bool,
+    mut settings: ConfigSettings,
+) needs { std.sys.Fs } fails { ConfigError } {
+    match source {
+        .Missing => {},
+        .Document(uri) => {
+            let .Some(text) = document_text(documents, uri) else { fail .Unavailable }
+            read_settings(text, is_luau, mut settings)?
+        },
+        .File(fd) => {
+            let text = read_config(fd)?
+            read_settings(text, is_luau, mut settings)?
+        },
+    }
+}
+
+priv fn read_settings(text: [u8], is_luau: bool, mut settings: ConfigSettings) fails { ConfigError } {
+    if is_luau {
+        read_luau_settings(text, mut settings)?
+    } else {
+        let _ = read_luaurc_settings(text, mut settings)?
+    }
+}
+
+/// Reads the settings of a `.config.luau` under the same limits as its aliases: a file that would
+/// have to run is `Unsupported`.
+priv fn read_luau_settings(text: [u8], mut settings: ConfigSettings) fails { ConfigError } {
+    if text.len() > MAX_CONFIG_BYTES {
+        fail .Limit
+    }
+    let tokens = lex(text)
+    let tree = parse(text, tokens, .Source)
+    if !tree.errors.is_empty() {
+        // Luau cannot run it either, and goes on with what the directories above say.
+        let problem = syntax_diagnostic(tree.errors[0], .SyntaxError, .Error)
+        settings.fault = .Some(placed_fault(".config.luau", text, problem.span, problem.message))
+        return
+    }
+    let file = ParsedFile { source: text, tokens, tree }
+    let .Some(luau) = table_entry(file, returned_table(file)?, "luau") else { return }
+    if luau.kind != .Table {
+        fail .Invalid
+    }
+    for id in children_of(tree, luau) {
+        let field = tree.nodes[id.to_u64()]
+        if entry_value(tree, field).kind != .Nil && entry_name(file, field).is_none() {
+            settings.rejected = true
+        }
+    }
+    if table_entry(file, luau, "globals") is .Some(list) {
+        settings.replaces_globals = true
+        if (try read_global_list(file, list, mut settings.globals)).is_err() {
+            settings.rejected = true
+        }
+    }
+    settings.lint = read_static_lints(file, luau)
+    if table_entry(file, luau, "languagemode") is .Some(value) {
+        settings.mode = language_mode(string_literal(file, value) ?? fail .Invalid)
+        if settings.mode.is_none() {
+            settings.rejected = true
+        }
+    }
+}
+
+/// Adds the names in `list` to `globals`. As in Luau, their keys must be the numbers from one to
+/// the count of names.
+priv fn read_global_list(file: ParsedFile, list: Node, mut globals: Vec<str>) fails { ConfigError } {
+    if list.kind != .Table {
+        fail .Invalid
+    }
+    let keys: Vec<u64> = []
+    let position: u64 = 0
+    for id in children_of(file.tree, list) {
+        let field = file.tree.nodes[id.to_u64()]
+        let positional = field.child_count == 1
+        if positional {
+            position += 1
+        }
+        let value = entry_value(file.tree, field)
+        if value.kind == .Nil {
+            continue
+        }
+        globals.push(string_literal(file, value) ?? fail .Invalid)
+        keys.push(if positional { position } else { number_key(file, field) ?? fail .Invalid })
+    }
+    keys.sort()
+    for i in 0..keys.len() {
+        if keys[i] != i + 1 {
+            fail .Invalid
+        }
+    }
+}
+
+priv fn number_key(file: ParsedFile, field: Node) -> Option<u64> {
+    let key = bare_value(file.tree, first_child(file.tree, field))
+    if !is_bracketed(file, field) || key.kind != .Number {
+        return .None
+    }
+    let token = file.tokens[key.first.to_u64()]
+    whole_number(file.source[token.start.to_u64()..token.end.to_u64()])
+}

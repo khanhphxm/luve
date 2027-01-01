@@ -1,0 +1,329 @@
+namespace luve
+
+/// A project whose packages are links to each other holds each of them once for every way that leads there, which can
+/// be hundreds of millions of instances in a few thousand files. A map of 430,000 takes 115 MB with its text.
+priv const MAX_INSTANCES: u64 = 524_288
+
+/// How many bytes the names, classes and paths of a map that is built from a Rojo project may take.
+priv const MAX_MAP_TEXT: u64 = 128 * 1024 * 1024
+
+/// The most instances from the root to a leaf. Each takes two of the `std.json.MAX_DEPTH` levels.
+priv const MAX_INSTANCE_DEPTH: u64 = 64
+
+priv const MAX_INSTANCE_FILES: u64 = 256
+
+/// The class of an instance of which only the name is known. It counts as one of several with that name, so nothing
+/// is ever taken for sure about it.
+priv const UNKNOWN_CLASS: str = ""
+
+@derive(Copy, Eq)
+priv enum SourcemapError {
+    Invalid,
+    Unavailable,
+    Limit,
+}
+
+@derive(Eq)
+priv struct Instance {
+    name: str,
+    class_name: str,
+    parent: Option<u32>,
+    /// The only Luau file of a script or, for a ModuleScript without one, its only data file.
+    /// Relative to the workspace root. `.None` if there are several or it lies outside the root.
+    source: Option<str>,
+    has_several_files: bool = false,
+}
+
+/// The instances of a Rojo project, with the root first. Empty if Rojo found nothing to map.
+@derive(Eq)
+priv struct SourceMap {
+    nodes: Vec<Instance>,
+    /// Every instance but the root, by parent and then by name.
+    children: Vec<u32>,
+    /// The children of a `DataModel` root, by class.
+    services: Vec<u32>,
+    /// The instances with a source, by source.
+    sources: Vec<u32>,
+    /// The files of scripts that have several, sorted.
+    ambiguous: Vec<str>,
+    /// The sources that lie behind a link, by where they really are. See `refresh_links`.
+    linked: Vec<LinkedSource> = [],
+    /// Those that can hold more than what is known, in order, as far as a Rojo project says so.
+    open: Vec<u32> = [],
+}
+
+/// Where the source of an instance really is, relative to the workspace root.
+@derive(Eq)
+priv struct LinkedSource {
+    file: str,
+    node: u32,
+}
+
+/// The distinct files of one instance that can be the source of a script.
+priv struct InstanceFiles {
+    luau: Vec<str> = [],
+    data: Vec<str> = [],
+}
+
+@derive(Copy)
+priv enum ChildMatch {
+    Absent,
+    One(u32),
+    Several,
+}
+
+priv fn empty_source_map() -> SourceMap {
+    SourceMap { nodes: [], children: [], services: [], sources: [], ambiguous: [] }
+}
+
+/// `root` is the workspace root, and `physical_root` is the same directory without symbolic links,
+/// which is how Rojo writes absolute paths. Both are normalized. Relative paths start from `base`, the
+/// directory of the Rojo project, which is itself relative to the root and empty for the root.
+priv fn parse_sourcemap(root: str, physical_root: str, base: str, bytes: [u8]) -> SourceMap
+    fails { SourcemapError }
+{
+    let map = empty_source_map()
+    let start = if base == "" { physical_root.clone() } else { std.path.join(physical_root, base) }
+    let p = std.json.Pull.with_surrogates(bytes, .Reject)
+    try {
+        if p.peek_kind()? is .Null {
+            p.skip_value()?
+        } else {
+            read_instance(mut p, root, physical_root, start, .None, 1, mut map)?
+        }
+    } catch {
+        std.json.Bad { .. } => fail .Invalid,
+        _ => ?,
+    }
+    if !p.at_end() {
+        fail .Invalid
+    }
+    index_instances(mut map)
+    map
+}
+
+/// The script whose source is `relative`, a normalized path relative to the workspace root. Fails
+/// if the file belongs to several scripts, or to one that has several files.
+priv fn mapped_script(map: SourceMap, relative: str) -> Option<u32> fails { SourcemapError } {
+    let several = try map.ambiguous.view_of().binary_search_by({ path => std.text.cmp(path, relative) })
+    if several.is_ok() {
+        fail .Invalid
+    }
+    match find_instance(map.sources, { node => std.text.cmp(source_of(map, node), relative) }) {
+        .One(node) => .Some(node),
+        .Absent => linked_script(map, relative)?,
+        .Several => fail .Invalid,
+    }
+}
+
+/// `mapped_script` for a file that the map only names by a path through a link.
+priv fn linked_script(map: SourceMap, relative: str) -> Option<u32> fails { SourcemapError } {
+    let at = std.slice.partition_point(map.linked, { item => std.text.cmp(item.file, relative) == .Less })
+    if at == map.linked.len() || map.linked[at].file != relative { return .None }
+    if at + 1 < map.linked.len() && map.linked[at + 1].file == relative { fail .Invalid }
+    .Some(map.linked[at].node)
+}
+
+priv fn instance_child(map: SourceMap, parent: u32, name: str) -> Option<u32> {
+    if match_child(map, parent, name) is .One(child) { .Some(child) } else { .None }
+}
+
+priv fn match_child(map: SourceMap, parent: u32, name: str) -> ChildMatch {
+    let found = find_instance(map.children, { node => compare_child(map.nodes[node.to_u64()], parent, name) })
+    if found is .One(child) && map.nodes[child.to_u64()].class_name == UNKNOWN_CLASS { .Several } else { found }
+}
+
+priv fn instance_service(map: SourceMap, class_name: str) -> Option<u32> {
+    let found = find_instance(map.services, { node =>
+        std.text.cmp(map.nodes[node.to_u64()].class_name, class_name)
+    })
+    if found is .One(service) { .Some(service) } else { .None }
+}
+
+/// `sorted` must be in the order of `compare`.
+priv fn find_instance(sorted: [u32], compare: u32 -> Ordering) -> ChildMatch {
+    let at = sorted.binary_search_by(compare) catch {
+        NotFound { .. } => return .Absent,
+    }
+    if at > 0 && compare(sorted[at - 1]) == .Equal ||
+        at + 1 < sorted.len() && compare(sorted[at + 1]) == .Equal {
+        return .Several
+    }
+    .One(sorted[at])
+}
+
+priv fn compare_child(node: Instance, parent: u32, name: str) -> Ordering {
+    let own = node.parent ?? 0
+    if own != parent {
+        return if own < parent { .Less } else { .Greater }
+    }
+    std.text.cmp(node.name, name)
+}
+
+priv fn source_of(map: SourceMap, node: u32) -> view str from { map } {
+    match map.nodes[node.to_u64()].source {
+        .Some(source) => source,
+        .None => "",
+    }
+}
+
+priv fn read_instance(
+    mut p: std.json.Pull,
+    root: str,
+    physical_root: str,
+    start: str,
+    parent: Option<u32>,
+    depth: u64,
+    mut map: SourceMap,
+) fails { std.json.Bad, SourcemapError } {
+    let index = map.nodes.len()
+    if depth > MAX_INSTANCE_DEPTH || index >= MAX_INSTANCES {
+        fail SourcemapError.Limit
+    }
+    map.nodes.push(Instance { name: "", class_name: "", parent, source: .None })
+    let name: Option<str> = .None
+    let class_name: Option<str> = .None
+    let files = InstanceFiles {}
+    let seen_files = false
+    let seen_children = false
+    p.enter_object()?
+    loop {
+        let .Some(key) = p.next_field_key()? else { break }
+        if std.json.key_eq(key, "name") {
+            if name.is_some() {
+                fail SourcemapError.Invalid
+            }
+            name = .Some(p.read_str()?)
+        } else if std.json.key_eq(key, "className") {
+            if class_name.is_some() {
+                fail SourcemapError.Invalid
+            }
+            class_name = .Some(p.read_str()?)
+        } else if std.json.key_eq(key, "filePaths") {
+            if seen_files {
+                fail SourcemapError.Invalid
+            }
+            seen_files = true
+            files = read_files(mut p, root, physical_root, start)?
+        } else if std.json.key_eq(key, "children") {
+            if seen_children {
+                fail SourcemapError.Invalid
+            }
+            seen_children = true
+            p.enter_array()?
+            while p.next_elem_kind()?.is_some() {
+                read_instance(mut p, root, physical_root, start, .Some(index.to_u32()), depth + 1, mut map)?
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    let .Some(own_name) = name else { fail SourcemapError.Invalid }
+    let .Some(own_class) = class_name else { fail SourcemapError.Invalid }
+    map.nodes[index].name = own_name
+    map.nodes[index].class_name = own_class
+    set_source(mut map, index, move files)?
+}
+
+/// Says which of `files`, those of the instance `index`, it has its source from. Needs its class.
+priv fn set_source(mut map: SourceMap, index: u64, move files: InstanceFiles) fails { SourcemapError } {
+    let class_name: view str = map.nodes[index].class_name
+    let is_module = class_name == "ModuleScript"
+    if !is_module && class_name != "Script" && class_name != "LocalScript" { return }
+    let InstanceFiles { luau, data } = move files
+    let sources = if luau.is_empty() && is_module { move data } else { move luau }
+    if sources.len() > 1 {
+        if map.ambiguous.len() + sources.len() > MAX_INSTANCES { fail .Limit }
+        map.nodes[index].has_several_files = true
+        for file in move sources { map.ambiguous.push(file) }
+    } else if sources.len() == 1 && !sources[0].starts_with("/") {
+        map.nodes[index].source = .Some(sources.pop() ?? "")
+    }
+}
+
+/// The Luau and data files in the array at `p`, whose relative paths start from `start`. Each is
+/// relative to the root, or absolute if outside it.
+priv fn read_files(mut p: std.json.Pull, root: str, physical_root: str, start: str) -> InstanceFiles
+    fails { std.json.Bad, SourcemapError }
+{
+    let files = InstanceFiles {}
+    let count: u64 = 0
+    p.enter_array()?
+    while p.next_elem_kind()?.is_some() {
+        if count == MAX_INSTANCE_FILES {
+            fail SourcemapError.Limit
+        }
+        count += 1
+        let path = p.read_str()?
+        if std.bytes.find_byte_opt(path, 0).is_some() {
+            fail SourcemapError.Invalid
+        }
+        add_instance_file(mut files, root_relative(root, physical_root, std.path.normalize(std.path.join(start, path))))
+    }
+    files
+}
+
+/// Adds `file` if it can hold a script.
+priv fn add_instance_file(mut files: InstanceFiles, move file: str) {
+    if source_file_name(file) { add_file(mut files.luau, move file) } else if data_module_path(file) { add_file(mut files.data, move file) }
+}
+
+/// Whether there are several is all that matters, so later repeats can stay.
+priv fn add_file(mut files: Vec<str>, move file: str) {
+    if files.is_empty() || files[0] != file {
+        files.push(file)
+    }
+}
+
+/// `path` relative to the deeper of the roots that hold it, or unchanged if neither does.
+priv fn root_relative(root: str, physical_root: str, move path: str) -> str {
+    let in_root = is_below(path, root)
+    let in_physical = is_below(path, physical_root)
+    if !in_root && !in_physical {
+        return path
+    }
+    let use_root = in_root && (!in_physical || root.len() > physical_root.len())
+    let len = if use_root { root.len() } else { physical_root.len() }
+    // Only `/` ends with the separator.
+    let start = if len == 1 { 1 } else { len + 1 }
+    path[start..].clone()
+}
+
+priv fn index_instances(mut map: SourceMap) {
+    let children: Vec<u32> = Vec.with_capacity<u32>(map.nodes.len())
+    let services: Vec<u32> = []
+    let sources: Vec<u32> = []
+    let is_place = map.nodes.len() > 0 && map.nodes[0].class_name == "DataModel"
+    for i in 0..map.nodes.len() {
+        let node = i.to_u32()
+        if map.nodes[i].parent is .Some(parent) {
+            children.push(node)
+            if is_place && parent == 0 {
+                services.push(node)
+            }
+        }
+        if map.nodes[i].source.is_some() {
+            sources.push(node)
+        }
+    }
+    children.sort_by({ a, b =>
+        let other = map.nodes[b.to_u64()]
+        compare_child(map.nodes[a.to_u64()], other.parent ?? 0, other.name)
+    })
+    services.sort_by({ a, b =>
+        std.text.cmp(map.nodes[a.to_u64()].class_name, map.nodes[b.to_u64()].class_name)
+    })
+    sources.sort_by({ a, b => std.text.cmp(source_of(map, a), source_of(map, b)) })
+    map.children = children
+    map.services = services
+    map.sources = sources
+    map.ambiguous.sort()
+}
+
+/// Whether `require` can take the instance.
+priv fn is_module_instance(instance: Instance) -> bool { instance.class_name == "ModuleScript" }
+
+/// Where the children of `parent` start in `map.children`.
+priv fn first_child_of(map: SourceMap, parent: u32) -> u64 {
+    std.slice.partition_point(map.children, { node => (map.nodes[node.to_u64()].parent ?? 0) < parent })
+}

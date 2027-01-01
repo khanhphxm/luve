@@ -1,0 +1,210 @@
+namespace luve
+
+/// Whether a generic pack can stand at a type site. It is written `T...`, so where the dots are
+/// already there, nothing but the name of a pack fits.
+@derive(Copy, Eq, Show)
+priv enum PackFit {
+    Barred,
+    Spelled,
+    NameOnly,
+}
+
+/// The names declared in the file that can be written at `site`, the latest declaration first,
+/// after the primitive types. What is visible is decided at the start of the name being typed:
+/// at the cursor, the local that `local ab = ab` declares would already hide an earlier one.
+priv fn lexical_suggestions(document: Document, site: CompletionSite, prefix: [u8]) -> Suggestions {
+    match site.context {
+        .Value => value_suggestions(document, site.start, prefix),
+        .Type => type_suggestions(document, site, prefix),
+        .Member(_) | .Qualified(_) | .Silent => Suggestions {},
+    }
+}
+
+priv fn value_suggestions(document: Document, offset: u32, prefix: [u8]) -> Suggestions {
+    let file = parsed_file(document)
+    let result = document.resolution
+    let barrier = barrier_at(result, offset)
+    let typed = barrier.raw > 0
+    let ids = visible_bindings(file, result, offset, prefix, { space => space == .Value || typed && space == .Type })
+    let chosen: Vec<BindingId> = []
+    let at: u64 = 0
+    while at < ids.len() {
+        let end = same_name_end(file, result, ids, at)
+        let value = last_in(result, ids[at..end], .Value)
+        let named_type = last_in(result, ids[at..end], .Type)
+        if value_target(result, barrier, value, named_type) is .Bound(id) {
+            chosen.push(id)
+        }
+        at = end
+    }
+    let found = Suggestions {}
+    offer_bindings(mut found, file, result, mut chosen, false)
+    found
+}
+
+priv fn type_suggestions(document: Document, site: CompletionSite, prefix: [u8]) -> Suggestions {
+    let file = parsed_file(document)
+    let result = document.resolution
+    let fit = pack_fit(file.tokens, site)
+    let ids = visible_bindings(file, result, site.start, prefix, { space =>
+        space == .Type && fit != .NameOnly || space == .Pack && fit != .Barred
+    })
+    let chosen: Vec<BindingId> = []
+    let hidden: Vec<Primitive> = []
+    let at: u64 = 0
+    while at < ids.len() {
+        let end = same_name_end(file, result, ids, at)
+        if last_in(result, ids[at..end], .Type) is .Some(id) {
+            chosen.push(id)
+            if primitive_named(name_of(file, result, id)) is .Some(kind) {
+                hidden.push(kind)
+            }
+        }
+        if last_in(result, ids[at..end], .Pack) is .Some(id) {
+            chosen.push(id)
+        }
+        at = end
+    }
+    let found = Suggestions {}
+    if fit != .NameOnly {
+        offer_primitives(mut found, hidden, prefix)
+    }
+    offer_bindings(mut found, file, result, mut chosen, fit == .Spelled)
+    found
+}
+
+/// All bindings in scope at `offset` whose names match `prefix`, sorted by name. Of those with the
+/// same name and space, the last is the one that `visible_at` would find.
+priv fn visible_bindings(
+    file: ParsedFile,
+    result: Resolution,
+    offset: u32,
+    prefix: [u8],
+    wanted: (Space) -> bool,
+) -> Vec<BindingId> {
+    let ids: Vec<BindingId> = []
+    for i in 0..result.bindings.len() {
+        let binding = result.bindings[i]
+        if binding.visible_from <= offset
+            && wanted(binding.space)
+            && holds_offset(result.scopes[binding.scope.raw.to_u64()], offset)
+            && prefix_matches(binding_name(file, binding), prefix)
+        {
+            ids.push(BindingId { raw: i.to_u32() })
+        }
+    }
+    ids.sort_by({ a, b => compare_visible(file, result, a, b) })
+    ids
+}
+
+priv fn compare_visible(file: ParsedFile, result: Resolution, a: BindingId, b: BindingId) -> Ordering {
+    let order = std.bytes.cmp(name_of(file, result, a), name_of(file, result, b))
+    if order != .Equal {
+        return order
+    }
+    let left = result.bindings[a.raw.to_u64()]
+    let right = result.bindings[b.raw.to_u64()]
+    if (left.kind == .Declared) != (right.kind == .Declared) {
+        return if left.kind == .Declared { .Less } else { .Greater }
+    }
+    if left.scope != right.scope {
+        return if left.scope.raw < right.scope.raw { .Less } else { .Greater }
+    }
+    if a.raw < b.raw { .Less } else if a.raw > b.raw { .Greater } else { .Equal }
+}
+
+priv fn name_of(file: ParsedFile, result: Resolution, id: BindingId) -> [u8] from { file } {
+    binding_name(file, result.bindings[id.raw.to_u64()])
+}
+
+priv fn same_name_end(file: ParsedFile, result: Resolution, ids: [BindingId], start: u64) -> u64 {
+    let name = name_of(file, result, ids[start])
+    let end = start + 1
+    while end < ids.len() && name_of(file, result, ids[end]) == name {
+        end += 1
+    }
+    end
+}
+
+priv fn last_in(result: Resolution, ids: [BindingId], space: Space) -> Option<BindingId> {
+    let last: Option<BindingId> = .None
+    for id in ids {
+        if result.bindings[id.raw.to_u64()].space == space {
+            last = .Some(id)
+        }
+    }
+    last
+}
+
+/// Offers later declarations first, so that the limit drops the ones farthest from the cursor.
+priv fn offer_bindings(
+    mut found: Suggestions,
+    file: ParsedFile,
+    result: Resolution,
+    mut ids: Vec<BindingId>,
+    dots: bool,
+) {
+    std.slice.sort_by_key(mut ids, { id => std.u32.MAX - id.raw })
+    for id in ids {
+        let binding = result.bindings[id.raw.to_u64()]
+        let .Some(name) = (try std.text.from_utf8_slice(name_of(file, result, id))).ok() else { continue }
+        if dots && binding.space == .Pack {
+            name.push("...")
+        }
+        if !offer(mut found, Suggestion { name, kind: suggestion_kind(file.tokens, binding), ty: .Binding(id) }) {
+            return
+        }
+    }
+}
+
+priv fn offer_primitives(mut found: Suggestions, hidden: Vec<Primitive>, prefix: [u8]) {
+    let kinds: [Primitive; 10] = [.Any, .Boolean, .Buffer, .Never, .Nil, .Number, .String, .Thread, .Unknown, .Vector]
+    for kind in kinds {
+        let name = primitive_text(kind)
+        if prefix_matches(name, prefix) && !hidden.contains(kind) {
+            let _ = offer(mut found, Suggestion { name, kind: .Type, ty: .Primitive(kind) })
+        }
+    }
+}
+
+priv fn suggestion_kind(tokens: [Token], binding: Binding) -> SuggestionKind {
+    match binding.kind {
+        .Local => if binding.constant { .Constant } else { .Variable },
+        .Function => .Function,
+        .Parameter | .Receiver => .Parameter,
+        .Loop => .Variable,
+        .Declared => {
+            let before = tokens[token_before(tokens, binding.token).to_u64()].kind
+            if before == .ReservedFunction { .Function } else { .Variable }
+        }
+        .Alias | .TypeFunction | .Generic | .GenericPack | .Extern => .Type,
+    }
+}
+
+priv fn pack_fit(tokens: [Token], site: CompletionSite) -> PackFit {
+    let at = std.slice.partition_point(tokens, { token => token.start < site.start }).to_u32()
+    if site.end > site.start && at.to_u64() + 1 < tokens.len() && tokens[at.to_u64() + 1].kind == .Dot3 {
+        return .NameOnly
+    }
+    let .Some(before) = prior_completion_token(tokens, at) else { return .Barred }
+    let fits = match tokens[before.to_u64()].kind {
+        .Less | .LParen | .Comma | .SkinnyArrow => true,
+        // The type of `...`, or what a function returns.
+        .Colon | .Assign => {
+            let .Some(prior) = prior_completion_token(tokens, before) else { return .Barred }
+            let kind = tokens[prior.to_u64()].kind
+            kind == .Dot3 || kind == .RParen && tokens[before.to_u64()].kind == .Colon
+        }
+        _ => false,
+    }
+    if fits { .Spelled } else { .Barred }
+}
+
+priv fn prior_completion_token(tokens: [Token], at: u32) -> Option<u32> {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if !(tokens[i.to_u64()].kind is .Comment | .BlockComment) { return .Some(i) }
+    }
+    .None
+}

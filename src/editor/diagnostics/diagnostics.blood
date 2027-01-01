@@ -1,0 +1,544 @@
+namespace luve
+
+/// LSP `MessageType.Error`.
+priv const MESSAGE_ERROR: u64 = 1
+
+/// The problems of one document. `positions` holds the start and end of each span, in order,
+/// followed by those of each related span. `version` is the document's.
+priv struct Problems {
+    version: Option<i32>,
+    diagnostics: Vec<Diagnostic>,
+    positions: Vec<Position>,
+    imports: ReportInputs = ReportInputs {},
+}
+
+/// The LSP `DiagnosticTag`s that a message may use.
+@derive(Copy)
+priv struct DiagnosticTags {
+    unnecessary: bool = false,
+    deprecated: bool = false,
+}
+
+/// The tags that the client shows.
+priv fn client_tags(server: Server) -> DiagnosticTags {
+    DiagnosticTags { unnecessary: server.client.diagnostic_unnecessary, deprecated: server.client.diagnostic_deprecated }
+}
+
+/// The LSP `DiagnosticTag` of the problems with this code, if it is one of `tags`.
+priv fn diagnostic_tag(code: str, tags: DiagnosticTags) -> Option<u64> {
+    match code {
+        "unused-variable" | "unused-parameter" if tags.unnecessary =>
+            .Some(DIAGNOSTIC_TAG_UNNECESSARY),
+        "deprecated" if tags.deprecated => .Some(DIAGNOSTIC_TAG_DEPRECATED),
+        _ => .None,
+    }
+}
+
+/// A report that was just made, for `KnownReport`.
+priv struct MadeReport {
+    uri: str,
+    /// `.None` if there is only an error to tell.
+    id: Option<u64> = .None,
+    clean: bool = false,
+    imports: ReportInputs = ReportInputs {},
+}
+
+/// Answers `textDocument/diagnostic` with a full report. `related` tells whether the client can
+/// show related locations. If not, the messages name them.
+priv fn respond_diagnostics(
+    id: jsonrpc.Id,
+    mut documents: std.SecureMap<str, Document>,
+    roots: [str],
+    mut typed: TypedWorkspace,
+    mut maps: SourcemapCache,
+    mut cache: Option<FocusedTypes>,
+    encoding: Encoding,
+    related: bool,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+    stop: () -> bool,
+    tags: DiagnosticTags = DiagnosticTags {},
+) -> Option<MadeReport> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let asked: Option<str> = .None
+    try {
+        let uri = diagnostic_uri(params) catch {
+            std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid diagnostic params"),
+        }
+        if uri.is_empty() {
+            fail jsonrpc.RpcError.invalid_params("textDocument.uri must be a non-empty string")
+        }
+        if document_text(documents, uri).is_some() { asked = .Some(uri.clone()) }
+        let found = document_problems(mut documents, roots, mut typed, mut maps, mut cache, encoding, uri, stop)?
+        if typed.unfinished { return .None }
+        let .Some(problems) = move found else {
+            fail jsonrpc.RpcError.new(REQUEST_FAILED, "document is not open or is out of sync")
+        }
+        let detailed = related
+        let tagged = tags
+        let result = report_id(problems, uri, mut detailed, mut tagged)?
+        encode_problems(problems, uri, detailed, tagged, { move buffer => begin_report(id, result, move buffer) }, mut out)?
+        .Some(MadeReport { uri, id: .Some(result), clean: problems.diagnostics.is_empty(), imports: std.mem.take(mut problems.imports) })
+    } catch {
+        error => {
+            jsonrpc.encode_error_into(id, error, mut out)
+            // The client has to hear of it once there is no more error.
+            let .Some(uri) = move asked else { return .None }
+            .Some(MadeReport { uri })
+        },
+    }
+}
+
+/// Encodes the `textDocument/publishDiagnostics` that brings the client up to date with `uri`. It
+/// clears the diagnostics of a document that is closed or out of sync, without a version because
+/// the client's is not known then. A failure is not an empty list of diagnostics.
+priv fn publish_diagnostics(
+    mut documents: std.SecureMap<str, Document>,
+    roots: [str],
+    mut typed: TypedWorkspace,
+    mut maps: SourcemapCache,
+    mut cache: Option<FocusedTypes>,
+    encoding: Encoding,
+    related: bool,
+    versioned: bool,
+    uri: str,
+    refresh: bool,
+    mut out: std.bytes.Bytes,
+    stop: () -> bool,
+    tags: DiagnosticTags = DiagnosticTags {},
+) -> ReportInputs needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let found = document_problems(mut documents, roots, mut typed, mut maps, mut cache, encoding, uri, stop)?
+    if typed.unfinished { return ReportInputs {} }
+    let problems = move found ?? Problems { version: .None, diagnostics: [], positions: [] }
+    let version: Option<i32> = if versioned { problems.version } else { .None }
+    let state = [PublishedIssue {
+        start: item.span.start,
+        end: item.span.end,
+        code: item.code.clone(),
+        level: item.severity,
+        message: item.message.clone(),
+        related: item.related,
+        help: item.help.clone(),
+    } for item in problems.diagnostics]
+    let index = documents.index_of_str_opt(uri)
+    if refresh && index is .Some(at) && documents.values_view()[at].published == state { return std.mem.take(mut problems.imports) }
+    encode_problems(problems, uri, related, tags, { move buffer => begin_publish(uri, version, move buffer) }, mut out)?
+    if index is .Some(at) {
+        let opened = documents.values_view_mut()
+        opened[at].published = move state
+    }
+    problems.imports
+}
+
+/// `.None` if the document is closed or out of sync. If the settings that apply to it cannot be used,
+/// the only problem says so. Once `stop` holds, sets `typed.unfinished` and gives nothing of use, but what was
+/// done of the work is kept for the next time.
+priv fn document_problems(
+    mut documents: std.SecureMap<str, Document>,
+    roots: [str],
+    mut typed: TypedWorkspace,
+    mut maps: SourcemapCache,
+    mut cache: Option<FocusedTypes>,
+    encoding: Encoding,
+    uri: str,
+    stop: () -> bool,
+) -> Option<Problems> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    typed.unfinished = false
+    let .Some(index) = documents.index_of_str_opt(uri) else { return .None }
+    let open: view Document = documents.values_view()[index]
+    if !open.synced {
+        return .None
+    }
+    let name = document_name(open.path, uri)
+    if data_name(name) {
+        return .Some(config_problems(mut typed.environments, documents, roots, encoding, open, name)?)
+    }
+    let policy = if open.path is .Some(at) {
+        report_policy(documents, roots, at) catch {
+            error => return .Some(misconfigured_problems(.Some(open.version), error)),
+        }
+    } else {
+        ReportPolicy {}
+    }
+    let checked = checked_document(mut documents, uri, parse_mode(uri)) catch {
+        std.sys.IoError { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "system random source failed"),
+    }
+    let .Some(document) = checked else { return .None }
+    let (diagnostics, imports) = source_report(mut typed, mut maps, mut cache, roots, documents, document, uri, policy, stop)
+    if typed.unfinished { return .None }
+    if document.path is .Some(path) && path.ends_with("/.config.luau") {
+        for problem in native_findings(documents, roots, document.path) { diagnostics.push(problem.clone()) }
+    }
+    let positions = report_positions(document.text, document.line_starts, diagnostics, encoding)?
+    let version = document.version
+    .Some(Problems { version: .Some(version), diagnostics, positions, imports })
+}
+
+/// What to say about a file whose settings cannot be used because of `error`.
+priv fn misconfigured_problems(version: Option<i32>, error: SettingsError) -> Problems {
+    let start = TEXT_START.position
+    Problems {
+        version,
+        diagnostics: [incomplete_problem("invalid-config", .Error, "This file was not checked: ${settings_message(error)}")],
+        positions: [start, start],
+    }
+}
+
+/// The problems of `document` and what they took from other modules. It must be as
+/// `checked_document` returns it, but need not be one of `documents`.
+priv fn source_report(
+    mut typed: TypedWorkspace,
+    mut maps: SourcemapCache,
+    mut cache: Option<FocusedTypes>,
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    document: Document,
+    uri: str,
+    policy: ReportPolicy,
+    stop: () -> bool,
+) -> (Vec<Diagnostic>, ReportInputs) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let imports = ReportInputs {}
+    let report = file_report(document, policy) { seen =>
+        let (found, inputs) = if document.tree.errors.is_empty() {
+            typed_findings(mut typed, mut maps, mut cache, roots, documents, seen, uri, policy, stop)
+        } else {
+            // The types of what is left of a damaged document must not answer other requests for it.
+            let open = document_text(documents, uri).is_some()
+            let apart: Option<FocusedTypes> = if open { std.mem.take(mut typed.recovered) } else { .None }
+            let made = typed_findings(mut typed, mut maps, mut apart, roots, documents, seen, uri, policy, stop)
+            if open { typed.recovered = move apart }
+            made
+        }
+        imports = move inputs
+        found
+    }
+    (report, imports)
+}
+
+/// The type errors and lints in `document`, and what they took from other modules.
+priv fn typed_findings(
+    mut typed: TypedWorkspace,
+    mut maps: SourcemapCache,
+    mut cache: Option<FocusedTypes>,
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    document: Document,
+    uri: str,
+    policy: ReportPolicy,
+    stop: () -> bool,
+) -> (Findings, ReportInputs) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    // The lints take long as well, and do not stop.
+    if !checked_types(mut cache, mut typed, mut maps, roots, documents, document, uri, stop) || stop() {
+        typed.unfinished = true
+        return (Findings { mode: .Nocheck }, ReportInputs {})
+    }
+    let .Some(solved) = cache else { assert false }
+    (solved_findings(typed, solved, document, policy), report_inputs(typed, solved.inputs.clone(), solved.types.faults.clone(), solved.sites.clone()))
+}
+
+/// Fills `cache` with the types of `document` and its problems. Returns false once `stop` holds, and the next time
+/// goes on from there.
+priv fn checked_types(
+    mut cache: Option<FocusedTypes>,
+    mut typed: TypedWorkspace,
+    mut maps: SourcemapCache,
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    document: Document,
+    uri: str,
+    stop: () -> bool,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let settings = type_settings(mut typed, mut maps, roots, documents, document, uri)
+    solve_until(mut cache, mut typed, mut maps, roots, documents, document, uri, move settings, true, stop)
+        && run_checks(mut cache, document, stop)
+}
+
+/// The type errors and lints in `document`, whose types `solved` has.
+priv fn solved_findings(typed: TypedWorkspace, solved: FocusedTypes, document: Document, policy: ReportPolicy) -> Findings {
+    let found = type_findings(solved.types, lint_document(
+        document, profile_globals(typed.environments, solved.profile), solved.globals, lint_settings(policy),
+        solved.types.reliable_globals, solved.types.mode, .Some(solved.types),
+    ))
+    add_similar_names(mut found.issues, document, solved.types)
+    found
+}
+
+/// The problems of an open JSON document, which is never Luau. Only a project configuration and a
+/// `.luaurc` have any: another file may be one that the first extends, but nothing says so.
+priv fn config_problems(
+    mut environments: EnvironmentStore,
+    documents: std.SecureMap<str, Document>,
+    roots: [str],
+    encoding: Encoding,
+    document: Document,
+    name: str,
+) -> Problems needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let file = std.path.file_name_view(name) ?? ""
+    let diagnostics = if file == PROJECT_JSONC || file == PROJECT_JSON {
+        config_report(mut environments, documents, roots, document.path, document.text)
+    } else {
+        native_findings(documents, roots, document.path)
+    }
+    let line_starts: Vec<u32> = []
+    ensure_line_starts(document.text, mut line_starts)
+    let positions = report_positions(document.text, line_starts, diagnostics, encoding)?
+    Problems { version: .Some(document.version), diagnostics, positions }
+}
+
+/// Why the open `.luaurc` or `.config.luau` at `path` cannot be used, if it cannot, or else which of its aliases lead
+/// nowhere. A syntax error of a `.config.luau` is not among them.
+priv fn native_findings(documents: std.SecureMap<str, Document>, roots: [str], path: Option<str>) -> Vec<Diagnostic>
+    needs { std.sys.Fs, ConfigFiles }
+{
+    let .Some(name) = path else { return [] }
+    let .Some(at) = rooted_path(roots, name) else { return [] }
+    for report in native_configs(documents, roots, at, true) {
+        if report.path == at.path { return [config_diagnostic(problem) for problem in report.problems] }
+    }
+    let missing: Set<str> = Set.new()
+    let report = alias_report(documents, roots, at.root, std.path.parent(at.path) ?? at.root, mut missing)
+    if report is .Some(found) && found.path == at.path { return [config_diagnostic(problem) for problem in found.problems] }
+    []
+}
+
+/// The positions that `Problems` holds for `diagnostics`.
+priv fn report_positions(
+    text: [u8],
+    line_starts: [u32],
+    diagnostics: [Diagnostic],
+    encoding: Encoding,
+) -> Vec<Position> fails { jsonrpc.RpcError } {
+    let offsets: Vec<u32> = Vec.with_capacity(diagnostics.len() * 4)
+    for diagnostic in diagnostics {
+        offsets.push(diagnostic.span.start)
+        offsets.push(diagnostic.span.end)
+    }
+    for diagnostic in diagnostics {
+        if diagnostic.related is .Some(span) {
+            offsets.push(span.start)
+            offsets.push(span.end)
+        }
+    }
+    positions_at(text, line_starts, offsets, encoding) catch {
+        std.Malformed { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "diagnostics have no valid positions"),
+    }
+}
+
+/// LSP `DiagnosticSeverity`. No report holds a problem that is off.
+priv fn severity_number(severity: Severity) -> u64 {
+    match severity {
+        .Error | .Off => 1,
+        .Warning => 2,
+        .Information => 3,
+        .Hint => 4,
+    }
+}
+
+/// What the last line of a message starts with if it is advice.
+priv const HELP_LABEL: str = "help:"
+
+/// Writes `problems` as the array that `begin` leaves its message ready for, two objects deep.
+/// Leaves `out` empty when it fails.
+priv fn encode_problems(
+    problems: Problems,
+    uri: str,
+    related: bool,
+    tags: DiagnosticTags,
+    begin: (move std.bytes.Bytes) -> std.json.Writer,
+    mut out: std.bytes.Bytes,
+) fails { jsonrpc.RpcError } {
+    let w = begin(std.mem.take(mut out))
+    let detailed = related
+    let tagged = tags
+    while (try write_problems(mut w, problems, uri, detailed, tagged)) is .Err(error) {
+        if !drop_detail(mut detailed, mut tagged) {
+            fail error
+        }
+        w = begin(std.bytes.Bytes.new())
+    }
+    w.end_object()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+/// Leaves something out of a message that is too long, if there is anything that it can do without.
+priv fn drop_detail(mut related: bool, mut tags: DiagnosticTags) -> bool {
+    if related {
+        // Each related location repeats the URI, so the message may fit with inline notes.
+        related = false
+        return true
+    }
+    if !tags.unnecessary && !tags.deprecated { return false }
+    tags = DiagnosticTags {}
+    true
+}
+
+priv fn write_problems(
+    mut w: std.json.Writer,
+    problems: Problems,
+    uri: str,
+    related: bool,
+    tags: DiagnosticTags,
+) fails { jsonrpc.RpcError } {
+    let positions = problems.positions
+    let next_related = problems.diagnostics.len() * 2
+    w.begin_array()
+    // `]}}`
+    check_response_size(w, 3)?
+    for i in 0..problems.diagnostics.len() {
+        let diagnostic = problems.diagnostics[i]
+        w.begin_object()
+        w.field("range", Range { start: positions[i * 2], end: positions[i * 2 + 1] })
+        w.field_u64("severity", severity_number(diagnostic.severity))
+        w.field_str("code", diagnostic.code)
+        w.field_str("source", "luve")
+        if diagnostic_tag(diagnostic.code, tags) is .Some(tag) {
+            w.key("tags")
+            w.begin_array()
+            w.u64(tag)
+            w.end_array()
+        }
+        let note = ""
+        if diagnostic.related.is_some() {
+            let label = diagnostic_note(diagnostic)
+            let start = positions[next_related]
+            if related {
+                w.key("relatedInformation")
+                w.begin_array()
+                w.begin_object()
+                w.key("location")
+                write_location(mut w, uri, Range { start, end: positions[next_related + 1] })
+                w.field_str("message", label)
+                w.end_object()
+                w.end_array()
+            } else {
+                note = "\n${start.line + 1}:${start.character + 1}  $label"
+            }
+            next_related += 2
+        }
+        if diagnostic.help is .Some(help) {
+            w.field_str("message", "${diagnostic.message}$note\n$HELP_LABEL $help")
+        } else if note.is_empty() {
+            w.field_str("message", diagnostic.message)
+        } else {
+            w.field_str("message", "${diagnostic.message}$note")
+        }
+        w.end_object()
+        check_response_size(w, 3)?
+    }
+    w.end_array()
+}
+
+priv fn begin_report(id: jsonrpc.Id, result: u64, move out: std.bytes.Bytes) -> std.json.Writer {
+    let w = begin_result(id, move out)
+    w.begin_object()
+    w.field_str("kind", "full")
+    w.field_str("resultId", "$result")
+    w.key("items")
+    w
+}
+
+priv fn begin_publish(uri: str, version: Option<i32>, move out: std.bytes.Bytes) -> std.json.Writer {
+    let w = begin_notification("textDocument/publishDiagnostics", move out)
+    w.begin_object()
+    w.field_str("uri", uri)
+    if version is .Some(number) {
+        w.field_i64("version", number.to_i64())
+    }
+    w.key("diagnostics")
+    w
+}
+
+priv fn encode_log(reason: str, mut out: std.bytes.Bytes) {
+    let w = begin_notification("window/logMessage", std.mem.take(mut out))
+    w.begin_object()
+    w.field_u64("type", MESSAGE_ERROR)
+    w.field_str("message", "Cannot publish diagnostics: $reason")
+    w.end_object()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+/// Reports carry no result id and there is one kind of them, so the optional params only have to
+/// be valid.
+priv fn diagnostic_uri(params: [u8]) -> str fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(params)
+    let _ = cursor.opt_str_raw("identifier")?
+    let _ = cursor.opt_str_raw("previousResultId")?
+    document_uri(params)?
+}
+
+/// The problems of `text`, the open project configuration at `path`. Inside a root that includes the
+/// files it names. Elsewhere only the text itself is checked, and nothing is read from disk.
+priv fn config_report(
+    mut environments: EnvironmentStore,
+    documents: std.SecureMap<str, Document>,
+    roots: [str],
+    path: Option<str>,
+    text: [u8],
+) -> Vec<Diagnostic> needs { std.sys.Fs, std.sys.Random, ConfigFiles } {
+    let rooted: Option<RootedPath> = if path is .Some(name) { rooted_path(roots, name) } else { .None }
+    if path is .Some(name) && name.ends_with("/$PROJECT_JSON") { return [config_diagnostic(SettingProblem { message: WRONG_NAME })] }
+    let own = try parse_settings(text)
+    let .Some(at) = rooted else {
+        return match own {
+            .Ok(file) => [config_diagnostic(problem) for problem in file.problems],
+            .Err(.Invalid { problems, .. }) => [config_diagnostic(problem) for problem in problems],
+            .Err(error) => [config_diagnostic(SettingProblem { message: settings_message(error) })],
+        }
+    }
+    let problems: Vec<SettingProblem> = []
+    for report in config_reports(mut environments, documents, at.root, at.path) {
+        if report.path == at.path { problems.append_move(report.problems.clone()) }
+    }
+    let error = (try load_project(documents, at.root, at.path)).err()
+    if own is .Ok(file) && error is .Some(.Invalid { problems: found, file: .Some(name) }) && name != path_below(at.root, at.path) {
+        // Only one that this one extends is at fault.
+        problems.push(SettingProblem { message: settings_message(.Invalid { problems: found.clone(), file: .Some(name.clone()) }), place: file.inherits_at })
+    }
+    [config_diagnostic(problem) for problem in problems]
+}
+
+/// Adds a close name to each problem in `issues` with a name that does not exist. `types` are those of
+/// `document`.
+priv fn add_similar_names(mut issues: Vec<Diagnostic>, document: Document, types: LocalTypes) {
+    // The last token of each access that has a problem, by its span.
+    let members: Map<(u32, u32), u32> = []
+    for issue in issues { if issue.code == "unknown-property" { members.insert((issue.span.start, issue.span.end), 0) } }
+    if !members.is_empty() {
+        for node in document.tree.nodes {
+            if !(node.kind is .Member | .Method) { continue }
+            let span = node_span(document, node)
+            if members.contains((span.start, span.end)) {
+                members.insert((span.start, span.end), last_child(document.tree, node).first)
+            }
+        }
+    }
+    for i in 0..issues.len() {
+        let span = issues[i].span
+        let token: Option<u32> = match issues[i].code {
+            "unknown-property" => members.lookup((span.start, span.end)),
+            "unknown-type" => unknown_type_name(document, span),
+            _ => .None,
+        }
+        // No access starts with its last name.
+        let .Some(at) = token else { continue }
+        if at == 0 { continue }
+        if similar_name(document, types, at) is .Some(name) { issues[i].message.push(similar_hint(name)) }
+    }
+}
+
+priv fn type_findings(types: LocalTypes, move lints: Vec<Diagnostic> = []) -> Findings {
+    Findings { issues: types.issues.clone(), lints, mode: types.mode, exhausted: types.exhausted }
+}
+
+/// `document_tree` for reporting problems. `resolution` is built only if the text has no syntax
+/// errors, because names in a broken tree are unreliable.
+priv fn checked_document(
+    mut documents: std.SecureMap<str, Document>,
+    uri: str,
+    mode: ParseMode,
+) -> Option<view Document> from { documents } needs { std.sys.Random } fails { std.sys.IoError } {
+    let .Some(index) = documents.index_of_str_opt(uri) else { return .None }
+    let open = documents.values_view_mut()
+    cached_resolution(mut open[index], mode, false)?
+}

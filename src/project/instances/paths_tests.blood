@@ -1,0 +1,208 @@
+namespace luve
+
+priv fn instance_json(name: str, class_name: str, children: str) -> str {
+    "{\"name\":\"$name\",\"className\":\"$class_name\",\"children\":[$children]}"
+}
+
+/// A ModuleScript with the file `source`.
+priv fn module_json(name: str, source: str, children: str) -> str {
+    "{\"name\":\"$name\",\"className\":\"ModuleScript\",\"filePaths\":[\"$source\"],\"children\":[$children]}"
+}
+
+priv fn map_of(json: str) -> SourceMap fails { SourcemapError } {
+    parse_sourcemap("/w", "/w", "", std.bytes.of_str(json))?
+}
+
+/// The names from the root to `found`, or `-`.
+priv fn path_from_root(map: SourceMap, found: Option<u32>) -> str {
+    let .Some(at) = found else { return "-" }
+    let node = map.nodes[at.to_u64()]
+    if node.parent is .None { node.name.clone() } else { "${path_from_root(map, node.parent)}/${node.name}" }
+}
+
+/// What `require(specifier)` names in the script with the file `source`, or the error's name.
+priv fn string_path(map: SourceMap, documents: std.SecureMap<str, Document>, source: str, specifier: str) -> str
+    needs { std.sys.Fs, ConfigFiles }
+    fails { SourcemapError }
+{
+    let from = mapped_script(map, source)? ?? fail .Invalid
+    let found = try { instance_path_target(map, from, specifier, "/w", documents)? } catch {
+        ConfigError.Invalid => return "Invalid",
+        ConfigError.Unsupported => return "Unsupported",
+        ConfigError.Ambiguous => return "Ambiguous",
+        ConfigError.Cycle => return "Cycle",
+        ConfigError.Unavailable => return "Unavailable",
+        ConfigError.Limit => return "Limit",
+    }
+    path_from_root(map, found)
+}
+
+/// Writes a `.config` module that defines `aliases`, the fields of a Luau table.
+priv fn put_config(path: str, aliases: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_text(path, "return { luau = { aliases = { $aliases } } }")?
+}
+
+test "steps lead through instances, not names that look like steps" {
+    let main = module_json("Main", "main.luau", module_json("Parent", "p.luau", ""))
+    let twins = "${module_json("Twin", "a.luau", "")},${module_json("Twin", "b.luau", "")}"
+    let lib = instance_json("Lib", "Folder", "$main,$twins,${instance_json("Lib", "Folder", module_json("In", "in.luau", ""))}")
+    let storage = instance_json("Storage", "ReplicatedStorage", lib)
+    let map = map_of(instance_json("Place", "DataModel", storage))?
+    let main_script = mapped_script(map, "main.luau")? ?? fail SourcemapError.Invalid
+    let inner = mapped_script(map, "in.luau")? ?? fail SourcemapError.Invalid
+    let cases: Vec<(u32, Vec<InstanceStep>, str)> = [
+        (main_script, [.Script, .Parent], "Place/Storage/Lib"),
+        (main_script, [.Script, .Child("Parent")], "Place/Storage/Lib/Main/Parent"),
+        (main_script, [.Script, .Child("parent")], "-"),
+        (main_script, [.Script, .Parent, .Child("Twin")], "-"),
+        (main_script, [.Game, .Service("ReplicatedStorage"), .Child("Lib")], "Place/Storage/Lib"),
+        (main_script, [.Game, .Child("Storage")], "Place/Storage"),
+        (main_script, [.Game, .Service("Storage")], "-"),
+        (main_script, [.Script, .Service("ReplicatedStorage")], "-"),
+        (main_script, [.Game, .Parent], "-"),
+        (inner, [.Script, .Ancestor("Lib")], "Place/Storage/Lib/Lib"),
+        (inner, [.Script, .Parent, .Ancestor("Lib")], "Place/Storage/Lib"),
+        (inner, [.Script, .Ancestor("In")], "-"),
+        (inner, [.Script, .Ancestor("Place")], "-"),
+    ]
+    for (from, steps, want) in cases {
+        assert path_from_root(map, instance_target(map, from, steps)) == want
+    }
+}
+
+test "a map without a DataModel has no game" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        let map = map_of(module_json("Package", "init.luau", module_json("Child", "child.luau", "")))?
+        let child = mapped_script(map, "child.luau")? ?? fail SourcemapError.Invalid
+        assert instance_target(map, child, [.Game, .Child("Child")]).is_none()
+        assert path_from_root(map, instance_target(map, child, [.Script, .Ancestor("Package")])) == "Package"
+        let documents = no_documents()?
+        assert string_path(map, documents, "child.luau", "@game/Child")? == "-"
+        assert string_path(map, documents, "child.luau", "./Child")? == "Package/Child"
+        assert string_path(map, documents, "child.luau", "../Package")? == "-"
+        assert string_path(map, documents, "init.luau", "./Child")? == "-"
+    }
+}
+
+test "string paths start at the parent, the script or the game" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        let main = module_json("Main", "main.luau", module_json("In", "in.luau", ""))
+        let lib = instance_json("Lib", "Folder", "$main,${module_json(" Spaced ", "s.luau", "")}")
+        let map = map_of(instance_json("Place", "DataModel", instance_json("Storage", "ReplicatedStorage", lib)))?
+        let documents = no_documents()?
+        let cases = [
+            ("./Main", "Place/Storage/Lib/Main"),
+            ("../Lib/./Main//In", "Place/Storage/Lib/Main/In"),
+            ("..\\Lib\\Main", "Place/Storage/Lib/Main"),
+            ("./ Spaced ", "Place/Storage/Lib/ Spaced "),
+            ("./Spaced", "-"),
+            ("./main", "-"),
+            ("./In", "-"),
+            ("@self", "Place/Storage/Lib/Main"),
+            ("@Self/In", "Place/Storage/Lib/Main/In"),
+            ("@self/../Main", "Place/Storage/Lib/Main"),
+            ("@game/Storage/Lib", "Place/Storage/Lib"),
+            ("@game/ReplicatedStorage", "-"),
+            ("@game/..", "-"),
+            ("../../../..", "-"),
+            ("Main", "-"),
+            ("/Main", "-"),
+            ("", "-"),
+            ("@unknown/Main", "-"),
+        ]
+        for (specifier, want) in cases {
+            assert string_path(map, documents, "main.luau", specifier)? == want
+        }
+    }
+}
+
+test "aliases come from the nearest .config module, wherever its file is" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        let near = "${module_json(".config", "settings/near.luau", "")},${module_json("Main", "src/deep/main.luau", "")}"
+        let inner = instance_json("Inner", "Folder", "$near,${module_json("X", "x1.luau", "")}")
+        let outer = "${module_json(".config", "far.lua", "")},$inner,${module_json("X", "x2.luau", "")}"
+        let map = map_of(instance_json("Place", "DataModel", instance_json("Outer", "Folder", outer)))?
+        put_config("/w/settings/near.luau", r#"
+            x = "./X", Up = "../X", chain = "@far/Inner", rooted = "@game/Outer", self = "./X", game = "./X",
+            own = "@self", bare = "X", absolute = "/w/x1", mixed = "@Up", escape = "../../../X"
+        "#)?
+        put_config("/w/far.lua", r#"x = "./X", far = "./", only = "./X""#)?
+        // Neither of these is a `.config` module.
+        put_text("/w/src/deep/.luaurc", luaurc_text("./X"))?
+        put_config("/w/src/deep/.config.luau", r#"a = "./X""#)?
+        let documents = no_documents()?
+        let cases = [
+            ("@x", "Place/Outer/Inner/X"),
+            ("@UP", "Place/Outer/X"),
+            ("@only", "Place/Outer/X"),
+            ("@chain/X", "Place/Outer/Inner/X"),
+            ("@rooted/X", "Place/Outer/X"),
+            ("@self", "Place/Outer/Inner/Main"),
+            ("@game", "Place"),
+            ("@own", "-"),
+            ("@bare", "-"),
+            ("@absolute", "-"),
+            ("@mixed", "-"),
+            ("@escape", "-"),
+            ("@a", "-"),
+        ]
+        for (specifier, want) in cases {
+            assert string_path(map, documents, "src/deep/main.luau", specifier)? == want
+        }
+        // A module's own children do not configure it.
+        let own = module_json("Main", "main.luau", module_json(".config", "far.lua", ""))
+        let map = map_of(instance_json("Place", "DataModel", own))?
+        assert string_path(map, documents, "main.luau", "@x")? == "-"
+    }
+}
+
+test "alias cycles and long chains end in an error" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        let inner = "${module_json(".config", "in.luau", "")},${module_json("Main", "main.luau", "")}"
+        let children = "${module_json(".config", "out.luau", "")},${instance_json("Inner", "Folder", inner)}"
+        let map = map_of(instance_json("Place", "DataModel", children))?
+        let padding = ""
+        for _ in 0..1500 {
+            padding.push("/.")
+        }
+        put_config("/w/in.luau", r#"one = "@one", a = "@b/x", b = "@c", c = "@a", same = "@next""#)?
+        put_config("/w/out.luau", "next = '@same', same = './Inner', p0 = './$padding', p1 = '@p0$padding'")?
+        let documents = no_documents()?
+        for specifier in ["@one", "@a", "@B/tail"] {
+            assert string_path(map, documents, "main.luau", specifier)? == "Cycle"
+        }
+        assert string_path(map, documents, "main.luau", "@same/Main")? == "Place/Inner/Main"
+        assert string_path(map, documents, "main.luau", "@p0")? == "Place"
+        assert string_path(map, documents, "main.luau", "@p1")? == "Limit"
+    }
+}
+
+test "a .config module that cannot be read stops the search" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        put_config("/w/good.luau", r#"x = "./Main""#)?
+        put_text("/w/dynamic.luau", "return make()")?
+        put_text("/w/data.yml", "return { luau = { aliases = { x = './Main' } } }")?
+        put_text("/out/secret.luau", "return { luau = { aliases = { x = './Main' } } }")?
+        std.sys.Fs.symlink("/out", "/w/linked")?
+        std.sys.Fs.symlink("/out/secret.luau", "/w/link.luau")?
+        let documents = no_documents()?
+        let good = module_json(".config", "good.luau", "")
+        let main = module_json("Main", "main.luau", "")
+        let cases = [
+            (module_json(".config", "dynamic.luau", ""), "Unsupported"),
+            (module_json(".config", "missing.luau", ""), "Unavailable"),
+            (module_json(".config", "data.yml", ""), "Unavailable"),
+            (module_json(".config", "linked/secret.luau", ""), "Unavailable"),
+            (module_json(".config", "link.luau", ""), "Unavailable"),
+            (instance_json(".config", "ModuleScript", ""), "Unavailable"),
+            ("$good,$good", "Ambiguous"),
+            (instance_json(".config", "Folder", ""), "Place/Main"),
+        ]
+        for (config, want) in cases {
+            let inner = instance_json("Inner", "Folder", "$config,${module_json("Script", "script.luau", "")}")
+            let map = map_of(instance_json("Place", "DataModel", "$good,$main,$inner"))?
+            assert string_path(map, documents, "script.luau", "@x")? == want
+            assert string_path(map, documents, "script.luau", "./Script")? == "Place/Inner/Script"
+        }
+    }
+}

@@ -1,0 +1,555 @@
+namespace luve
+
+/// LSP `Color`. Each channel goes from 0 to 1.
+@derive(Copy, std.Json)
+priv struct LspColor {
+    red: f64,
+    green: f64,
+    blue: f64,
+    alpha: f64,
+}
+
+/// How a call spells a color. A `BrickColor` can only hold the colors of `BRICK_ROWS`, and
+/// `BrickOther` is any call that gives one without its name or number.
+@derive(Copy, Eq)
+priv enum ColorForm {
+    New,
+    FromRgb,
+    FromHsv,
+    FromHex,
+    BrickName,
+    BrickNumber,
+    BrickOther,
+}
+
+/// A call that always gives the same color. `key` is the member of `Color3` or `BrickColor` that it
+/// calls. `values` holds the numbers that the call passes, with the defaults of those it leaves out.
+priv struct ColorSite {
+    call: Node,
+    callee: Node,
+    arguments: Node,
+    form: ColorForm,
+    key: str,
+    color: LspColor,
+    values: Vec<f64> = [],
+}
+
+/// What is known about the names of a file. A local that nothing writes to keeps its first value.
+priv struct ColorNames {
+    written: RobloxNames,
+    globals: Set<str>,
+    values: Map<u32, Option<Node>> = [],
+}
+
+priv const COLOR_FORMS: [ColorForm; 4] = [.New, .FromRgb, .FromHsv, .FromHex]
+priv const BRICK_FORMS: [ColorForm; 2] = [.BrickName, .BrickNumber]
+
+/// The most operators that can nest in a channel, as in `170 / 255`.
+priv const MAX_CHANNEL_DEPTH: u64 = 16
+
+/// Answers `textDocument/documentColor` with the calls that make a color known from the text alone.
+priv fn respond_colors(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    try {
+        document_colors(id, mut server, params, mut out)?
+    } catch {
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+/// Answers `textDocument/colorPresentation` with the ways to write the picked color in place of the
+/// call at the range. There are none if the range is not that of such a call in the current text.
+priv fn respond_color_presentations(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    try {
+        color_presentations(id, mut server, params, mut out)?
+    } catch {
+        error => jsonrpc.encode_error_into(id, error, mut out),
+    }
+}
+
+priv fn document_colors(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let uri = try {
+        document_uri(params)?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid document color params"),
+    }
+    let document = requested_document(mut server.project.documents, uri)?
+    let sites = color_sites(
+        mut server.types.active, mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, document, uri, .None,
+    )
+    let w = begin_result(id, std.mem.take(mut out))
+    w.begin_array()
+    let cursor = TEXT_START
+    for site in sites {
+        w.begin_object()
+        w.field("range", site_range(document, server.project.encoding, site, mut cursor)?)
+        w.field("color", site.color)
+        w.end_object()
+        check_response_size(w, 128)?
+    }
+    w.end_array()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+priv fn color_presentations(
+    id: jsonrpc.Id,
+    mut server: Server,
+    params: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let (uri, range, picked) = try {
+        let cursor = std.json.Cursor.new(params)
+        (document_uri(params)?, cursor.field("range")?.decode<Range>()?, cursor.field("color")?.decode<LspColor>()?)
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid color presentation params"),
+    }
+    let color = opaque(unit(picked.red), unit(picked.green), unit(picked.blue))
+    let document = requested_document(mut server.project.documents, uri)?
+    let start = requested_offset(document, range.start, server.project.encoding)?
+    let end = requested_offset(document, range.end, server.project.encoding)?
+    let wanted = ByteSpan { start: start.to_u32(), end: end.to_u32() }
+    let sites = color_sites(
+        mut server.types.active, mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, document, uri,
+        .Some(wanted),
+    )
+    let w = begin_result(id, std.mem.take(mut out))
+    w.begin_array()
+    for site in sites {
+        for text in color_texts(document, site, color) {
+            w.begin_object()
+            w.field_str("label", one_line(text))
+            // Editors ask again for the range of this edit, so it has to cover the whole call.
+            w.key("textEdit")
+            w.begin_object()
+            w.field("range", range)
+            w.field_str("newText", text)
+            w.end_object()
+            w.end_object()
+            check_response_size(w, 128)?
+        }
+    }
+    w.end_array()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+/// Editors show a label on one line.
+priv fn one_line(text: str) -> str {
+    if std.bytes.find_any2(text, '\r', '\n').is_none() { return text.clone() }
+    std.text.join([line.trim() for line in text.lines()], " ")
+}
+
+priv fn site_range(
+    document: Document,
+    encoding: Encoding,
+    site: ColorSite,
+    mut cursor: PositionCursor,
+) -> Range fails { jsonrpc.RpcError } {
+    let start = name_range(document, encoding, site.call.first, mut cursor)?.start
+    Range { start, end: name_range(document, encoding, site.call.end - 1, mut cursor)?.end }
+}
+
+/// The colors of a document in source order, or only the one at `wanted`.
+priv fn color_sites(
+    mut cache: Option<FocusedTypes>,
+    mut typed: TypedWorkspace,
+    mut maps: SourcemapCache,
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    document: Document,
+    uri: str,
+    wanted: Option<ByteSpan>,
+) -> Vec<ColorSite> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    // Every known color comes from one of these globals, and types take much longer than a search.
+    if !(mentions_global(document, "Color3") || mentions_global(document, "BrickColor")) { return [] }
+    let types = active_types(mut cache, mut typed, mut maps, roots, documents, document, uri)
+    if types.store.host.is_none() { return [] }
+    let names = ColorNames { written: roblox_names(document), globals: written_globals(document) }
+    let sites: Vec<ColorSite> = []
+    for node in document.tree.nodes {
+        if node.kind != .Call { continue }
+        if wanted is .Some(span) && node_span(document, node) != span { continue }
+        if color_site(mut names, document, types, node) is .Some(site) { sites.push(move site) }
+    }
+    sites
+}
+
+priv fn mentions_global(document: Document, name: str) -> bool {
+    for reference in document.resolution.references {
+        if reference.target == .Global && name_text(parsed_file(document), reference.token) == std.bytes.of_str(name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn color_site(mut names: ColorNames, document: Document, types: LocalTypes, call: Node) -> Option<ColorSite> {
+    let callee = first_child(document.tree, call)
+    let arguments = last_child(document.tree, call)
+    if arguments.child_count > 3 { return .None }
+    if document.tokens[arguments.first.to_u64()].kind == .LParen
+        && document.tokens[arguments.end.to_u64() - 1].kind != .RParen
+    {
+        return .None
+    }
+    let (library, key) = color_maker(mut names, document, types, callee)?
+    let (form, color, values) = if library == "Color3" {
+        made_color(document, arguments, key)?
+    } else {
+        let (form, rgb) = made_brick(document, arguments, key)?
+        let none: Vec<f64> = []
+        (form, rgb_color(rgb), none)
+    }
+    .Some(ColorSite { call, callee, arguments, form, key: move key, color, values: move values })
+}
+
+/// The library and the member that `callee` always means.
+priv fn color_maker(mut names: ColorNames, document: Document, types: LocalTypes, callee: Node) -> Option<(str, str)> {
+    let member = settled_value(mut names, document, callee)
+    if !(member.kind is .Member | .Index) { return .None }
+    let key = selected_name(document, member)?
+    let owner = settled_value(mut names, document, first_child(document.tree, member))
+    if owner.kind != .Name || target_at(document, owner.first) != .Some(.Global) { return .None }
+    let file = parsed_file(document)
+    let library = token_str(file, file.tokens[owner.first.to_u64()])
+    if !(library == "Color3" || library == "BrickColor") { return .None }
+    // Only a declaration from the user's own definitions has a location.
+    let replaced = types.environment.declared.contains("v:$library")
+    if replaced || names.globals.contains(library) { return .None }
+    let _ = ambient_value(types, document, owner.first)?
+    .Some((move library, move key))
+}
+
+/// The expression that gives `node` its value, looking through locals that nothing writes to.
+priv fn settled_value(mut names: ColorNames, document: Document, node: Node) -> Node {
+    let value = bare_value(document.tree, node)
+    for _ in 0..MAX_ALIAS_STEPS {
+        if value.kind != .Name { break }
+        let .Some(.Bound(id)) = target_at(document, value.first) else { break }
+        if names.written.written.contains(id.raw) { break }
+        let source = if names.values.lookup(id.raw) is .Some(known) {
+            known
+        } else {
+            let found = initializer(document, id)
+            names.values.insert(id.raw, found)
+            found
+        }
+        let .Some(next) = source else { break }
+        value = bare_value(document.tree, next)
+    }
+    value
+}
+
+priv fn made_color(document: Document, arguments: Node, key: str) -> Option<(ColorForm, LspColor, Vec<f64>)> {
+    if key == "fromHex" {
+        if arguments.child_count != 1 { return .None }
+        let text = static_string(parsed_file(document), first_child(document.tree, arguments))?
+        return .Some((.FromHex, rgb_color(hex_rgb(text)?), []))
+    }
+    let values = channel_values(document, arguments)?
+    let form: ColorForm = match key {
+        "new" => .New,
+        "fromRGB" => .FromRgb,
+        "fromHSV" => .FromHsv,
+        _ => return .None,
+    }
+    // Only `fromHSV` has no defaults, and nothing says what it gives outside of its range.
+    if form == .FromHsv && (values.len() != 3 || values.any({ value => value < 0.0 || value > 1.0 })) { return .None }
+    for _ in values.len()..3 { values.push(0.0) }
+    .Some((form, channel_color(form, values), values))
+}
+
+/// The number that each argument always gives.
+priv fn channel_values(document: Document, arguments: Node) -> Option<Vec<f64>> {
+    let values: Vec<f64> = []
+    for id in children_of(document.tree, arguments) {
+        let value = channel_value(document, document.tree.nodes[id.to_u64()], 0)?
+        if !std.f64.is_finite(value) { return .None }
+        values.push(value)
+    }
+    .Some(values)
+}
+
+/// The value of a number literal, or of arithmetic on nothing else.
+priv fn channel_value(document: Document, node: Node, depth: u64) -> Option<f64> {
+    if lint_number(document, node) is .Some(number) { return .Some(number) }
+    if depth == MAX_CHANNEL_DEPTH { return .None }
+    let value = bare_value(document.tree, node)
+    if is_negation(document, value) {
+        return .Some(-channel_value(document, first_child(document.tree, value), depth + 1)?)
+    }
+    if value.kind != .Binary { return .None }
+    let left = channel_value(document, first_child(document.tree, value), depth + 1)?
+    let right = channel_value(document, last_child(document.tree, value), depth + 1)?
+    match operator_kind(document, value) {
+        .Plus => .Some(left + right),
+        .Minus => .Some(left - right),
+        .Star => .Some(left * right),
+        .Slash => .Some(left / right),
+        _ => .None,
+    }
+}
+
+priv fn made_brick(document: Document, arguments: Node, key: str) -> Option<(ColorForm, u32)> {
+    if arguments.child_count == 0 { return .Some((.BrickOther, named_constructor(key)?)) }
+    if arguments.child_count == 1 {
+        let argument = first_child(document.tree, arguments)
+        if key == "new" && static_string(parsed_file(document), argument) is .Some(name) {
+            return .Some((.BrickName, brick_named(name)?))
+        }
+        let number = channel_value(document, argument, 0)?
+        if !(number >= 0.0 && number <= 65535.0) || std.f64.floor(number) != number { return .None }
+        return match key {
+            "new" => .Some((.BrickNumber, brick_numbered(number.to_u32())?)),
+            "palette" if number < 128.0 => .Some((.BrickOther, brick_in_palette(number.to_u8())?)),
+            _ => .None,
+        }
+    }
+    if key != "new" || arguments.child_count != 3 { return .None }
+    // The engine picks the closest color in a way that it does not document, so only an equal one is
+    // certain.
+    let rgb = color_rgb(channel_color(.New, channel_values(document, arguments)?))
+    if BRICK_ROWS[nearest_brick(rgb)].rgb == rgb { .Some((.BrickOther, rgb)) } else { .None }
+}
+
+priv fn opaque(red: f64, green: f64, blue: f64) -> LspColor {
+    LspColor { red, green, blue, alpha: 1.0 }
+}
+
+/// A screen shows a channel past either end like the end itself.
+priv fn unit(channel: f64) -> f64 { std.f64.clamp(channel, 0.0, 1.0) }
+
+priv fn rgb_color(rgb: u32) -> LspColor {
+    opaque((rgb >> 16).to_f64() / 255.0, ((rgb >> 8) & 0xFF).to_f64() / 255.0, (rgb & 0xFF).to_f64() / 255.0)
+}
+
+/// The nearest color with whole channels from 0 to 255, as `0xRRGGBB`.
+priv fn color_rgb(color: LspColor) -> u32 {
+    let rgb: u32 = 0
+    for channel in [color.red, color.green, color.blue] {
+        rgb = rgb << 8 | std.f64.floor(channel * 255.0 + 0.5).to_u32()
+    }
+    rgb
+}
+
+/// `RGB` or `RRGGBB`, after at most one `#`.
+priv fn hex_rgb(text: str) -> Option<u32> {
+    let digits: view str = if text.starts_with("#") { text[1..] } else { text }
+    if !(digits.len() == 3 || digits.len() == 6) { return .None }
+    let rgb: u32 = 0
+    for i in 0..digits.len() {
+        let digit = std.num.digit_value(digits.byte(i)).to_u32()
+        if digit >= 16 { return .None }
+        rgb = rgb << 4 | digit
+        if digits.len() == 3 { rgb = rgb << 4 | digit }
+    }
+    .Some(rgb)
+}
+
+/// The color that a constructor with three numbers makes.
+priv fn channel_color(form: ColorForm, values: [f64]) -> LspColor {
+    let (x, y, z) = (values[0], values[1], values[2])
+    match form {
+        .FromRgb => opaque(unit(x / 255.0), unit(y / 255.0), unit(z / 255.0)),
+        .FromHsv => {
+            let sector = std.f64.floor(x * 6.0)
+            let part = x * 6.0 - sector
+            let low = z * (1.0 - y)
+            let falling = z * (1.0 - part * y)
+            let rising = z * (1.0 - (1.0 - part) * y)
+            match sector.to_u32() {
+                1 => opaque(falling, z, low),
+                2 => opaque(low, z, rising),
+                3 => opaque(low, falling, z),
+                4 => opaque(rising, low, z),
+                5 => opaque(z, low, falling),
+                // A hue of 1 is red again.
+                _ => opaque(z, rising, low),
+            }
+        }
+        _ => opaque(unit(x), unit(y), unit(z)),
+    }
+}
+
+/// The numbers that make `color`, before any rounding.
+priv fn color_channels(form: ColorForm, color: LspColor) -> Vec<f64> {
+    let LspColor { red, green, blue, .. } = color
+    if form == .FromRgb { return [red * 255.0, green * 255.0, blue * 255.0] }
+    if form != .FromHsv { return [red, green, blue] }
+    let most = std.f64.max(red, std.f64.max(green, blue))
+    let range = most - std.f64.min(red, std.f64.min(green, blue))
+    if range == 0.0 { return [0.0, 0.0, most] }
+    let sector = if most == red {
+        (green - blue) / range + (if green < blue { 6.0 } else { 0.0 })
+    } else if most == green {
+        (blue - red) / range + 2.0
+    } else {
+        (red - green) / range + 4.0
+    }
+    [sector / 6.0, range / most, most]
+}
+
+/// The numbers for `color` with as few decimals as keep it the same on a screen.
+priv fn short_channels(form: ColorForm, color: LspColor) -> Vec<f64> {
+    let exact = color_channels(form, color)
+    let target = color_rgb(color)
+    let scale = if form == .FromRgb { 1.0 } else { 1000.0 }
+    loop {
+        let short = [std.f64.floor(value * scale + 0.5) / scale for value in exact]
+        if scale >= 1_000_000.0 || color_rgb(channel_color(form, short)) == target { return short }
+        scale *= 10.0
+    }
+}
+
+/// The ways to write `color` in place of `site`, with the constructor that is there now first.
+priv fn color_texts(document: Document, site: ColorSite, color: LspColor) -> Vec<str> {
+    let brick = site.form is .BrickName | .BrickNumber | .BrickOther
+    // Only the colors of the table can replace a `BrickColor`, which has another type than `Color3`.
+    let target = if brick { rgb_color(BRICK_ROWS[nearest_brick(color_rgb(color))].rgb) } else { color }
+    let same = color_rgb(target) == color_rgb(site.color)
+    let texts: Vec<str> = []
+    if same {
+        let span = node_span(document, site.call)
+        texts.push(source_text(document, span.start, span.end))
+    } else if color_text(document, site, site.form, target) is .Some(text) {
+        texts.push(move text)
+    }
+    let forms: [ColorForm] = if brick { BRICK_FORMS } else { COLOR_FORMS }
+    for form in forms {
+        if form == site.form { continue }
+        if color_text(document, site, form, target) is .Some(text) { texts.push(move text) }
+    }
+    texts
+}
+
+/// The call at `site` with the constructor of `form` and the arguments for `color`. Everything else
+/// stays as it is written. `.None` if that would lose a comment, or if the callee is a name that
+/// stands for another constructor.
+priv fn color_text(document: Document, site: ColorSite, form: ColorForm, color: LspColor) -> Option<str> {
+    let key: view str = match form {
+        .New | .BrickName | .BrickNumber => "new",
+        .FromRgb => "fromRGB",
+        .FromHsv => "fromHSV",
+        .FromHex => "fromHex",
+        .BrickOther => return .None,
+    }
+    let given = color_arguments(document, site, form, color)?
+    let tokens = document.tokens.view_of()
+    let end = node_span(document, site.call).end
+    let at = node_span(document, site.call).start
+    let text = ""
+    if key != site.key {
+        if site.callee.kind != .Member { return .None }
+        let name = node_span(document, last_child(document.tree, site.callee))
+        text.push(source_text(document, at, name.start))
+        text.push(key)
+        at = name.end
+    }
+    let list = site.arguments
+    let parens = tokens[list.first.to_u64()].kind == .LParen
+    let quoted = form is .FromHex | .BrickName
+    if list.child_count.to_u64() == given.len() && (parens || quoted) {
+        let i: u64 = 0
+        for id in children_of(document.tree, list) {
+            let span = node_span(document, document.tree.nodes[id.to_u64()])
+            text.push(source_text(document, at, span.start))
+            text.push(given[i])
+            at = span.end
+            i += 1
+        }
+        text.push(source_text(document, at, end))
+        return .Some(text)
+    }
+    for token in tokens[site.callee.end.to_u64()..list.end.to_u64()] {
+        if token.kind is .Comment | .BlockComment { return .None }
+    }
+    text.push(source_text(document, at, node_span(document, site.callee).end))
+    text.push("(")
+    text.push(std.text.join(given, ", "))
+    text.push(")")
+    .Some(text)
+}
+
+/// The source of each argument that makes `color`. An argument that can stay keeps its spelling.
+priv fn color_arguments(document: Document, site: ColorSite, form: ColorForm, color: LspColor) -> Option<Vec<str>> {
+    match form {
+        .BrickName => {
+            let name: view str = BRICK_ROWS[nearest_brick(color_rgb(color))].name
+            let _ = brick_named(name)?
+            return .Some([quoted_like(document, site, name)])
+        }
+        .BrickNumber => return .Some(["${BRICK_ROWS[nearest_brick(color_rgb(color))].number}"]),
+        .FromHex => return .Some([quoted_like(document, site, hex_text(document, site, color_rgb(color)))]),
+        _ => {}
+    }
+    let target = color_rgb(color)
+    let values = short_channels(form, color)
+    let kept = Vec.filled(3, false)
+    if form == site.form {
+        for i in 0..site.arguments.child_count.to_u64() {
+            let short = values[i]
+            values[i] = site.values[i]
+            kept[i] = color_rgb(channel_color(form, values)) == target
+            if !kept[i] { values[i] = short }
+        }
+    }
+    let given: Vec<str> = []
+    for i in 0..values.len() {
+        given.push(if kept[i] {
+            let span = node_span(document, child_at(parsed_file(document), site.arguments, i.to_u32()))
+            source_text(document, span.start, span.end)
+        } else {
+            number_text(values[i])
+        })
+    }
+    .Some(given)
+}
+
+/// `rgb` in the style of the hex string that `site` has, if it has one.
+priv fn hex_text(document: Document, site: ColorSite, rgb: u32) -> str {
+    let hash = true
+    let upper = false
+    if site.form == .FromHex
+        && static_string(parsed_file(document), first_child(document.tree, site.arguments)) is .Some(old)
+    {
+        hash = old.starts_with("#")
+        for byte in std.bytes.of_str(old) {
+            if byte >= 'A' && byte <= 'F' { upper = true }
+        }
+    }
+    let digits: view str = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let text = if hash { "#" } else { "" }
+    for i in 0..6 {
+        let digit = rgb.to_u64() >> (20 - 4 * i) & 0xF
+        text.push(digits[digit..digit + 1])
+    }
+    text
+}
+
+/// `text`, which needs no escapes, in the quotes that `site` uses for its own string.
+priv fn quoted_like(document: Document, site: ColorSite, text: str) -> str {
+    let single = site.form is .FromHex | .BrickName && {
+        let old = bare_value(document.tree, first_child(document.tree, site.arguments))
+        document.text.byte(document.tokens[old.first.to_u64()].start.to_u64()) == '\''
+    }
+    if single { "'$text'" } else { "\"$text\"" }
+}
+
+priv fn source_text(document: Document, start: u32, end: u32) -> str {
+    std.text.from_utf8_lossy(document.text.view_of()[start.to_u64()..end.to_u64()])
+}

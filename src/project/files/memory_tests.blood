@@ -1,0 +1,164 @@
+namespace luve
+
+/// What reached the disk.
+@derive(Copy)
+priv struct DiskUse {
+    looks: u64 = 0,
+    opens: u64 = 0,
+}
+
+pub layer std.sys.Fs.Counted(move used: std.sync.Shared<std.sync.Mutex<DiskUse>>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        used.with_mutex() { mut count => count.looks += 1 }
+        std.sys.Fs.stat(path)?
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        used.with_mutex() { mut count => count.looks += 1 }
+        std.sys.Fs.resolve(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        used.with_mutex() { mut count => count.opens += 1 }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+/// What reached the disk since the last call.
+priv fn disk_use(used: std.sync.Shared<std.sync.Mutex<DiskUse>>) -> DiskUse {
+    used.with_mutex() { mut count => std.mem.replace(mut count, DiskUse {}) }
+}
+
+test "an answer for one root is not given for another that holds the same file" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        let documents = no_documents()?
+        put_text("/w/base.jsonc", "{}")?
+        put_text("/w/pkg/luve.jsonc", extending("../base.jsonc"))?
+        let memory = new_project_memory()
+        defer std.sync.Shared.release_mutex(move memory)
+        provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+            assert layers_for(documents, "/w", "/w/pkg/a.luau") == "/w/base.jsonc;/w/pkg/luve.jsonc;"
+            assert layers_for(documents, "/w/pkg", "/w/pkg/a.luau").contains("stays inside the project directory")
+            assert layers_for(documents, "/w", "/w/pkg/a.luau") == "/w/base.jsonc;/w/pkg/luve.jsonc;"
+        }
+    }
+}
+
+test "each of several threads that log at the same time finds all of its own inputs" {
+    provide { std.tasks.PoolTasks } {
+        let shared = new_project_memory()
+        defer std.sync.Shared.release_mutex(move shared)
+        let missed: Vec<u64> = std.tasks.for_n_bounded(480, 12) { i =>
+            let path = "/w/$i.luau"
+            let missing: Result<std.sys.Stat, std.sys.IoKind> = .Err(.NotFound)
+            let start = shared.with_mutex() { mut memory => begin_inputs(mut memory[0]) }
+            shared.with_mutex() { mut memory => learn_path(mut memory[0], path, missing) }
+            // As when a question about the settings asks another.
+            let inner = shared.with_mutex() { mut memory => begin_inputs(mut memory[0]) }
+            shared.with_mutex() { mut memory => learn_path(mut memory[0], "$path/below", missing) }
+            let below = shared.with_mutex() { mut memory => end_inputs(mut memory[0], inner) }
+            let all = shared.with_mutex() { mut memory => end_inputs(mut memory[0], start) }
+            shared.with_mutex() { mut memory =>
+                let own = 2 * (memory[0].paths.index_of_opt(path) ?? 0).to_u32()
+                let nested = 2 * (memory[0].paths.index_of_opt("$path/below") ?? 0).to_u32()
+                if below.contains(nested) && all.contains(own) && all.contains(nested) { 0 } else { 1 }
+            }
+        }
+        assert missed.all({ count => count == 0 })
+        assert shared.with_mutex() { mut memory => memory[0].log.is_empty() && memory[0].depth == 0 }
+    }
+}
+
+test "what an answer came from holds without the facts, and a project with many paths is not forgotten for ever" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let documents = std.SecureMap.new<str, Document>()?
+        put_text("/w/a.luau", "return 1")?
+        let memory = new_project_memory()
+        defer std.sync.Shared.release_mutex(move memory)
+        provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+            let seen = looked_at("/w/a.luau")
+            memory.with_mutex() { mut state => forget_facts(mut state[0]) }
+            start_epoch()
+            assert changed_files(documents, seen) == .Some([])
+            put_text("/w/a.luau", "return 1 + 1")?
+            start_epoch()
+            assert changed_files(documents, seen) == .Some(["/w/a.luau"])
+
+            memory.with_mutex() { mut state => state[0].path_limit = 1 }
+            let _ = (try std.sys.Fs.stat("/w/b.luau")).is_ok()
+            start_epoch()
+            assert changed_files(documents, seen).is_none()
+            // Twice as many are kept from now on.
+            let again = looked_at("/w/a.luau")
+            let _ = (try std.sys.Fs.stat("/w/b.luau")).is_ok()
+            start_epoch()
+            assert changed_files(documents, again) == .Some([])
+        }
+    }
+}
+
+priv fn looked_at(path: str) -> SeenInputs needs { std.sys.Fs, ConfigFiles } {
+    let mark = mark_inputs()
+    let _ = (try std.sys.Fs.stat(path)).is_ok()
+    use_contents(path)
+    seen_since(mark)
+}
+
+test "a folder that did not change vouches for what is not in it, if it had been quiet for long" {
+    provide { std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, LinuxFiles, std.sys.Clock.Live, ConfigFiles.Host } {
+        let place = std.r#test.TempDir.with_prefix("vouch")?
+        defer std.r#test.TempDir.close_quiet(move place)
+        let root = std.sys.Fs.resolve(place.path())?
+        let documents = std.SecureMap.new<str, Document>()?
+        let memory = new_project_memory()
+        defer std.sync.Shared.release_mutex(move memory)
+        let missing = "$root/a.luau"
+        provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+            let seen = looked_at(missing)
+            start_timed_epoch()
+            assert changed_files(documents, seen) == .Some([])
+            // It was made just now.
+            assert !memory.with_mutex({ mut state => is_vouched(state[0], missing) })
+
+            start_timed_epoch()
+            memory.with_mutex() { mut state => state[0].began += 2 * QUIET_FOLDER_NS }
+            assert changed_files(documents, seen) == .Some([])
+            assert memory.with_mutex({ mut state => is_vouched(state[0], missing) })
+            start_timed_epoch()
+            assert changed_files(documents, seen) == .Some([])
+            // Whether or not somebody else looked at the folder first.
+            start_timed_epoch()
+            let _ = std.sys.Fs.stat(root)?
+            assert changed_files(documents, seen) == .Some([])
+
+            std.sys.write_text(missing, "return 1")?
+            start_timed_epoch()
+            assert changed_files(documents, seen).is_none()
+        }
+    }
+}
+
+priv fn is_vouched(memory: ProjectMemory, path: str) -> bool {
+    memory.paths.get_view(path) is .Some(known) && known.vouched.is_some()
+}
+
+test "what a listing lacks is not looked for, unless the disk may know it by another name" {
+    provide { std.sys.MemFs, ConfigFiles.Memory } {
+        let documents = no_documents()?
+        for path in ["/w/plain/a.luau", "/w/plain/Luve.JSONC", "/w/other/ä.luau"] { put_text(path, "")? }
+        let used = std.sync.Shared.new_mutex(DiskUse {})
+        defer std.sync.Shared.release_mutex(move used)
+        let memory = new_project_memory()
+        defer std.sync.Shared.release_mutex(move memory)
+        provide { std.sys.Fs.Counted(used.share()), std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+            let _ = search_sources(documents, ["/w"], false)?
+            let _ = disk_use(used)
+            for path in ["/w/plain/.luaurc", "/w/plain/luve.json", "/w/a"] { assert (try std.sys.Fs.stat(path)).is_err() }
+            assert disk_use(used).looks == 0
+            for path in ["/w/plain/luve.jsonc", "/w/other/a.luau", "/w/plain/é", "/w/new/a", "/w/plain/.."] { let _ = (try std.sys.Fs.stat(path)).is_ok() }
+            assert disk_use(used).looks == 5
+            put_text("/w/plain/.luaurc", "")?
+            start_epoch()
+            assert (try std.sys.Fs.stat("/w/plain/.luaurc")).is_ok()
+        }
+    }
+}

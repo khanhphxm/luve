@@ -1,0 +1,193 @@
+namespace luve
+
+/// The uses of what one call to `require` loads. Each of `spans` is the first and the last token of
+/// a use, and they are in source order. `sites` starts with that call. For a type, the calls whose
+/// namespaces it hides follow, nearest first, because the first module that exports the type
+/// declares it.
+priv struct ImportOccurrence {
+    sites: Vec<ImportSite>,
+    spans: Vec<(u32, u32)>,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ImportUse {
+    call: RequireCall,
+    first: u32,
+    last: u32,
+}
+
+/// A type named `token` that is looked up in the namespace `prefix`, the nearest of which is from
+/// the call `nearest`.
+@derive(Copy, Eq, Show)
+priv struct TypeUse {
+    nearest: u32,
+    prefix: u32,
+    token: u32,
+}
+
+/// What a position names in a required module, for finding its references. Unlike
+/// `module_reference`, this includes a property that the file assigns to. Types are left to
+/// `imported_name_at`. The document must be resolved.
+priv fn reference_import_at(document: Document, offset: u64) -> Option<ModuleReference> {
+    if require_at(document, offset) is .Some(site) {
+        return .Some(.Module(site))
+    }
+    let query = find_key(document.tokens, offset) { token => member_named(document, token, .References) }
+    .Some(.Member(query?))
+}
+
+/// Every use of `member` from the modules that the file loads, or without a `member`, every
+/// argument that says which module to load. There is one item for each call to `require` that has
+/// any, in source order. Fails if the sites together take more than `MAX_CACHED_BYTES`, because
+/// every call through the same local repeats the local's path. The document must be resolved.
+priv fn import_occurrences(
+    document: Document,
+    member: Option<ExportName>,
+) -> Vec<ImportOccurrence> fails { ModuleError } {
+    if member is .Some(wanted) && wanted.space == .Type {
+        return type_occurrences(document, wanted)?
+    }
+    let file = parsed_file(document)
+    let .Some(written) = written_bindings(document) else { return [] }
+    // By the token that declares the local. The parser adds a statement after all of its parts and
+    // before the next statement, so this has every local by the time something uses it.
+    let locals: std.BTreeMap<u32, RequireCall> = std.BTreeMap.new()
+    let uses: Vec<ImportUse> = []
+    for node in file.tree.nodes {
+        if member is .Some(wanted) {
+            if node.kind == .Local {
+                declare_modules(mut locals, document, written, node)
+            } else if key_of(file, node, wanted) is .Some(token)
+                && module_value(document, locals, written, first_child(file.tree, node)) is .Some(call)
+            {
+                uses.push(ImportUse { call, first: token, last: token })
+            }
+        } else if module_argument(document, node) is .Some(argument) {
+            let call = RequireCall { token: node.first, argument }
+            uses.push(ImportUse { call, first: argument.first, last: argument.end - 1 })
+        }
+    }
+    std.slice.sort_by_key(mut uses, { found => (found.call.token, found.first) })
+
+    let occurrences: Vec<ImportOccurrence> = []
+    let bytes: u64 = 0
+    let at: u64 = 0
+    while at < uses.len() {
+        let call = uses[at].call
+        let spans: Vec<(u32, u32)> = []
+        while at < uses.len() && uses[at].call.token == call.token {
+            spans.push((uses[at].first, uses[at].last))
+            at += 1
+        }
+        if import_site(document, call.token, call.argument) is .Some(site) {
+            bytes += import_bytes(site)
+            if bytes > MAX_CACHED_BYTES {
+                fail ModuleError.Limit
+            }
+            occurrences.push(ImportOccurrence { sites: [site], spans: move spans })
+        }
+    }
+    occurrences
+}
+
+/// `import_occurrences` for a type. Its prefix names a namespace rather than a value, so assigning
+/// to the local or shadowing its value changes nothing.
+priv fn type_occurrences(
+    document: Document,
+    wanted: ExportName,
+) -> Vec<ImportOccurrence> fails { ModuleError } {
+    let file = parsed_file(document)
+    let imports = type_imports(document)
+    if imports.calls.is_empty() {
+        return []
+    }
+    let uses: Vec<TypeUse> = []
+    for node in file.tree.nodes {
+        if key_of(file, node, wanted) is .Some(token) {
+            let candidates = type_candidates_in(document, imports, node.first)
+            if !candidates.is_empty() {
+                uses.push(TypeUse { nearest: candidates[0], prefix: node.first, token })
+            }
+        }
+    }
+    std.slice.sort_by_key(mut uses, { found => (found.nearest, found.token) })
+
+    let occurrences: Vec<ImportOccurrence> = []
+    let bytes: u64 = 0
+    let at: u64 = 0
+    while at < uses.len() {
+        let TypeUse { nearest, prefix, .. } = uses[at]
+        // Everything that sees the nearest namespace sees the same ones around it.
+        let sites: Vec<ImportSite> = []
+        for index in type_candidates_in(document, imports, prefix) {
+            let call = imports.calls[index.to_u64()]
+            if import_site(document, call.token, call.argument) is .Some(site) {
+                bytes += import_bytes(site)
+                if bytes > MAX_CACHED_BYTES {
+                    fail ModuleError.Limit
+                }
+                sites.push(move site)
+            }
+        }
+        let spans: Vec<(u32, u32)> = []
+        while at < uses.len() && uses[at].nearest == nearest {
+            spans.push((uses[at].token, uses[at].token))
+            at += 1
+        }
+        if !sites.is_empty() {
+            occurrences.push(ImportOccurrence { sites: move sites, spans: move spans })
+        }
+    }
+    occurrences
+}
+
+/// Adds the locals that `statement` sets to a module.
+priv fn declare_modules(
+    mut locals: std.BTreeMap<u32, RequireCall>,
+    document: Document,
+    written: [bool],
+    statement: Node,
+) {
+    let file = parsed_file(document)
+    let .Some(bindings) = find_child(file.tree, statement, .Bindings) else { return }
+    let .Some(values) = find_child(file.tree, statement, .Values) else { return }
+    for i in 0..std.num.min(bindings.child_count, values.child_count) {
+        if module_value(document, locals, written, child_at(file, values, i)) is .Some(call) {
+            locals.insert(child_at(file, bindings, i).first, call)
+        }
+    }
+}
+
+/// The call whose result `expression` is, in a file whose earlier `locals` and `written` bindings
+/// are known.
+priv fn module_value(
+    document: Document,
+    locals: std.BTreeMap<u32, RequireCall>,
+    written: [bool],
+    expression: Node,
+) -> Option<RequireCall> {
+    let node = bare_value(document.tree, expression)
+    if node.kind == .Name {
+        let id = bound_target(target_at(document, node.first)?)?
+        if written[id.raw.to_u64()] {
+            return .None
+        }
+        return locals.get_cloned(document.resolution.bindings[id.raw.to_u64()].token)
+    }
+    .Some(RequireCall { token: node.first, argument: module_argument(document, node)? })
+}
+
+/// The token that names `wanted` if that is what `node` looks up in its first child.
+priv fn key_of(file: ParsedFile, node: Node, wanted: ExportName) -> Option<u32> {
+    let key = property_key(file, node)?
+    if (node.kind == .TypeName) != (wanted.space == .Type) {
+        return .None
+    }
+    let same = if node.kind == .Index {
+        static_string(file, key)? == wanted.name
+    } else {
+        let name: [u8] = wanted.name
+        key.kind == .Name && is_name(file, key.first) && name_text(file, key.first) == name
+    }
+    if same { .Some(key.first) } else { .None }
+}

@@ -1,0 +1,140 @@
+namespace luve
+
+/// How many threads look at files at the same time.
+priv const SCAN_THREADS: u64 = 8
+priv const LOOK_THREADS: u64 = 8
+
+/// How many files to read before looking for a message, unless they are large.
+priv const SCANS_PER_STEP: u64 = 64
+priv const BYTES_PER_STEP: u64 = 262_144
+
+/// How many paths one thread looks at in a row, and all of them before looking for a message.
+priv const LOOKS_PER_TASK: u64 = 64
+priv const LOOKS_PER_STEP: u64 = 1_024
+
+/// Who looks into files for a search.
+priv shareable service FileWorkers {
+    /// `scan_closed` for each of `uris`.
+    fn scan(roots: [str], encoding: Encoding, query: UseQuery, uris: [str]) -> Vec<Option<ScannedFile>>;
+    /// `list_pending` for every directory that is pending in `search`.
+    fn list(search: SourceSearch) -> Vec<Result<Option<ListedDirectory>, ConfigError>>;
+    /// `look_at` for each of `doubts`.
+    fn look(doubts: [PathDoubt]);
+}
+
+// `pub` because a `priv` layer can only be provided in the file that declares it.
+pub layer FileWorkers.Pool: FileWorkers needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, ConfigFiles } {
+    fn scan(roots: [str], encoding: Encoding, query: UseQuery, uris: [str]) -> Vec<Option<ScannedFile>> {
+        std.tasks.for_n_bounded(uris.len(), SCAN_THREADS) { i => scan_closed(roots, encoding, query, uris[i]) }
+    }
+    fn list(search: SourceSearch) -> Vec<Result<Option<ListedDirectory>, ConfigError>> {
+        if search.pending.is_empty() { return [] }
+        let base = open_base(search.policies[search.pending[0].policy].root)
+        defer close_base(base)
+        list_level(search, base, LOOK_THREADS)
+    }
+    fn look(doubts: [PathDoubt]) {
+        let _ = std.tasks.for_n_bounded((doubts.len() + LOOKS_PER_TASK - 1) / LOOKS_PER_TASK, LOOK_THREADS) { task =>
+            look_at_all(doubts[task * LOOKS_PER_TASK..std.num.min((task + 1) * LOOKS_PER_TASK, doubts.len())])
+        }
+    }
+}
+
+/// Does all of it on the thread that asks.
+pub layer FileWorkers.Inline: FileWorkers needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    fn scan(roots: [str], encoding: Encoding, query: UseQuery, uris: [str]) -> Vec<Option<ScannedFile>> {
+        [scan_closed(roots, encoding, query, uri) for uri in uris]
+    }
+    fn list(search: SourceSearch) -> Vec<Result<Option<ListedDirectory>, ConfigError>> {
+        let trail = Trail {}
+        defer leave_trail(mut trail)
+        [try list_pending(search, mut trail, i) for i in 0..search.pending.len()]
+    }
+    fn look(doubts: [PathDoubt]) { look_at_all(doubts) }
+}
+
+priv fn look_at_all(doubts: [PathDoubt]) needs { std.sys.Fs, ConfigFiles } {
+    let .Some(memory) = ConfigFiles.memory() else { return }
+    defer std.sync.Shared.release_mutex(move memory)
+    for doubt in doubts { look_at(memory, doubt) }
+}
+
+priv struct ScannedFile {
+    uses: FileUses,
+    imports: Option<(std.sys.Stat, KnownImports)>,
+    bytes: u64,
+}
+
+/// Finds what is in the next files of `search` that no client has open and whose uses are not known, on several
+/// threads, and keeps it in `project`. Returns up to where nothing is left to be read, at most `end`. What goes wrong
+/// is found again when it is the turn of the file.
+priv fn scan_closed_files(mut search: WorkspaceSearch, mut project: Project, end: u64) -> u64
+    needs { std.sys.Fs, FileWorkers, ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let query = use_query(search)
+    let pending: Vec<str> = []
+    let bytes: u64 = 0
+    let reached = end
+    for at in search.next..end {
+        if search.answers[at].is_some() { continue }
+        let uri = search.uris[at].clone()
+        if project.documents.index_of_str_opt(uri).is_some() || !may_use(project, query, uri) || knows_found(mut project, query, uri) { continue }
+        if bytes >= BYTES_PER_STEP || pending.len() == SCANS_PER_STEP {
+            reached = at
+            break
+        }
+        bytes += if (try std.sys.Fs.stat(file_path(uri) ?? "")) is .Ok(stat) { stat.len } else { 0 }
+        pending.push(uri)
+    }
+    // One file is read as fast when its turn comes.
+    if pending.len() < 2 { return reached }
+    let (roots, encoding) = (project.roots.clone(), project.encoding)
+    let scanned = FileWorkers.scan(roots, encoding, query, pending)
+    let at: u64 = 0
+    for file in move scanned {
+        let uri = pending[at].clone()
+        at += 1
+        let .Some(ScannedFile { uses, imports, bytes }) = move file else { continue }
+        spend_followed(search.files, mut search.remaining, bytes)?
+        if move imports is .Some(known) && file_path(uri) is .Some(path) && project.uses.imports.len() < MAX_KNOWN_IMPORTERS {
+            project.uses.imports.insert(path, move known)
+        }
+        if !may_use(project, query, uri) { continue }
+        let .Some(place) = use_place(mut project, query, uri) else { continue }
+        let names = project.uses.names.view_of_mut()
+        let files = names[place.name].files.values_view_mut()
+        if files[place.file].stamp != uses.stamp { continue }
+        let run = files[place.file].run
+        files[place.file] = FileUses { run, ..uses }
+    }
+    reached
+}
+
+/// What is in the file at `uri`, which no client has open and which does not declare what `query` is for. That needs
+/// nothing of the project but where it is.
+priv fn scan_closed(roots: [str], encoding: Encoding, query: UseQuery, uri: str) -> Option<ScannedFile>
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+{
+    let documents: Option<std.SecureMap<str, Document>> = try std.SecureMap.new<str, Document>()
+    let project = Project { roots: roots.to_vec(), documents: move documents?, maps: empty_maps(ROBLOX), graph: empty_graph(), encoding }
+    let target = ReferenceTarget { path: "", member: .None }
+    let search = WorkspaceSearch { target, include_declaration: false, uris: [], graph: empty_graph() }
+    let place = use_place(mut project, query, uri)?
+    let found: Option<FileReferences> = try scan_source(mut search, mut project, query, uri, false, .Some(place))
+    keep_found(mut project.uses, place, move found?, true)
+    let imports = project.uses.imports.remove(file_path(uri) ?? "")
+    .Some(ScannedFile { uses: project.uses.names[place.name].files.remove(uri)?, imports, bytes: MAX_SEARCH_BYTES - search.remaining })
+}
+
+/// Looks again at part of what `seen` came from, on several threads, so that whoever asks about it next need not.
+/// Returns true once little is left.
+priv fn look_together(seen: SeenInputs) -> bool needs { FileWorkers, ConfigFiles } {
+    let .Some(memory) = ConfigFiles.memory() else { return true }
+    defer std.sync.Shared.release_mutex(move memory)
+    let looks: Vec<PathDoubt> = memory.with_mutex() { mut state =>
+        if state[0].era == seen.era { next_looks(mut state[0], seen.inputs, LOOKS_PER_STEP) } else { [] }
+    }
+    FileWorkers.look(looks)
+    looks.len() < 2 * LOOKS_PER_TASK
+}

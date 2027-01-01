@@ -1,0 +1,134 @@
+namespace luve
+
+/// A read of a member straight from a global, as in `math.` or `game:`.
+@derive(Copy)
+priv struct EnvironmentSite {
+    separator: u32,
+    name: u32,
+}
+
+/// `.None` unless everything that completion offers at `site` comes from the type that the
+/// environment gives the global. That type is the same at every read: inference narrows only
+/// variables of the file, and gives new fields only to tables that the file creates.
+priv fn environment_site(document: Document, site: CompletionSite, uri: str) -> Option<EnvironmentSite> {
+    let .Member(separator) = site.context else { return .None }
+    if !document.tree.errors.is_empty() || parse_mode(uri) == .Definition { return .None }
+    if open_string(document, site.offset).is_some() { return .None }
+    let tree = document.tree
+    let path = nodes_over(tree, separator)
+    let member = tree.nodes[path[path.len() - 1].to_u64()]
+    if !(member.kind is .Member | .Method) { return .None }
+    let owner = first_child(tree, member)
+    if owner.kind != .Name || skip_comments(document.tokens, owner.end.to_u64()) != separator.to_u64() { return .None }
+    // Inference does not visit these like other expressions.
+    if path.any({ id => tree.nodes[id.to_u64()].kind is .Typeof | .TypeFunction }) { return .None }
+    let .Some(read) = reference_at(document.resolution, owner.first) else { return .None }
+    if read.target != .Global || read.access != .Read { return .None }
+    let file = parsed_file(document)
+    let name = name_text(file, owner.first)
+    for reference in document.resolution.references {
+        if reference.target == .Global && reference.access != .Read && name_text(file, reference.token) == name { return .None }
+    }
+    if !expects_nothing(document, owner.first, 0) { return .None }
+    .Some(EnvironmentSite { separator, name: owner.first })
+}
+
+/// Whether `expected_at` finds nothing for a value that starts at token `first`, whatever the types
+/// are. False if that depends on them.
+priv fn expects_nothing(document: Document, first: u32, depth: u64) -> bool {
+    if depth == MAX_TYPE_DEPTH { return false }
+    let .Some(opener) = prior_completion_token(document.tokens, first) else { return true }
+    let tree = document.tree
+    let path = nodes_over(tree, opener)
+    let at = path.len() - 1
+    if at == 0 { return true }
+    let owner = tree.nodes[path[at].to_u64()]
+    let kind = document.tokens[opener.to_u64()].kind
+    match owner.kind {
+        .Arguments | .Table | .Field | .IfExpr | .ElseIf | .Else => false,
+        .Values => {
+            let parent = tree.nodes[path[at - 1].to_u64()]
+            if parent.kind == .Return { return returns_freely(document, path) }
+            takes_any(document, parent, children_before(tree, owner, opener))
+        }
+        .Return => returns_freely(document, path),
+        .Local | .Assign => takes_any(document, owner, 0),
+        .Group => expects_nothing(document, owner.first, depth + 1),
+        .Binary => match kind {
+            .ReservedAnd | .ReservedOr => expects_nothing(document, owner.first, depth + 1),
+            .Equal | .NotEqual => false,
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// Whether the variable at `index` in the list of a `Local` or an `Assign` has no type to fit. Any
+/// other statement has no such list.
+priv fn takes_any(document: Document, statement: Node, index: u64) -> bool {
+    let tree = document.tree
+    let .Some(list) = find_child(tree, statement, .Bindings) else { return true }
+    if index >= list.child_count.to_u64() { return true }
+    let target = child_node(tree, list, index.to_u32())
+    if statement.kind == .Local { return target.child_count < 2 }
+    if target.kind != .Name { return target.kind != .Member }
+    let .Some(id) = binding_at(document.resolution, target.first) else { return true }
+    let declared = document.resolution.bindings[id.raw.to_u64()].token
+    document.tokens[skip_comments(document.tokens, declared.to_u64() + 1)].kind != .Colon
+}
+
+/// Whether the function around the last node of `path` does not say what it returns. One that is
+/// itself a value can take that from its place.
+priv fn returns_freely(document: Document, path: [u32]) -> bool {
+    let tree = document.tree
+    let at = path.len() - 1
+    while at > 0 && tree.nodes[path[at].to_u64()].kind != .FunctionBody { at -= 1 }
+    if at == 0 { return true }
+    find_child(tree, tree.nodes[path[at].to_u64()], .TypeReturn).is_none()
+        && tree.nodes[path[at - 1].to_u64()].kind != .FunctionExpr
+}
+
+/// The type that the environment gives the global at token `name`, if its members do not depend on
+/// what inference opens. `.None` for a global that the project declares.
+priv fn environment_owner(types: LocalTypes, document: Document, name: u32) -> Option<TypeId> {
+    // Completion shows an applied alias by what the rest of the file made of it.
+    if !types.store.applications.is_empty() { return .None }
+    let ty = ambient_value(types, document, name)?
+    if !standard_global(types, token_str(parsed_file(document), document.tokens[name.to_u64()])) { return .None }
+    if types.store.nodes[ty.raw.to_u64()] is .Table(_) | .Extern(_) { .Some(ty) } else { .None }
+}
+
+/// Leaves in `cache` what completion needs to list the members of the global at `site`, without
+/// inferring the document. `solved_types` goes on from there, so nothing is built twice. Returns
+/// false if only `solved_types` can tell what the members are, or already has.
+priv fn environment_member(
+    mut cache: Option<FocusedTypes>,
+    typed: TypedWorkspace,
+    maps: SourcemapCache,
+    document: Document,
+    uri: str,
+    settings: TypeSettings,
+    site: EnvironmentSite,
+) -> bool {
+    if cache is .Some(active) && active.inferred && active.uri == uri && active.version == document.version { return false }
+    let types = if holds_environment(cache, document, uri, settings) && std.mem.take(mut cache) is .Some(bare) {
+        move bare.types
+    } else {
+        cache = .None
+        declared_environment(typed, maps, document, settings)
+    }
+    let owner = environment_owner(types, document, site.name)
+    if owner is .Some(ty) {
+        types = with_engine_members(move types, document, ty)
+        types.receivers.insert(site.separator, ty)
+    }
+    cache = .Some(FocusedTypes {
+        uri: uri.clone(),
+        version: document.version,
+        types,
+        inferred: false,
+        profile: settings.profile,
+        globals: settings.globals.clone(),
+    })
+    owner.is_some()
+}
