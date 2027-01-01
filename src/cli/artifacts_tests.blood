@@ -12,7 +12,7 @@ priv fn run_artifact(cwd: str, words: [str]) -> str
     try {
         provide { std.sys.Random.Fixed } {
             let status = match invocation {
-                .Minify(request) => run_minify(cwd, request)?,
+                .Minify(request) => provide { std.tasks.Tasks.Deterministic } { run_minify(cwd, request)? },
                 .Bundle(request) => run_bundle(cwd, request)?,
                 _ => return "another command",
             }
@@ -46,13 +46,13 @@ test "minify writes to a file or prints, from a directory with any name" {
         std.sys.Fs.make_dir_all("$cwd/aus")?
         std.sys.write_text("$cwd/größe.luau", "local long = 1\nreturn long\n")?
 
-        assert run_artifact(cwd, ["minify", "größe.luau", "-o", "aus/größe.luau"]) == "0"
-        assert run_artifact("$cwd/aus", ["minify", "--rename", "../größe.luau", "--output=kurz.luau"]) == "0"
+        assert run_artifact(cwd, ["minify", "--keep-names", "größe.luau", "-o", "aus/größe.luau"]) == "0"
+        assert run_artifact("$cwd/aus", ["minify", "../größe.luau", "--output=kurz.luau"]) == "0"
         assert texts_in("$cwd/aus")? == "größe.luau=local long=1 return long, kurz.luau=local a=1 return a"
         assert std.sys.Stdio.Capture.stdout_text()? == ""
 
         assert run_artifact(cwd, ["minify", "größe.luau"]) == "0"
-        assert std.sys.Stdio.Capture.stdout_text()? == "local long=1 return long"
+        assert std.sys.Stdio.Capture.stdout_text()? == "local a=1 return a"
         std.sys.Stdio.Capture.clear_stdout()
         std.sys.Stdio.Capture.feed_text("return  1")
         assert run_artifact(cwd, ["minify", "-"]) == "0"
@@ -139,5 +139,112 @@ test "damaged source leaves the output as it was" {
         std.sys.Stdio.Capture.feed_text("return (")
         assert run_artifact(base, ["minify"]).starts_with("<stdin>:1:9: syntax error: ")
         assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "only the modules of a bundle with native code keep their types" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        std.sys.write_text("$base/fast.luau", "return @native function(v: vector) return v.x end")?
+        std.sys.write_text("$base/slow.luau", "--!native\nreturn function(v: vector) return v.x end")?
+        let entry = "#!/usr/bin/env luau\nlocal a, b: any = require('./fast'), require('./slow')\nreturn a, b"
+        std.sys.write_text("$base/main.luau", entry)?
+        assert run_artifact(base, ["bundle", "--minify", "main.luau"]) == "0"
+        let made = std.sys.Stdio.Capture.stdout_text()?
+        assert made.contains("@native function(b:vector)return b.x end") && made.contains("return function(b)return b.x end")
+        assert !made.contains(":any")
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.write_text("$base/main.luau", entry.replace("local", "--!native\nlocal"))?
+        assert run_artifact(base, ["bundle", "--minify", "main.luau"]) == "0"
+        let native = std.sys.Stdio.Capture.stdout_text()?
+        assert times(native, ":vector)") == 2 && native.contains(":any")
+    }
+}
+
+/// The text of each file below `root`, by its path, in order.
+priv fn tree_text(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let found: Vec<str> = []
+    let pending: Vec<str> = [root.clone()]
+    while pending.try_pop() is .Some(directory) {
+        for entry in std.sys.Fs.list(directory)? {
+            let path = std.path.join(directory, entry.name)
+            if entry.kind == .Dir {
+                pending.push(path)
+            } else {
+                found.push("${std.path.relative(root, path)}=${std.sys.Fs.read_text(path)?}")
+            }
+        }
+    }
+    found.sort()
+    std.text.join(found, ", ")
+}
+
+test "a directory is minified into another" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        for (path, text) in [
+            ("luve.jsonc", "{\"exclude\": [\"**/*.spec.luau\"]}"),
+            ("src/a.luau", "local long = 1\nreturn long"),
+            ("src/sub/b.lua", "return  2"),
+            ("src/sub/b.spec.luau", "return  3"),
+            ("src/sub/data.json", "{}"),
+            ("src/none/note.txt", "x"),
+        ] {
+            let full = "$base/$path"
+            std.sys.Fs.make_dir_all(std.path.parent(full) ?? "/")?
+            std.sys.write_text(full, text)?
+        }
+        let before = tree_text("$base/src")?
+        let made = "a.luau=local a=1 return a, sub/b.lua=return 2"
+        for _ in 0..2 {
+            assert run_artifact(base, ["minify", "src", "-o", "out/min"]) == "0"
+            assert tree_text("$base/out/min")? == made
+            assert std.sys.Stdio.Capture.stderr_text()? == "luve: 2 files in out/min: 35 bytes before, 26 after (74%); 3 other files were not copied\n"
+            std.sys.Stdio.Capture.clear_stderr()
+        }
+        // One bad file leaves its old result, and the others are written.
+        std.sys.write_text("$base/src/a.luau", "local = 1")?
+        std.sys.write_text("$base/src/sub/b.lua", "return  4")?
+        assert run_artifact(base, ["minify", "src", "-o", "out/min"]) == "2"
+        assert tree_text("$base/out/min")? == "a.luau=local a=1 return a, sub/b.lua=return 4"
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("luve: src/a.luau:1:7: syntax error: ")
+        std.sys.write_text("$base/src/a.luau", "local long = 1\nreturn long")?
+        std.sys.write_text("$base/src/sub/b.lua", "return  2")?
+
+        std.sys.Fs.symlink("$base/src", "$base/link")?
+        for output in ["src", "src/out", ".", "link", "link/new/deep", "src/../src/sub", "/"] {
+            assert run_artifact(base, ["minify", "src", "-o", output.clone()])
+                == "$output: must be outside src, and not around it, as inputs are never changed"
+        }
+        assert run_artifact(base, ["minify", "src"]) == "src: is a directory, so its results need one too: add -o DIR"
+        assert run_artifact(base, ["minify", "src", "-o", "luve.jsonc"]) == "luve.jsonc: is not a directory"
+        assert run_artifact(base, ["minify", "src", "-o", "luve.jsonc/x"]).starts_with("luve.jsonc/x: ")
+        // A link among the results cannot lead back either.
+        std.sys.Fs.make_dir_all("$base/trap")?
+        std.sys.Fs.symlink("$base/src/sub", "$base/trap/sub")?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_artifact(base, ["minify", "src", "-o", "trap"]) == "2"
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("luve: trap/sub/b.lua: lies behind a symbolic link\n")
+        assert tree_text("$base/src")? == before
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "the size is told when the result goes to a file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
+        let temp = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path()
+        std.sys.write_text("$base/a.luau", "return    1    ")?
+        assert run_artifact(base, ["minify", "a.luau"]) == "0"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert run_artifact(base, ["minify", "a.luau", "-o", "b.luau"]) == "0"
+        assert run_artifact(base, ["bundle", "a.luau", "-o", "c.luau"]) == "0"
+        assert std.sys.Stdio.Capture.stderr_text()?
+            == "luve: b.luau: 15 bytes before, 8 after (53%)\nluve: c.luau: 15 bytes before, 15 after (100%)\n"
     }
 }

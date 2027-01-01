@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 
-MODES = [(), ('--minify',), ('--minify', '--rename'), ('--minify', '--rename', '--strip-types')]
+MODES = [(), ('--minify', '--keep-names', '--keep-types'), ('--minify', '--keep-types'), ('--minify',)]
 ADDRESS = re.compile(r'0x[0-9a-f]{6,}')
 CHUNK = re.compile(r'(?:\[string "[^"]*"\]|[\w./@ -]*\.(?:luau|lua)):\d+')
 

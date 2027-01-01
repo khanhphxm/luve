@@ -6,12 +6,12 @@ usage: minify_check.py LUVE [--count N] [--seed N] [DIR]...
 Every Luau file below each DIR is minified on its own, and the official compiler must make the same bytecode of
 the result:
 
-  --rename                    always the same, at -O0 and -O2
-  --rename --strip-types      the same at -O0, but for what types tell the compiler: the notes on registers, the
+  --keep-types                always the same, at -O0 and -O2
+  by default                  the same at -O0, but for what types tell the compiler: the notes on registers, the
                               sizes of new tables, and the order of a constant and a number in + and *
 
 Then N random programs with casts, several values, constants and branches run before and after
---rename --strip-types --define, and must print the same. A seed always gives the same programs.
+--define, and must print the same. A seed always gives the same programs.
 
 The exit status is 1 if anything differs. Files that luau-compile refuses are only counted.
 """
@@ -61,7 +61,7 @@ def check_file(luve, path, scratch):
     source = {level: bytecode(path, level) for level in ('-O0', '-O2')}
     if source['-O0'] is None:
         return 'refused by luau-compile'
-    for options, levels in ((['--rename'], ['-O0', '-O2']), (['--rename', '--strip-types'], ['-O0'])):
+    for options, levels in ((['--keep-types'], ['-O0', '-O2']), ([], ['-O0'])):
         out = os.path.join(scratch, re.sub(r'\W', '_', path) + '.luau')
         made = run(luve, 'minify', *options, '-o', out, path)
         if made.returncode:
@@ -71,7 +71,7 @@ def check_file(luve, path, scratch):
             after = bytecode(out, level)
             if after == before:
                 continue
-            if after is None or '--strip-types' not in options or without_type_hints(before) != without_type_hints(after):
+            if after is None or options or without_type_hints(before) != without_type_hints(after):
                 return f'DIFFERENT {options} {level}'
         os.remove(out)
     return 'same'
@@ -202,7 +202,7 @@ def check_program(luve, seed, scratch):
         return f'BROKEN GENERATOR, seed {seed}: {before.stderr.decode()[:300]}\n{text}'
     out = os.path.join(scratch, f'{seed}.min.luau')
     options = [part for name, value in DEFINED.items() for part in ('--define', f'{name}={value}')]
-    made = run(luve, 'minify', '--rename', '--strip-types', *options, '-o', out, path)
+    made = run(luve, 'minify', *options, '-o', out, path)
     if made.returncode:
         return f'FAILED, seed {seed}: {made.stderr.decode()}\n{text}'
     after = run_defined(out)
