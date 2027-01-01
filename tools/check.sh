@@ -7,11 +7,14 @@ usage() {
 Runs every check that must pass before a change lands: check, lint, all tests, both builds, tools/gate and
 300 programs of tools/fuzz.py. Prints one line for each, and more only for what fails.
 
-Usage: tools/check.sh [--out DIR] [--against BINARY --projects DIR]
+Usage: tools/check.sh [--out DIR] [--against BINARY --projects DIR [--accept CODE]]
 
   --out DIR         Keep the builds 'luve-dev' and 'luve-release', and the output of each step, in DIR
-  --against BINARY  Also compare what analyze, lint and format --check print with this earlier release build
+  --against BINARY  Also compare with this earlier release build what analyze, lint and format --check print, and with
+                    tools/answers.py every type that the editor shows in a sample of the files
   --projects DIR    The projects for that, which are the directories in DIR
+  --accept CODE     Take the changes of types with this code as wanted. 'answers' prints the code when it fails, and
+                    tools/answers.py --help tells how to judge them
 
 Exits with 1 if anything fails, and a difference from BINARY counts. The steps run side by side if 12 GB of
 memory are free, and else one after another.
@@ -20,22 +23,23 @@ END
 
 stop() { echo "check.sh: $1" >&2; exit 2; }
 
-out='' against='' projects=''
+out='' against='' projects='' accept=''
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) usage; exit 0 ;;
-        --out | --against | --projects) [ $# -gt 1 ] || stop "$1 needs a value" ;;
+        --out | --against | --projects | --accept) [ $# -gt 1 ] || stop "$1 needs a value" ;;
         *) stop "unknown argument '$1', see --help" ;;
     esac
     case $1 in
         --out) mkdir -p "$2" && out=$(cd "$2" && pwd) || exit 2 ;;
         --against) [ -x "$2" ] || stop "no program at '$2'"; against=$(cd "$(dirname "$2")" && pwd)/$(basename "$2") ;;
+        --accept) accept=$2 ;;
         --projects) [ -d "$2" ] || stop "no directory at '$2'"; projects=$(cd "$2" && pwd) ;;
     esac
     shift 2
 done
 [ -n "$against" ] && [ -z "$projects" ] && stop '--against needs --projects'
-[ -z "$against" ] && [ -n "$projects" ] && stop '--projects needs --against'
+[ -z "$against" ] && [ -n "$projects$accept" ] && stop '--projects and --accept need --against'
 # Builds of the experimental x64 backend are scripts that run in a pool of 8 workers for all programs of the
 # user. When it is full they print "worker pool busy" and exit, so nothing here runs one more than once.
 [ -n "$against" ] && [ "$(head -c 2 "$against")" = '#!' ] && stop "'$against' is a development build, which cannot run often enough"
@@ -135,14 +139,17 @@ compare() {
     [ $count -gt 0 ] && [ $differ = 0 ]
 }
 
+compare_answers() { python3 tools/answers.py "$against" "$builds/luve-release" "$projects" --show 3 --accept "$accept"; }
+
 use_release() {
     if ! step release build_release; then
-        echo 'skip  gate, fuzz and compare, which need the release build'
+        echo 'skip  gate, fuzz, compare and answers, which need the release build'
         return
     fi
     step gate run_gate &
     step fuzz run_fuzz &
     [ -z "$against" ] || step compare compare &
+    [ -z "$against" ] || step answers compare_answers &
     wait
 }
 
