@@ -5,7 +5,7 @@ set -u
 usage() {
     cat <<'END'
 Runs every check that must pass before a change lands: check, lint, all tests, both builds, tools/gate,
-tools/depth.py and 300 programs of tools/fuzz.py. Prints one line for each, and more only for what fails.
+tools/depth.py and 10,000 programs of tools/fuzz.py. Prints one line for each, and more only for what fails.
 
 Usage: tools/check.sh [--out DIR] [--edit PROJECT] [--against BINARY --projects DIR [--accept CODE]]
 
@@ -115,7 +115,9 @@ run_gate() {
 }
 
 run_depth() { python3 tools/depth.py "$builds/luve-release"; }
-run_fuzz() { python3 tools/fuzz.py --count 300 "$builds/luve-release"; }
+
+# A wrong report that only CI found was in one program of 2,000. Ten of ten runs of 10,000 had at least three.
+run_fuzz() { python3 tools/fuzz.py --count 10000 "$builds/luve-release"; }
 
 run_edits() { python3 tools/oracle.py "$builds/luve-release" "$edit" --seeds 100 --edits 25; }
 

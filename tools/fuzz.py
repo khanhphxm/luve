@@ -31,10 +31,11 @@ SHOWN = 5
 
 
 class Statement:
-    """`text` refers to a type T of module M as `M:T`, and `name` is what other statements need it for."""
+    """`text` refers to a type T of module M as `M:T`, and `name` is what other statements need it for. Each line
+    between the first and the last can go if it is `loose`."""
 
-    def __init__(self, module, text, name=None, needs=()):
-        self.module, self.text, self.name, self.needs = module, text, name, set(needs)
+    def __init__(self, module, text, name=None, needs=(), loose=False):
+        self.module, self.text, self.name, self.needs, self.loose = module, text, name, set(needs), loose
 
 
 class Library:
@@ -46,14 +47,15 @@ class Library:
         self.functions = []  # (module, name, parameter types, whether the last repeats)
         self.classes = []  # (module, name, value type, methods as (name, parameter type))
         self.records = []  # (module, name, field names and types)
+        self.users = []  # (module, name) of functions whose parameter has no type
         self.count = 0
 
     def fresh(self, prefix):
         self.count += 1
         return f'{prefix}{self.count}'
 
-    def add(self, module, text, name=None, needs=()):
-        self.statements.append(Statement(module, text, name, needs))
+    def add(self, module, text, name=None, needs=(), loose=False):
+        self.statements.append(Statement(module, text, name, needs, loose))
 
     def value(self, kind):
         return {
@@ -125,7 +127,7 @@ class Library:
     def use(self, m):
         lines, needs = [], []
         for _ in range(self.r.randrange(1, 5)):
-            shape = self.r.randrange(4)
+            shape = self.r.randrange(5)
             if shape == 0 and self.functions:
                 owner, name, kinds, repeats = self.r.choice(self.functions)
                 given = [self.argument(kind) for kind in kinds]
@@ -156,9 +158,17 @@ class Library:
                 lines.append(f'local {local} = {owner}.{name}.new({self.value(kind)})')
                 lines.append(f'if {local}.value then {local}.value = {self.value(kind)} end')
                 needs.append(name)
+            elif shape == 4 and self.users:
+                owner, name = self.r.choice(self.users)
+                kind = self.kind()
+                method = f'function(self: any): {kind} return {self.value(kind)} end'
+                lines.append(f'{owner}.{name}({{ field = {self.value(self.kind())}, GetValue = {method} }})')
+                needs.append(name)
         if lines:
             body = ''.join(f'\t{line}\n' for line in lines)
-            self.add(m, f'function {m}.{self.fresh("use")}(p)\n{body}end', needs=needs)
+            name = self.fresh('use')
+            self.add(m, f'function {m}.{name}(p)\n{body}end', name, needs, loose=True)
+            self.users.append((m, name))
 
 
 def make_modules(rnd):
@@ -514,18 +524,18 @@ def without_lines(statements, at, size):
     kept, count = [], 0
     for statement in statements:
         lines = statement.text.split('\n')
-        if statement.name is None:
+        if statement.loose:
             inner = [line for i, line in enumerate(lines[1:-1], count) if not at <= i < at + size]
             count += len(lines) - 2
             lines = [lines[0], *inner, lines[-1]]
-        kept.append(Statement(statement.module, '\n'.join(lines), statement.name, statement.needs))
+        kept.append(Statement(statement.module, '\n'.join(lines), statement.name, statement.needs, statement.loose))
     return kept
 
 
 def shrink_modules(statements, still_fails):
     statements = shrink(statements, still_fails, without_statements)
     at = 0
-    while at < sum(s.text.count('\n') - 1 for s in statements if s.name is None):
+    while at < sum(s.text.count('\n') - 1 for s in statements if s.loose):
         fewer = without_lines(statements, at, 1)
         if still_fails(fewer):
             statements = fewer
