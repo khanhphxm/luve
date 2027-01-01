@@ -3,6 +3,7 @@ namespace editor
 priv const SCAN_THREADS: u64 = 8
 priv const LOOK_THREADS: u64 = 8
 priv const CHECK_THREADS: u64 = 4
+priv const LEARN_THREADS: u64 = 2
 
 priv const SCANS_PER_STEP: u64 = 256
 priv const BYTES_PER_STEP: u64 = 1_048_576
@@ -15,6 +16,7 @@ priv shareable service FileWorkers {
     fn scan_beside(roots: [str], encoding: syntax.Encoding, query: UseQuery, uris: [str], work: || -> ()) -> Vec<Option<ScannedFile>>;
     fn list(search: project.SourceSearch) -> Vec<Result<Option<project.ListedDirectory>, project.ConfigError>>;
     fn look(doubts: [project.PathDoubt]);
+    fn learn(roots: [str], paths: [str]) -> bool;
     fn check(
         typed: analysis.TypedWorkspace, maps: project.SourcemapCache, encoding: syntax.Encoding, files: [AheadFile], may_stop: bool,
     ) -> Vec<Option<Result<Option<Problems>, jsonrpc.RpcError>>>;
@@ -42,6 +44,14 @@ pub layer FileWorkers.Pool: FileWorkers needs { std.sys.Random, std.sys.Fs, std.
         let _ = std.tasks.for_n_bounded((doubts.len() + LOOKS_PER_TASK - 1) / LOOKS_PER_TASK, LOOK_THREADS) { task =>
             look_at_all(doubts[task * LOOKS_PER_TASK..std.num.min((task + 1) * LOOKS_PER_TASK, doubts.len())])
         }
+    }
+    fn learn(roots: [str], paths: [str]) -> bool {
+        let root = project.enclosing_root(roots, paths[0])
+        let base = project.open_base(if root is .Some(index) { roots[index] } else { "" })
+        defer project.close_base(base)
+        let batches = project.new_batches(paths.len())
+        std.tasks.for_n_bounded(LEARN_THREADS, LEARN_THREADS, { _ => learn_share(batches, base, roots, paths, { => std.os.term_poll(0, std.os.POLLIN, 0) > 0 }) })
+            .all({ whole => whole })
     }
     fn check(
         typed: analysis.TypedWorkspace, maps: project.SourcemapCache, encoding: syntax.Encoding, files: [AheadFile], may_stop: bool,
@@ -91,6 +101,10 @@ pub layer FileWorkers.Inline: FileWorkers needs { std.sys.Random, std.sys.Fs, pr
         [try project.list_pending(search, mut trail, i) for i in 0..search.pending.len()]
     }
     fn look(doubts: [project.PathDoubt]) { look_at_all(doubts) }
+    fn learn(roots: [str], paths: [str]) -> bool {
+        for path in paths { learn_file(roots, path) }
+        true
+    }
     fn check(
         typed: analysis.TypedWorkspace, maps: project.SourcemapCache, encoding: syntax.Encoding, files: [AheadFile], may_stop: bool,
     ) -> Vec<Option<Result<Option<Problems>, jsonrpc.RpcError>>> {
@@ -105,6 +119,27 @@ priv fn checked_ahead(
         .Ok(found) => if move found is .Some(problems) { .Some(.Ok(move problems)) } else { .None },
         .Err(error) => .Some(.Err(move error)),
     }
+}
+
+priv fn learn_share(batches: project.Batches, base: project.TrailBase, roots: [str], paths: [str], stop: () -> bool) -> bool
+    needs { std.sys.Fs, project.ConfigFiles }
+{
+    let trail = std.sync.Shared.new_mutex(project.trail_from(base))
+    defer project.release_shared_trail(move trail)
+    provide { project.ConfigFiles.Nearby(.Some(trail.share())) } {
+        while project.take_batch(batches) is .Some(first) {
+            for path in paths[first..project.batch_end(batches, first)] {
+                if stop() { return false }
+                learn_file(roots, path)
+            }
+        }
+    }
+    true
+}
+
+priv fn learn_file(roots: [str], path: str) needs { std.sys.Fs, project.ConfigFiles } {
+    let read: Option<Option<project.Document>> = try listed_document(roots, path)
+    if move read is .Some(.Some(document)) { project.learn_words(document) }
 }
 
 priv fn look_at_all(doubts: [project.PathDoubt]) needs { std.sys.Fs, project.ConfigFiles } {
@@ -125,10 +160,11 @@ priv struct ScanBatch {
 }
 
 priv fn choose_scans(search: WorkspaceSearch, mut project_settings: Project, start: u64, end: u64) -> ScanBatch
-    needs { std.sys.Fs, project.ConfigFiles }
+    needs { std.sys.Fs, FileWorkers, project.ConfigFiles }
 {
     let query = use_query(search)
     let pending: Vec<str> = []
+    FileWorkers.look(project.looks_at([project.file_path(search.uris[at]) ?? "" for at in start..end if search.answers[at].is_none()]))
     let bytes: u64 = 0
     let reached = end
     for at in start..end {

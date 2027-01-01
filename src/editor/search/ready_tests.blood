@@ -1,0 +1,149 @@
+namespace editor
+
+priv const READY_MODULE: str = "/w/Module.luau"
+
+priv fn diagnosed_server() -> Server needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { std.sys.IoError } {
+    let server = relayed_server("/w")?
+    ask_diagnostics(mut server)
+    server
+}
+
+priv fn ask_diagnostics(mut server: Server) needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
+    server.client.pull_diagnostics = true
+    let out = std.bytes.Bytes.new()
+    assert handle_message(std.bytes.of_str(request_for(1, "diagnostic", "file://$READY_MODULE")), mut server, mut out).is_none()
+    assert !server.reports.files.is_empty()
+}
+
+priv fn steps_to_ready(mut server: Server) -> u64 needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
+    let steps: u64 = 0
+    provide { FileWorkers.Inline } { while prepare_search(mut server) { steps += 1 } }
+    steps
+}
+
+test "the first search is prepared for a folder once the open file has its diagnostics, and for nothing else" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, project.ConfigFiles.Memory } {
+        let server = relayed_server("/w")?
+        assert steps_to_ready(mut server) == 0
+        ask_diagnostics(mut server)
+        assert steps_to_ready(mut server) > 1
+
+        let alone = diagnosed_server()?
+        alone.project.roots = []
+        assert steps_to_ready(mut alone) == 0
+        let closed = diagnosed_server()?
+        closed.phase = .Shutdown
+        assert steps_to_ready(mut closed) == 0
+    }
+}
+
+test "a prepared search opens only files that have the name, and nothing is prepared again" {
+    let memory = project.new_project_memory()
+    defer std.sync.Shared.release_mutex(move memory)
+    let used = std.sync.Shared.new_mutex(project.DiskUse {})
+    defer std.sync.Shared.release_mutex(move used)
+    provide { std.sys.Random.Fixed, std.sys.MemFs, project.ConfigFiles.Memory } {
+        provide { std.sys.Fs.Counted(used.share()), std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } {
+            let server = diagnosed_server()?
+            for i in 0..100 { std.sys.write_text("/w/Else$i.luau", "return $i")? }
+            project.start_epoch()
+            assert steps_to_ready(mut server) > 1
+            let _ = project.disk_use(used)
+            assert references_at(mut server, READY_MODULE, at(1, 11), WITHOUT_DECLARATION)?.len() == 2
+            assert project.disk_use(used).opens < 20
+
+            let out = std.bytes.Bytes.new()
+            assert handle_message(std.bytes.of_str(did_change("file://$READY_MODULE", 2, "return { go = 1 }")), mut server, mut out).is_none()
+            std.sys.write_text("/w/Else1.luau", "return 'another'")?
+            project.start_epoch()
+            assert steps_to_ready(mut server) == 0
+        }
+    }
+}
+
+test "what changes on disk during the preparation is found as it is at the search" {
+    for change in 0..4 {
+        let at_step: u64 = 0
+        let is_over = false
+        while !is_over {
+            let memory = project.new_project_memory()
+            defer std.sync.Shared.release_mutex(move memory)
+            provide { std.sys.Random.Fixed, std.sys.MemFs, project.ConfigFiles.Memory } {
+                provide { std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } {
+                    let server = diagnosed_server()?
+                    for i in 0..40 { std.sys.write_text("/w/deep$i.luau", "return $i")? }
+                    project.start_epoch()
+                    provide { FileWorkers.Inline } { for _ in 0..at_step { is_over = !prepare_search(mut server) } }
+                    let want: Vec<str> = ["Far.luau 1:2-4", "Near.luau 1:2-4"]
+                    match change {
+                        0 => {
+                            project.put_text("/w/Added.luau", "local M = require('./Module')\nM.go()")?
+                            want = ["Added.luau 1:2-4", "Far.luau 1:2-4", "Near.luau 1:2-4"]
+                        },
+                        1 => {
+                            std.sys.Fs.remove("/w/Near.luau")?
+                            want = ["Far.luau 1:2-4"]
+                        },
+                        2 => {
+                            std.sys.write_text("/w/Near.luau", "local M = require('./Module')\nlocal _ = 1\nM.go()")?
+                            want = ["Far.luau 1:2-4", "Near.luau 2:2-4"]
+                        },
+                        _ => {
+                            std.sys.write_text("/w/deep7.luau", "local M = require('./Module')\nM.go()")?
+                            want = ["Far.luau 1:2-4", "Near.luau 1:2-4", "deep7.luau 1:2-4"]
+                        },
+                    }
+                    project.start_epoch()
+                    let _ = steps_to_ready(mut server)
+                    let found = [line.replace("/w/", "") for line in references_at(mut server, READY_MODULE, at(1, 11), WITHOUT_DECLARATION)?]
+                    found.sort()
+                    assert found == want
+                }
+            }
+            at_step += 1
+        }
+        assert at_step > 3
+    }
+}
+
+test "the preparation ends for good at its limit and when the settings change" {
+    let memory = project.new_project_memory()
+    defer std.sync.Shared.release_mutex(move memory)
+    provide { std.sys.Random.Fixed, std.sys.MemFs, project.ConfigFiles.Memory } {
+        provide { std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()), FileWorkers.Inline } {
+            let server = diagnosed_server()?
+            project.start_epoch()
+            while server.ready.stage != .Reading { assert prepare_search(mut server) }
+            server.ready.bytes = MAX_READY_BYTES
+            assert !prepare_search(mut server) && server.ready.stage == .Done && server.ready.paths.is_empty()
+
+            let other = diagnosed_server()?
+            assert prepare_search(mut other)
+            let out = std.bytes.Bytes.new()
+            assert handle_message(std.bytes.of_str(did_open("file:///w/luve.jsonc", 1, "{}")), mut other, mut out).is_none()
+            assert !prepare_search(mut other) && !prepare_search(mut other)
+        }
+    }
+}
+
+test "a client can leave at any step of the preparation" {
+    let end = framed(["{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\"}", "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"])
+    let quiet: u64 = 0
+    let is_over = false
+    while !is_over {
+        let arriving = ["" for _ in 0..quiet]
+        arriving.push(end.clone())
+        let memory = project.new_project_memory()
+        defer std.sync.Shared.release_mutex(move memory)
+        provide { std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.MemFs, project.ConfigFiles.Memory } {
+            provide { std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } {
+                let (sent, status) = run_session("", arriving, "{}", true)?
+                // Once nothing is left to prepare, the server waits for input, which has ended.
+                is_over = status == 1
+                assert is_over || outlines(sent)? == ["7"]
+            }
+        }
+        quiet += 1
+    }
+    assert quiet > 30
+}
