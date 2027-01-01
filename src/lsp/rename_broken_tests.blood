@@ -1,0 +1,139 @@
+namespace luve
+
+/// Renames the name marked as `@name@` in `marked` to `fresh`. Gives the text that the edits make, or
+/// the message that refuses them. `prepared` must say the same.
+priv fn renamed_text(marked: str) -> str
+    needs { std.sys.Random, std.sys.Fs, ConfigFiles }
+    fails { jsonrpc.Error, std.json.Bad, std.Malformed, std.sys.IoError, std.NotFound }
+{
+    let start = marked.find("@")?
+    let end = marked.find_from("@", start + 1)?
+    let old = marked[start + 1..end].clone()
+    let source = marked.replace("@$old@", old)
+    let server = searched_server([("/w/Main.luau", source.clone())], ["/w/Main.luau"])?
+    let before = marked[..start].clone()
+    let lines = before.split("\n")
+    let position = at(lines.len().to_u32() - 1, lines[lines.len() - 1].len().to_u32())
+    let is_prepared = prepared_at(mut server, "/w/Main.luau", position)? != "null"
+    let (search, out) = started_rename(mut server, "/w/Main.luau", position, "fresh")
+    assert search.is_none()
+    match lifecycle_outcome(out)? {
+        .Error { error } => {
+            assert !is_prepared || source.contains("fresh")
+            error.message.clone()
+        }
+        .Result { raw } => {
+            assert is_prepared
+            let document = closed_document(std.text.into_bytes(source))
+            let edits = std.json.Cursor.new(std.bytes.of_str(raw)).field("changes")?.field("file:///w/Main.luau")?.decode<Vec<RenameEdit>>()?
+            edits.reverse()
+            for edit in edits {
+                edit_text(mut document, .Utf16, edit.range.start, edit.range.end, edit.new_text)?
+            }
+            document.text.to_str()?
+        }
+    }
+}
+
+test "a local can be renamed while another line is not complete" {
+    for line in ["local x =", "foo(", "foo(bar,", "x.", "return foo.", "local = 1", "foo bar", "t[1", "x = = 2", "local s = 'open", "foo)", "é = 1"] {
+        for (before, after) in [
+            ("local @count@ = 1\nprint(count)\n", ""),
+            ("local @count@ = 1\nprint(count)\n", "\n"),
+            ("local @count@ = 1\n", "\nlocal function f() return count end\nprint(f)"),
+            ("local t = {}\n", "\nlocal @count@ = 1\nprint(count, t.count, { count = count })"),
+            ("local function f(@count@)\n    ", "\n    return count\nend\nprint(f, count)"),
+        ] {
+            provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+                let marked = "$before$line$after"
+                let found = renamed_text(marked)?
+                let wanted = marked.replace("@count@", "count")
+                    .replace("local count", "local fresh")
+                    .replace("f(count)", "f(fresh)")
+                    .replace("print(count", "print(fresh")
+                    .replace("return count", "return fresh")
+                    .replace("= count }", "= fresh }")
+                if found != wanted { dbg("$marked\n--\n$found") }
+                assert found == wanted
+            }
+        }
+    }
+}
+
+test "a function that is complete does not depend on errors around it" {
+    let function = "local function f(@count@)\n    if count then return count end\nend"
+    for (before, after) in [
+        ("if x then\n", ""),
+        ("", "\nlocal function g(count)\n    if count then"),
+        ("local x = {\n", "\n"),
+        ("local y = function(count)\n    while count do\n", "\nend\nend end"),
+    ] {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let renamed = "local function f(fresh)\n    if fresh then return fresh end\nend"
+            let found = renamed_text("$before$function$after")?
+            if found != "$before$renamed$after" { dbg("$before$function$after\n--\n$found") }
+            assert found == "$before$renamed$after"
+        }
+    }
+}
+
+test "a syntax error that may touch the uses of a local refuses its rename and is named" {
+    for (marked, line) in [
+        // The line uses the name, or would use the new one.
+        ("local @count@ = 1\nprint(count)\nlocal x = count +", 3u64),
+        ("local @count@ = 1\nlocal fresh =\nlocal = 1", 2),
+        ("local @count@ = 1\nlocal x = fresh .", 2),
+        // The block may end anywhere.
+        ("local @count@ = 1\nif count then\n    local count = 2\nprint(count)", 4),
+        ("local @count@ = 1\nend\nprint(count)", 2),
+        ("local @count@ = 1\nfor i = 1,\nprint(count)", 3),
+        ("local function f(@count@)\n    if count then\n    return count\nend", 4),
+        ("local function f(@count@)\n    if count then\n    return count\nend\nprint(count)", 5),
+        ("local @count@ = 1\nlocal s = [[\nprint(count)", 2),
+        ("local @count@ = 1\n--[[ print(count)\nprint(count)", 2),
+        // Either `end` may be the one too many.
+        ("f(function()\n    local @count@ = 1\n    end\n    print(count)\nend)", 4),
+        ("local count\nf(function()\n    local @count@ = 1\n    end\n    print(count)\nend)", 5),
+        // The name itself is on the line.
+        ("local @count@ =", 1),
+    ] {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let found = renamed_text(marked)?
+            if found != mend_first(line) { dbg("$marked\n--\n$found") }
+            assert found == mend_first(line)
+        }
+    }
+}
+
+test "an export can be renamed while another line of any file is not complete" {
+    for (broken, reason) in [
+        ("local x =", ""),
+        ("foo(", ""),
+        ("local x = M.go +", "file:///w/Use.luau has a syntax error on line 4"),
+        ("if x then", "file:///w/Use.luau has a syntax error on line 5"),
+    ] {
+        for from in ["/w/Use.luau", "/w/Module.luau"] {
+            provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+                let server = searched_server(
+                    [
+                        ("/w/Module.luau", "local M = {}\nfunction M.go() end\nlocal = 1\nreturn M"),
+                        ("/w/Broken.luau", "local x = {"),
+                        ("/w/Use.luau", "local M = require('./Module')\nM.go()\n_G.f(M)\n$broken\n"),
+                    ],
+                    ["/w/Use.luau", "/w/Module.luau"],
+                )?
+                server.client.document_changes = true
+                let position = if from == "/w/Use.luau" { "{\"line\":1,\"character\":2}" } else { "{\"line\":1,\"character\":11}" }
+                let outcome = rename_reply(mut server, from, position, "fresh", [], { => {} })?
+                if outcome is .Error { error } {
+                    if reason.is_empty() || !error.message.contains(reason) && !error.message.contains("on line 5") { dbg("$from $broken ${error.message}") }
+                    assert !reason.is_empty()
+                } else {
+                    assert reason.is_empty()
+                    let edits = listed_edits(outcome, "fresh")?
+                    assert edits == ["/w/Module.luau v1 1:11-13", "/w/Use.luau v1 1:2-4"]
+                }
+            }
+        }
+    }
+}
