@@ -1,5 +1,7 @@
 use zed_extension_api::{self as zed, serde_json, settings::LspSettings, Command, LanguageServerId, Result, Worktree};
 
+const SCHEMA: &str = "https://raw.githubusercontent.com/khanhphxm/luve/main/luve.schema.json";
+
 struct Luve;
 
 impl zed::Extension for Luve {
@@ -28,6 +30,21 @@ impl zed::Extension for Luve {
     ) -> Result<Option<serde_json::Value>> {
         let settings = LspSettings::for_worktree(id.as_ref(), worktree)?.settings;
         Ok(settings.map(|own| serde_json::json!({ "luve": own })))
+    }
+
+    /// Zed's own server for JSON then completes and checks a `luve.jsonc` without `$schema` too.
+    fn language_server_additional_workspace_configuration(
+        &mut self,
+        _id: &LanguageServerId,
+        target: &LanguageServerId,
+        _worktree: &Worktree,
+    ) -> Result<Option<serde_json::Value>> {
+        if target.as_ref() != "json-language-server" {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::json!({
+            "json": { "schemas": [{ "fileMatch": ["luve.jsonc"], "url": SCHEMA }] }
+        })))
     }
 }
 
