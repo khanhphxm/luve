@@ -13,8 +13,10 @@ pub struct SourceSearch {
     rojo: Set<str> = [],
     path_bytes: u64,
     entries: u64,
-    passed_over: u64 = 0,
+    others: u64 = 0,
     links: Vec<str> = [],
+    linked_files: u64 = 0,
+    folders: Vec<str>,
     reached: Vec<bool>,
     heeds_settings: bool,
     is_lenient: bool = false,
@@ -49,7 +51,7 @@ priv struct PendingDirectory {
     rules: OwnRules,
 }
 
-pub fn new_search(documents: std.SecureMap<str, Document>, roots: u64, heeds_settings: bool) -> SourceSearch
+pub fn new_search(documents: std.SecureMap<str, Document>, heeds_settings: bool, move folders: Vec<str> = []) -> SourceSearch
     needs { std.sys.Fs }
 {
     SourceSearch {
@@ -57,7 +59,8 @@ pub fn new_search(documents: std.SecureMap<str, Document>, roots: u64, heeds_set
         configs: [],
         path_bytes: 0,
         entries: 0,
-        reached: Vec.filled(roots, false),
+        reached: Vec.filled(folders.len(), false),
+        folders,
         heeds_settings,
         open_projects: if heeds_settings { open_project_directories(documents) } else { [] },
     }
@@ -74,10 +77,11 @@ pub struct SearchRules {
 pub fn search_sources(
     documents: std.SecureMap<str, Document>,
     roots: [str],
+    folders: [str],
     rules: SearchRules,
 ) -> SourceSearch needs { std.sys.Fs, ConfigFiles } fails { ConfigError, SettingsError } {
-    let walk = begin_walk(documents, roots, rules)
-    while has_pending(mut walk) { find_sources(mut walk.search, documents, walk.roots)? }
+    let walk = begin_walk(documents, roots, folders, rules)
+    while has_pending(mut walk, documents)? { find_sources(mut walk.search, documents, walk.roots)? }
     let SourceWalk { search, .. } = move walk
     if !rules.keeps_unread && !search.unread.is_empty() { fail ConfigError.Unavailable }
     search
@@ -89,18 +93,16 @@ pub struct SourceWalk {
     next: u64 = 0,
 }
 
-pub fn begin_walk(documents: std.SecureMap<str, Document>, roots: [str], rules: SearchRules) -> SourceWalk needs { std.sys.Fs } {
+pub fn begin_walk(documents: std.SecureMap<str, Document>, roots: [str], folders: [str], rules: SearchRules) -> SourceWalk needs { std.sys.Fs } {
     let ordered: Vec<str> = []
-    for root in roots {
-        add_root(mut ordered, root.clone())
-    }
-    // A root inside another is longer, so by its turn the other has reached it, unless by a link.
+    for folder in folders { add_root(mut ordered, folder.clone()) }
+    // A folder inside another is longer, so by its turn the other has reached it, unless by a link.
     ordered.sort_by({ a, b => std.Ord.cmp(a.len(), b.len()) })
-    let search = new_search(documents, ordered.len(), rules.heeds_settings)
+    let search = new_search(documents, rules.heeds_settings, ordered)
     search.is_lenient = rules.forgives_settings
     search.keeps_unread = rules.keeps_unread
     search.only_own = rules.only_own
-    SourceWalk { search, roots: ordered }
+    SourceWalk { search, roots: roots.to_vec() }
 }
 
 pub fn set_aside(mut search: SourceSearch, count: u64) -> Vec<PendingDirectory> {
@@ -113,13 +115,59 @@ pub fn set_aside(mut search: SourceSearch, count: u64) -> Vec<PendingDirectory> 
     rest
 }
 
-pub fn has_pending(mut walk: SourceWalk) -> bool needs { std.sys.Fs, ConfigFiles } {
-    while walk.search.pending.is_empty() && walk.next < walk.roots.len() {
-        let root = walk.roots[walk.next].clone()
-        if !walk.search.reached[walk.next] { start_search(mut walk.search, SourcePolicy { root: root.clone() }, root, 0) }
+pub fn has_pending(mut walk: SourceWalk, documents: std.SecureMap<str, Document>) -> bool
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError, SettingsError }
+{
+    while walk.search.pending.is_empty() && walk.next < walk.search.folders.len() {
+        let folder = walk.search.folders[walk.next].clone()
+        if !walk.search.reached[walk.next] {
+            let root = walk.roots[enclosing_root(walk.roots, folder) ?? fail ConfigError.Unavailable].clone()
+            start_below(mut walk.search, documents, root, folder)?
+        }
         walk.next += 1
     }
     !walk.search.pending.is_empty()
+}
+
+pub fn start_below(mut search: SourceSearch, documents: std.SecureMap<str, Document>, root: str, path: str, is_file: bool = false)
+    needs { std.sys.Fs, ConfigFiles }
+    fails { ConfigError, SettingsError }
+{
+    let policy = SourcePolicy { root: root.clone() }
+    let directory = root.clone()
+    let depth: u64 = 0
+    let is_excluded = false
+    let from: u64 = if root == "/" { 1 } else { root.len() + 1 }
+    while from < path.len() {
+        if search.heeds_settings {
+            let own = directory_project(documents, root, directory) catch {
+                error => if search.is_lenient { .Some(ProjectSettings {}) } else { fail error },
+            }
+            if own is .Some(project) { policy.project = project }
+        }
+        let end = glob_segment_end(path, from)
+        let entries = list_below(root, directory)?
+        note_configured(mut search, directory, entries)
+        if !search.heeds_settings { add_configs(mut search, directory, entries)? }
+        let is_last_file = is_file && end == path.len()
+        let name = if path[from..end] == ".git" { ".git" } else { listed_name(entries, path[from..end], !is_last_file) ?? fail ConfigError.Unavailable }
+        let next = child_path(directory, name)
+        if is_last_file {
+            count_path(mut search, next)?
+            search.paths.push(next)
+            return
+        }
+        directory = next
+        if !is_excluded && excludes_directory(policy.project, directory) {
+            is_excluded = true
+            search.left_out.settings = excluding_file(policy.project)
+        }
+        if depth == MAX_SOURCE_DEPTH { fail ConfigError.Limit }
+        depth += 1
+        from = end + 1
+    }
+    if !is_excluded { start_search(mut search, move policy, directory, depth) }
 }
 
 pub fn listed_source(roots: [str], path: str) -> Option<str>
@@ -157,7 +205,7 @@ pub fn listed_name(entries: [std.sys.DirEntry], name: str, is_directory: bool) -
         let fits = if is_directory {
             entry.kind == .Dir && entry.name != ".git"
         } else {
-            entry.kind == .File && source_file_name(entry.name)
+            entry.kind == .File
         }
         if !fits {
             continue
@@ -220,11 +268,11 @@ pub fn note_configured(mut search: SourceSearch, directory: str, entries: [std.s
     if entries.any({ entry => entry.kind != .Dir && config_file_name(entry.name) }) {
         let _ = search.configured.insert(directory.clone())
     }
-    let rojo = entries.any({ entry => DEFAULT_ROJO_PROJECTS.any({ name => name_order(entry.name, name) == .Equal }) })
+    let rojo = entries.any({ entry => name_order(entry.name, DEFAULT_SOURCEMAP) == .Equal || DEFAULT_ROJO_PROJECTS.any({ name => name_order(entry.name, name) == .Equal }) })
     if rojo { let _ = search.rojo.insert(directory.clone()) }
 }
 
-pub fn start_search(mut search: SourceSearch, move above: SourcePolicy, directory: str, depth: u64) needs { std.sys.Fs, ConfigFiles } {
+priv fn start_search(mut search: SourceSearch, move above: SourcePolicy, directory: str, depth: u64) needs { std.sys.Fs, ConfigFiles } {
     let rules = if search.only_own { rules_above(mut search.ignore_files, above.root, directory) } else { OwnRules { skips_packages: false } }
     search.policies.push(move above)
     search.pending.push(PendingDirectory { path: directory.clone(), policy: search.policies.len() - 1, depth, is_start: true, rules })
@@ -345,13 +393,8 @@ priv fn add_listed(
     move listed: ListedDirectory,
 ) needs { std.sys.Fs, ConfigFiles } fails { ConfigError, SettingsError } {
     let path = pending.path.clone()
-    let is_root = false
-    for i in 0..roots.len() {
-        if roots[i] == path {
-            search.reached[i] = true
-            is_root = true
-        }
-    }
+    let is_root = roots.any({ root => root == path })
+    for i in 0..search.folders.len() { if search.folders[i] == path { search.reached[i] = true } }
     let ListedDirectory { listing, unnamed, id, below: known } = move listed
     known.reverse()
     let entries = listing.entries.view_of()
@@ -384,13 +427,8 @@ priv fn add_listed(
         count_path(mut search, shown)?
         search.unread.push(UnreadPath { path: shown, is_directory, is_unnamed: true })
     }
+    if !search.heeds_settings { add_configs(mut search, path, entries)? }
     for entry in entries {
-        if !search.heeds_settings && entry.kind != .Dir
-            && (config_file_name(entry.name) || describes_instances(std.text.ascii_lower_str(entry.name))) {
-            let config = "$prefix/${entry.name}"
-            count_path(mut search, config)?
-            search.configs.push(config)
-        }
         if entry.kind == .File && source_file_name(entry.name) {
             add_source(mut search, at, rules, "$prefix/${entry.name}")?
         } else if entry.kind == .Dir && entry.name != ".git" {
@@ -402,8 +440,7 @@ priv fn add_listed(
                 search.pending.push(move next)
             }
         } else if entry.kind != .Dir {
-            search.passed_over += 1
-            if entry.kind == .Symlink {
+            if entry.kind != .Symlink { search.others += 1 } else {
                 let link = "$prefix/${entry.name}"
                 if excludes_directory(search.policies[at].project, link) || is_foreign(search, rules, link, true) { continue }
                 count_path(mut search, link)?
@@ -414,9 +451,17 @@ priv fn add_listed(
     keep_listing(path, move listing)
 }
 
+priv fn add_configs(mut search: SourceSearch, directory: str, entries: [std.sys.DirEntry]) fails { ConfigError } {
+    for entry in entries {
+        if entry.kind == .Dir || !config_file_name(entry.name) && !describes_instances(std.text.ascii_lower_str(entry.name)) { continue }
+        let config = child_path(directory, entry.name)
+        count_path(mut search, config)?
+        search.configs.push(config)
+    }
+}
+
 priv fn add_source(mut search: SourceSearch, policy: u64, rules: OwnRules, move source: str) fails { ConfigError } {
     if !discovers_file(search.policies[policy].project, source) {
-        search.passed_over += 1
         if search.left_out.settings.is_none() { search.left_out.settings = excluding_file(search.policies[policy].project) }
         return
     }

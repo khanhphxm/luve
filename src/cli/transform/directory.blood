@@ -24,24 +24,28 @@ priv fn minify_directory(
     {
         fail CommandError { message: "the output folder can't be inside $named, or contain it" }
     }
-    let place = format_place(cwd, .None, home)?
+    let place = command_place(cwd, .None, home)?
+    let selection = select_paths(place, [named.clone()])
     let memory = project.new_project_memory()
     defer std.sync.Shared.release_mutex(move memory)
-    let SourcesFound { files, passed_over, left_out, links, refusals, .. } = provide { project.ConfigFiles.Nearby(.None) } { provide { std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } {
+    let (SourcesFound { files, others, left_out, links, linked_files, refusals }, excluded) = provide { project.ConfigFiles.Nearby(.None) } { provide { std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } {
         // The result has to run without the directory, so packages in there go with it.
-        find_command_sources(place, [named.clone()], true)?
+        let found = find_command_sources(selection, true)?
+        let _ = file_projects(place.base, selection.roots, found.files)?
+        let excluded: u64 = if found.left_out.settings.is_some() { add_required(mut found.files, selection.roots[0], input.path)? } else { 0 }
+        (found, excluded)
     } }
     if files.is_empty() && refusals.is_empty() {
         note_links(links, place.base)
         return no_files([named.clone()], place.base, left_out)
     }
-    let places = [std.path.relative(input.path, file) for file in files]
+    let places = [std.path.relative(input.path, file.path) for file in files]
     let linked = make_directories(target, output, places)?
     let room = formatting_room()
     let outcomes: Vec<Result<FileSizes, CommandError>> = std.tasks.for_n_bounded(files.len(), project.useful_workers(files.len(), std.os.cpu_count())) { i =>
         let shown = std.path.join(named, places[i])
         try {
-            let text = open_source_file(shown, files[i])?.text
+            let text = open_source_file(shown, files[i].path)?.text
             let made = room.with_permit(text.bytes.len()) { minify_text(shown, text, options, definitions)? }
             let (path, name) = (std.path.join(target, places[i]), std.path.join(output, places[i]))
             if linked.contains(std.path.parent(path) ?? target) { fail command_error(name, "is behind a link, so it wasn't written") }
@@ -63,9 +67,56 @@ priv fn minify_directory(
         }
     }
     note_links(links, place.base)
-    if passed_over != 0 { say_done(if passed_over == 1 { "1 file isn't Luau, so it wasn't copied" } else { "$passed_over files aren't Luau, so they weren't copied" }) }
+    if others != 0 { say_done(if others == 1 { "1 file isn't Luau, so it wasn't copied" } else { "$others files aren't Luau, so they weren't copied" }) }
+    if linked_files != 0 { say_done(if linked_files == 1 { "1 file is a link, so it wasn't copied" } else { "$linked_files files are links, so they weren't copied" }) }
+    if excluded != 0 && left_out.settings is .Some(path) {
+        let why = "excluded by ${visible(std.path.relative(place.base, path))} and not required, so"
+        say_done(if excluded == 1 { "1 file is $why it wasn't copied" } else { "$excluded files are $why they weren't copied" })
+    }
     say_done("Minified ${counted(written, "file")} in ${Messages.elapsed()}, ${sizes_text(total.before, total.after)}")
     if written == files.len() && refusals.is_empty() { 0 } else { 2 }
+}
+
+/// The result has to run, so it also needs the excluded files that others require.
+priv fn add_required(mut files: Vec<ProjectPath>, root: str, folder: str) -> u64
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, project.ConfigFiles }
+    fails { CommandError }
+{
+    let roots = [root.clone()]
+    let documents = nothing_open() catch { AnalysisError { message } => fail CommandError { message } }
+    let all = project.search_sources(documents, roots, [folder.clone()], project.SearchRules { heeds_settings: false, keeps_unread: true }) catch {
+        _ => fail CommandError { message: "can't search ${visible(folder)}" },
+    }
+    let excluded: Set<str> = Set.new()
+    for path in move all.paths { excluded.insert(path) }
+    for file in files { excluded.remove(file.path) }
+    let maps = project.empty_maps(roblox.ROBLOX)
+    let from: u64 = 0
+    while from < files.len() && !excluded.is_empty() {
+        let until = files.len()
+        let imports: Vec<Vec<project.Import>> = std.tasks.for_n_bounded(until - from, project.useful_workers(until - from, std.os.cpu_count())) { i =>
+            file_imports(files[from + i].path)
+        }
+        for i in from..until {
+            let importer = project.file_uri(files[i].path)
+            for import in imports[i - from] {
+                let found: Option<Option<str>> = try project.resolve_import(mut maps, roots, documents, importer, import, .RefuseFiles)
+                let .Some(.Some(uri)) = found else { continue }
+                let .Some(path) = project.file_path(uri) else { continue }
+                if excluded.remove(path) { files.push(ProjectPath { path, project: 0 }) }
+            }
+        }
+        from = until
+    }
+    excluded.len()
+}
+
+/// None if the file is broken, which is told when it is minified.
+priv fn file_imports(path: str) -> Vec<project.Import> needs { std.sys.Random, std.sys.Fs } {
+    let .Ok(SourceFile { text, .. }) = try open_source_file(path, path) else { return [] }
+    let document = project.closed_document(text.bytes)
+    let .Ok(.Some(resolved)) = try project.cached_resolution(mut document, syntax.path_mode(path), true) else { return [] }
+    [site.import.clone() for site in analysis.typed_sites(resolved)]
 }
 
 priv fn locate_target(cwd: str, path: str) -> str needs { std.sys.Fs } fails { CommandError } {
@@ -85,7 +136,7 @@ priv fn locate_target(cwd: str, path: str) -> str needs { std.sys.Fs } fails { C
         }
         found
     } catch {
-        std.sys.IoError { kind, .. } => fail io_error("open", path, kind),
+        std.sys.IoError { kind, .. } => fail unwritten_error(path, kind),
         std.NotFound { .. } => fail command_error(path, "can't be created"),
         CommandError { message, help } => fail CommandError { message, help },
     }

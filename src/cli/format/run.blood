@@ -8,7 +8,7 @@ priv fn run_format(cwd: str, request: FormatRequest, home: str = "") -> u8
     needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, Messages, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, Volumes, project.ConfigFiles }
     fails { CommandError }
 {
-    let place = format_place(cwd, request.root, home)?
+    let place = command_place(cwd, request.root, home)?
     match request.action {
         .Print(.Stdin) => {
             let text = read_stdin_source()?
@@ -16,13 +16,15 @@ priv fn run_format(cwd: str, request: FormatRequest, home: str = "") -> u8
             0
         },
         .Print(.File(path)) => {
-            let located = locate_operand(cwd, path)?
-            require_inside(place, path, located.path)?
-            if located.stat.kind == .Dir {
+            let selection = select_paths(place, [path.clone()])
+            if selection.refusals.try_pop() is .Some(Refusal { error, .. }) { fail error }
+            if !selection.folders.is_empty() {
                 fail command_error(path, "is a folder", "add `--write` to format the files in it, or `--check` to list what isn't formatted")
             }
-            let SourceFile { path: full, text, .. } = read_source_file(cwd, path)?
-            print_result(format_text(path, text, format_styles(place, [full])?[0])? ?? text.bytes)?
+            let file: view NamedFile = selection.files[0]
+            let text = open_source_file(path, file.path)?.text
+            let style = format_styles(place.base, selection.roots, [ProjectPath { path: file.path.clone(), project: 0 }])?[0]
+            print_result(format_text(path, text, style)? ?? text.bytes)?
             0
         },
         .CheckStdin => {
@@ -89,20 +91,20 @@ priv struct FormattedFiles {
     refusals: Vec<CommandError>,
 }
 
-priv fn format_files(place: FormatPlace, paths: [str], descriptors: u64) -> FormattedFiles
+priv fn format_files(place: CommandPlace, paths: [str], descriptors: u64) -> FormattedFiles
     needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, Volumes, project.ConfigFiles }
     fails { CommandError }
 {
     let memory = project.new_project_memory()
     defer std.sync.Shared.release_mutex(move memory)
-    let FormatSelection { files: selected, searches, refusals } = select_to_format(place, paths)
-    let (files, styles, links, left_out) = provide { project.ConfigFiles.Nearby(.None) } { provide { std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } {
-        let found = search_sources_to_format(searches, false)?
-        refusals.append_move(std.mem.take(mut found.refusals))
-        selected.append_move(found_files(place.base, found.files, mut refusals))
+    let selection = select_paths(place, paths)
+    let (files, styles, links, left_out, refusals) = provide { project.ConfigFiles.Nearby(.None) } { provide { std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } {
+        let SourcesFound { files: sources, links, left_out, refusals, .. } = search_folders(selection, false)?
+        let selected = std.mem.take(mut selection.files)
+        selected.append_move(found_files(place.base, sources, mut refusals))
         let files = files_to_replace(move selected)?
-        let styles = format_styles(place, [file.path.clone() for file in files])?
-        (files, styles, std.mem.take(mut found.links), found.left_out.clone())
+        let styles = format_styles(place.base, selection.roots, [ProjectPath { path: file.path.clone(), project: file.project } for file in files])?
+        (files, styles, links, left_out, refusals)
     } }
     let room = formatting_room()
     let order = large_first(files)
@@ -174,17 +176,14 @@ priv fn large_first(files: [NamedFile]) -> Vec<u64> {
     order
 }
 
-priv fn find_command_sources(place: FormatPlace, paths: [str], takes_foreign: bool) -> SourcesFound
+priv fn find_command_sources(selection: Selection, takes_foreign: bool) -> SourcesFound
     needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, project.ConfigFiles }
     fails { CommandError }
 {
-    let FormatSelection { files: named, searches, refusals } = select_to_format(place, paths)
-    let found = search_sources_to_format(searches, takes_foreign)?
-    found.files.append_move([file.path.clone() for file in named])
-    found.files.sort()
-    found.files.dedup()
-    refusals.append_move(std.mem.take(mut found.refusals))
-    found.refusals = move refusals
+    let found = search_folders(selection, takes_foreign)?
+    for file in selection.files { found.files.push(ProjectPath { path: file.path.clone(), project: file.project }) }
+    found.files.sort_by({ a, b => std.Ord.cmp(a.path, b.path) })
+    found.files.dedup_by({ a, b => a.path == b.path })
     found
 }
 
@@ -196,7 +195,7 @@ priv struct CheckedFiles {
     refusals: Vec<CommandError>,
 }
 
-priv fn check_files(place: FormatPlace, paths: [str]) -> CheckedFiles
+priv fn check_files(place: CommandPlace, paths: [str]) -> CheckedFiles
     needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, project.ConfigFiles }
     fails { CommandError }
 {
@@ -205,14 +204,15 @@ priv fn check_files(place: FormatPlace, paths: [str]) -> CheckedFiles
     let trail = project.new_shared_trail(place.base)
     defer project.release_shared_trail(move trail)
     let (SourcesFound { files, links, left_out, refusals, .. }, styles) = provide { project.ConfigFiles.Nearby(.Some(trail.share())) } { provide { std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } {
-        let found = find_command_sources(place, paths, false)?
-        let styles = format_styles(place, found.files)?
+        let selection = select_paths(place, paths)
+        let found = find_command_sources(selection, false)?
+        let styles = format_styles(place.base, selection.roots, found.files)?
         (found, styles)
     } }
     let room = formatting_room()
     let outcomes: Vec<Result<bool, CommandError>> = std.tasks.for_n_bounded(files.len(), project.useful_workers(files.len(), std.os.cpu_count())) { i =>
         try {
-            let SourceFile { name, text, .. } = open_source_file(std.path.relative(place.base, files[i]), files[i])?
+            let SourceFile { name, text, .. } = open_source_file(std.path.relative(place.base, files[i].path), files[i].path)?
             room.with_permit(text.bytes.len()) { !is_formatted_text(name, text, styles[i])? }
         }
     }
@@ -222,7 +222,7 @@ priv fn check_files(place: FormatPlace, paths: [str]) -> CheckedFiles
         match move outcome {
             .Ok(is_unformatted) => {
                 found.checked += 1
-                if is_unformatted { found.unformatted.push(visible(std.path.relative(place.base, files[at]))) }
+                if is_unformatted { found.unformatted.push(visible(std.path.relative(place.base, files[at].path))) }
             },
             .Err(error) => found.refusals.push(move error),
         }
