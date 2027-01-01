@@ -114,7 +114,7 @@ function Trie.new()
 end
 function Trie:add(word)
 	local node = self.root
-	for i = 1, #word do -- false: table-operations*
+	for i = 1, #word do
 		local c = word:sub(i, i)
 		local next = node.children[c]
 		if not next then

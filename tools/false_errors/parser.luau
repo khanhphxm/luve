@@ -12,7 +12,7 @@ function Parser.new(text)
 end
 
 function Parser:advance()
-	self.pos = self.text:find("%S", self.pos) or #self.text + 1 -- false: table-operations*
+	self.pos = self.text:find("%S", self.pos) or #self.text + 1
 	local c = self.text:sub(self.pos, self.pos)
 	if c == "" then
 		self.token = "end"
