@@ -1,0 +1,270 @@
+namespace luve
+
+/// Reports a misspelled member of an engine class in a file whose mode has no type error for it. A
+/// value of the class can be of one below it, or have a child with any name that no type shows, so this
+/// needs a use that fails for all of those and a member with nearly the same name.
+priv fn lint_engine_members(mut state: LintState, document: Document, context: LintContext, types: LocalTypes) {
+    if context.mode != .Nonstrict || !lint_enabled(state, .UnknownProperty) { return }
+    let .Some(host) = types.store.host else { return }
+    let tree: view Tree = document.tree
+    let file = parsed_file(document)
+    let parents: Vec<u32> = []
+    for i in 0..tree.nodes.len() {
+        let node = tree.nodes[i]
+        if !(node.kind is .Member | .Method) { continue }
+        let field = last_child(tree, node)
+        if field.kind != .Name { continue }
+        let .Some(class) = receiver_class(document, types, node) else { continue }
+        let entry: view ExternClass = types.store.classes[class.to_u64()]
+        if !(entry.source is .Host(_)) || entry.name == host.base || class_flags(host, entry.name).is_none() { continue }
+        let name = token_str(file, file.tokens[field.first.to_u64()])
+        if has_engine_member(types, file, host, class, name) { continue }
+        if parents.is_empty() { parents = node_parents(tree) }
+        if !rules_out_child(document, host, parents, i.to_u32()) { continue }
+        let .Some(known) = certain_class(document, types, host, first_child(tree, node), entry.name, 0) else { continue }
+        if has_subclass_with(host, known, name) { continue }
+        let .Some(near) = misspelled_member(host, entry.name, name) else { continue }
+        emit_lint(
+            mut state, .UnknownProperty, node_span(document, field),
+            "'${entry.name}' has no member '$name'. Did you mean '$near'?",
+        )
+    }
+}
+
+/// The parent of each node, by its index.
+priv fn node_parents(tree: Tree) -> Vec<u32> {
+    let parents: Vec<u32> = Vec.filled(tree.nodes.len(), tree.root)
+    for i in 0..tree.nodes.len() {
+        for child in children_of(tree, tree.nodes[i]) { parents[child.to_u64()] = i.to_u32() }
+    }
+    parents
+}
+
+/// The class of what a member is read from or written to.
+priv fn receiver_class(document: Document, types: LocalTypes, member: Node) -> Option<u32> {
+    let ty = types.receivers.lookup(token_before(document.tokens, last_child(document.tree, member).first))?
+    class_index(types, present_part(types, ty))
+}
+
+priv fn is_class_type(types: LocalTypes, ty: TypeId, class: str) -> bool {
+    engine_class(types, present_part(types, ty)) is .Some(name) && name == class
+}
+
+/// The type that `class` or one of its ancestors declares for `name`.
+priv fn engine_member_type(types: LocalTypes, file: ParsedFile, class: u32, name: [u8]) -> Option<TypeId> {
+    let at = class
+    for _ in 0..MAX_TYPE_DEPTH {
+        for field in types.store.tables.at(class_table(types.store, at)?.to_u64()) {
+            if field.key is .Name(token) && type_word(types.store, file, token) == name { return .Some(field.value) }
+        }
+        at = class_ancestor(types, at)?
+    }
+    .None
+}
+
+/// Whether anything says that the class has the member: the API, a definition file, the source map, or
+/// settings that hide it.
+priv fn has_engine_member(types: LocalTypes, file: ParsedFile, host: Host, class: u32, name: str) -> bool {
+    let entry: view ExternClass = types.store.classes[class.to_u64()]
+    if member_fact(host, entry.name, name).is_some() || entry.name == host.place && service_class(host, name) { return true }
+    if engine_member_type(types, file, class, name).is_some() { return true }
+    let next: Option<u32> = .Some(class)
+    for _ in 0..MAX_TYPE_DEPTH {
+        let .Some(at) = next else { break }
+        if !(types.store.classes[at.to_u64()].source is .Host(_)) { return true }
+        if is_mapped_class(types.store, at) {
+            let .Some(place) = types.store.mapped.get_view(at) else { return true }
+            if place.ambiguous.contains(name) || place.children.contains(name) { return true }
+        }
+        next = class_ancestor(types, at)
+    }
+    types.environment.hidden.items_view().any({ path => path.ends_with(".$name") })
+}
+
+/// Whether a class below `class` has the member. A value can be of that one without the code saying so.
+priv fn has_subclass_with(host: Host, class: str, name: str) -> bool {
+    let at: u64 = 0
+    let mark = "|$name|"
+    while at < host.classes.text.len() {
+        let row = next_row(host.classes, mut at)
+        if !row.contains(mark) { continue }
+        let cell: u64 = 0
+        let own = next_cell(row, mut cell).to_owned()
+        // The mark can also be a parameter or a type.
+        if !(member_fact(host, own, name) is .Some(fact) && fact.class == own) { continue }
+        let above = move own
+        while !above.is_empty() && above != class {
+            let .Some(upper) = engine_row(host.classes, above) else { break }
+            let start = above.len() + 1
+            above = next_cell(upper, mut start).to_owned()
+        }
+        if above == class { return true }
+    }
+    false
+}
+
+/// The member of `class` that `wrong` is a slip of the keyboard away from. Of two that differ only in
+/// case, this is the one that is not deprecated.
+priv fn misspelled_member(host: Host, class: str, wrong: str) -> Option<str> {
+    let names: Vec<str> = []
+    let seen: Set<str> = []
+    for old in [false, true] {
+        let walk = members_of(host, class)
+        while next_member(host, mut walk) is .Some(record) {
+            let at: u64 = 0
+            let head = next_cell(record, mut at)
+            let name = next_cell(record, mut at).to_owned()
+            let flags = std.num.parse_u64(head[1..]) ?? continue
+            if (flags & 64 != 0) == old && seen.insert(std.text.ascii_lower_str(name)) { names.push(move name) }
+        }
+    }
+    let near = likely_name(wrong, names)?
+    // A name that only starts like the member is one of its own, such as that of a wrapper's method.
+    if near.len() > wrong.len() + 2 { .None } else { .Some(near) }
+}
+
+/// The class that `node` is certainly of, or of one below it, if inference gives it `class` here. `.None` if
+/// that only holds because of a check, a cast, a union or a child found by name.
+priv fn certain_class(
+    document: Document, types: LocalTypes, host: Host, node: Node, class: str, depth: u64,
+) -> Option<str> {
+    if depth == MAX_TYPE_DEPTH { return .None }
+    let tree: view Tree = document.tree
+    let file = parsed_file(document)
+    let value = ungrouped(tree, node)
+    match value.kind {
+        .Name => match target_at(document, value.first)? {
+            .Global => {
+                let name = token_str(file, file.tokens[value.first.to_u64()])
+                let ty = types.environment.values.lookup(name)?
+                if !is_class_type(types, ty, class) || types.environment.declared.contains("v:$name") { return .None }
+                // The environment can narrow what the host says, on no more than the name of the file.
+                .Some(global_type(host, name)?.to_owned())
+            }
+            .Bound(id) => binding_class(document, types, host, id, class, depth),
+            _ => .None,
+        },
+        .Member => {
+            let field = last_child(tree, value)
+            if field.kind != .Name { return .None }
+            let owner = receiver_class(document, types, value)?
+            let ty = engine_member_type(types, file, owner, name_text(file, field.first))?
+            // The source map can be older than the place, so what it finds is not certain.
+            if !is_class_type(types, ty, class) || is_mapped_class(types.store, class_index(types, present_part(types, ty))?) { return .None }
+            let entry: view ExternClass = types.store.classes[owner.to_u64()]
+            let _ = certain_class(document, types, host, first_child(tree, value), entry.name, depth + 1)?
+            .Some(class.clone())
+        }
+        .Call => {
+            let callee = first_child(tree, value)
+            match types.call_rules.lookup(last_child(tree, value).first) ?? .None {
+                .Create | .Service | .OldService | .MaybeService | .OfClass => .Some(class.clone()),
+                .Copy if callee.kind == .Method =>
+                    certain_class(document, types, host, first_child(tree, callee), class, depth + 1),
+                .None => {
+                    let ty = engine_method_result(document, types, host, value, depth)?
+                    if is_class_type(types, ty, class) { .Some(class.clone()) } else { .None }
+                }
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// What the API says that a method call gives, if its receiver is certain.
+priv fn engine_method_result(
+    document: Document, types: LocalTypes, host: Host, call: Node, depth: u64,
+) -> Option<TypeId> {
+    let callee = first_child(document.tree, call)
+    if callee.kind != .Method { return .None }
+    let owner = receiver_class(document, types, callee)?
+    let name = last_child(document.tree, callee)
+    let entry: view ExternClass = types.store.classes[owner.to_u64()]
+    if !(entry.source is .Host(_)) || name.kind != .Name { return .None }
+    let _ = certain_class(document, types, host, first_child(document.tree, callee), entry.name, depth + 1)?
+    let file = parsed_file(document)
+    let function = signature_of(types.store, engine_member_type(types, file, owner, name_text(file, name.first))?)?
+    pack_type(types.store, types.store.functions[function].returns, 0)
+}
+
+priv fn binding_class(
+    document: Document, types: LocalTypes, host: Host, id: BindingId, class: str, depth: u64,
+) -> Option<str> {
+    let tree: view Tree = document.tree
+    let binding = document.resolution.bindings[id.raw.to_u64()]
+    let .Value(ty) = types.bindings[id.raw.to_u64()] else { return .None }
+    // Any other class at this point comes from a check in the code.
+    if !is_class_type(types, ty, class) || !(binding.kind is .Local | .Parameter | .Loop) { return .None }
+    let path = nodes_over(tree, binding.token)
+    let place = path.len() - 1
+    while place > 0 && tree.nodes[path[place].to_u64()].kind != .Binding { place -= 1 }
+    if place < 2 { return .None }
+    if tree.nodes[path[place].to_u64()].child_count > 1 { return .Some(class.clone()) }
+    match binding.kind {
+        .Local => certain_class(document, types, host, initializer(document, id)?, class, depth + 1),
+        .Loop => {
+            let loop_node = tree.nodes[path[place - 2].to_u64()]
+            if loop_node.kind != .ForIn { return .None }
+            let source = ungrouped(tree, first_child(tree, find_child(tree, loop_node, .Values)?))
+            if source.kind == .Call && names_global(document, first_child(tree, source), b"ipairs")
+                || source.kind == .Call && names_global(document, first_child(tree, source), b"pairs")
+            {
+                let list = last_child(tree, source)
+                if list.child_count == 0 { return .None }
+                source = ungrouped(tree, first_child(tree, list))
+            }
+            if source.kind != .Call { return .None }
+            let _ = engine_method_result(document, types, host, source, depth)?
+            .Some(class.clone())
+        }
+        .Parameter => {
+            // The function has to be an argument of the method that listens.
+            let at = place
+            while at > 0 && tree.nodes[path[at].to_u64()].kind != .FunctionBody { at -= 1 }
+            if at < 3 || tree.nodes[path[at - 1].to_u64()].kind != .FunctionExpr { return .None }
+            let call = tree.nodes[path[at - 3].to_u64()]
+            if call.kind != .Call || first_child(tree, call).kind != .Method { return .None }
+            let owner = receiver_class(document, types, first_child(tree, call))?
+            if types.store.classes[owner.to_u64()].name == event_name(host) { .Some(class.clone()) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// Whether the access at the node `index` fails for a child with that name: nothing can write to one or
+/// call it, and it has neither the methods of an event nor operators.
+priv fn rules_out_child(document: Document, host: Host, parents: [u32], index: u32) -> bool {
+    let tree: view Tree = document.tree
+    if tree.nodes[index.to_u64()].kind == .Method { return true }
+    let child = index
+    let at = parents[index.to_u64()]
+    while tree.nodes[at.to_u64()].kind == .Group {
+        child = at
+        at = parents[at.to_u64()]
+    }
+    let parent = tree.nodes[at.to_u64()]
+    let leads = children_of(tree, parent)[0] == child
+    match parent.kind {
+        .Call | .CompoundAssign | .Function => leads,
+        .Member | .Method => leads && is_event_method(host, name_text(parsed_file(document), last_child(tree, parent).first)),
+        .Binary => !(operator_kind(document, parent) is .ReservedAnd | .ReservedOr | .Equal | .NotEqual),
+        .Unary => document.tokens[parent.first.to_u64()].kind != .ReservedNot,
+        _ => {
+            let above = tree.nodes[parents[at.to_u64()].to_u64()]
+            above.kind == .Assign && children_of(tree, above)[0] == at
+        }
+    }
+}
+
+/// Whether events have a method `name` that listens or waits, which no instance has.
+priv fn is_event_method(host: Host, name: [u8]) -> bool {
+    for list in [host.event.listens.clone(), host.event.waits.clone()] {
+        let at: u64 = 0
+        while at < list.len() {
+            let known: [u8] = next_cell(list, mut at)
+            if known == name || known.len() > 0 && known[0] == '~' && known[1..] == name { return true }
+        }
+    }
+    false
+}
