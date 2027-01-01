@@ -136,7 +136,8 @@ class Editor(lsp.Client):
             answer = self.request(method if 'workspace/' in method else 'textDocument/' + method, params)
         except (EOFError, TimeoutError) as stopped:
             return re.sub(' before.*', '', str(stopped))
-        result = answer.get('result', answer.get('error'))
+        # A search that several files stand in the way of names the one that it came to first.
+        result = answer['result'] if 'result' in answer else re.sub('(Cannot complete the reference search): .*', r'\1', str(answer['error']))
         if 'result' in answer and method in ('diagnostic', ALL):
             reports = {report['uri']: report for report in result['items']} if method == ALL else {uri: result}
             known |= {each: report for each, report in reports.items() if report['kind'] == 'full'}
@@ -164,10 +165,13 @@ def compare(got, new, ask):
     if ask[2] not in ('diagnostic', ALL) or not got[:1] == want[:1] == '{' or '"code": -3' in got + want:
         return ('history', got, want) if got != want or want.startswith(('no answer', 'the server ended')) else None
     answers = [json.loads(got), json.loads(want)]
-    if 'This file was not checked' not in want:
+    # An editor also shows the problems of an open file that the settings exclude.
+    if 'This file was not checked' not in want and '"exclude"' not in str(new.state.get('luve.jsonc')):
         command = [BINARY, 'analyze', '--output-format', 'json', *([ask[1]] if ask[2] != ALL else [])]
-        said = subprocess.run(command, cwd=new.folder, capture_output=True).stdout or b'{"files": []}'
-        said = json.loads(said.decode().replace(str(new.folder), ''))['files']
+        ran = subprocess.run(command, cwd=new.folder, capture_output=True)
+        if ran.returncode not in (0, 1, 2):
+            return 'analyze', want, f'it ended with status {ran.returncode}: {ran.stderr.decode()}'
+        said = json.loads((ran.stdout or b'{"files": []}').decode().replace(str(new.folder), ''))['files']
         answers += [{report['path']: report['diagnostics'] for report in said if report['path'].endswith(LUAU if ask[2] == ALL else ask[1])}
                     ] if not any(report.get('unchecked') for report in said) else []
     for how, *pair in zip(('history', 'analyze'), answers, answers[1:]):

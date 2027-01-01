@@ -41,6 +41,8 @@ Checks beyond the tests. Each takes a `luve` you built, and explains itself with
   ```sh
   python3 tools/oracle.py path/to/luve path/to/project --seeds 200
   ```
+  `tools/check.sh --edit path/to/project` does this for a minute. Use a project that has several
+  configurations and modules that require each other, as most of what it found needs them.
 - To see which ordinary mistakes `analyze` misses, plant some in a real project and compare with
   `luau-analyze` and Luck. `--show all` prints those that only the others find:
   ```sh

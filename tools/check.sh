@@ -7,9 +7,11 @@ usage() {
 Runs every check that must pass before a change lands: check, lint, all tests, both builds, tools/gate and
 300 programs of tools/fuzz.py. Prints one line for each, and more only for what fails.
 
-Usage: tools/check.sh [--out DIR] [--against BINARY --projects DIR [--accept CODE]]
+Usage: tools/check.sh [--out DIR] [--edit PROJECT] [--against BINARY --projects DIR [--accept CODE]]
 
   --out DIR         Keep the builds 'luve-dev' and 'luve-release', and the output of each step, in DIR
+  --edit PROJECT    Also edit this project with tools/oracle.py, and compare what the language server answers
+                    with a new one and with analyze. About a minute if it has some hundred files
   --against BINARY  Also compare with this earlier release build what analyze, lint and format --check print, and with
                     tools/answers.py every type that the editor shows in a sample of the files
   --projects DIR    The projects for that, which are the directories in DIR
@@ -23,15 +25,16 @@ END
 
 stop() { echo "check.sh: $1" >&2; exit 2; }
 
-out='' against='' projects='' accept=''
+out='' edit='' against='' projects='' accept=''
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) usage; exit 0 ;;
-        --out | --against | --projects | --accept) [ $# -gt 1 ] || stop "$1 needs a value" ;;
+        --out | --edit | --against | --projects | --accept) [ $# -gt 1 ] || stop "$1 needs a value" ;;
         *) stop "unknown argument '$1', see --help" ;;
     esac
     case $1 in
         --out) mkdir -p "$2" && out=$(cd "$2" && pwd) || exit 2 ;;
+        --edit) [ -d "$2" ] || stop "no directory at '$2'"; edit=$(cd "$2" && pwd) ;;
         --against) [ -x "$2" ] || stop "no program at '$2'"; against=$(cd "$(dirname "$2")" && pwd)/$(basename "$2") ;;
         --accept) accept=$2 ;;
         --projects) [ -d "$2" ] || stop "no directory at '$2'"; projects=$(cd "$2" && pwd) ;;
@@ -113,6 +116,8 @@ run_gate() {
 
 run_fuzz() { python3 tools/fuzz.py --count 300 "$builds/luve-release"; }
 
+run_edits() { python3 tools/oracle.py "$builds/luve-release" "$edit" --seeds 100 --edits 25; }
+
 compare() {
     local project name command status lines count=0 differ=0 old=$logs/old new=$logs/new format=''
     # One line for each problem makes the count of lines mean something.
@@ -143,11 +148,12 @@ compare_answers() { python3 tools/answers.py "$against" "$builds/luve-release" "
 
 use_release() {
     if ! step release build_release; then
-        echo 'skip  gate, fuzz, compare and answers, which need the release build'
+        echo 'skip  gate, fuzz, edits, compare and answers, which need the release build'
         return
     fi
     step gate run_gate &
     step fuzz run_fuzz &
+    [ -z "$edit" ] || step edits run_edits &
     [ -z "$against" ] || step compare compare &
     [ -z "$against" ] || step answers compare_answers &
     wait
