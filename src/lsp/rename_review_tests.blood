@@ -4,43 +4,52 @@ namespace luve
 priv const ASKED_USE: str = "local M = require('./Module')\n_G.seen(M)\nM.go()"
 priv const ASKED_MODULE: str = "local M = {}\nfunction M.go() end\nreturn M"
 
-/// The edits of renaming the member at the start of line 1 in `Module.luau` from `go` to `run`, for a client
-/// that lets the user confirm them, each as `file line:start annotation`. After them comes what the
-/// annotations say.
+/// The edits of renaming the member at `character` of line 1 in the first file from `go` to `run`, for a client
+/// that lets the user confirm them, as `listed_notes` gives them.
 priv fn asked_edits(files: [(str, str)], character: u64) -> Vec<str>
     fails { std.sys.IoError, std.NotFound, jsonrpc.Error, std.json.Bad }
 {
     provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
-        let server = searched_server(files, [files[0].0.clone()])?
-        server.client.document_changes = true
-        server.client.change_annotations = true
-        let outcome = rename_reply(mut server, files[0].0, "{\"line\":1,\"character\":$character}", "run", [], { => {} })?
-        let .Result { raw } = outcome else {
-            if outcome is .Error { error } { dbg(error.message) }
-            assert false
-        }
-        let result = std.json.Cursor.new(std.bytes.of_str(raw))
-        let lines: Vec<str> = []
-        let changes = result.field("documentChanges")?
-        while changes.next_elem()? is .Some(change) {
-            let uri = change.field("textDocument")?.field("uri")?.as_str()?
-            let edits = change.field("edits")?
-            while edits.next_elem()? is .Some(edit) {
-                let start = edit.field("range")?.field("start")?.decode<Position>()?
-                let note = if edit.opt_field("annotationId")? is .Some(id) { id.as_str()? } else { "-" }
-                assert edit.field("newText")?.as_str()? == "run"
-                lines.push("${uri.replace("file:///w/", "")} ${start.line}:${start.character} $note")
-            }
-        }
-        if result.opt_field("changeAnnotations")? is .Some(notes) {
-            for id in ["certain", "value", "override", "field", "type", "string"] {
-                let .Some(note) = notes.opt_field(id)? else { continue }
-                assert note.field("needsConfirmation")?.as_bool()? && !note.field("label")?.as_str()?.is_empty()
-                lines.push("$id: ${note.field("description")?.as_str()?}")
-            }
-        }
-        lines
+        let server = asked_server(files)?
+        listed_notes(rename_reply(mut server, files[0].0, "{\"line\":1,\"character\":$character}", "run", [], { => {} })?)?
     }
+}
+
+/// A server for `files`, of which the client has the first one open.
+priv fn asked_server(files: [(str, str)]) -> Server needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let server = searched_server(files, [files[0].0.clone()])?
+    server.client.document_changes = true
+    server.client.change_annotations = true
+    server
+}
+
+/// The edits in a reply, each as `file line:start annotation`. After them comes what the annotations say.
+priv fn listed_notes(outcome: jsonrpc.Outcome) -> Vec<str> fails { std.json.Bad } {
+    let .Result { raw } = outcome else {
+        if outcome is .Error { error } { dbg(error.message.clone()) }
+        assert false
+    }
+    let result = std.json.Cursor.new(std.bytes.of_str(raw))
+    let lines: Vec<str> = []
+    let changes = result.field("documentChanges")?
+    while changes.next_elem()? is .Some(change) {
+        let uri = change.field("textDocument")?.field("uri")?.as_str()?
+        let edits = change.field("edits")?
+        while edits.next_elem()? is .Some(edit) {
+            let start = edit.field("range")?.field("start")?.decode<Position>()?
+            let note = if edit.opt_field("annotationId")? is .Some(id) { id.as_str()? } else { "-" }
+            assert edit.field("newText")?.as_str()? == "run"
+            lines.push("${uri.replace("file:///w/", "")} ${start.line}:${start.character} $note")
+        }
+    }
+    if result.opt_field("changeAnnotations")? is .Some(notes) {
+        for id in ["certain", "value", "override", "field", "type", "string"] {
+            let .Some(note) = notes.opt_field(id)? else { continue }
+            assert note.field("needsConfirmation")?.as_bool()? && !note.field("label")?.as_str()?.is_empty()
+            lines.push("$id: ${note.field("description")?.as_str()?}")
+        }
+    }
+    lines
 }
 
 test "a name that may be the member is offered for the user to confirm, beside the certain ones" {
@@ -189,4 +198,64 @@ test "a value or a string that only looks like something else stays in doubt" {
             ("/w/Use.luau", "local M = require('./Module')\n_G.seen(M)\nM.@go@()"),
         ], reason, false)?
     }
+}
+
+test "places to confirm come from the text that a file has now, whatever was known of an older one" {
+    let memory = new_project_memory()
+    defer std.sync.Shared.release_mutex(move memory)
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = asked_server([("/w/Module.luau", ASKED_MODULE), ("/w/Use.luau", ASKED_USE), ("/w/Open.luau", "return 1")])?
+        provide { std.sys.Fs.Known(memory.share()), ConfigFiles.Remembered(memory.share()) } {
+            for (text, place) in [
+                ("return 1", ""),
+                ("local function f(x) x.go() end", "Open.luau 0:22 value"),
+                ("-- moved\nlocal function f(x) x.go() end", "Open.luau 1:22 value"),
+                ("local function f(x) x.stop() end", ""),
+            ] {
+                std.sys.write_text("/w/Open.luau", text)?
+                start_epoch()
+                let found = listed_notes(rename_reply(mut server, "/w/Module.luau", r#"{"line":1,"character":11}"#, "run", [], { => {} })?)?
+                assert found.filter({ line => line.starts_with("Open.luau") }) == (if place.is_empty() { [] } else { [place.clone()] })
+            }
+        }
+    }
+}
+
+test "a file that changes before the places to confirm are sent ends the rename" {
+    let steps: u64 = 1
+    let ended: u64 = 0
+    while steps < 40 {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+            let server = asked_server([("/w/Module.luau", ASKED_MODULE), ("/w/Use.luau", ASKED_USE), ("/w/Open.luau", "local function f(x) x.go() end")])?
+            let looks: u64 = 0
+            let outcome = rename_reply(mut server, "/w/Module.luau", r#"{"line":1,"character":11}"#, "run", [], { =>
+                looks += 1
+                if looks == steps { std.sys.write_text("/w/Open.luau", "return 'another text'") catch { std.sys.IoError { .. } => assert false } }
+            })?
+            if looks < steps {
+                break
+            }
+            if outcome is .Error { error } {
+                assert error.code == CONTENT_MODIFIED
+                ended += 1
+            } else {
+                // Before it was noted, or after the answer was complete.
+                let found = listed_notes(outcome)?
+                assert steps + 1 >= looks || !found.any({ line => line.starts_with("Open.luau") })
+            }
+        }
+        steps += 1
+    }
+    assert ended > 3
+}
+
+test "more places than anybody would confirm refuse the rename with their number" {
+    let use = "local function f(x)\n${std.text.repeat("x.go()\n", 201)}end"
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = asked_server([("/w/Module.luau", ASKED_MODULE), ("/w/Use.luau", ASKED_USE), ("/w/Open.luau", use.clone())])?
+        let .Error { error } = rename_reply(mut server, "/w/Module.luau", r#"{"line":1,"character":11}"#, "run", [], { => {} })? else { assert false }
+        assert error.message.contains("201 places in 1 file may be 'go'") && error.message.ends_with("(file:///w/Open.luau, line 2)")
+    }
+    let fewer = use.replace("x.go()\nend", "end")
+    assert asked_edits([("/w/Module.luau", ASKED_MODULE), ("/w/Use.luau", ASKED_USE), ("/w/Open.luau", fewer)], 11)?.len() == 203
 }
