@@ -1,0 +1,592 @@
+namespace luve
+
+// More that `TokenEdit.before` can be.
+/// The token is spelled as `name`, which is a symbol.
+priv const MARKED: u8 = 6
+
+priv const CLOSE: ShortName = ShortName { bytes: 1 << 24 | ')' }
+
+/// The tokens `first..end` are written right before the token `to`. Those with the same `to` keep their order.
+@derive(Copy, Eq)
+priv struct Move {
+    first: u32,
+    end: u32,
+    to: u32,
+}
+
+@derive(Copy, Eq, Show)
+priv enum RegroupKind {
+    /// `local a = f() return a.b` becomes `return f().b`. `node` is the `local` and `other` the next statement.
+    Once,
+}
+
+@derive(Copy)
+priv struct Regrouping {
+    kind: RegroupKind,
+    node: u32,
+    other: u32 = 0,
+    /// For `Once`, the token that names the local, and the one that its value starts with.
+    use: u32 = 0,
+    start: u32 = 0,
+    /// Whether the value needs parentheses, to stay one value.
+    wrapped: bool = false,
+}
+
+/// Changes to the order of statements and expressions. `order` has the spans of tokens in the order in which they
+/// are written.
+priv struct Regrouped {
+    changes: Vec<Regrouping>,
+    order: Vec<WrittenSpan>,
+}
+
+@derive(Copy, Eq)
+priv struct WrittenSpan {
+    first: u32,
+    end: u32,
+}
+
+priv fn nothing_regrouped(file: ParsedFile) -> Regrouped {
+    Regrouped { changes: [], order: [WrittenSpan { first: 0, end: file.tokens.len().to_u32() }] }
+}
+
+/// What the declaration and the uses of a local say about it.
+@derive(Copy)
+priv struct LocalFacts {
+    uses: u32 = 0,
+    /// The last of them.
+    use: u32 = 0,
+    written: bool = false,
+    captured: bool = false,
+    /// Its value is a function, which Luau can put in place of a call.
+    function: bool = false,
+}
+
+/// The function around the node that was reached, which starts at the token `first`.
+@derive(Copy)
+priv struct RegroupScope {
+    first: u32,
+    /// Where its part of `Regrouper.blockers` starts.
+    blockers: u64,
+    /// Luau may copy it to where it is called, and goes by how much is in it.
+    inlinable: bool,
+    /// The outermost `for i = ` loop around the node, which Luau may unroll.
+    loop_first: u32 = 0,
+    loop_end: u32 = 0,
+    /// The innermost `local` around it.
+    local_first: u32 = 0,
+    local_end: u32 = 0,
+}
+
+/// A `local` and the statement after it, in a block that ends before the token `end`.
+@derive(Copy)
+priv struct LocalNext {
+    local: u32,
+    next: u32,
+    end: u32,
+}
+
+priv struct Regrouper {
+    file: ParsedFile,
+    resolution: view Resolution,
+    edits: [TokenEdit],
+    made: view Rewrites,
+    kept: [ByteSpan],
+    /// As `declared_locals` has it.
+    declared: Vec<(u32, u32)>,
+    facts: Vec<LocalFacts>,
+    scopes: Vec<RegroupScope>,
+    /// By function, where something starts that depends on which registers are free: a `local` with a call in its
+    /// value, a loop, and the call of a known function.
+    blockers: Vec<u32>,
+    neighbors: Vec<LocalNext>,
+    changes: Vec<Regrouping>,
+}
+
+/// The kinds of nodes that `regroup_code` looks at, one bit each.
+priv const REGROUPED_NODES: u64 = kind_bits([.FunctionBody, .Block, .Local, .LocalFunction, .For, .ForIn, .Call])
+
+/// Shortens what several statements do together, in what `edits` and `made` leave. `kept` are the parts that stay
+/// as they are.
+///
+/// Nothing runs in another order, and no function gets more instructions. Luau gives the register of a local that
+/// is no longer used to a later one, and then can need a `MOVE` for the result of a call. So a local stays if
+/// that could happen differently without it.
+priv fn regroup_code(file: ParsedFile, resolution: Resolution, kept: [ByteSpan], mut edits: Vec<TokenEdit>, made: Rewrites) -> Regrouped {
+    if file.tree.mode == .Definition || !resolution.errors.is_empty() {
+        return nothing_regrouped(file)
+    }
+    let nodes = nodes_with(file.tree, REGROUPED_NODES)
+    let declared = declared_locals(resolution)
+    let facts = local_facts(file, resolution, edits, declared, nodes)
+    let changes = find_regroupings(file, resolution, kept, edits, made, move declared, move facts, nodes)
+    if changes.is_empty() {
+        return nothing_regrouped(file)
+    }
+    apply_regrouping(file, mut edits, made, changes)
+    let moves = moves_of(file, edits, made, changes)
+    Regrouped { changes, order: token_order(moves, file.tokens.len().to_u32()) }
+}
+
+priv fn find_regroupings(
+    file: ParsedFile, resolution: Resolution, kept: [ByteSpan], edits: [TokenEdit], made: Rewrites, move declared: Vec<(u32, u32)>,
+    move facts: Vec<LocalFacts>, nodes: [u32],
+) -> Vec<Regrouping> {
+    let f = Regrouper {
+        file, resolution, edits, made, kept, declared, facts,
+        scopes: [RegroupScope { first: 0, blockers: 0, inlinable: false }],
+        blockers: [],
+        neighbors: [],
+        changes: [],
+    }
+    // From the end of the file to its start, each node before what is in it.
+    for back in 1..=nodes.len() {
+        let id = nodes[nodes.len() - back]
+        let node = file.tree.nodes[id.to_u64()]
+        while node.first < f.scopes[f.scopes.len() - 1].first {
+            f.blockers.truncate(f.scopes[f.scopes.len() - 1].blockers)
+            f.scopes.truncate(f.scopes.len() - 1)
+        }
+        let top = f.scopes.len() - 1
+        match node.kind {
+            .FunctionBody => f.scopes.push(RegroupScope { first: node.first, blockers: f.blockers.len(), inlinable: is_inlinable(file.tree, id) }),
+            .Block => visit_block(mut f, file, id, node),
+            .Local => {
+                visit_local(mut f, file, id, node)
+                f.scopes[top].local_first = node.first
+                f.scopes[top].local_end = node.end
+            }
+            .For | .ForIn => {
+                f.blockers.push(node.first)
+                if node.kind == .For && (node.first >= f.scopes[top].loop_end || node.end <= f.scopes[top].loop_first) {
+                    f.scopes[top].loop_first = node.first
+                    f.scopes[top].loop_end = node.end
+                }
+            }
+            .Call => {
+                if node.first >= f.scopes[top].local_first && node.first < f.scopes[top].local_end {
+                    f.blockers.push(f.scopes[top].local_first)
+                }
+                if calls_known_function(f, node) {
+                    f.blockers.push(node.first)
+                }
+            }
+            _ => {}
+        }
+    }
+    let Regrouper { changes, .. } = move f
+    changes
+}
+
+priv fn local_facts(file: ParsedFile, resolution: Resolution, edits: [TokenEdit], declared: [(u32, u32)], nodes: [u32]) -> Vec<LocalFacts> {
+    let facts: Vec<LocalFacts> = Vec.filled(resolution.bindings.len(), LocalFacts {})
+    for reference in resolution.references {
+        let .Bound(id) = reference.target else { continue }
+        if edits[reference.token.to_u64()].dropped {
+            continue
+        }
+        let i = id.raw.to_u64()
+        facts[i].uses += 1
+        facts[i].use = reference.token
+        facts[i].written = facts[i].written || reference.access != .Read
+        facts[i].captured = facts[i].captured || reference.captured
+    }
+    for id in nodes {
+        let node = file.tree.nodes[id.to_u64()]
+        if node.kind == .LocalFunction {
+            let i = binding_of(declared, declared_name(file.tree, node).first)
+            facts[i].function = true
+        } else if node.kind == .Local {
+            let .Some(values) = find_child(file.tree, node, .Values) else { continue }
+            let names = children_of(file.tree, first_child(file.tree, node))
+            let given = children_of(file.tree, values)
+            for at in 0..std.num.min(names.len(), given.len()) {
+                let value = bare_value(file.tree, file.tree.nodes[given[at].to_u64()])
+                let i = binding_of(declared, file.tree.nodes[names[at].to_u64()].first)
+                facts[i].function = value.kind == .FunctionExpr
+            }
+        }
+    }
+    facts
+}
+
+/// The token of each name that is declared as a local or a function, in order, and its binding.
+priv fn declared_locals(resolution: Resolution) -> Vec<(u32, u32)> {
+    let declared: Vec<(u32, u32)> = []
+    let sorted = true
+    for i in 0..resolution.bindings.len() {
+        let binding = resolution.bindings[i]
+        if binding.kind is .Local | .Function {
+            sorted = sorted && (declared.is_empty() || declared[declared.len() - 1].0 < binding.token)
+            declared.push((binding.token, i.to_u32()))
+        }
+    }
+    if !sorted {
+        declared.sort_by({ a, b => a.0.cmp(b.0) })
+    }
+    declared
+}
+
+/// The binding of the local or function that the name at `token` declares.
+priv fn binding_of(declared: [(u32, u32)], token: u32) -> u64 {
+    declared[std.slice.partition_point(declared, { entry => entry.0 < token })].1.to_u64()
+}
+
+/// Whether Luau may copy the function with the body `id` to where it is called.
+priv fn is_inlinable(tree: Tree, id: u32) -> bool {
+    if tree.nodes[id.to_u64() + 1].kind != .FunctionExpr {
+        return tree.nodes[id.to_u64() + 1].kind == .LocalFunction
+    }
+    // Luau does not know where the value of a field or an argument is called.
+    let around = parent_of(tree, id + 1)
+    match tree.nodes[around.to_u64()].kind {
+        .Arguments | .Field => false,
+        .Values => tree.nodes[parent_of(tree, around).to_u64()].kind == .Local,
+        _ => true,
+    }
+}
+
+priv fn calls_known_function(f: Regrouper, call: Node) -> bool {
+    let callee = bare_value(f.file.tree, first_child(f.file.tree, call))
+    if callee.kind != .Name {
+        return callee.kind == .FunctionExpr
+    }
+    bound_facts(f, callee.first) is .Some(facts) && facts.function
+}
+
+/// What is known of the variable that the name at `token` refers to. None for a global.
+priv fn bound_facts(f: Regrouper, token: u32) -> Option<LocalFacts> {
+    let reference = reference_at(f.resolution, token)?
+    let .Bound(id) = reference.target else { return .None }
+    .Some(f.facts[id.raw.to_u64()])
+}
+
+/// Whether Luau goes by how much code is around the token `first`. With less, it could put more copies of it
+/// elsewhere.
+priv fn is_counted(f: Regrouper, first: u32) -> bool {
+    let scope = f.scopes[f.scopes.len() - 1]
+    scope.inlinable || first >= scope.loop_first && first < scope.loop_end
+}
+
+/// The first token from `at` on that is left and no comment.
+priv fn left_from(f: Regrouper, at: u32) -> u32 {
+    kept_from(f.file, f.edits, at)
+}
+
+/// Whether nothing between the tokens `first` and `end` must stay where it is.
+priv fn is_movable(f: Regrouper, first: u32, end: u32) -> bool {
+    for i in first.to_u64()..end.to_u64() {
+        if f.file.tokens[i].kind is .Comment | .BlockComment && comment_stays(f.file, i) {
+            return false
+        }
+    }
+    f.kept.is_empty() || part_with(f.kept, f.file.tokens[first.to_u64()].start).is_none()
+}
+
+priv fn visit_block(mut f: Regrouper, file: ParsedFile, id: u32, node: Node) {
+    let tree = file.tree
+    let local: Option<u32> = .None
+    for i in 0..node.child_count {
+        let next = children_of(tree, node)[i.to_u64()]
+        let statement = tree.nodes[next.to_u64()]
+        if left_from(f, statement.first) >= statement.end {
+            continue
+        }
+        if local is .Some(before) {
+            f.neighbors.push(LocalNext { local: before, next, end: node.end })
+        }
+        local = if statement.kind == .Local { .Some(next) } else { .None }
+    }
+}
+
+priv fn is_global_path(file: ParsedFile, resolution: Resolution, node: Node) -> bool {
+    let at = node
+    while at.kind == .Member {
+        at = first_child(file.tree, at)
+    }
+    at.kind == .Name && reference_at(resolution, at.first) is .Some(reference) && reference.target is .Global
+}
+
+priv fn visit_local(mut f: Regrouper, file: ParsedFile, id: u32, node: Node) {
+    while f.neighbors.len() > 0 && f.neighbors[f.neighbors.len() - 1].local > id {
+        f.neighbors.truncate(f.neighbors.len() - 1)
+    }
+    if f.neighbors.is_empty() || f.neighbors[f.neighbors.len() - 1].local != id || f.edits[node.first.to_u64()].dropped {
+        return
+    }
+    let place = f.neighbors[f.neighbors.len() - 1]
+    let tree = file.tree
+    let names = first_child(tree, node)
+    let .Some(values) = find_child(tree, node, .Values) else { return }
+    if names.child_count != 1 || values.child_count != 1 {
+        return
+    }
+    let binding = binding_of(f.declared, names.first)
+    let facts = f.facts[binding]
+    if facts.uses != 1 || facts.written || facts.captured || f.resolution.bindings[binding].exported || is_counted(f, node.first) {
+        return
+    }
+    let value = kept_part(f.file, f.edits, f.made, children_of(tree, values)[0])
+    let next = tree.nodes[place.next.to_u64()]
+    use_once(mut f, file, id, value, place, facts.use, next)
+}
+
+/// Puts the value of the `local` `id` where the statement after it uses the variable, if that is the first thing it
+/// evaluates.
+priv fn use_once(mut f: Regrouper, file: ParsedFile, id: u32, value: u32, place: LocalNext, use: u32, next: Node) {
+    let tree = file.tree
+    let given = tree.nodes[value.to_u64()]
+    let start = left_from(f, given.first)
+    // A statement or an expression cannot start with every token that a value can.
+    if !(given.kind is .Call | .Member | .Index | .Name) || f.file.tokens[start.to_u64()].kind != .Name || f.edits[start.to_u64()].before != 0 {
+        return
+    }
+    let node = tree.nodes[id.to_u64()]
+    if next.kind == .Local && f.edits[next.first.to_u64()].dropped {
+        // Only its value is left.
+        return
+    }
+    if use < next.first || use >= next.end || left_from(f, given.end) < next.first || !is_movable(f, node.first, use + 1) {
+        return
+    }
+    if given.kind == .Name && !is_global_path(f.file, f.resolution, given) {
+        return
+    }
+    let .Some(at) = first_evaluated(f.file, f.resolution, f.edits, f.made, f.facts, place.next, use) else { return }
+    // The function or constant at the end of a global path is known to Luau, which has other instructions for it.
+    if at.around is .Member | .Index | .Method | .Call && is_global_path(f.file, f.resolution, given) {
+        return
+    }
+    let calls = calls_something(tree, value)
+    // The result of a call is moved to where one of several values must be.
+    if next.kind == .ForIn && calls {
+        return
+    }
+    if next.kind == .Local {
+        if first_child(tree, next).child_count != 1 || last_child(tree, next).child_count != 1 {
+            return
+        }
+        if !calls && calls_something(tree, children_of(tree, last_child(tree, next))[0]) {
+            return
+        }
+    }
+    let wrapped = given.kind == .Call && at.around == .Return && at.alone
+    if is_blocked(f, use, place.end) {
+        return
+    }
+    f.changes.push(Regrouping { kind: .Once, node: id, other: place.next, use, start, wrapped })
+}
+
+/// What the use of a variable that a statement evaluates first is in. `alone` says that it is the only one of several
+/// values.
+@derive(Copy)
+priv struct FirstUse {
+    around: NodeKind,
+    alone: bool,
+}
+
+/// Where the statement `id` uses the variable at the token `use`, if it evaluates nothing before it but variables that
+/// never change.
+priv fn first_evaluated(
+    file: ParsedFile, resolution: Resolution, edits: [TokenEdit], made: Rewrites, facts: [LocalFacts], id: u32, use: u32,
+) -> Option<FirstUse> {
+    let tree = file.tree
+    let at = id
+    let around: NodeKind = .Block
+    let alone = false
+    loop {
+        at = kept_part(file, edits, made, at)
+        let node = tree.nodes[at.to_u64()]
+        if node.kind == .Name {
+            return if node.first == use { .Some(FirstUse { around, alone }) } else { .None }
+        }
+        if node.child_count == 0 {
+            return .None
+        }
+        alone = false
+        match node.kind {
+            .CallStatement | .Call | .Member | .Index | .Method | .Unary | .Binary | .If => at = children_of(tree, node)[0],
+            // Not that of `if local a = b then`.
+            .Local if at != id => return .None,
+            .Return | .Local | .ForIn => {
+                let .Some(values) = find_child(tree, node, .Values) else { return .None }
+                alone = values.child_count == 1
+                at = children_of(tree, values)[0]
+            }
+            .Assign => {
+                let targets = first_child(tree, node)
+                let values = last_child(tree, node)
+                if targets.child_count != 1 || values.child_count != 1 {
+                    return .None
+                }
+                let target = first_child(tree, targets)
+                let base = if target.kind == .Member { first_child(tree, target) } else { target }
+                at = children_of(tree, targets)[0]
+                if base.kind == .Name && base.first != use {
+                    let reference = reference_at(resolution, base.first)?
+                    let fixed = if reference.target is .Bound(binding) {
+                        target.kind == .Member && !facts[binding.raw.to_u64()].written
+                    } else {
+                        target.kind == .Name
+                    }
+                    if !fixed {
+                        return .None
+                    }
+                    at = children_of(tree, values)[0]
+                }
+            }
+            _ => return .None,
+        }
+        around = node.kind
+    }
+}
+
+/// Whether the expression `id` calls something, outside the functions in it.
+priv fn calls_something(tree: Tree, id: u32) -> bool {
+    let first = tree.nodes[id.to_u64()].first
+    let at = id.to_u64() + 1
+    while at > 0 && tree.nodes[at - 1].first >= first {
+        at -= 1
+        let node = tree.nodes[at]
+        if node.kind == .Call {
+            return true
+        }
+        if node.kind == .FunctionBody {
+            while tree.nodes[at - 1].first >= node.first {
+                at -= 1
+            }
+        }
+    }
+    false
+}
+
+/// Whether one of the `blockers` of the function is between two tokens.
+priv fn is_blocked(f: Regrouper, after: u32, end: u32) -> bool {
+    let at = f.blockers.len()
+    while at > f.scopes[f.scopes.len() - 1].blockers {
+        at -= 1
+        if f.blockers[at] > after {
+            return f.blockers[at] < end
+        }
+    }
+    false
+}
+
+/// Does what `changes` say to the tokens, but for their order.
+priv fn apply_regrouping(file: ParsedFile, mut edits: Vec<TokenEdit>, made: Rewrites, changes: [Regrouping]) {
+    let tree = file.tree
+    let starts = placed_values(changes)
+    for change in changes {
+        let node = tree.nodes[change.node.to_u64()]
+        let other = tree.nodes[change.other.to_u64()]
+        match change.kind {
+            .Once => {
+                drop_code(file, mut edits, node.first, change.start)
+                if change.wrapped {
+                    edits[written_start(starts, change.start).to_u64()].before = '('
+                    edits[change.use.to_u64()] = TokenEdit { name: CLOSE, before: MARKED }
+                } else {
+                    edits[change.use.to_u64()].dropped = true
+                }
+            }
+        }
+    }
+}
+
+/// Which tokens go elsewhere for `changes`.
+priv fn moves_of(file: ParsedFile, edits: [TokenEdit], made: Rewrites, changes: [Regrouping]) -> Vec<Move> {
+    let tree = file.tree
+    let starts = placed_values(changes)
+    let moves: Vec<Move> = []
+    for change in changes {
+        let other = tree.nodes[change.other.to_u64()]
+        if change.kind == .Once && other.first != change.use {
+            moves.push(Move { first: other.first, end: change.use, to: written_start(starts, change.start) })
+        }
+    }
+    moves
+}
+
+/// Where the values start that are in place of a variable, by the token of that.
+priv fn placed_values(changes: [Regrouping]) -> Vec<(u32, u32)> {
+    let starts: Vec<(u32, u32)> = []
+    for change in changes {
+        if change.kind == .Once {
+            starts.push((change.use, change.start))
+        }
+    }
+    starts.sort_by({ a, b => a.0.cmp(b.0) })
+    starts
+}
+
+/// The token that is first where a variable was at `token`, if a value took its place.
+priv fn written_start(starts: [(u32, u32)], token: u32) -> u32 {
+    let at = token
+    loop {
+        let i = std.slice.partition_point(starts, { entry => entry.0 < at })
+        if i == starts.len() || starts[i].0 != at {
+            return at
+        }
+        at = starts[i].1
+    }
+}
+
+/// The order of `count` tokens after `moves`.
+priv fn token_order(moves: [Move], count: u32) -> Vec<WrittenSpan> {
+    let by_target: Vec<(u32, u32)> = []
+    let by_start: Vec<(u32, u32)> = []
+    for i in 0..moves.len() {
+        by_target.push((moves[i].to, i.to_u32()))
+        by_start.push((moves[i].first, moves[i].end))
+    }
+    by_target.sort_by({ a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    by_start.sort_by({ a, b => a.0.cmp(b.0) })
+    let out: Vec<WrittenSpan> = []
+    push_order(mut out, moves, by_target, by_start, 0, count)
+    out
+}
+
+/// Adds the tokens from `first` to `end`, with what goes between them and without what goes elsewhere.
+priv fn push_order(mut out: Vec<WrittenSpan>, moves: [Move], by_target: [(u32, u32)], by_start: [(u32, u32)], first: u32, end: u32) {
+    let at = first
+    let target = std.slice.partition_point(by_target, { entry => entry.0 < first })
+    let start = std.slice.partition_point(by_start, { entry => entry.0 < first })
+    // What starts here is what this call is about.
+    while start < by_start.len() && by_start[start].0 == first && first != 0 {
+        start += 1
+    }
+    while at < end {
+        if start < by_start.len() && by_start[start].0 == at {
+            at = by_start[start].1
+            start += 1
+            while target < by_target.len() && by_target[target].0 < at {
+                target += 1
+            }
+            continue
+        }
+        while target < by_target.len() && by_target[target].0 == at {
+            let moved = moves[by_target[target].1.to_u64()]
+            push_order(mut out, moves, by_target, by_start, moved.first, moved.end)
+            target += 1
+        }
+        let next = end
+        if target < by_target.len() {
+            next = std.num.min(next, by_target[target].0)
+        }
+        if start < by_start.len() {
+            next = std.num.min(next, by_start[start].0)
+        }
+        out.push(WrittenSpan { first: at, end: next })
+        at = next
+    }
+}
+
+/// The first token that is written and no comment.
+priv fn first_written(file: ParsedFile, edits: [TokenEdit], regrouped: Regrouped) -> u32 {
+    for span in regrouped.order {
+        let at = kept_from(file, edits, span.first)
+        if at < span.end {
+            return at
+        }
+    }
+    file.tokens.len().to_u32() - 1
+}

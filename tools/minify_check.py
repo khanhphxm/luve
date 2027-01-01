@@ -10,7 +10,8 @@ the result at -O1, and with --keep-types at -O2, but for:
   a faster spelling           `t["a"]` and `(f)(x)` keep Luau from using what it knows of globals, and `{["a"] = 1}`
                               from copying a template. So there the result may have other instructions of these
                               kinds, but never more of them
-  without --keep-types        what types tell the compiler: the notes on registers, the sizes of new tables, and
+  without --keep-types        statements that are put together, as long as no more instructions come of it, and what
+                              types tell the compiler: the notes on registers, the sizes of new tables, and
                               the order of a constant and a number in + and *
 
 Then N random programs with casts, several values, constants, literals, parentheses and branches run before and
@@ -66,12 +67,12 @@ FASTER = {b'GETTABLEKS', b'GETIMPORT', b'SETTABLEKS', b'LOADK', b'LOADN', b'LOAD
           b'FASTCALL', b'FASTCALL1', b'FASTCALL2', b'FASTCALL2K', b'FASTCALL3', b'FASTPCALL', b'CALL', b'CALLFB'}
 
 
-def is_faster(before, after):
-    """Whether there are more instructions only of the kinds in FASTER, and no more in all."""
+def is_faster(before, after, kinds=FASTER):
+    """Whether there are more instructions only of these kinds, or of any, and no more in all."""
     old, new = (collections.Counter(INSTRUCTION.findall(NOTES.sub(b'', listing))) for listing in (before, after))
     changed = {name for name in new if new[name] > old[name]}
     skipped = sum(new[name] - old[name] for name in changed if name.startswith(b'FAST'))
-    return changed <= FASTER and new.total() - skipped <= old.total()
+    return (kinds is None or changed <= kinds) and new.total() - skipped <= old.total()
 
 
 def check_file(luve, path, scratch):
@@ -95,13 +96,16 @@ def check_file(luve, path, scratch):
             if not options:
                 before, after = without_type_hints(before), without_type_hints(after)
             if before != after:
-                if not is_faster(before, after):
+                if not is_faster(before, after, FASTER if options else None):
                     return f'DIFFERENT {options} {level}'
                 faster = True
         if bytecode(out, '-O0') is None and bytecode(path, '-O0') is not None:
             return f'BROKEN {options} -O0'
         again = run(luve, 'minify', *options, '-o', out + '.again', out)
-        if again.returncode or not filecmp.cmp(out, out + '.again', shallow=False):
+        # What one rule leaves can be something for another, but with types no such rule is there.
+        if again.returncode or os.path.getsize(out + '.again') > os.path.getsize(out):
+            return f'LONGER {options} by minifying it again'
+        if options and not filecmp.cmp(out, out + '.again', shallow=False):
             return f'CHANGED {options} by minifying it again'
         os.remove(out)
         os.remove(out + '.again')
