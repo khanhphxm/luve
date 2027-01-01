@@ -35,6 +35,8 @@ priv struct TypedWorkspace {
     /// What the last report of an open document with syntax errors inferred from the rest of it. Only such a report
     /// may use this.
     recovered: Option<HoverCache> = .None,
+    /// The inference that a report left when it stopped.
+    begun: Option<BegunTypes> = .None,
 }
 
 /// The first request whose modules must stay.
@@ -207,10 +209,9 @@ priv fn active_types(
     documents: std.SecureMap<str, Document>,
     document: Document,
     uri: str,
-    check: bool = false,
 ) -> view LocalTypes from { cache } needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
     let settings = type_settings(mut typed, mut maps, roots, documents, document, uri)
-    solved_types(mut cache, mut typed, mut maps, roots, documents, document, uri, move settings, check)
+    solved_types(mut cache, mut typed, mut maps, roots, documents, document, uri, move settings)
 }
 
 /// Starts a new request for the types of `document`.
@@ -235,8 +236,7 @@ priv fn type_settings(
 }
 
 /// Recheck import resolution even on a type cache hit. An edit to a path alias or to a
-/// sourcemap can redirect a call without changing the text of either file. With `check`, `run_checks`
-/// can find the problems of the document next.
+/// sourcemap can redirect a call without changing the text of either file.
 priv fn solved_types(
     mut cache: Option<HoverCache>,
     mut typed: TypedWorkspace,
@@ -246,8 +246,28 @@ priv fn solved_types(
     document: Document,
     uri: str,
     move settings: TypeSettings,
-    check: bool = false,
 ) -> view LocalTypes from { cache } needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    let _ = solve_until(mut cache, mut typed, mut maps, roots, documents, document, uri, move settings, false, { => false })
+    let .Some(current) = cache else { assert false }
+    current.types
+}
+
+/// Does what `solved_types` does until `stop` holds, and returns whether it is done. If not, `cache` has nothing
+/// of use, but the next time goes on from there. With `check`, `run_checks` can find the problems of the
+/// document next.
+priv fn solve_until(
+    mut cache: Option<HoverCache>,
+    mut typed: TypedWorkspace,
+    mut maps: MapCache,
+    roots: [str],
+    documents: std.SecureMap<str, Document>,
+    document: Document,
+    uri: str,
+    move settings: TypeSettings,
+    check: bool,
+    stop: () -> bool,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
+    typed.unfinished = false
     let profile = settings.profile
     let mode = settings.mode
     let started: Option<LocalTypes> = .None
@@ -261,11 +281,12 @@ priv fn solved_types(
         let current = active.profile == profile && active.types.mode == mode && (!check || active.checked || active.unchecked.is_some())
         if current && active.sites.is_empty() {
             hold_interfaces(mut typed, documents, uri)
-            return active.types
+            return true
         }
-        dependencies = resolve_inputs(mut typed, mut maps, roots, documents, uri, active.sites, mut faults)
+        dependencies = resolve_inputs(mut typed, mut maps, roots, documents, uri, active.sites, mut faults, stop)
+        if typed.unfinished { return false }
         inputs = input_generations(typed, dependencies)
-        if current && active.inputs == inputs && active.types.faults == faults { return active.types }
+        if current && active.inputs == inputs && active.types.faults == faults { return true }
         let .Some(previous) = std.mem.take(mut cache) else { assert false }
         sites = move previous.sites
     } else {
@@ -274,14 +295,73 @@ priv fn solved_types(
         }
         cache = .None
         sites = typed_sites(document)
-        dependencies = resolve_inputs(mut typed, mut maps, roots, documents, uri, sites, mut faults)
+        dependencies = resolve_inputs(mut typed, mut maps, roots, documents, uri, sites, mut faults, stop)
+        if typed.unfinished { return false }
         inputs = input_generations(typed, dependencies)
     }
     let found = DocumentInputs { settings, sites, dependencies, inputs, faults }
+    let begun = take_begun(mut typed, maps, document, uri, found) ?? begin_document(mut typed, maps, document, uri, move found, move started)
+    if !advance_types(mut begun.solving, document, stop) {
+        typed.begun = .Some(move begun)
+        typed.unfinished = true
+        return false
+    }
+    let BegunTypes { version, sites, inputs, settings: found_settings, solving, .. } = move begun
+    let (types, unchecked) = readable_types(document, move solving.facts)
+    cache = .Some(HoverCache {
+        uri: uri.clone(),
+        version,
+        types,
+        unchecked: .Some(move unchecked),
+        sites,
+        inputs,
+        profile: found_settings.profile,
+        globals: move found_settings.globals,
+    })
+    true
+}
+
+/// The inference of one version of a document, and all that it rests on. Its faults and its mode are in `solving`.
+priv struct BegunTypes {
+    uri: str,
+    version: i32,
+    /// Whether it is of the text as it is, which has syntax errors, and not of what is left without them.
+    damaged: bool,
+    settings: TypeSettings,
+    sites: Vec<ImportSite>,
+    inputs: Vec<u64>,
+    /// `MapCache.revision`.
+    maps: u64,
+    solving: Solving,
+}
+
+/// The inference that a report of the same document began, if it rests on the same as `found`.
+priv fn take_begun(mut typed: TypedWorkspace, maps: MapCache, document: Document, uri: str, found: DocumentInputs) -> Option<BegunTypes> {
+    let begun = std.mem.take(mut typed.begun)?
+    let solving: view Solving = begun.solving
+    let same = begun.uri == uri && begun.version == document.version && begun.damaged == !document.tree.errors.is_empty()
+        && begun.maps == maps.revision && begun.settings.profile == found.settings.profile
+        && begun.settings.mode == found.settings.mode && begun.settings.globals == found.settings.globals
+        && begun.inputs == found.inputs && solving.facts.types.faults == found.faults
+    if same { .Some(move begun) } else { .None }
+}
+
+priv fn begin_document(
+    mut typed: TypedWorkspace, maps: MapCache, document: Document, uri: str, move found: DocumentInputs, move started: Option<LocalTypes>,
+) -> BegunTypes {
     typed.inferences += 1
-    cache = .Some(infer_document(typed, maps, document, uri, move found, move started, false))
-    let .Some(current) = cache else { assert false }
-    current.types
+    let types = input_arena(typed, maps, document, mut found, move started)
+    let DocumentInputs { settings, sites, inputs, .. } = move found
+    BegunTypes {
+        uri: uri.clone(),
+        version: document.version,
+        damaged: !document.tree.errors.is_empty(),
+        settings,
+        sites,
+        inputs,
+        maps: maps.revision,
+        solving: begin_types(document, move types, false),
+    }
 }
 
 /// All that the types of a document depend on beside its text. The modules are in the workspace, solved.
@@ -306,28 +386,30 @@ priv fn document_inputs(
     found
 }
 
-/// The types of `document`. Changes nothing that is shared, so several threads can do this for the
-/// documents of requests that `typed` has not let go of. `started` is what `declared_environment` gives, if it
-/// is there already. With `check` it has the problems, but then no reader may use the types, see
-/// `infer_unchecked`. Without it, `run_checks` adds the problems.
-priv fn infer_document(
-    typed: TypedWorkspace, maps: MapCache, document: Document, uri: str, move found: DocumentInputs, move started: Option<LocalTypes>,
-    check: bool,
-) -> HoverCache {
-    let DocumentInputs { settings, sites, dependencies, inputs, faults } = move found
-    let types = started ?? declared_environment(typed, maps, document, settings)
+/// What inference starts from. `started` is what `declared_environment` gives, if it is there already. Takes the
+/// faults of `found`.
+priv fn input_arena(
+    typed: TypedWorkspace, maps: MapCache, document: Document, mut found: DocumentInputs, move started: Option<LocalTypes>,
+) -> LocalTypes {
+    let types = started ?? declared_environment(typed, maps, document, found.settings)
     types.receivers.clear()
-    types.mode = settings.mode
-    types.faults = move faults
-    install_inputs(mut types, document, typed, sites, dependencies)
+    types.mode = found.settings.mode
+    types.faults = std.mem.take(mut found.faults)
+    install_inputs(mut types, document, typed, found.sites, found.dependencies)
     place_imports(mut types, document, maps)
-    let (inferred, unchecked) = infer_document_types(document, move types, check)
+    types
+}
+
+/// The types of `document` with its problems, for a report and no reader, see `infer_unchecked`. Changes nothing
+/// that is shared, so several threads can do this for the documents of requests that `typed` has not let go of.
+priv fn infer_document(typed: TypedWorkspace, maps: MapCache, document: Document, uri: str, move found: DocumentInputs) -> HoverCache {
+    let types = input_arena(typed, maps, document, mut found, .None)
+    let DocumentInputs { settings, sites, inputs, .. } = move found
     HoverCache {
         uri: uri.clone(),
         version: document.version,
-        types: move inferred,
-        unchecked: move unchecked,
-        checked: check,
+        types: infer_checked(document, move types),
+        checked: true,
         sites,
         inputs,
         profile: settings.profile,
@@ -485,7 +567,7 @@ priv fn linked_host(mut store: TypeStore, hosts: [HostName], at: u32) -> TypeId 
 }
 
 /// The module behind each of `sites` in the document `uri`, solved with everything that it needs.
-/// Replaces `faults` with what is wrong with those imports.
+/// Replaces `faults` with what is wrong with those imports. `stop` is as in `resolve_until`.
 priv fn resolve_inputs(
     mut typed: TypedWorkspace,
     mut maps: MapCache,
@@ -494,17 +576,19 @@ priv fn resolve_inputs(
     uri: str,
     sites: [ImportSite],
     mut faults: Vec<ModuleFault>,
+    stop: () -> bool,
 ) -> Vec<Option<u32>> needs { std.sys.Random, std.sys.Fs, ConfigFiles } {
     // Only an open document is asked about again and again.
     if sites.is_empty() || documents.index_of_str_opt(uri).is_none() {
-        return resolve_until(mut typed, mut maps, roots, documents, uri, sites, mut faults, { => false })
+        return resolve_until(mut typed, mut maps, roots, documents, uri, sites, mut faults, stop)
     }
     hold_interfaces(mut typed, documents, uri)
     if recall_imports(mut typed, maps, documents, uri, sites, mut faults) is .Some(known) { return known }
     typed.kept = .None
     let mark = mark_inputs()
-    let dependencies = resolve_until(mut typed, mut maps, roots, documents, uri, sites, mut faults, { => false })
+    let dependencies = resolve_until(mut typed, mut maps, roots, documents, uri, sites, mut faults, stop)
     let seen = seen_since(mark)
+    if typed.unfinished { return [] }
     typed.kept = .Some(KeptImports {
         uri: uri.clone(),
         sites: [site.clone() for site in sites],
