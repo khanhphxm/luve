@@ -16,6 +16,13 @@ priv fn print_result(bytes: [u8]) needs { std.sys.Stdio } fails { CommandError }
     }
 }
 
+/// Prints code that is made as small as it can be, so it may lack a last line break. A pipe gets just that, but
+/// on a terminal the prompt would follow it on the same line.
+priv fn print_code(bytes: [u8]) needs { std.sys.Stdio } fails { CommandError } {
+    print_result(bytes)?
+    if !bytes.ends_with(b"\n") && std.sys.Stdio.is_tty(1) { print_result("\n")? }
+}
+
 /// Shows why a command could not be carried out, and gives its exit status.
 priv fn report_command_error(error: CommandError) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("luve: ${error.message}")
@@ -64,7 +71,7 @@ priv fn replace_files(replacements: [FileReplacement])
     let next: u64 = 0
     for outcome in move outcomes {
         match outcome {
-            .Some(.Ok(_)) => replaced.push(replacements[next].file.path.clone()),
+            .Some(.Ok(_)) => replaced.push(replacements[next].file.name.clone()),
             .Some(.Err(CommandError { message })) => failures.push(message),
             .None => {},
         }
@@ -94,7 +101,7 @@ priv fn replace_file(change: FileReplacement, files: u64, bytes: u64)
     }
     // Not before the rename has ended: the system deletes the old file when it is closed.
     defer std.sys.Fs.close_quiet(move old)
-    let staged = stage_replacement(change.file.path, change.file.stat, change.bytes)?
+    let staged = stage_replacement(change.file.name, change.file.path, change.file.stat, change.bytes)?
     // Another program may have saved the file since. Only the rename is left after this.
     require_unchanged(old, change.file) catch {
         CommandError { message } => {
@@ -102,12 +109,11 @@ priv fn replace_file(change: FileReplacement, files: u64, bytes: u64)
             fail CommandError { message }
         },
     }
-    publish_replacement(move staged, change.file.path)?
+    publish_replacement(move staged, change.file.name)?
 }
 
 /// Writes the new text, which is not shorter, over the old in the open file.
 priv fn overwrite_file(move fd: std.os.Fd, change: FileReplacement) needs { std.sys.Fs } fails { CommandError } {
-    let path = change.file.path
     require_unchanged(fd, change.file) catch {
         CommandError { message } => {
             std.sys.Fs.close_quiet(move fd)
@@ -119,9 +125,9 @@ priv fn overwrite_file(move fd: std.os.Fd, change: FileReplacement) needs { std.
             let restored = restore_text(fd, change.file.text.bytes)
             std.sys.Fs.close_quiet(move fd)
             if !restored {
-                fail command_error(path, "${kind.message()}; its old text could not be put back, so it is damaged")
+                fail command_error(change.file.name, "${kind.message()}; its old text could not be put back, so it is damaged")
             }
-            fail command_error(path, kind.message())
+            fail command_error(change.file.name, kind.message())
         },
     }
     let kept = try cut_longer_save(fd, change.bytes)
@@ -131,11 +137,11 @@ priv fn overwrite_file(move fd: std.os.Fd, change: FileReplacement) needs { std.
         let is_replaced = kept?
         closed?
         if !is_replaced {
-            fail changed_meanwhile(path)
+            fail changed_meanwhile(change.file.name)
         }
     } catch {
         std.sys.IoError { kind, .. } => {
-            fail command_error(path, "${kind.message()}, after its new text was written, so it may be damaged")
+            fail command_error(change.file.name, "${kind.message()}, after its new text was written, so it may be damaged")
         },
         CommandError { message } => fail CommandError { message },
     }
@@ -201,11 +207,11 @@ priv fn open_again(change: FileReplacement) -> std.os.Fd needs { std.sys.Fs } fa
         let fd = std.sys.Fs.open(file.path, .ReadWriteNoFollow)?
         errdefer std.sys.Fs.close_quiet(move fd)
         if std.sys.Fs.stat_fd(fd)?.file_id() != file.stat.file_id() {
-            fail changed_meanwhile(file.path)
+            fail changed_meanwhile(file.name)
         }
         move fd
     } catch {
-        std.sys.IoError { kind, .. } => fail command_error(file.path, kind.message()),
+        std.sys.IoError { kind, .. } => fail command_error(file.name, kind.message()),
         CommandError { message } => fail CommandError { message },
     }
 }
@@ -217,10 +223,10 @@ priv fn require_unchanged(fd: std.os.Fd, file: SourceFile) needs { std.sys.Fs } 
         let stat = std.sys.Fs.lstat(file.path)?
         let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_COMMAND_SOURCE_BYTES + 1)?
         if !is_same_file(file.stat, stat) || !std.bytes.eq(bytes, file.text.bytes) {
-            fail changed_meanwhile(file.path)
+            fail changed_meanwhile(file.name)
         }
     } catch {
-        std.sys.IoError { kind, .. } => fail command_error(file.path, kind.message()),
+        std.sys.IoError { kind, .. } => fail command_error(file.name, kind.message()),
         CommandError { message } => fail CommandError { message },
     }
 }
@@ -230,65 +236,72 @@ priv fn is_same_file(before: std.sys.Stat, now: std.sys.Stat) -> bool {
     now.kind == .File && now.file_id() == before.file_id() && now.nlink == 1 && now.mode == before.mode
 }
 
-priv fn changed_meanwhile(path: str) -> CommandError {
-    command_error(path, "changed while the command ran, so it is not replaced")
+priv fn changed_meanwhile(name: str) -> CommandError {
+    command_error(name, "changed while the command ran, so it is not replaced")
 }
 
 /// Where the result of a command goes, once it is known that it can.
 priv enum OutputPlan {
     Stdout,
-    /// The path at which nothing was.
-    Create(str),
-    /// The path of a file, the file, and a digest of its text.
-    Replace(str, std.sys.Stat, [u8; 32]),
+    /// Nothing was there.
+    Create(OutputPlace),
+    /// The file that is there, and a digest of its text.
+    Replace(OutputPlace, std.sys.Stat, [u8; 32]),
 }
 
-/// Checks `output`, relative to `cwd`. Nothing is created or changed. Must come before any input is
-/// read: an input that another program replaces in between is then noticed, and not taken for a file
-/// that has nothing to do with the command.
-priv fn plan_output(cwd: str, output: OutputOperand) -> OutputPlan
+priv struct OutputPlace {
+    /// What the user calls it.
+    name: str,
+    path: str,
+}
+
+/// Checks `output`, relative to `cwd`, which errors call `shown` if that is not empty. Nothing is created
+/// or changed. Must come before any input is read: an input that another program replaces in between is
+/// then noticed, and not taken for a file that has nothing to do with the command.
+priv fn plan_output(cwd: str, output: OutputOperand, shown: str = "") -> OutputPlan
     needs { std.sys.Fs }
     fails { CommandError }
 {
     let .File(path) = output else { return .Stdout }
+    let name = if shown.is_empty() { path } else { shown }
     let full = if path.starts_with("/") { path.clone() } else { std.path.join(cwd, path) }
     let destination = try {
-        let name = std.path.file_name(full)?
+        let last = std.path.file_name(full)?
         if path.ends_with("/") {
-            fail command_error(path, "is a directory")
+            fail command_error(name, "is a directory")
         }
         let directory = std.sys.Fs.resolve(std.path.parent(full)?)?
         if std.sys.Fs.lstat(directory)?.kind != .Dir {
-            fail command_error(path, "is not in a directory")
+            fail command_error(name, "is not in a directory")
         }
-        std.path.join(directory, name)
+        std.path.join(directory, last)
     } catch {
-        std.sys.IoError { kind, .. } => fail command_error(path, "its directory: ${kind.message()}"),
-        std.NotFound { .. } => fail command_error(path, "is a directory"),
+        std.sys.IoError { kind, .. } => fail command_error(name, "its directory: ${kind.message()}"),
+        std.NotFound { .. } => fail command_error(name, "is a directory"),
         CommandError { message } => fail CommandError { message },
     }
     try {
         let entry = std.sys.Fs.lstat(destination)?
         match entry.kind {
             .File => {},
-            .Dir => fail command_error(path, "is a directory"),
-            .Symlink => fail command_error(path, "is a symbolic link; name the file it leads to"),
-            .Other => fail command_error(path, "is not a regular file"),
+            .Dir => fail command_error(name, "is a directory"),
+            .Symlink => fail command_error(name, "is a symbolic link; name the file it leads to"),
+            .Other => fail command_error(name, "is not a regular file"),
         }
         // Opening it changes nothing, but fails if it is read-only.
         let fd = std.sys.Fs.open(destination, .ReadWriteNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
         let stat = std.sys.Fs.stat_fd(fd)?
         if stat.file_id().is_none() {
-            fail command_error(path, "cannot be told apart from other files")
+            fail command_error(name, "cannot be told apart from other files")
         }
         if !is_same_file(entry, stat) {
-            fail command_error(path, "has several hard links, so it is not replaced")
+            fail command_error(name, "has several hard links, so it is not replaced")
         }
-        .Replace(destination, stat, digest_of(fd)?)
+        .Replace(OutputPlace { name: name.clone(), path: destination.clone() }, stat, digest_of(fd)?)
     } catch {
         std.sys.IoError { kind, .. } => {
-            if kind == .NotFound { .Create(destination) } else { fail command_error(path, kind.message()) }
+            if kind == .NotFound { .Create(OutputPlace { name: name.clone(), path: destination.clone() }) } else { fail command_error(name, kind.message()) }
         },
         CommandError { message } => fail CommandError { message },
     }
@@ -301,47 +314,47 @@ priv fn write_output(plan: OutputPlan, inputs: [Option<std.sys.FileId>], bytes: 
     fails { CommandError }
 {
     match plan {
-        .Stdout => print_result(bytes)?,
-        .Create(path) => create_new(path, bytes) catch {
+        .Stdout => print_code(bytes)?,
+        .Create(OutputPlace { name, path }) => create_new(path, bytes) catch {
             std.sys.IoError { kind, .. } => {
                 if kind == .Exists {
-                    fail changed_meanwhile(path)
+                    fail changed_meanwhile(name)
                 }
-                fail command_error(path, kind.message())
+                fail command_error(name, kind.message())
             },
         },
-        .Replace(path, stat, digest) => {
+        .Replace(OutputPlace { name, path }, stat, digest) => {
             if inputs.any({ id => id == stat.file_id() }) {
-                fail command_error(path, "is also an input, and inputs are never changed")
+                fail command_error(name, "is also an input, and inputs are never changed")
             }
-            let staged = stage_replacement(path, stat, bytes)?
+            let staged = stage_replacement(name, path, stat, bytes)?
             try {
                 // Flushed here and not when it is published, as what another program saves between the
                 // last check and the rename is lost, and flushing a large result takes a while.
-                flush_replacement(staged, path)?
-                require_untouched(path, stat, digest)?
+                flush_replacement(staged, name)?
+                require_untouched(name, path, stat, digest)?
             } catch {
                 CommandError { message } => {
                     staged.abort()
                     fail CommandError { message }
                 },
             }
-            publish_replacement(move staged, path)?
+            publish_replacement(move staged, name)?
         },
     }
 }
 
 /// Fails unless the file at `path` is still `before`, and was not written to.
-priv fn require_untouched(path: str, before: std.sys.Stat, digest: [u8; 32]) needs { std.sys.Fs } fails { CommandError } {
+priv fn require_untouched(name: str, path: str, before: std.sys.Stat, digest: [u8; 32]) needs { std.sys.Fs } fails { CommandError } {
     try {
         let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
         // The times alone do not tell: Linux takes them from a clock that stands still for milliseconds.
         if digest_of(fd)? != digest || std.sys.Fs.lstat(path)? != before {
-            fail changed_meanwhile(path)
+            fail changed_meanwhile(name)
         }
     } catch {
-        std.sys.IoError { kind, .. } => fail command_error(path, kind.message()),
+        std.sys.IoError { kind, .. } => fail command_error(name, kind.message()),
         CommandError { message } => fail CommandError { message },
     }
 }
@@ -359,20 +372,20 @@ priv fn owner_and_group(stat: std.sys.CStat) -> (u32, u32) {
     (std.sys.stat_uid(stat), std.sys.stat_gid(stat))
 }
 
-/// Writes `bytes` next to the file at `path`, with the permissions in `stat`, for `publish_replacement`.
+/// Writes `bytes` next to the file at `path`, which the user calls `name`, with the permissions in `stat`, for `publish_replacement`.
 /// Its owner and group cannot be set, so this fails if with those it gets, other people could use it.
-priv fn stage_replacement(path: str, stat: std.sys.Stat, bytes: [u8]) -> std.sys.AtomicFile
+priv fn stage_replacement(name: str, path: str, stat: std.sys.Stat, bytes: [u8]) -> std.sys.AtomicFile
     needs { std.sys.Fs, std.os.Libc }
     fails { CommandError }
 {
     let mode = stat.mode.to_u32() & 0o777
     let staged = std.sys.AtomicFile.create(path, mode) catch {
-        std.sys.IoError { kind, .. } => fail command_error(path, kind.message()),
+        std.sys.IoError { kind, .. } => fail command_error(name, kind.message()),
     }
     try {
         let made = staged.borrow_fd().fstat()?
         if !keeps_access(mode, owner_and_group(std.os.lstat(path)?), owner_and_group(made)) {
-            fail command_error(path, "its owner or group would change, so it is not replaced")
+            fail command_error(name, "its owner or group would change, so it is not replaced")
         }
         staged.write_all(bytes)?
         // The umask may have taken bits away.
@@ -382,11 +395,11 @@ priv fn stage_replacement(path: str, stat: std.sys.Stat, bytes: [u8]) -> std.sys
     } catch {
         std.sys.IoError { kind, .. } => {
             staged.abort()
-            fail command_error(path, kind.message())
+            fail command_error(name, kind.message())
         },
         std.os.Errno { .. } => {
             staged.abort()
-            fail command_error(path, "its permissions could not be kept")
+            fail command_error(name, "its permissions could not be kept")
         },
         CommandError { message } => {
             staged.abort()
@@ -397,17 +410,17 @@ priv fn stage_replacement(path: str, stat: std.sys.Stat, bytes: [u8]) -> std.sys
 }
 
 /// Waits until what was staged for `path` is on the disk before anything that is written later.
-priv fn flush_replacement(staged: std.sys.AtomicFile, path: str) needs { std.sys.Fs } fails { CommandError } {
+priv fn flush_replacement(staged: std.sys.AtomicFile, name: str) needs { std.sys.Fs } fails { CommandError } {
     let fd = std.os.from_raw(staged.borrow_fd().raw_fd())
     let flushed = try std.sys.Fs.sync(fd, .Ordered)
     let _ = std.os.into_raw(move fd)
     if flushed is .Err(std.sys.IoError { kind, .. }) {
-        fail command_error(path, kind.message())
+        fail command_error(name, kind.message())
     }
 }
 
-priv fn publish_replacement(move staged: std.sys.AtomicFile, path: str) needs { std.sys.Fs } fails { CommandError } {
+priv fn publish_replacement(move staged: std.sys.AtomicFile, name: str) needs { std.sys.Fs } fails { CommandError } {
     staged.commit() catch {
-        std.sys.IoError { kind, .. } => fail command_error(path, kind.message()),
+        std.sys.IoError { kind, .. } => fail command_error(name, kind.message()),
     }
 }

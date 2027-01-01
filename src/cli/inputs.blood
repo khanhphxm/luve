@@ -8,6 +8,9 @@ priv const MAX_REPLACED_BYTES: u64 = 134_217_728
 /// How many files a thread finds at a time. They are likely to be in the same few directories.
 priv const LOCATED_TOGETHER: u64 = 64
 
+/// What is wrong with a file that a command was given.
+priv const NO_SOURCE: str = "not a .luau or .lua file"
+
 /// Why a command could not be carried out, as it is shown.
 priv struct CommandError {
     message: str,
@@ -26,6 +29,8 @@ priv struct SourceText {
 
 /// A regular file as it was when it was read.
 priv struct SourceFile {
+    /// What the user calls it.
+    name: str,
     /// Absolute, and without links.
     path: str,
     stat: std.sys.Stat,
@@ -41,14 +46,24 @@ priv struct ProjectSelection {
     base: str,
 }
 
+/// Where a command that needs no project runs, and what its files belong to.
+priv struct FormatPlace {
+    cwd: str,
+    /// Lists name files from here. Absolute and without links, as `root` is.
+    base: str,
+    /// The project that all files must be in. Without it, each belongs to the one that its settings make.
+    root: Option<str>,
+    home: str,
+}
+
 /// What `luve format` was given, as far as it could be found.
 priv struct FormatSelection {
     /// The files named one by one, in that order.
     files: Vec<NamedFile>,
     /// Where to look for more. `paths` is never empty.
     searches: Vec<ProjectSelection>,
-    /// Why there is no more. An error in one of `files` comes before it.
-    refusal: Option<CommandError>,
+    /// What is wrong with the others.
+    refusals: Vec<CommandError>,
 }
 
 priv struct LocatedPath {
@@ -94,10 +109,29 @@ priv fn select_in_project(cwd: str, root: Option<str>, paths: [str], home: str =
         if located.path != directory.path && !is_below(located.path, directory.path) {
             fail command_error(path, "is outside the project directory ${directory.path}")
         }
+        if located.stat.kind == .File && !source_file_name(located.path) { fail command_error(path, NO_SOURCE) }
         add_root(mut selected, located.path)
     }
     if selected.is_empty() && base != directory.path { selected.push(base.clone()) }
     ProjectSelection { root: directory.path, paths: selected, base }
+}
+
+priv fn format_place(cwd: str, root: Option<str>, home: str) -> FormatPlace needs { std.sys.Fs } fails { CommandError } {
+    let named = root ?? "."
+    let LocatedPath { path: base, stat } = locate_operand(cwd, named)?
+    if stat.kind != .Dir { fail command_error(named, "is not a directory") }
+    FormatPlace { cwd: cwd.clone(), root: if root.is_some() { .Some(base.clone()) } else { .None }, base, home: home.clone() }
+}
+
+/// The project that what is in `directory` belongs to.
+priv fn project_around(place: FormatPlace, directory: str) -> str needs { std.sys.Fs } {
+    place.root.clone() ?? project_directory(directory, place.home)
+}
+
+/// Fails if the file or directory at `path`, which the user calls `name`, is not in the project that was named.
+priv fn require_inside(place: FormatPlace, name: str, path: str) fails { CommandError } {
+    let .Some(root) = place.root else { return }
+    if path != root && !is_below(path, root) { fail command_error(name, "is outside the project directory $root") }
 }
 
 /// Finds the file or directory at `path`, relative to `cwd`. A link may lead to a directory, but not
@@ -192,10 +226,10 @@ priv fn resolve_directory(mut directories: Map<str, str>, path: str) -> str
     found
 }
 
-/// Finds what `luve format` was given. `paths` are relative to `cwd`, which is absolute, and `base` is
-/// where that is without links. A directory below the project directory is searched as part of it, so that
-/// the project's settings apply, and any other as part of its own project.
-priv fn select_to_format(cwd: str, base: str, paths: [str], home: str = "") -> FormatSelection
+/// Finds what `luve format` was given, up to the first path that is wrong unless it `goes_on`. A directory
+/// below the project directory is searched as part of it, so that the project's settings apply, and any other
+/// as part of its own project.
+priv fn select_to_format(place: FormatPlace, paths: [str], goes_on: bool) -> FormatSelection
     needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks }
 {
     let batches: Vec<Vec<Result<LocatedPath, CommandError>>> = std.tasks.for_n_bounded(
@@ -204,35 +238,39 @@ priv fn select_to_format(cwd: str, base: str, paths: [str], home: str = "") -> F
     ) { batch =>
         let first = batch * LOCATED_TOGETHER
         let directories: Map<str, str> = Map.new()
-        [try locate_near(mut directories, cwd, path) for path in paths[first..std.num.min(first + LOCATED_TOGETHER, paths.len())]]
+        [try locate_near(mut directories, place.cwd, path) for path in paths[first..std.num.min(first + LOCATED_TOGETHER, paths.len())]]
     }
     let located: Vec<Result<LocatedPath, CommandError>> = []
     for batch in move batches {
         located.append_move(move batch)
     }
-    let project = project_directory(base, home)
-    let selection = FormatSelection { files: [], searches: [], refusal: .None }
+    let project = project_around(place, place.base)
+    let selection = FormatSelection { files: [], searches: [], refusals: [] }
     let inside: Vec<str> = []
     let at: u64 = 0
     for result in move located {
-        let LocatedPath { path, stat } = result? catch {
-            CommandError { message } => {
-                selection.refusal = .Some(CommandError { message })
-                break
-            },
-        }
         let name = paths[at].clone()
         at += 1
+        let LocatedPath { path, stat } = try {
+            let found = result?
+            require_inside(place, name, found.path)?
+            found
+        } catch {
+            CommandError { message } => {
+                selection.refusals.push(CommandError { message })
+                if goes_on { continue } else { break }
+            },
+        }
         if stat.kind != .Dir {
             selection.files.push(NamedFile { name, path, stat })
         } else if path == project || is_below(path, project) {
             add_root(mut inside, path)
         } else {
-            selection.searches.push(ProjectSelection { root: project_directory(path, home), paths: [path], base: base.clone() })
+            selection.searches.push(ProjectSelection { root: project_around(place, path), paths: [path], base: place.base.clone() })
         }
     }
     if !inside.is_empty() {
-        selection.searches.push(ProjectSelection { root: project.clone(), paths: inside, base: base.clone() })
+        selection.searches.push(ProjectSelection { root: project.clone(), paths: inside, base: place.base.clone() })
     }
     selection
 }
@@ -241,7 +279,11 @@ priv fn select_to_format(cwd: str, base: str, paths: [str], home: str = "") -> F
 priv struct SourcesFound {
     files: Vec<str>,
     /// How many others are in the directories that were searched.
-    passed_over: u64,
+    passed_over: u64 = 0,
+    /// The links to directories that were not followed.
+    links: Vec<str> = [],
+    /// What is wrong with what else there is.
+    refusals: Vec<CommandError> = [],
 }
 
 /// The Luau files in `searches`. One can be there twice.
@@ -249,7 +291,7 @@ priv fn search_sources_to_format(searches: [ProjectSelection]) -> SourcesFound
     needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, ConfigFiles }
     fails { CommandError }
 {
-    let sources = SourcesFound { files: [], passed_over: 0 }
+    let sources = SourcesFound { files: [] }
     // Otherwise the links in a root would be followed again for each directory.
     let memory = new_project_memory()
     defer std.sync.Shared.release_mutex(move memory)
@@ -261,15 +303,18 @@ priv fn search_sources_to_format(searches: [ProjectSelection]) -> SourcesFound
         } catch {
             AnalysisError { message } => fail CommandError { message },
         }
-        if !found.unread.is_empty() { fail command_error(found.unread[0], "cannot be read") }
+        for entry in found.unread {
+            sources.refusals.push(command_error(visible_text(std.path.relative(search.base, entry.path)), path_reason(entry)))
+        }
         sources.passed_over += found.passed_over
+        sources.links.append_move(std.mem.take(mut found.links))
         sources.files.append_move(std.mem.take(mut found.paths))
     }
     sources
 }
 
-/// The files at `paths`, which a search found, by the names that lists show in `project`.
-priv fn found_files(project: str, paths: [str]) -> Vec<NamedFile>
+/// The files at `paths`, which a search found, by the names that lists show in `base`.
+priv fn found_files(base: str, paths: [str]) -> Vec<NamedFile>
     needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks }
     fails { CommandError }
 {
@@ -279,7 +324,7 @@ priv fn found_files(project: str, paths: [str]) -> Vec<NamedFile>
     let files: Vec<NamedFile> = []
     for found in move stats {
         let path = paths[files.len()].clone()
-        let name: str = listed_path(project, path).to_owned()
+        let name = std.path.relative(base, path)
         let stat = found? catch {
             std.sys.IoError { kind, .. } => fail command_error(name, kind.message()),
         }
@@ -316,7 +361,7 @@ priv fn open_source_file(name: str, path: str) -> SourceFile needs { std.sys.Fs 
     let fd = open_operand(name, path, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
     let (stat, bytes) = read_operand(name, fd)?
-    SourceFile { path: path.clone(), stat, text: split_source_text(name, bytes, stat.file_id())? }
+    SourceFile { name: name.clone(), path: path.clone(), stat, text: split_source_text(name, bytes, stat.file_id())? }
 }
 
 /// Reads the file at `path`, which the user calls `name`, and leaves it open for writing. Changes nothing,
@@ -328,7 +373,7 @@ priv fn open_to_replace(name: str, path: str) -> (SourceFile, std.os.Fd) needs {
     if stat.nlink != 1 {
         fail command_error(name, "has several hard links, so it is not replaced")
     }
-    let file = SourceFile { path: path.clone(), stat, text: split_source_text(name, bytes, stat.file_id())? }
+    let file = SourceFile { name: name.clone(), path: path.clone(), stat, text: split_source_text(name, bytes, stat.file_id())? }
     (file, move fd)
 }
 

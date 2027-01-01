@@ -1,0 +1,231 @@
+namespace luve
+
+priv struct Said {
+    status: u8,
+    out: str,
+    error: str,
+}
+
+/// What `luve` with the words of `line` prints in `cwd`, to a terminal or not.
+priv fn said(cwd: str, line: str, terminal: bool = false) -> Said
+    needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, Volumes, ConfigFiles }
+    fails { std.Malformed }
+{
+    let arguments = [copied_bytes(word) for word in line.split(" ")]
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Scripted(cwd.clone(), []) } {
+        std.sys.Stdio.Capture.set_tty(terminal)
+        let status = try {
+            match parse_invocation(.None, arguments)? {
+                .Format(request) => run_format(cwd, request)?,
+                .Minify(request) => run_minify(cwd, request)?,
+                .Bundle(request) => run_bundle(cwd, request)?,
+                .Lint(request) => run_lint(cwd, request, no_network)?,
+                .Analyze(request) => run_analyze(cwd, request, no_network, "", false)?,
+                .Man(directory) => {
+                    write_manual(cwd, directory)?
+                    0
+                },
+                _ => 99,
+            }
+        } catch {
+            CommandError { message } => report_command_error(CommandError { message }),
+            cli.Usage { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                98
+            },
+        }
+        Said { status, out: std.sys.Stdio.Capture.stdout_text()?, error: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+/// Saves `text` as a file in `directory` whose name has a byte that is not UTF-8.
+priv fn save_unnamed(directory: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.bytes.Bytes.new()
+    path.push_str("$directory/")
+    path.push_byte(0xFF)
+    path.push_str(".luau")
+    std.sys.Fs.write_os(std.path.OsPath.from_owned_bytes(path), std.bytes.of_str(text))?
+}
+
+test "a file whose name is not UTF-8 is reported by every command, and the others are still looked at" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.ProcSys,
+        VolumeSys, Volumes.Host, LinuxFiles, ConfigFiles.Host,
+    } {
+        std.r#test.with_temp_dir("command") { base =>
+            put_text("$base/src/a.luau", "local   x = nope")?
+            put_text("$base/src/deep/b.luau", "local   y = nope")?
+            save_unnamed("$base/src", "")?
+            for line in ["lint src", "analyze src"] {
+                let Said { status, out, .. } = said(base, line)?
+                assert status == 2
+                assert out.contains("src/a.luau:1:") && out.contains("src/deep/b.luau:1:")
+                assert times(out, "[unreadable-file]") == 1 && out.contains("src/\u{FFFD}.luau")
+            }
+            let checked = said(base, "format --check src")?
+            assert checked.status == 2 && checked.out == "src/a.luau\nsrc/deep/b.luau\n"
+            assert checked.error.contains("luve: src/\u{FFFD}.luau: ")
+
+            let refused = said(base, "format --write src")?
+            assert refused.status == 2 && refused.error.contains("src/\u{FFFD}.luau: ")
+            assert std.sys.Fs.read_text("$base/src/a.luau")? == "local   x = nope"
+
+            let minified = said(base, "minify src -o out")?
+            assert minified.status == 2 && minified.error.contains("src/\u{FFFD}.luau: ")
+            assert std.sys.Fs.read_text("$base/out/deep/b.luau")? == "local y=nope"
+
+            put_text("$base/luve.jsonc", r#"{"exclude":["src/?.luau"]}"#)?
+            put_text("$base/src/deep/b.luau", "print(1)\n")?
+            for line in ["lint src", "analyze src", "format --check src"] { assert said(base, line)?.status == 0 }
+        }?
+    }
+}
+
+test "the server finds what is beside a file whose name is not UTF-8, and says what it goes without" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.os.Libc, LinuxFiles, ConfigFiles.Host } {
+        std.r#test.with_temp_dir("command") { base =>
+            put_text("$base/src/a.luau", "local M = {}\nfunction M.go() end\nreturn M")?
+            save_unnamed("$base/src", "")?
+            let server = server_in(.Running)?
+            server.project.roots = [base.clone()]
+            assert found_symbols(mut server, "go")?.len() == 1
+            assert std.mem.take(mut server.outbox.warning).to_str()?.contains("$base/src/\u{FFFD}.luau")
+        }?
+    }
+}
+
+test "a check goes on after files that it cannot format, and a write changes none" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.ProcSys,
+        VolumeSys, Volumes.Host, LinuxFiles, ConfigFiles.Host,
+    } {
+        std.r#test.with_temp_dir("command") { base =>
+            for (name, text) in [("a", "local   x=1"), ("b", "local = 1"), ("c", "local x = 1\n"), ("d", "local   x=1")] {
+                put_text("$base/src/$name.luau", text)?
+            }
+            std.sys.Fs.write("$base/src/e.luau", [0xFF])?
+            let Said { status, out, error } = said(base, "format --check gone.luau src")?
+            assert status == 2 && out == "src/a.luau\nsrc/d.luau\n"
+            let at = [error.find(text)? for text in ["luve: gone.luau: ", "luve: src/b.luau:1:7: ", "luve: src/e.luau: "]]
+            assert at[0] < at[1] && at[1] < at[2]
+            assert said(base, "format --write src")?.status == 2
+            assert std.sys.Fs.read_text("$base/src/a.luau")? == "local   x=1"
+        }?
+    }
+}
+
+test "every command says once which links to directories it does not follow" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.ProcSys,
+        VolumeSys, Volumes.Host, LinuxFiles, ConfigFiles.Host,
+    } {
+        std.r#test.with_temp_dir("command") { base =>
+            put_text("$base/real/a.luau", "print(1)\n")?
+            put_text("$base/src/b.luau", "print(1)\n")?
+            std.sys.Fs.symlink("$base/real", "$base/src/first")?
+            std.sys.Fs.symlink("../real", "$base/src/second")?
+            std.sys.Fs.symlink("$base/real/a.luau", "$base/src/file.luau")?
+            for command in ["lint", "analyze", "format --check", "format --write", "minify -o out"] {
+                let Said { status, error, .. } = said(base, "$command src")?
+                assert status == 0 && times(error, "src/first") == 1 && times(error, "src/second") == 1
+                assert !error.contains("file.luau")
+                // What they lead to is looked at on its own.
+                if !command.starts_with("minify") { assert !said(base, "$command .")?.error.contains("first") }
+            }
+            put_text("$base/luve.jsonc", r#"{"exclude":["src/first","src/second"]}"#)?
+            assert !said(base, "lint src")?.error.contains("first")
+        }?
+    }
+}
+
+test "the last line ends on a terminal, and a pipe gets the exact result" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.ProcSys,
+        VolumeSys, Volumes.Host, LinuxFiles, ConfigFiles.Host,
+    } {
+        std.r#test.with_temp_dir("command") { base =>
+            put_text("$base/a.luau", "return  1\n")?
+            for line in ["minify a.luau", "bundle --minify a.luau", "bundle a.luau"] {
+                let piped = said(base, line)?.out
+                assert piped.ends_with("\n") == !line.contains("minify")
+                assert said(base, line, true)?.out == "${piped.trim()}\n"
+            }
+        }?
+    }
+}
+
+test "errors name files as they were given, from any directory" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.ProcSys,
+        VolumeSys, Volumes.Host, LinuxFiles, ConfigFiles.Host,
+    } {
+        std.r#test.with_temp_dir("command") { base =>
+            put_text("$base/luve.jsonc", "{}")?
+            std.sys.Fs.make_dir_all("$base/.git")?
+            put_text("$base/src/notes.txt", "")?
+            put_text("$base/src/bad.luau", "\nlocal = 1")?
+            put_text("$base/src/uses.luau", "return require('./bad')")?
+            put_text("$base/src/good.luau", "return 1")?
+            std.sys.Fs.write("$base/src/bytes.luau", [0xFF])?
+            for (line, start) in [
+                ("lint notes.txt", "notes.txt: "), ("analyze ../src/notes.txt", "../src/notes.txt: "), ("bundle notes.txt", "notes.txt: "),
+                ("bundle bad.luau", "bad.luau:2: "), ("bundle uses.luau", "bad.luau:2: "),
+                ("format --check bytes.luau", "bytes.luau: "), ("format --write ../src/bytes.luau", "../src/bytes.luau: "),
+                ("minify good.luau -o ../src/good.luau", "../src/good.luau: "), ("minify good.luau -o good.luau", "good.luau: "),
+            ] {
+                let Said { status, error, .. } = said("$base/src", line)?
+                assert "$line: $status ${error.starts_with("luve: $start")}" == "$line: 2 true"
+            }
+        }?
+    }
+}
+
+test "a file that the user may not read is reported with the reason" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.ProcSys,
+        VolumeSys, Volumes.Host, LinuxFiles, ConfigFiles.Host,
+    } {
+        std.r#test.with_temp_dir("command") { base =>
+            put_text("$base/src/a.luau", "return 1\n")?
+            put_text("$base/src/shut/b.luau", "return 1\n")?
+            set_mode("$base/src/a.luau", 0)?
+            let shut = std.sys.Fs.open("$base/src/shut", .Read)?
+            defer std.sys.Fs.close_quiet(move shut)
+            set_mode("$base/src/shut", 0)?
+            // Otherwise the directory could not be removed.
+            defer { let _ = try std.os.fchmod(shut.borrow().raw_fd(), 0o755) }
+            // Root may read everything.
+            if (try std.sys.Fs.read("$base/src/a.luau")).is_ok() { return }
+            for line in ["lint src", "analyze src"] {
+                assert times(said(base, line)?.out, "permission denied") == 2
+            }
+            assert times(std.text.ascii_lower_str(said(base, "format --check src")?.error), "permission denied") == 2
+            assert said(base, "man src/shut/man/man1")?.error.contains("`src/shut/man`")
+        }?
+    }
+}
+
+test "format takes its settings from --root and looks at nothing outside it" {
+    provide {
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks, std.sys.ProcSys,
+        VolumeSys, Volumes.Host, LinuxFiles, ConfigFiles.Host,
+    } {
+        std.r#test.with_temp_dir("command") { base =>
+            std.sys.Fs.make_dir_all("$base/.git")?
+            put_text("$base/luve.jsonc", r#"{"exclude":["game/gen"],"format":{"indent":2}}"#)?
+            put_text("$base/out.luau", "do\n  f()\nend\n")?
+            for name in ["a", "gen/b"] { put_text("$base/game/$name.luau", "do\n  f()\nend\n")? }
+            assert said(base, "format --check game")?.status == 0
+            // The settings above it do not count.
+            let inner = said(base, "format --check --root game game")?
+            assert inner.status == 1 && inner.out == "a.luau\ngen/b.luau\n"
+            assert said(base, "format --root game game/a.luau")?.out == "do\n    f()\nend\n"
+            for action in ["--check", "--write", ""] {
+                let outside = said(base, "format --root game $action out.luau".replace("  ", " "))?
+                assert outside.status == 2 && outside.error.starts_with("luve: out.luau: ")
+            }
+            assert said(base, "format --write --root game game/a.luau")?.status == 0
+            assert std.sys.Fs.read_text("$base/game/a.luau")? == "do\n    f()\nend\n"
+        }?
+    }
+}

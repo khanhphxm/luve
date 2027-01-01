@@ -10,43 +10,50 @@ priv const LARGE_SOURCE_BYTES: u64 = 32_768
 priv const MAX_KEPT_OPEN: u64 = 4_096
 
 /// Carries out `luve format` and gives its exit status, which is 1 if a check finds text that is
-/// not formatted. `cwd` is absolute. Nothing is printed or written unless every file named is valid.
+/// not formatted, and 2 if it could not look at every file. `cwd` is absolute. Nothing is formatted unless
+/// every file named is valid.
 priv fn run_format(cwd: str, request: FormatRequest, home: str = "") -> u8
     needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, Volumes, ConfigFiles }
     fails { CommandError }
 {
-    match request {
+    let place = format_place(cwd, request.root, home)?
+    match request.action {
         .Print(.Stdin) => {
             let text = read_stdin_source()?
-            print_result(format_text("<stdin>", text, stdin_style(cwd, home)?)? ?? text.bytes)?
+            print_result(format_text("<stdin>", text, stdin_style(place)?)? ?? text.bytes)?
             0
         },
         .Print(.File(path)) => {
-            if locate_operand(cwd, path)?.stat.kind == .Dir {
+            let located = locate_operand(cwd, path)?
+            require_inside(place, path, located.path)?
+            if located.stat.kind == .Dir {
                 fail command_error(path, "is a directory; format all files in it with --write, or list them with --check")
             }
             let SourceFile { path: full, text, .. } = read_source_file(cwd, path)?
-            print_result(format_text(path, text, format_styles([full], home)?[0])? ?? text.bytes)?
+            print_result(format_text(path, text, format_styles(place, [full])?[0])? ?? text.bytes)?
             0
         },
         .CheckStdin => {
             let text = read_stdin_source()?
             let unformatted: Vec<str> = []
-            if format_text("<stdin>", text, stdin_style(cwd, home)?)?.is_some() {
+            if format_text("<stdin>", text, stdin_style(place)?)?.is_some() {
                 unformatted.push("<stdin>")
             }
             report_unformatted(unformatted)?
         },
         .CheckPaths(paths) => {
-            let (unformatted, total) = unformatted_files(cwd, paths, home)?
+            let CheckedFiles { unformatted, checked, links, refusals } = check_files(place, paths)?
             let count = unformatted.len()
             let status = report_unformatted(unformatted)?
-            report_count("Not formatted:", count, total)
+            for refusal in refusals { status = report_command_error(refusal) }
+            if checked != 0 || refusals.is_empty() { report_count("Not formatted:", count, checked) }
+            note_links(links, place.base)
             status
         },
         .Write(paths) => {
-            let (changed, total) = format_files(cwd, paths, home, std.os.nofile_soft_limit())?
+            let FormattedFiles { changed, total, links } = format_files(place, paths, std.os.nofile_soft_limit())?
             report_count("Formatted", changed, total)
+            note_links(links, place.base)
             0
         },
     }
@@ -64,21 +71,21 @@ priv fn format_text(path: str, text: SourceText, style: FormatStyle = FormatStyl
     .Some(with_source_prefix(text, move formatted.source))
 }
 
-/// What several threads made of a list of files so far. Its steps are numbered in the order in which one
+/// What several threads made of the files to replace so far. Its steps are numbered in the order in which one
 /// thread would take them, so that the failure reported is the one that it would meet first.
-priv struct FormatProgress<T> {
+priv struct FormatProgress {
     /// The first step known to fail. Those after it are not needed.
     failed_step: u64 = std.u64.MAX,
     error: Option<CommandError> = .None,
     /// Per file. Empty after a failure, as nothing is then done with them.
-    results: Vec<Option<T>>,
+    results: Vec<Option<FileReplacement>>,
 }
 
-priv fn is_needed<T: std.Portable + std.Storable>(progress: std.sync.Mutex<FormatProgress<T>>, step: u64) -> bool {
+priv fn is_needed(progress: std.sync.Mutex<FormatProgress>, step: u64) -> bool {
     progress.with { mut known => step < known.failed_step }
 }
 
-priv fn note_failure<T: std.Portable + std.Storable>(progress: std.sync.Mutex<FormatProgress<T>>, step: u64, error: CommandError) {
+priv fn note_failure(progress: std.sync.Mutex<FormatProgress>, step: u64, error: CommandError) {
     progress.with { mut known =>
         if step < known.failed_step {
             known.failed_step = step
@@ -88,7 +95,7 @@ priv fn note_failure<T: std.Portable + std.Storable>(progress: std.sync.Mutex<Fo
     }
 }
 
-priv fn note_result<T: std.Portable + std.Storable>(progress: std.sync.Mutex<FormatProgress<T>>, file: u64, move result: Option<T>) {
+priv fn note_result(progress: std.sync.Mutex<FormatProgress>, file: u64, move result: Option<FileReplacement>) {
     let made = result
     progress.with { mut known =>
         if known.error.is_none() {
@@ -98,14 +105,14 @@ priv fn note_result<T: std.Portable + std.Storable>(progress: std.sync.Mutex<For
 }
 
 /// The results, in the order of the files.
-priv fn finished_results<T: std.Portable + std.Storable>(move progress: std.sync.Mutex<FormatProgress<T>>) -> Vec<T>
+priv fn finished_results(move progress: std.sync.Mutex<FormatProgress>) -> Vec<FileReplacement>
     fails { CommandError }
 {
     let FormatProgress { error, results, .. } = std.sync.Mutex.into_inner(move progress)
     if error is .Some(first) {
         fail first
     }
-    let made: Vec<T> = []
+    let made: Vec<FileReplacement> = []
     for result in move results {
         if result is .Some(value) {
             made.push(value)
@@ -120,28 +127,39 @@ priv fn formatting_room() -> std.sync.Semaphore {
     std.sync.Semaphore.new(MAX_COMMAND_SOURCE_BYTES)
 }
 
-/// Formats the files at `paths`, or below them, in place, and gives how many changed and how many there
-/// are. All are read and formatted before the first is replaced. A file that cannot be read is reported
-/// before one that cannot be formatted. Which files count is as for `unformatted_files`. The process can
-/// have `descriptors` files open at once.
-priv fn format_files(cwd: str, paths: [str], home: str, descriptors: u64) -> (u64, u64)
+priv struct FormattedFiles {
+    changed: u64,
+    /// How many there are.
+    total: u64,
+    /// Those of the `SourcesFound`.
+    links: Vec<str>,
+}
+
+/// Formats the files at `paths`, or below them, in place. All are read and formatted before the first is
+/// replaced. A file that cannot be read is reported before one that cannot be formatted. Which files count is
+/// as for `check_files`. The process can have `descriptors` files open at once.
+priv fn format_files(place: FormatPlace, paths: [str], descriptors: u64) -> FormattedFiles
     needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, Volumes, ConfigFiles }
     fails { CommandError }
 {
-    let base = locate_operand(cwd, ".")?.path
-    let FormatSelection { files: selected, searches, refusal: refused } = select_to_format(cwd, base, paths, home)
-    if refused.is_none() && !searches.is_empty() {
+    let FormatSelection { files: selected, searches, refusals } = select_to_format(place, paths, false)
+    let links: Vec<str> = []
+    if refusals.is_empty() && !searches.is_empty() {
         try {
-            selected.append_move(found_files(base, search_sources_to_format(searches)?.files)?)
+            let found = search_sources_to_format(searches)?
+            refusals = std.mem.take(mut found.refusals)
+            links = std.mem.take(mut found.links)
+            selected.append_move(found_files(place.base, found.files)?)
         } catch {
-            error => refused = .Some(error),
+            error => refusals = [error],
         }
     }
+    let refused: Option<CommandError> = if refusals.is_empty() { .None } else { .Some(refusals[0].clone()) }
     let FilesToReplace { files, refusal } = files_to_replace(move selected, move refused)
-    let styles = format_styles([file.path.clone() for file in files], home)?
+    let styles = format_styles(place, [file.path.clone() for file in files])?
     // All files are read, then none is formatted if some were refused, then all are formatted.
     let first_format = files.len() + 1
-    let progress = std.sync.Mutex.new(FormatProgress<FileReplacement> {
+    let progress = std.sync.Mutex.new(FormatProgress {
         failed_step: if refusal.is_some() { files.len() } else { std.u64.MAX },
         error: refusal,
         results: [.None for _ in files],
@@ -161,7 +179,7 @@ priv fn format_files(cwd: str, paths: [str], home: str, descriptors: u64) -> (u6
         let made: Option<std.bytes.Bytes> = .None
         room.with_permit(file.text.bytes.len()) {
             if is_needed(progress, first_format + i) {
-                match try format_text(listed_path(base, file.path), file.text, styles[i]) {
+                match try format_text(file.name, file.text, styles[i]) {
                     .Ok(bytes) => made = bytes,
                     .Err(error) => note_failure(progress, first_format + i, error),
                 }
@@ -184,7 +202,7 @@ priv fn format_files(cwd: str, paths: [str], home: str, descriptors: u64) -> (u6
     // would end the process with half of the text in the file.
     let _ = std.sys.ProcSys.signal(SIGXFSZ, std.os.SIG_IGN)
     replace_files(changes)?
-    (changes.len(), files.len())
+    FormattedFiles { changed: changes.len(), total: files.len(), links }
 }
 
 /// How many files can stay open and leave enough descriptors for the rest: each thread that formats has one
@@ -205,49 +223,58 @@ priv fn large_first(files: [NamedFile]) -> Vec<u64> {
 
 /// The Luau files at `paths`, or below them, sorted and each once. A file that is named itself counts even if
 /// the project's settings exclude it.
-priv fn find_command_sources(cwd: str, base: str, paths: [str], home: str) -> SourcesFound
+priv fn find_command_sources(place: FormatPlace, paths: [str]) -> SourcesFound
     needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, ConfigFiles }
     fails { CommandError }
 {
-    let FormatSelection { files: named, searches, refusal } = select_to_format(cwd, base, paths, home)
-    if refusal is .Some(first) {
-        fail first
-    }
-    let SourcesFound { files, passed_over } = search_sources_to_format(searches)?
-    files.append_move([file.path.clone() for file in named])
-    files.sort()
-    files.dedup()
-    SourcesFound { files, passed_over }
+    let FormatSelection { files: named, searches, refusals } = select_to_format(place, paths, true)
+    let found = search_sources_to_format(searches)?
+    found.files.append_move([file.path.clone() for file in named])
+    found.files.sort()
+    found.files.dedup()
+    refusals.append_move(std.mem.take(mut found.refusals))
+    found.refusals = move refusals
+    found
 }
 
-/// Which of the files at `paths`, or below them, are not formatted, and how many there are: as they are
-/// listed, in the order of their absolute paths.
-priv fn unformatted_files(cwd: str, paths: [str], home: str) -> (Vec<str>, u64)
+priv struct CheckedFiles {
+    /// As they are listed, in the order of their absolute paths.
+    unformatted: Vec<str>,
+    /// How many could be checked.
+    checked: u64,
+    /// Those of the `SourcesFound`.
+    links: Vec<str>,
+    /// What is wrong with the others.
+    refusals: Vec<CommandError>,
+}
+
+/// Looks which of the files at `paths`, or below them, are not formatted.
+priv fn check_files(place: FormatPlace, paths: [str]) -> CheckedFiles
     needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, ConfigFiles }
     fails { CommandError }
 {
-    let base = locate_operand(cwd, ".")?.path
-    let SourcesFound { files, .. } = find_command_sources(cwd, base, paths, home)?
-    let styles = format_styles(files, home)?
-    let progress = std.sync.Mutex.new(FormatProgress<str> { results: [.None for _ in files] })
+    let SourcesFound { files, links, refusals, .. } = find_command_sources(place, paths)?
+    let styles = format_styles(place, files)?
     let room = formatting_room()
-    std.tasks.for_n_unordered(files.len(), std.os.cpu_count()) { i =>
-        if !is_needed(progress, i) {
-            return
-        }
-        let listed = std.path.relative(base, files[i])
+    let outcomes: Vec<Result<bool, CommandError>> = std.tasks.for_n_bounded(files.len(), std.os.cpu_count()) { i =>
         try {
-            let text = open_source_file(files[i], files[i])?.text
-            room.with_permit(text.bytes.len()) {
-                if is_needed(progress, i) && format_text(listed, text, styles[i])?.is_some() {
-                    note_result(progress, i, .Some(visible_text(listed)))
-                }
-            }
-        } catch {
-            error => note_failure(progress, i, error),
+            let SourceFile { name, text, .. } = open_source_file(std.path.relative(place.base, files[i]), files[i])?
+            room.with_permit(text.bytes.len()) { format_text(name, text, styles[i])?.is_some() }
         }
     }
-    (finished_results(move progress)?, files.len())
+    let found = CheckedFiles { unformatted: [], checked: 0, links, refusals }
+    let at: u64 = 0
+    for outcome in move outcomes {
+        match move outcome {
+            .Ok(is_unformatted) => {
+                found.checked += 1
+                if is_unformatted { found.unformatted.push(visible_text(std.path.relative(place.base, files[at]))) }
+            },
+            .Err(error) => found.refusals.push(move error),
+        }
+        at += 1
+    }
+    found
 }
 
 /// Says on standard error how many of the files something is true of, as the lists are for other programs.
