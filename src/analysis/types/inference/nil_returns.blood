@@ -1,0 +1,345 @@
+namespace analysis
+
+priv struct NilReturn {
+    target: PackId,
+    body: u32,
+    values: syntax.Node,
+    pack: TypePack,
+}
+
+@derive(Copy)
+priv struct NilRange {
+    target: PackId,
+    first: u64,
+    end: u64,
+}
+
+priv struct NilSearch {
+    left: Map<u32, NilRange> = [],
+    values: Map<u32, Vec<TypeId>> = [],
+    // A function that gives `f() + 1` in `f` itself is not only nil. Copies of its own result say nothing.
+    computed: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum NilSource {
+    Clear,
+    Undecided,
+    Itself,
+}
+
+priv enum NilChoice {
+    Value(TypePack),
+    OnlyNil,
+    Waiting,
+}
+
+priv fn plain_nil(store: TypeStore, ty: TypeId) -> bool {
+    store.nodes[ty.raw.to_u64()] == TypeNode.Primitive(.Nil)
+}
+
+priv fn gives_nil(store: TypeStore, pack: TypePack) -> bool {
+    pack.head.any({ item => plain_nil(store, item.ty) })
+}
+
+// Call it after `ground_returns`, which can put a nil in the place of a first return, and before parameters are grouped.
+priv fn admit_nils(mut facts: Inference, document: project.Document) {
+    if facts.solver.nil_returns.is_empty() { return }
+    let search = NilSearch {}
+    let ranges: Vec<NilRange> = []
+    let first: u64 = 0
+    while first < facts.solver.nil_returns.len() {
+        let target = facts.solver.nil_returns[first].target
+        let end = first + 1
+        while end < facts.solver.nil_returns.len() && facts.solver.nil_returns[end].target == target { end += 1 }
+        let range = NilRange { target, first, end }
+        search.left.insert(target.raw, range)
+        ranges.push(range)
+        first = end
+    }
+    std.slice.sort_by_key(mut ranges, { range => facts.solver.nil_returns[range.first].body })
+    for computed in [false, true] {
+        search.computed = computed
+        loop {
+            let before = search.left.len()
+            for range in ranges {
+                if search.left.contains(range.target.raw) && admit_nil(mut facts, document, mut search, range) {
+                    let _ = search.left.remove(range.target.raw)
+                }
+            }
+            if search.left.is_empty() || search.left.len() == before { break }
+        }
+    }
+    let enclosing = facts.returns
+    for range in ranges { limit_returns(mut facts, document, search, range) }
+    facts.returns = enclosing
+}
+
+priv fn admit_nil(mut facts: Inference, document: project.Document, mut search: NilSearch, range: NilRange) -> bool {
+    let known = first_values(mut facts, document, range)
+    let values = search.values.remove(range.target.raw) ?? types_of(known)
+    let changed = false
+    let decided = true
+    if known.tail == .Closed && !known.head.is_empty() && !known.head.any({ item => !plain_nil(facts.types.store, item.ty) }) {
+        match choose_value(mut facts, document, search, range, .None) {
+            .Value(given) => {
+                known = move given
+                values = types_of(known)
+                for i in 0..known.head.len() { known.head[i].ty = or_nil(mut facts, document, known.head[i].ty) }
+                changed = true
+            }
+            .OnlyNil => {}
+            .Waiting => decided = false,
+        }
+    } else {
+        for slot in 0..known.head.len() {
+            let ty = known.head[slot].ty
+            if plain_nil(facts.types.store, ty) {
+                match choose_value(mut facts, document, search, range, .Some(slot)) {
+                    .Value(given) => ty = given.head[0].ty,
+                    .OnlyNil => continue,
+                    .Waiting => {
+                        decided = false
+                        continue
+                    }
+                }
+                values[slot] = ty
+            } else if !gives_nil_at(facts, range, slot) || !is_open(facts, ty, 0) { continue }
+            known.head[slot].ty = or_nil(mut facts, document, ty)
+            changed = true
+        }
+    }
+    search.values.insert(range.target.raw, move values)
+    if changed {
+        if pending_pack(facts.types.store, range.target) is .Some(task) { facts.solver.tasks[task.to_u64()].work = .Body(range.target) }
+        facts.types.store.packs.set(range.target.raw.to_u64(), known)
+    }
+    decided
+}
+
+priv fn types_of(pack: TypePack) -> Vec<TypeId> {
+    let types: Vec<TypeId> = Vec.with_capacity(pack.head.len())
+    for item in pack.head { types.push(item.ty) }
+    types
+}
+
+priv fn choose_value(mut facts: Inference, document: project.Document, search: NilSearch, range: NilRange, slot: Option<u64>) -> NilChoice {
+    let waits = false
+    for i in range.first..range.end {
+        let given = if slot is .Some(at) {
+            let ty = given_value(mut facts, i, at) ?? continue
+            TypePack { head: [PackItem { label: .None, ty }], tail: .Closed }
+        } else {
+            let pack = facts.solver.nil_returns[i].pack.clone()
+            opened_pack(mut facts, document, move pack)
+        }
+        let source = if search.computed {
+            copied_source(mut facts, document, range.target, given)
+        } else {
+            nil_source(mut facts, document, search, range.target, given)
+        }
+        if given.tail == .Closed && !given.head.any({ item => !plain_nil(facts.types.store, traced_type(facts, item.ty).ty) }) {
+            waits = waits || source != .Clear
+            continue
+        }
+        match source {
+            .Clear => return .Value(given),
+            .Undecided => return .Waiting,
+            .Itself => waits = true,
+        }
+    }
+    if waits { .Waiting } else { .OnlyNil }
+}
+
+priv fn hidden_pack(facts: Inference, pack: PackId) -> TypePack {
+    let known = facts.types.store.packs.at(pack.raw.to_u64()).to_pack()
+    let .Pending(task) = known.tail else { return known }
+    let .Forward { source, prefix, .. } = facts.solver.tasks[task.to_u64()].work else { return known }
+    let head = facts.solver.prefixes[prefix.to_u64()].clone()
+    let tail = facts.types.store.packs.tails[source.raw.to_u64()]
+    if !(tail is .Pending(_)) {
+        for item in facts.types.store.packs.heads.at(source.raw.to_u64()) { head.push(item) }
+    }
+    TypePack { head, tail }
+}
+
+priv fn first_values(mut facts: Inference, document: project.Document, range: NilRange) -> TypePack {
+    let known = hidden_pack(facts, range.target)
+    if known.tail is .Pending(_) && gives_nil_at(facts, range, known.head.len()) { opened_pack(mut facts, document, move known) } else { known }
+}
+
+priv fn opened_pack(mut facts: Inference, document: project.Document, move pack: TypePack) -> TypePack {
+    let count: u64 = 1
+    let tail: PackTail = match pack.tail {
+        .Closed | .Unavailable => return pack,
+        .Generic(_) => {
+            pack.tail = .Unavailable
+            return pack
+        }
+        .Variadic(_) | .HiddenAny(_) => pack.tail,
+        .Inferred(_) => .Unavailable,
+        .Pending(task) => {
+            let fuel: u64 = 64
+            let results = produced_pack(facts.solver, task)
+            let source = if return_source(facts, document, results, WHOLE_PACK) is .Some((next, _)) { next } else { results }
+            if traced_count(facts, source, mut fuel) is .Some(known) && spend_items(mut facts.solver, known) {
+                count = known
+                .Closed
+            } else { .Unavailable }
+        }
+    }
+    for i in 0..count {
+        let item = tail_item(mut facts, pack.tail, i)
+        let ty = type_or_unavailable(mut facts, item)
+        pack.head.push(PackItem { label: .None, ty })
+    }
+    pack.tail = tail
+    pack
+}
+
+priv fn given_value(mut facts: Inference, entry: u64, slot: u64) -> Option<TypeId> {
+    let pack: view TypePack = facts.solver.nil_returns[entry].pack
+    let count = pack.head.len()
+    if slot < count { return .Some(pack.head[slot].ty) }
+    let tail = pack.tail
+    if tail is .Closed | .Generic(_) | .Unavailable { return .None }
+    tail_item(mut facts, tail, slot - count)
+}
+
+priv fn gives_nil_at(facts: Inference, range: NilRange, slot: u64) -> bool {
+    for i in range.first..range.end {
+        let head: view Vec<PackItem> = facts.solver.nil_returns[i].pack.head
+        if slot < head.len() && plain_nil(facts.types.store, head[slot].ty) { return true }
+    }
+    false
+}
+
+priv fn or_nil(mut facts: Inference, document: project.Document, ty: TypeId) -> TypeId {
+    let value = available_type(facts.types.store, ty)
+    let empty = primitive_type(mut facts.types.store, .Nil)
+    flow_union(mut facts, document, value, .Some(empty)) ?? unavailable_type(mut facts.types.store)
+}
+
+priv fn is_open(facts: Inference, ty: TypeId, depth: u64) -> bool {
+    if depth == MAX_TYPE_DEPTH { return false }
+    let source = traced_type(facts, ty)
+    if source.formal { return false }
+    match facts.types.store.nodes[source.ty.raw.to_u64()] {
+        .Table(i) => return facts.contract_tables.contains(i),
+        .Function(i) => return facts.called_fields.contains(i),
+        .Pending(task) => {
+            if facts.solver.tasks[task.to_u64()].work is .Value { operation: .Property(input, _), .. } { return is_open(facts, input, depth + 1) }
+        }
+        _ => {}
+    }
+    match parameter_shape(facts, source.ty) {
+        .Variable(_) => true,
+        .Guarded(input, _) => is_open(facts, input, depth + 1),
+        .Either(a, b) | .Default(a, b) => {
+            !plain_nil(facts.types.store, traced_type(facts, a).ty) && !plain_nil(facts.types.store, traced_type(facts, b).ty)
+                && (is_open(facts, a, depth + 1) || is_open(facts, b, depth + 1))
+        }
+        .Missing | .Plain | .Computed => false,
+    }
+}
+
+priv fn nil_source(mut facts: Inference, document: project.Document, search: NilSearch, target: PackId, given: TypePack) -> NilSource {
+    let found: NilSource = .Clear
+    let seen_types: Set<u32> = []
+    let seen_packs: Set<u32> = []
+    let rest: Vec<WalkItem> = []
+    for item in given.head { rest.push(.Type(item.ty)) }
+    while rest.try_pop() is .Some(next) {
+        if facts.solver.return_steps == 0 { return .Clear }
+        facts.solver.return_steps -= 1
+        let waiting: Option<u32> = match next {
+            .Type(ty) => {
+                if facts.types.store.nodes[ty.raw.to_u64()] is .Optional(inner) { rest.push(.Type(inner)) }
+                if seen_types.insert(ty.raw) { blocked(facts.types.store, ty) } else { .None }
+            }
+            .Pack(pack) => {
+                if pack == target { return .Itself }
+                if !seen_packs.insert(pack.raw) { continue }
+                let head = facts.types.store.packs.heads.at(pack.raw.to_u64())
+                for item in head { rest.push(.Type(item.ty)) }
+                let open = facts.types.store.packs.tails[pack.raw.to_u64()] == .Closed
+                    && (head.is_empty() || head.any({ item => plain_nil(facts.types.store, item.ty) }))
+                if open && search.left.lookup(pack.raw) is .Some(range) {
+                    found = .Undecided
+                    for i in range.first..range.end { push_given(mut rest, facts.solver, facts.solver.nil_returns[i].pack) }
+                }
+                pending_pack(facts.types.store, pack)
+            }
+        }
+        if waiting is .Some(task) { push_operands(facts, document, mut rest, task) }
+    }
+    found
+}
+
+priv fn push_given(mut rest: Vec<WalkItem>, solver: CallSolver, pack: TypePack) {
+    for item in pack.head { rest.push(.Type(item.ty)) }
+    if pack.tail is .Pending(task) { rest.push(.Pack(produced_pack(solver, task))) }
+}
+
+priv fn push_operands(facts: Inference, document: project.Document, mut rest: Vec<WalkItem>, task: u32) {
+    if facts.solver.members.lookup(task) is .Some(ty) { rest.push(.Type(ty)) }
+    match facts.solver.tasks[task.to_u64()].work {
+        .Body(_) => {}
+        .Forward { source, prefix, .. } => {
+            for item in facts.solver.prefixes[prefix.to_u64()] { rest.push(.Type(item.ty)) }
+            rest.push(.Pack(source))
+        }
+        .Invoke { callee, arguments, .. } => {
+            let function = unaliased(facts.types, traced_type(facts, called_field(facts, document, callee)).ty)
+            if signature_of(facts.types.store, function) is .Some(i) {
+                let signature: view Signature = facts.types.store.functions[i]
+                rest.push(.Pack(signature.returns))
+                if !polymorphic(signature) && signature.builtin == .Ordinary { return }
+            } else {
+                rest.push(.Type(function))
+            }
+            push_given(mut rest, facts.solver, facts.solver.arguments[arguments.to_u64()])
+        }
+        .Value { operation, .. } => match operation {
+            .Item(pack, _) | .Final(pack, _) => rest.push(.Pack(pack)),
+            .Copy(a) | .Metatable(a) | .Member(a, _) | .Apply(a, _) | .Iterator(a, _, _) | .Unary(_, a) | .Late(a) | .Narrow(a, _) | .Property(a, _) => {
+                rest.push(.Type(a))
+            }
+            .Index(a, b) | .Binary(_, a, b) | .Join(a, b) => {
+                rest.push(.Type(a))
+                rest.push(.Type(b))
+            }
+            .Reduce(_) => {}
+        },
+    }
+}
+
+priv fn copied_source(mut facts: Inference, document: project.Document, target: PackId, given: TypePack) -> NilSource {
+    for item in given.head {
+        let ty = item.ty
+        while blocked(facts.types.store, ty) is .Some(task)
+            && facts.solver.tasks[task.to_u64()].work is .Value { operation: .Narrow(input, _) | .Copy(input) | .Late(input), .. }
+        {
+            ty = input
+        }
+        if reached_slot(mut facts, document, item_source(facts, ty), target).is_some() { return .Itself }
+    }
+    .Clear
+}
+
+priv fn limit_returns(mut facts: Inference, document: project.Document, search: NilSearch, range: NilRange) {
+    let .Some(wanted) = search.values.get_view(range.target.raw) else { return }
+    let file = project.parsed_file(document)
+    for i in range.first..range.end {
+        facts.returns.body = facts.solver.nil_returns[i].body
+        let values = facts.solver.nil_returns[i].values
+        for slot in 0..wanted.len() {
+            let given = given_value(mut facts, i, slot) ?? break
+            if plain_nil(facts.types.store, given) || plain_nil(facts.types.store, wanted[slot]) { continue }
+            expect_parameter(mut facts, document, given, wanted[slot])
+            if slot < values.child_count.to_u64() && available_type(facts.types.store, given).is_none() {
+                unsupported_items(mut facts, document, syntax.child_at(file, values, slot.to_u32()))
+            }
+        }
+    }
+}
