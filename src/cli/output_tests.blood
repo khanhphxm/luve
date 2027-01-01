@@ -75,10 +75,8 @@ priv fn texts_in(directory: str) -> str needs { std.sys.Fs } fails { std.sys.IoE
 }
 
 priv fn replacing_error(replacements: [FileReplacement]) -> str needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, Volumes } {
-    replace_files(replacements) catch {
-        CommandError { message } => return message,
-    }
-    "replaced"
+    let refusals = replace_files(replacements).refusals
+    if refusals.is_empty() { "replaced" } else { std.text.join([error.message.clone() for error in refusals], "\nluve: ") }
 }
 
 test "files are replaced whole, with their permissions, and nothing else is left behind" {
@@ -95,7 +93,7 @@ test "files are replaced whole, with their permissions, and nothing else is left
         let b = files.pop()?
         let a = files.pop()?
         assert b.path.ends_with("/b.luau")
-        replace_files([replaced_with(a, "new")])?
+        assert replacing_error([replaced_with(a, "new")]) == "replaced"
         assert texts_in(base)? == "a.luau=new, b.luau=same"
         assert std.sys.Fs.lstat("$base/a.luau")?.mode.to_u32() & 0o777 == 0o666
         assert std.sys.Fs.lstat("$base/b.luau")? == same
@@ -118,7 +116,9 @@ test "a text that is not shorter goes into the same file, and a shorter one into
                 std.sys.write_text("$base/a.luau", old)?
                 set_mode("$base/a.luau", 0o666)?
                 let id = std.sys.Fs.lstat("$base/a.luau")?.file_id()
-                replace_files(all_replaced_with(move read_files_to_replace(base, ["a.luau"])?, new, keep_open)?)?
+                let files = read_files_to_replace(base, ["a.luau"])?
+                let replacements = all_replaced_with(move files, new, keep_open)?
+                assert replacing_error(replacements) == "replaced"
                 assert texts_in(base)? == "a.luau=$new"
                 let stat = std.sys.Fs.lstat("$base/a.luau")?
                 assert (stat.file_id() == id) == same_file
@@ -243,7 +243,7 @@ test "what another program saves while the new text is staged is kept" {
         defer std.r#test.TempDir.close_quiet(move temp)
         let base = temp.path()
         for keep_open in [false, true] {
-            for (saved, before) in [("a.luau", ""), ("b.luau", "\nluve: already replaced: a.luau")] {
+            for (saved, other) in [("a.luau", "b.luau"), ("b.luau", "a.luau")] {
                 std.sys.write_text("$base/a.luau", "old, and longer")?
                 std.sys.write_text("$base/b.luau", "old")?
                 let files = read_files_to_replace(base, ["a.luau", "b.luau"])?
@@ -251,8 +251,9 @@ test "what another program saves while the new text is staged is kept" {
                 let faults = std.sync.Shared.new(std.sync.Mutex.new(FileFaults { save: .Some(("$base/$saved", "own")) }))
                 defer std.sync.Shared.release_mutex(move faults)
                 let error = provide { std.sys.Fs.Failing(faults) } { replacing_error(replacements) }
-                assert error == "$saved: changed while the command ran, so it is not replaced$before"
+                assert error == "$saved: changed while the command ran, so it is not replaced"
                 assert std.sys.Fs.read_text("$base/$saved")? == "own"
+                assert std.sys.Fs.read_text("$base/$other")? == "new"
                 assert std.sys.Fs.list(base)?.len() == 2
             }
         }
@@ -314,7 +315,7 @@ test "a file that would not be replaced as expected is refused before anything i
     }
 }
 
-test "if one file changed since it was read, none is replaced" {
+test "a file that changed since it was read is left, and the others are replaced" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic, Volumes.Fixed(ROOMY) } {
         let temp = std.r#test.TempDir.with_prefix("cli")?
         defer std.r#test.TempDir.close_quiet(move temp)
@@ -326,13 +327,13 @@ test "if one file changed since it was read, none is replaced" {
             let replacements = two_replacements(base, keep_open)?
             std.sys.write_text(stale, "own b")?
             assert replacing_error(replacements).ends_with("b.luau: $reason")
-            assert texts_in(base)? == "a.luau=old a, b.luau=own b"
+            assert texts_in(base)? == "a.luau=new a, b.luau=own b"
 
             replacements = two_replacements(base, keep_open)?
             std.sys.write_text("$base/other", "old b")?
             std.sys.Fs.rename("$base/other", stale)?
             assert replacing_error(replacements).ends_with("b.luau: $reason")
-            assert texts_in(base)? == "a.luau=old a, b.luau=old b"
+            assert texts_in(base)? == "a.luau=new a, b.luau=old b"
 
             replacements = two_replacements(base, keep_open)?
             set_mode(stale, 0o755)?
@@ -349,66 +350,50 @@ test "if one file changed since it was read, none is replaced" {
             assert replacing_error(replacements) != "replaced"
             std.sys.Fs.remove(stale)?
             assert replacing_error(replacements).ends_with("b.luau: No such file or directory")
-            assert texts_in(base)? == "a.luau=old a"
+            assert texts_in(base)? == "a.luau=new a"
         }
     }
 }
 
-test "an error after the first file names what was replaced" {
+test "after a write that could damage a file no more are started, and the error names what was replaced" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.Tasks.Deterministic, Volumes.Fixed(ROOMY) } {
         let temp = std.r#test.TempDir.with_prefix("cli")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let base = temp.path()
-        std.sys.write_text("$base/a.luau", "old a")?
-        std.sys.Fs.make_dir_all("$base/fixed")?
-        std.sys.write_text("$base/fixed/b.luau", "old b, and longer")?
-        let files = read_files_to_replace(base, ["a.luau", "fixed/b.luau"])?
-        set_mode("$base/fixed", 0o555)?
-        let b = files.pop()?
-        let a = files.pop()?
-        let error = replacing_error([replaced_with(a, "new a"), replaced_with(b, "new b")])
-        set_mode("$base/fixed", 0o755)?
-        assert error == "fixed/b.luau: Permission denied\nluve: already replaced: a.luau"
-        assert std.sys.Fs.read_text("$base/a.luau")? == "new a"
-        assert texts_in("$base/fixed")? == "b.luau=old b, and longer"
+        for name in ["a", "b", "c"] { std.sys.write_text("$base/$name.luau", "old")? }
+        let files = read_files_to_replace(base, ["a.luau", "b.luau", "c.luau"])?
+        let replacements: Vec<FileReplacement> = []
+        for file in move files {
+            let text = if file.name == "b.luau" { "longer" } else { "new" }
+            replacements.push(replaced_with(file, text))
+        }
+        let faults = std.sync.Shared.new(std.sync.Mutex.new(FileFaults { capacity: 3 }))
+        defer std.sync.Shared.release_mutex(move faults)
+        let made = provide { std.sys.Fs.Failing(faults) } { replace_files(replacements) }
+        assert made.replaced == [true, false, false]
+        assert [error.message.clone() for error in made.refusals] == ["b.luau: No space left on device", "already replaced: a.luau"]
+        assert texts_in(base)? == "a.luau=new, b.luau=old, c.luau=old"
     }
 }
 
-test "an error between files that are replaced at once names all that were, and no other changes" {
+test "files in a directory that cannot be written are named, and all others are replaced" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.tasks.PoolTasks, Volumes.Fixed(ROOMY) } {
         let temp = std.r#test.TempDir.with_prefix("cli")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let base = temp.path()
         std.sys.Fs.make_dir_all("$base/fixed")?
         let names = ["a.luau", "b.luau", "fixed/c.luau", "fixed/d.luau", "e.luau", "f.luau", "g.luau", "h.luau"]
-        for _ in 0..50 {
-            for name in names {
-                std.sys.write_text("$base/$name", "old, and longer")?
-            }
-            let replacements = [replaced_with(file, "new") for file in move read_files_to_replace(base, names)?]
-            set_mode("$base/fixed", 0o555)?
-            let error = replacing_error(replacements)
-            set_mode("$base/fixed", 0o755)?
-            let expected: Vec<str> = []
-            for name in ["fixed/c.luau", "fixed/d.luau"] {
-                if error.contains("$name: ") {
-                    expected.push("$name: Permission denied")
-                }
-            }
-            assert !expected.is_empty()
-            let replaced: Vec<str> = []
-            for name in names {
-                if std.sys.Fs.read_text("$base/$name")? == "new" {
-                    replaced.push(name.clone())
-                }
-            }
-            if !replaced.is_empty() {
-                expected.push("already replaced: ${std.text.join(replaced, ", ")}")
-            }
-            assert error == std.text.join(expected, "\nluve: ")
-            assert std.sys.Fs.list("$base/fixed")?.len() == 2
-            assert std.sys.Fs.list(base)?.len() == 7
+        for name in names { std.sys.write_text("$base/$name", "old, and longer")? }
+        let replacements = [replaced_with(file, "new") for file in move read_files_to_replace(base, names)?]
+        set_mode("$base/fixed", 0o555)?
+        let error = replacing_error(replacements)
+        set_mode("$base/fixed", 0o755)?
+        assert error == "fixed/c.luau: Permission denied\nluve: fixed/d.luau: Permission denied"
+        for name in names {
+            assert std.sys.Fs.read_text("$base/$name")? == if name.starts_with("fixed/") { "old, and longer" } else { "new" }
         }
+        assert std.sys.Fs.list("$base/fixed")?.len() == 2
+        assert std.sys.Fs.list(base)?.len() == 7
     }
 }
 
