@@ -4,7 +4,8 @@
 usage: moves.py LUVE PROJECT [--moves N] [--seed N] [--rojo ROJO] [--project] [--keep]
 
 Each round asks the language server what to change, changes that, moves the files and runs 'analyze'. It must find the
-same problems as before, apart from paths. Then the files move back, which must restore every byte. With --rojo, the
+same problems as before, apart from paths and from each 'require' that was broken already. Then the files move back, which
+must restore every byte, or else write another path that leads to the same module. With --rojo, the
 sourcemap is made again after each move. With --project, the project gets
 a 'default.project.json' that names each of its folders, and no sourcemap. PROJECT itself stays as it is: the work is done on a copy.
 Prints each round that differs, and what the server said that it could not do. Exits with 1 if a round differs without
@@ -179,6 +180,15 @@ class Project:
         out = subprocess.run([self.luve, 'analyze', '--cache-dir', os.path.join(self.work, 'cache'), '.'], cwd=self.root, capture_output=True, text=True).stdout
         return [line for line in out.split('\n') if re.match(r'.+?:\d+:\d+ ', line)]
 
+    def definition(self, path, text, line, column):
+        """The file that the place leads to if the file holds `text`."""
+        document = {'uri': self.client.uri(path)}
+        self.client.notify('textDocument/didOpen', {'textDocument': {**document, 'languageId': 'luau', 'version': 1, 'text': text.decode()}})
+        answer = self.client.request('textDocument/definition', {'textDocument': document, 'position': {'line': line, 'character': column}})
+        self.client.notify('textDocument/didClose', {'textDocument': document})
+        found = answer.get('result') or []
+        return (found if isinstance(found, dict) else found[0])['uri'] if found else None
+
     def ask(self, moves):
         uri = lambda path: 'file://' + quote(os.path.join(self.root, path))
         self.notes = []
@@ -202,6 +212,34 @@ def compared(lines, moves, touched, back):
             column = '*'
         found[f'{path}:{row}:{column} {rest}'] += 1
     return found
+
+
+def differences(before, after, moves, touched):
+    """The problems that are new and those that are gone. What becomes of a 'require' that was broken already does not count."""
+    at = re.compile(r' *(.+?:\d+):\d+ \w+\[[a-z-]+-require\]')
+    broken = {match[1] for match in map(at.match, before) if match}
+    old, new = compared(before, moves, touched, False), compared(after, moves, touched, True)
+    counts = lambda found: [line for line in found if not ((match := at.match(re.sub(r':\*', ':0', line, count=1))) and match[1] in broken)]
+    return counts(new - old), counts(old - new)
+
+
+def leads_alike(old, new, definition):
+    """Whether two texts of a file differ only in paths of 'require' that lead to the same module, or led to none.
+    `definition` says what is at a line and column, from 0, of a text."""
+    was, now = old.split(b'\n'), new.split(b'\n')
+    if len(was) != len(now):
+        return False
+    call = re.compile(rb'(.*?\brequire\()([^()]*)(\).*)', re.S)
+    for line, (a, b) in enumerate(zip(was, now)):
+        if a == b:
+            continue
+        one, other = call.fullmatch(a), call.fullmatch(b)
+        if not one or not other or (one[1], one[3]) != (other[1], other[3]):
+            return False
+        target = definition(old, line, one.end(2) - 1)
+        if target and target != definition(new, line, other.end(2) - 1):
+            return False
+    return True
 
 
 def remove_empty(folders):
@@ -239,7 +277,7 @@ def main():
     project = Project(os.path.abspath(options.luve), options.project, options.rojo and os.path.abspath(options.rojo), options.own)
     root = project.root
     before, first = project.analyze(), snapshot(root)
-    refused = 0
+    refused = rewritten = 0
     count, kinds, silent, told, slowest, edited = 0, collections.Counter(), 0, 0, 0.0, 0
     while count < options.moves:
         kind, moves = choose(random_, root)
@@ -267,9 +305,7 @@ def main():
             restore(root, first, made)
             project.map()
             continue
-        old = compared(before, moves, touched, False)
-        new = compared(project.analyze(), moves, touched, True)
-        worse, better = new - old, old - new
+        worse, better = differences(before, project.analyze(), moves, touched)
         back = [(new, old) for old, new in moves]
         edit = project.ask(back)
         apply(root, edit)
@@ -278,12 +314,16 @@ def main():
         project.map()
         last = snapshot(root)
         changed = sorted(path for path in first.keys() | last.keys() if first.get(path) != last.get(path))
+        other = [path for path in changed if path in first and path in last
+                 and leads_alike(first[path], last[path], lambda text, line, column: project.definition(path, text, line, column))]
+        changed = [path for path in changed if path not in other]
+        rewritten += len(other) > 0
         if worse or better or changed or notes:
             print(f'{count}. {kind}: {", ".join(f"{old} -> {new}" for old, new in moves)}')
             for line in notes[:12]:
                 print(f'   said: {line}')
             for sign, lines in (('new', worse), ('gone', better)):
-                for line in list(lines)[:6]:
+                for line in lines[:6]:
                     print(f'   {sign}: {line}')
             for path in changed[:6]:
                 was, now = (first.get(path) or b'').split(b'\n'), (last.get(path) or b'').split(b'\n')
@@ -295,6 +335,8 @@ def main():
         restore(root, first, made)
     print(f'{count} moves ({", ".join(f"{kind} {n}" for kind, n in kinds.most_common())}), {edited} lines changed. '
           f'{told} with something left alone and said, {silent} that differ without a word. Slowest answer {slowest:.2f} s.')
+    if rewritten:
+        print(f'{rewritten} came back with another path to the same module.')
     if refused:
         print(f'{refused} of them left Rojo without a file that it needs, and were not checked.')
     project.client.request('shutdown', None)

@@ -157,6 +157,7 @@ run_lint() { blood lint && python3 tools/comments.py && only_messages_print; }
 run_tools() {
     local tool
     for tool in gate api; do (cd "tools/$tool" && blood test) || return 1; done
+    (cd tools && python3 -B -m unittest moves_test)
 }
 
 build_dev() {
