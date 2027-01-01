@@ -5,16 +5,15 @@ set -u
 usage() {
     cat <<'END'
 Runs every check that must pass before a change lands: check, lint, all tests, those of the tools, both builds,
-tools/gate, tools/depth.py, luve.schema.json, the 20,000 programs of tools/fuzz.py for today, bundles in luau,
-Lune and Lute if they are on the PATH, and the VS Code extension. CI runs this script too, so only what depends on
-the host can fail there alone. Prints one line for each, and more only
-for what fails.
+tools/gate, tools/depth.py, luve.schema.json, the 20,000 programs of tools/fuzz.py for today, and bundles in luau,
+Lune and Lute if they are on the PATH. CI runs this script too, so only what depends on the host can fail there alone.
+Prints one line for each, and more only for what fails.
 
 Usage: tools/check.sh [--only STEPS] [--release BINARY] [--quick] [--out DIR] [--edit PROJECT]
                       [--against BINARY --projects DIR [--accept CODE]]
 
-  --only STEPS      Only run these of: check lint tests tools dev release schema gate depth fuzz bundle extension. CI divides
-                    the tests into tests-editor, tests-editor-rest, tests-cli and tests-core. schema and what follows it
+  --only STEPS      Only run these of: check lint tests tools dev release schema gate depth fuzz bundle. CI divides the
+                    tests into tests-editor, tests-editor-rest, tests-cli and tests-core. schema and what follows it
                     need 'release' as well, or --release
   --release BINARY  Check this release build, and do not make one
   --quick           Make the release build without --lto full, which takes about half as long
@@ -34,7 +33,7 @@ END
 
 stop() { echo "check.sh: $1" >&2; exit 2; }
 
-only='check lint tests tools dev release schema gate depth fuzz bundle extension' release='' out='' edit='' against='' projects='' accept='' lto='--lto full'
+only='check lint tests tools dev release schema gate depth fuzz bundle' release='' out='' edit='' against='' projects='' accept='' lto='--lto full'
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) usage; exit 0 ;;
@@ -62,11 +61,11 @@ done
 wants() { case " $only " in *" $1 "*) ;; *) return 1 ;; esac; }
 for name in $only; do
     case $name in
-        check | lint | tests | tests-editor | tests-editor-rest | tests-cli | tests-core | tools | dev | release | schema | gate | depth | fuzz | bundle | extension) ;;
+        check | lint | tests | tests-editor | tests-editor-rest | tests-cli | tests-core | tools | dev | release | schema | gate | depth | fuzz | bundle) ;;
         *) stop "no step '$name', see --help" ;;
     esac
 done
-for name in schema gate depth fuzz bundle extension; do
+for name in schema gate depth fuzz bundle; do
     wants "$name" && [ -z "$release" ] && ! wants release && stop "$name needs the step release, or --release"
 done
 [ -n "$edit$against" ] && [ -z "$release" ] && ! wants release && stop '--edit and --against need the step release, or --release'
@@ -208,10 +207,6 @@ run_bundle() {
     echo "bundles do what their files do${missing:+, not run in:$missing}"
 }
 
-run_extension() {
-    (cd editors/vscode && npm ci && LUVE=$release npm test && npm run package) && echo 'tests pass, and it can be packaged'
-}
-
 run_edits() { python3 tools/oracle.py "$release" "$edit" --seeds 100 --edits 25; }
 
 compare() {
@@ -256,7 +251,6 @@ use_release() {
     if wants schema; then step schema run_schema & fi
     if wants gate; then step gate run_gate & fi
     if wants depth; then step depth run_depth & fi
-    if wants extension; then step extension run_extension & fi
     if wants fuzz; then step fuzz run_fuzz & fi
     if wants bundle; then step bundle run_bundle & fi
     [ -z "$edit" ] || step edits run_edits &

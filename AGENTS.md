@@ -96,7 +96,7 @@ Checks beyond the tests. Each takes a `luve` you built, and explains itself with
 Do not edit them by hand.
 
 `luve.schema.json` is what `luve schema` prints. The settings of users link to it, so renew it with every change of a
-setting. At a release, `editors/vscode/package.json` also needs the link that `luve init` then writes.
+setting.
 
 ## Code quality
 
