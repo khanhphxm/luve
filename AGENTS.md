@@ -88,6 +88,17 @@ Checks beyond the tests. Each takes a `luve` you built, and explains itself with
   ```sh
   python3 tools/unknowns.py path/to/luve path/to/project
   ```
+- After changing how files are opened, written or named, run what differs on Windows. This builds `luve.exe` and runs it
+  with Wine:
+  ```sh
+  tools/windows.py DIR prepare && tools/windows.py DIR build && python3 tools/windows_check.py DIR/luve
+  ```
+  Wine doesn't show what happens to access rights, files in use, junctions and shares. So before a release, do it on a
+  Windows with Blood, Python and the C++ tools of Visual Studio:
+  ```sh
+  blood build luve.main --release -o luve.exe
+  python tools/windows_check.py luve.exe --online
+  ```
 - After changing what `lint --fix` does, check that programs still do the same:
   ```sh
   python3 tools/fix_check.py path/to/luve path/to/project
