@@ -162,10 +162,14 @@ class Library:
                 owner, name = self.r.choice(self.users)
                 kind = self.kind()
                 method = f'function(self: any): {kind} return {self.value(kind)} end'
-                lines.append(f'{owner}.{name}({{ field = {self.value(self.kind())}, GetValue = {method} }})')
+                given = f'{{ field = {self.value(self.kind())}, GetValue = {method} }}'
+                lines.append(f'{owner}.{name}({given if self.r.random() < 0.8 else ""})')
                 needs.append(name)
         if lines:
-            body = ''.join(f'\t{line}\n' for line in lines)
+            chance = self.r.choice([0, 0.5, 1])
+            # A line with a local has to stay visible to the next one.
+            body = ''.join(f'\tif p then {line} end\n' if 'local' not in line and ' then ' not in line and self.r.random() < chance
+                           else f'\t{line}\n' for line in lines)
             name = self.fresh('use')
             self.add(m, f'function {m}.{name}(p)\n{body}end', name, needs, loose=True)
             self.users.append((m, name))
