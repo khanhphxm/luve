@@ -195,6 +195,27 @@ def compared(lines, moves, touched, back):
     return found
 
 
+def remove_empty(folders):
+    for folder in sorted(set(folders), key=len, reverse=True):
+        if os.path.isdir(folder) and not os.listdir(folder):
+            os.rmdir(folder)
+
+
+def restore(root, first, made):
+    last = snapshot(root)
+    for path in first.keys() | last.keys():
+        target = os.path.join(root, path)
+        if first.get(path) == last.get(path):
+            continue
+        if path in first:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, 'wb') as file:
+                file.write(first[path])
+        else:
+            os.remove(target)
+    remove_empty(made)
+
+
 def main():
     parser = argparse.ArgumentParser(usage=__doc__)
     parser.add_argument('luve')
@@ -208,6 +229,7 @@ def main():
     project = Project(os.path.abspath(options.luve), options.project, options.rojo and os.path.abspath(options.rojo))
     root = project.root
     before, first = project.analyze(), snapshot(root)
+    refused = 0
     count, kinds, silent, told, slowest, edited = 0, collections.Counter(), 0, 0, 0.0, 0
     while count < options.moves:
         kind, moves = choose(random_, root)
@@ -226,7 +248,15 @@ def main():
         notes = project.notes
         told += len(notes) > 0
         made = make_moves(root, moves)
-        project.map()
+        try:
+            project.map()
+        except subprocess.CalledProcessError:
+            # A file that a project or model of Rojo needs is gone.
+            refused += 1
+            make_moves(root, [(new, old) for old, new in moves])
+            restore(root, first, made)
+            project.map()
+            continue
         old = compared(before, moves, touched, False)
         new = compared(project.analyze(), moves, touched, True)
         worse, better = new - old, old - new
@@ -234,9 +264,7 @@ def main():
         edit = project.ask(back)
         apply(root, edit)
         make_moves(root, back)
-        for folder in sorted(set(made), key=len, reverse=True):
-            if os.path.isdir(folder) and not os.listdir(folder):
-                os.rmdir(folder)
+        remove_empty(made)
         project.map()
         last = snapshot(root)
         changed = sorted(path for path in first.keys() | last.keys() if first.get(path) != last.get(path))
@@ -254,16 +282,11 @@ def main():
             sys.stdout.flush()
         if (worse or better or changed) and not notes:
             silent += 1
-        for path in changed:
-            target = os.path.join(root, path)
-            if path in first:
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                with open(target, 'wb') as file:
-                    file.write(first[path])
-            else:
-                os.remove(target)
+        restore(root, first, made)
     print(f'{count} moves ({", ".join(f"{kind} {n}" for kind, n in kinds.most_common())}), {edited} lines changed. '
           f'{told} with something left alone and said, {silent} that differ without a word. Slowest answer {slowest:.2f} s.')
+    if refused:
+        print(f'{refused} of them left Rojo without a file that it needs, and were not checked.')
     project.client.request('shutdown', None)
     project.client.notify('exit', None)
     if not options.keep:
