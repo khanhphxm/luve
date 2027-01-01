@@ -35,6 +35,15 @@ priv struct Rendered {
     counts: ProblemCounts,
 }
 
+/// The same with the output in pieces, as it can be large.
+priv struct RenderedPieces {
+    pieces: Vec<std.bytes.Bytes> = [],
+    counts: ProblemCounts = ProblemCounts {},
+}
+
+/// How many reports make a piece. Each is a call of the system.
+priv const REPORTS_IN_PIECE: u64 = 16
+
 /// What a closing line says about all reports.
 priv struct ProblemCounts {
     /// By `severity_label`, from errors to hints.
@@ -51,70 +60,93 @@ priv fn rendered(reports: [FileReport], format: OutputFormat, workers: u64, scre
     needs { std.tasks.Tasks }
     fails { AnalysisError }
 {
-    let parts: Vec<Result<RenderedFile, AnalysisError>> = std.tasks.for_n_bounded(reports.len(), workers) { i =>
-        try rendered_file(reports[i], format, screen)
-    }
-    let counts = ProblemCounts {}
-    let length: u64 = 0
-    for part in parts { if part is .Ok(file) { length += file.text.len() + 1 } }
-    let output = std.bytes.Bytes.with_capacity(length + 256)
-    if format == .Json { output.push_str("{\"version\":1,\"files\":[") }
-    let listed = false
-    let at: u64 = 0
-    for part in move parts {
-        let file = part?
-        count_problems(mut counts, reports[at], file)
-        at += 1
-        if file.text.is_empty() { continue }
-        if format == .Json && listed { output.push_str(",") }
-        listed = true
-        output.push_bytes(file.text)
-    }
-    if format == .Json {
-        output.push_str("],\"summary\":{\"checked\":${counts.checked},\"unchecked\":${counts.unchecked},\"errors\":${counts.severities[0]},")
-        output.push_str("\"warnings\":${counts.severities[1]},\"information\":${counts.severities[2]},\"hints\":${counts.severities[3]}}}\n")
-    }
+    let RenderedPieces { pieces, counts } = rendered_pieces(reports, format, workers, screen)?
+    let output = std.bytes.Bytes.new()
+    for piece in pieces { output.push_bytes(piece) }
     Rendered { output, counts }
 }
 
-priv struct RenderedFile {
-    text: std.bytes.Bytes,
-    /// As in `ProblemCounts`.
-    severities: [u64; 4] = [0; 4],
-    /// How often it has each code.
-    codes: Vec<(str, u64)> = [],
+priv fn rendered_pieces(reports: [FileReport], format: OutputFormat, workers: u64, screen: Screen = Screen {}) -> RenderedPieces
+    needs { std.tasks.Tasks }
+    fails { AnalysisError }
+{
+    let count = reports.len()
+    let parts: Vec<Result<RenderedPart, AnalysisError>> = std.tasks.for_n_bounded((count + REPORTS_IN_PIECE - 1) / REPORTS_IN_PIECE, workers) { i =>
+        let first = i * REPORTS_IN_PIECE
+        try rendered_part(reports[first..std.num.min(first + REPORTS_IN_PIECE, count)], format, screen)
+    }
+    let shown = RenderedPieces {}
+    for part in move parts {
+        let RenderedPart { text, counts } = (move part)?
+        add_counts(mut shown.counts, counts)
+        if text.is_empty() { continue }
+        if format == .Json && shown.pieces.is_empty() {
+            // In place of the comma before the first.
+            let start = std.bytes.Bytes.with_capacity(text.len() + 32)
+            start.push_str("{\"version\":1,\"files\":[")
+            start.push_bytes(text.view_of()[1..])
+            text = move start
+        }
+        shown.pieces.push(move text)
+    }
+    if format == .Json {
+        let counts: view ProblemCounts = shown.counts
+        let end = std.bytes.Bytes.new()
+        if shown.pieces.is_empty() { end.push_str("{\"version\":1,\"files\":[") }
+        end.push_str("],\"summary\":{\"checked\":${counts.checked},\"unchecked\":${counts.unchecked},\"errors\":${counts.severities[0]},")
+        end.push_str("\"warnings\":${counts.severities[1]},\"information\":${counts.severities[2]},\"hints\":${counts.severities[3]}}}\n")
+        shown.pieces.push(move end)
+    }
+    shown
 }
 
-/// The text is empty for a file that there is nothing to say about. Fails if the diagnostics are not what
-/// `analyze_file` made.
-priv fn rendered_file(report: FileReport, format: OutputFormat, screen: Screen) -> RenderedFile fails { AnalysisError } {
-    let problems = std.json.decode_bytes<Vec<ReportedProblem>>(report.diagnostics) catch {
-        std.json.Bad { .. } => fail AnalysisError { message: "the report of ${report.path} is damaged" },
+priv struct RenderedPart {
+    /// In JSON, each file that is listed has a comma before it.
+    text: std.bytes.Bytes,
+    counts: ProblemCounts,
+}
+
+priv fn rendered_part(reports: [FileReport], format: OutputFormat, screen: Screen) -> RenderedPart fails { AnalysisError } {
+    let part = RenderedPart { text: std.bytes.Bytes.new(), counts: ProblemCounts {} }
+    for report in reports {
+        let problems = std.json.decode_bytes<Vec<ReportedProblem>>(report.diagnostics) catch {
+            std.json.Bad { .. } => fail AnalysisError { message: "the report of ${report.path} is damaged" },
+        }
+        count_problems(mut part.counts, report, problems)
+        let text = rendered_file(report, problems, format, screen)
+        if text.is_empty() { continue }
+        if format == .Json { part.text.push_byte(',') }
+        part.text.push_bytes(text)
     }
-    let text = match format {
+    part
+}
+
+/// The text is empty for a file that there is nothing to say about. `problems` are those in `report`.
+priv fn rendered_file(report: FileReport, problems: [ReportedProblem], format: OutputFormat, screen: Screen) -> std.bytes.Bytes {
+    match format {
         .Full => text_report(report, problems, true, screen),
         .Concise => text_report(report, problems, false, screen),
         .Json => if problems.is_empty() && report.unchecked.is_empty() { std.bytes.Bytes.new() } else { json_report(report) },
         .Github => github_report(report.path, problems),
     }
-    let file = RenderedFile { text }
-    for problem in problems {
-        file.severities[problem.severity - 1] += 1
-        if std.slice.find_index(file.codes.view_of(), { known => known.0 == problem.code }) is .Some(at) {
-            file.codes[at].1 += 1
-        } else {
-            file.codes.push((problem.code.clone(), 1))
-        }
-    }
-    file
 }
 
-priv fn count_problems(mut counts: ProblemCounts, report: FileReport, file: RenderedFile) {
+priv fn count_problems(mut counts: ProblemCounts, report: FileReport, problems: [ReportedProblem]) {
     if report.checked { counts.checked += 1 }
     counts.unchecked += report.unchecked.len()
-    if !file.codes.is_empty() { counts.files += 1 }
-    for i in 0..4 { counts.severities[i] += file.severities[i] }
-    for (code, count) in file.codes { counts.codes.insert(code.clone(), (counts.codes.lookup(code) ?? 0) + count) }
+    if !problems.is_empty() { counts.files += 1 }
+    for problem in problems {
+        counts.severities[problem.severity - 1] += 1
+        counts.codes.insert(problem.code.clone(), (counts.codes.lookup(problem.code) ?? 0) + 1)
+    }
+}
+
+priv fn add_counts(mut counts: ProblemCounts, more: ProblemCounts) {
+    counts.checked += more.checked
+    counts.unchecked += more.unchecked
+    counts.files += more.files
+    for i in 0..4 { counts.severities[i] += more.severities[i] }
+    more.codes.for_each() { code, count => counts.codes.insert(code.clone(), (counts.codes.lookup(code) ?? 0) + count) }
 }
 
 /// A file that keeps others from being checked names them as `unchecked`, and nothing else does.
