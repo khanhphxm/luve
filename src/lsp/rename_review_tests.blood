@@ -1,0 +1,167 @@
+namespace luve
+
+/// Hands the module to code that only running it tells of.
+priv const ASKED_USE: str = "local M = require('./Module')\n_G.seen(M)\nM.go()"
+priv const ASKED_MODULE: str = "local M = {}\nfunction M.go() end\nreturn M"
+
+/// The edits of renaming the member at the start of line 1 in `Module.luau` from `go` to `run`, for a client
+/// that lets the user confirm them, each as `file line:start annotation`. After them comes what the
+/// annotations say.
+priv fn asked_edits(files: [(str, str)], character: u64) -> Vec<str>
+    fails { std.sys.IoError, std.NotFound, jsonrpc.Error, std.json.Bad }
+{
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(files, [files[0].0.clone()])?
+        server.client.document_changes = true
+        server.client.change_annotations = true
+        let outcome = rename_reply(mut server, files[0].0, "{\"line\":1,\"character\":$character}", "run", [], { => {} })?
+        let .Result { raw } = outcome else {
+            if outcome is .Error { error } { dbg(error.message) }
+            assert false
+        }
+        let result = std.json.Cursor.new(std.bytes.of_str(raw))
+        let lines: Vec<str> = []
+        let changes = result.field("documentChanges")?
+        while changes.next_elem()? is .Some(change) {
+            let uri = change.field("textDocument")?.field("uri")?.as_str()?
+            let edits = change.field("edits")?
+            while edits.next_elem()? is .Some(edit) {
+                let start = edit.field("range")?.field("start")?.decode<Position>()?
+                let note = if edit.opt_field("annotationId")? is .Some(id) { id.as_str()? } else { "-" }
+                assert edit.field("newText")?.as_str()? == "run"
+                lines.push("${uri.replace("file:///w/", "")} ${start.line}:${start.character} $note")
+            }
+        }
+        if result.opt_field("changeAnnotations")? is .Some(notes) {
+            for id in ["certain", "value", "override", "field", "type", "string"] {
+                let .Some(note) = notes.opt_field(id)? else { continue }
+                assert note.field("needsConfirmation")?.as_bool()? && !note.field("label")?.as_str()?.is_empty()
+                lines.push("$id: ${note.field("description")?.as_str()?}")
+            }
+        }
+        lines
+    }
+}
+
+test "a name that may be the member is offered for the user to confirm, beside the certain ones" {
+    let found = asked_edits([
+        ("/w/Module.luau", ASKED_MODULE),
+        ("/w/Use.luau", ASKED_USE),
+        ("/w/Open.luau", "local function f(x) x.go() return { go = 1 } end\n_G.f('go')\ntype T = { go: () -> () }"),
+    ], 11)?
+    assert found[..6] == [
+        "Module.luau 1:11 -",
+        "Open.luau 0:22 value",
+        "Open.luau 0:36 field",
+        "Open.luau 1:6 string",
+        "Open.luau 2:11 type",
+        "Use.luau 2:2 -",
+    ]
+    assert found.len() == 10 && found[6].starts_with("value: ")
+}
+
+test "a rename that a computed key may break is confirmed as a whole" {
+    let found = asked_edits([
+        ("/w/Module.luau", ASKED_MODULE),
+        ("/w/Use.luau", "local M = require('./Module')\nM.go()\nprint(M[_G.key])"),
+    ], 11)?
+    assert found == [
+        "Module.luau 1:11 certain",
+        "Use.luau 1:2 certain",
+        "certain: a key of the module is computed, so it could be either name (file:///w/Use.luau, line 3)",
+    ]
+}
+
+test "only a name that is already taken for certain or in doubt refuses a rename that the user can confirm" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, ConfigFiles.Memory } {
+        let server = searched_server(
+            [("/w/Module.luau", ASKED_MODULE), ("/w/Use.luau", ASKED_USE), ("/w/Open.luau", "local function f(x) return x.run end")],
+            ["/w/Module.luau"],
+        )?
+        server.client.document_changes = true
+        server.client.change_annotations = true
+        assert refusal_at(mut server, "/w/Module.luau", r#"{"line":1,"character":11}"#, "run")? == -32803
+        assert edits_at(mut server, "/w/Module.luau", r#"{"line":1,"character":11}"#, "walk")? == [
+            "/w/Module.luau v1 1:11-13",
+            "/w/Use.luau closed 2:2-4",
+        ]
+    }
+}
+
+test "a client says whether it lets the user confirm edits" {
+    for (sent, offered) in [
+        (r#"{"workspace":{"workspaceEdit":{"changeAnnotationSupport":{"groupsOnLabel":true}}}}"#, true),
+        (r#"{"workspace":{"workspaceEdit":{"documentChanges":true}}}"#, false),
+        ("{}", false),
+    ] {
+        assert offers_change_annotations(std.json.Cursor.new(std.bytes.of_str(sent)))? == offered
+    }
+}
+
+test "what makes a value or gets a string can tell it from the renamed member" {
+    for use in [
+        // Globals of the environment are made outside the workspace, and so are modules of no name in it.
+        "print.go()",
+        "print(math.pi.go)",
+        "local Lib = require('@pkg/some-library')\nLib.go()\nLib.Map.go()",
+        "local Lib = require(script.Parent.Library)\nLib.go()",
+        // These only show the string, and a test has it for a title.
+        "print('go') error('go')",
+        "local test = require('@pkg/some-tests').test\ntest('go', function() end)",
+        // `require` has another file by this name, where the member is another one.
+        "local O = require(script.Parent.Other)\nO.go()",
+        // Luau asks for the key that some lookup has.
+        "local M = require('./Module')\nsetmetatable({}, { __index = function(_, key) return M[key] end })",
+        "local M = require('./Module')\nprint(M['_' .. _G.key], rawget(M, 'other'))",
+        // Without a metatable, an object is no longer one of its class.
+        "local C = {}\nC.__index = C\nfunction C:go() end\nfunction C:Destroy() setmetatable(self, nil) end\nfunction C:f() self:go() end",
+    ] {
+        assert_plainly_renamed([
+            ("/w/Module.luau", "local M = {}\nfunction M.@go@() end\nreturn M"),
+            ("/w/Other.luau", "return { go = 1 }"),
+            ("/w/Third.luau", use.clone()),
+            ("/w/Use.luau", "local M = require('./Module')\n_G.seen(M)\nM.@go@()"),
+        ])?
+    }
+}
+
+test "a function that gives back what it takes does not hide a use of the member" {
+    let bag = "local Bag = {}\nBag.__index = Bag\nfunction Bag.new() return setmetatable({}, Bag) end\nfunction Bag.Add<T>(self: any, item: T | string): T return item :: any end\nreturn Bag"
+    let class = "local C = {}\nC.__index = C\nfunction C.new() return setmetatable({}, C) end\nfunction C:@go@() end\nreturn C"
+    for use in [
+        "local b = require('./Bag').new()\nlocal c = b:Add(require('./Module').new())\nc:@go@()",
+        "local b = require('./Bag').new()\nlocal o = b:Add(require('./Other').new())\no:go()",
+        "local require = (require :: any)(_G.loader).load(script)\nlocal C = require('./Module')\nC.new():@go@()",
+    ] {
+        assert_plainly_renamed([
+            ("/w/Module.luau", class.clone()),
+            ("/w/Bag.luau", bag.clone()),
+            ("/w/Other.luau", class.replace("@go@", "go")),
+            ("/w/Third.luau", use.clone()),
+            ("/w/Use.luau", "_G.seen(require('./Module'))"),
+        ])?
+    }
+}
+
+test "a value or a string that only looks like something else stays in doubt" {
+    for (use, reason) in [
+        ("_G.thing.go()", "which member 'go' is (file:///w/Third.luau, line 1)"),
+        ("print = _G.thing\nprint.go()", "which member 'go' is (file:///w/Third.luau, line 2)"),
+        // The library has what a file of the workspace puts there.
+        ("local Lib = require('@pkg/some-library')\nLib.Map.go()\nlocal function f(x) x.Map = _G.y end", "which member 'go' is (file:///w/Third.luau, line 2)"),
+        // This may be the module itself.
+        ("local M = require(script.Parent.Module)\nM.go()", "which member 'go' is (file:///w/Third.luau, line 2)"),
+        ("local M = require('./lost/Module')\nM.go()", "which member 'go' is (file:///w/Third.luau, line 2)"),
+        ("local M = require('@pkg/mod-ule')\nM.go()", "which member 'go' is (file:///w/Third.luau, line 2)"),
+        ("local test = require('@pkg/some-tests').test\ntest('go', _G.thing)", "the string 'go' may be a key of the module (file:///w/Third.luau, line 2)"),
+        ("local M = require('./Module')\nprint(M['g' .. _G.key])", "a key of the module is computed, so it could be either name (file:///w/Third.luau, line 2)"),
+        ("local M = require('./Module')\nsetmetatable({}, { __index = function(key) return M[key] end })", "a key of the module is computed, so it could be either name (file:///w/Third.luau, line 2)"),
+    ] {
+        assert_refused([
+            ("/w/Module.luau", "local M = {}\nfunction M.@go@() end\nreturn M"),
+            ("/w/Other.luau", "return { go = 1 }"),
+            ("/w/Third.luau", use.clone()),
+            ("/w/Use.luau", "local M = require('./Module')\n_G.seen(M)\nM.@go@()"),
+        ], reason, false)?
+    }
+}

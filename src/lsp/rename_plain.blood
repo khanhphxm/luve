@@ -3,32 +3,36 @@ namespace luve
 /// The places in the file at `uri` to replace with `new_name`, sorted, without any quotes, if each key
 /// and string in the workspace that has either name is known to be the member or that of another module.
 /// Then every lookup that is written out finds what it did, no matter what gets to it, and only code that
-/// makes up the name as it runs can tell. Fails if the file has one of which that is not known, or goes
-/// through the keys of the module. `owner` says that this is the file that declares the member.
-priv fn plain_ranges(
+/// makes up the name as it runs can tell. A place with the old name of which that is not known is among
+/// the doubtful ones, and one with the new name among the `taken`. `owner` says that this is the file that
+/// declares the member.
+priv fn plain_edits(
     mut project: Project,
     mut search: WorkspaceSearch,
+    mut scope: RenameScope,
     uri: str,
+    version: Option<i32>,
     owner: bool,
     new_name: str,
-) -> Vec<Range> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+) -> FileEdits needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
     let .Some(member) = search.target.member else { fail cross_rename_error("a module cannot be renamed") }
     let key = member.clone()
+    let edits = FileEdits { uri: uri.clone(), version, ranges: [] }
     let opened = open_source(mut search.files, project, uri, mut search.remaining)?
     let .Some(at) = opened else {
         let .Some(bytes) = misencoded_text(project.roots, uri) else {
             fail cross_rename_error("$uri cannot be read or is out of sync")
         }
         if may_spell(bytes, key.name) || may_spell(bytes, new_name) { fail cross_rename_error(misencoded(uri)) }
-        return []
+        return edits
     }
     let text = hierarchy_source(search.files.closed[at], project.documents, uri).text.view_of()
     let is_spelled = may_spell(text, key.name) || may_spell(text, new_name)
     if has_text(text, "require") || owner {
-        check_key_loops(mut project, mut search, uri, key, owner, new_name)?
+        check_module_uses(mut project, mut search, mut scope, uri, key, owner, new_name)?
     }
     if !is_spelled {
-        return []
+        return edits
     }
     let uses = references_in(mut search, mut project, uri, owner)?
     let index = member_file(mut project, mut search, uri)?
@@ -38,18 +42,10 @@ priv fn plain_ranges(
     }
     check_blanks(search.files, index, key.name)?
     check_blanks(search.files, index, new_name)?
-    for name in [key.name.clone(), new_name.clone()] {
-        let found = if name == key.name { uses } else { [] }
-        if doubtful_token(mut project, mut search, uri, name, found)? is .Some(token) {
-            let index = member_file(mut project, mut search, uri)?
-            let document = hierarchy_source(search.files.closed[index], project.documents, uri)
-            fail refused_use(document, uri, token, if document.tokens[token.to_u64()].kind == .Name {
-                "it is not certain which member '$name' is"
-            } else {
-                "the string '$name' may be a key of the module"
-            })
-        }
-    }
+    learn_home(mut project, mut search, mut scope)?
+    let none: Vec<Range> = []
+    edits.taken = doubtful_edits(mut project, mut search, mut scope, uri, new_name, mut none)?
+    edits.doubtful = doubtful_edits(mut project, mut search, mut scope, uri, key.name, mut uses)?
     let index = member_file(mut project, mut search, uri)?
     let document = hierarchy_source(search.files.closed[index], project.documents, uri)
     let tokens: Vec<u32> = []
@@ -64,7 +60,12 @@ priv fn plain_ranges(
         fail cross_rename_error("a use of '${key.name}' in $uri is not spelled by its name")
     }
     if tokens.is_empty() {
-        return []
+        return edits
+    }
+    for key in keys_named(document, key.name) {
+        if tokens.contains(key.token) && !is_direct_use(document, search.files.facts[index], key.owner) {
+            scope.is_inherited = true
+        }
     }
     let own = declared_exports(document)
     if owner
@@ -75,21 +76,33 @@ priv fn plain_ranges(
     }
     let exports = owner && declaration_of(own, key) is .Some(declared) && tokens.contains(declared)
     let _ = checked_rename(document, uri, own, tokens, key, new_name, exports, mut search.remaining)?
-    spelled_ranges(document, uri, project.encoding, tokens)?
+    edits.ranges = spelled_ranges(document, uri, project.encoding, tokens)?
+    edits
 }
 
-/// The first key or string with the value `name`, apart from those at `uses`, that may be the member.
-priv fn doubtful_token(
+/// What to say of a name or string that may be the member `name`.
+priv fn doubt_reason(doubt: RenameDoubt, name: str) -> str {
+    match doubt {
+        .Value | .Field | .Shape => "it is not certain which member '$name' is",
+        .Override => "another class declares '$name' again",
+        .Text => "the string '$name' may be a key of the module",
+    }
+}
+
+/// The keys and strings with the value `name`, apart from those at `uses`, that may be the member, in
+/// source order. Adds to `uses` those that are for certain.
+priv fn doubtful_edits(
     mut project: Project,
     mut search: WorkspaceSearch,
+    mut scope: RenameScope,
     uri: str,
     name: str,
-    uses: [Range],
-) -> Option<u32> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    mut uses: Vec<Range>,
+) -> Vec<DoubtfulEdit> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
     let index = member_file(mut project, mut search, uri)?
     let document = hierarchy_source(search.files.closed[index], project.documents, uri)
     let keys = keys_named(document, name)
-    let others: Vec<MemberKey> = []
+    let others: Vec<(u32, Range, Option<MemberKey>)> = []
     let cursor = TEXT_START
     for token in spelled_tokens(document, name) {
         let at = std.slice.partition_point(keys, { key => key.token < token })
@@ -98,86 +111,38 @@ priv fn doubtful_token(
             continue
         }
         let range = name_range(document, project.encoding, token, mut cursor)?
-        if uses.any({ use => use == range }) {
-            continue
-        }
-        if !is_key {
-            return .Some(token)
-        }
-        others.push(keys[at])
-    }
-    for key in others {
-        if !is_elsewhere(mut project, mut search, uri, key, name)? {
-            return .Some(key.token)
+        if !uses.any({ use => use == range }) {
+            others.push((token, range, if is_key { .Some(keys[at]) } else { .None }))
         }
     }
-    .None
-}
-
-/// Whether `key` is that of another module, which declares it. Only the module itself counts, and not
-/// what has it as a metatable: an object can be of any class that inherits from that one.
-priv fn is_elsewhere(
-    mut project: Project,
-    mut search: WorkspaceSearch,
-    uri: str,
-    key: MemberKey,
-    name: str,
-) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
-    let is_new = search.target.member is .Some(member) && member.name != name
-    if key.owner == MODULE_EXPORTS {
-        return false
-    }
-    let index = member_file(mut project, mut search, uri)?
-    let document = hierarchy_source(search.files.closed[index], project.documents, uri)
-    let owner = bare_value(document.tree, document.tree.nodes[key.owner.to_u64()])
-    // Any other table that is written out may say what to look for in the module.
-    if owner.kind == .Table && module_member(mut search.files.facts[index], document, []) != .Table(owner.first) {
-        return false
-    }
-    if is_library(document, search.files.facts[index], owner) {
-        return true
-    }
-    if owner.kind == .Name {
-        let .Some(.Bound(id)) = target_at(document, owner.first) else { return false }
-        if document.resolution.bindings[id.raw.to_u64()].kind != .Local {
-            return false
+    let edits: Vec<DoubtfulEdit> = []
+    for (token, range, other) in others {
+        let meaning: KeyMeaning = if other is .Some(key) {
+            key_meaning(mut project, mut search, mut scope, uri, key, name)?
+        } else if is_plain_text(mut project, mut search, mut scope, uri, token)? {
+            .Other
+        } else {
+            .Open(.Text)
         }
-    }
-    let value = settle_goal(mut search.files.facts[index], document, .Node(key.owner))
-    check_analyzed(search.files, index)?
-    let home = uri.clone()
-    if value is .Import(path) {
-        let .Some((site, steps)) = unwound_path(search.files.facts[index], document, path) else { return false }
-        if steps.any({ step => !(step is .Member(_)) }) {
-            return false
+        let doubt: RenameDoubt = match meaning {
+            .Open(doubt) => doubt,
+            .Other => continue,
+            .Member => {
+                uses.push(range)
+                continue
+            },
         }
-        let followed = follow_value(mut search.files, mut project, uri, move site, move steps, mut search.remaining)?
-        let .Some((at, found)) = followed else { return false }
-        home = search.files.uris[at].clone()
-        index = at
-        value = found
+        let index = member_file(mut project, mut search, uri)?
+        let document = hierarchy_source(search.files.closed[index], project.documents, uri)
+        let (start, end) = spelled_span(document.tokens[token.to_u64()])
+        let is_spelled = document.text.view_of()[start..end] == std.bytes.of_str(name)
+        let quote: u32 = if document.tokens[token.to_u64()].kind == .Name { 0 } else { 1 }
+        let inner = range
+        inner.start.character += quote
+        inner.end.character -= quote
+        edits.push(DoubtfulEdit { range: inner, line: line_of(document, token), doubt, is_spelled })
     }
-    let .Table(table) = value else { return false }
-    let document = hierarchy_source(search.files.closed[index], project.documents, home)
-    if is_object(search.files.facts[index], table) || search.files.facts[index].types.contains(table) {
-        return false
-    }
-    // A new name could hide that of a class that inherits from this one, or be hidden by it.
-    if is_new && (target_file(search.target, home)? || has_text(document.text, "setmetatable")) {
-        return false
-    }
-    let at = member_keys(mut search.files.facts[index], document, name)
-    search.files.facts[index].keys[at].direct.contains(table)
-}
-
-/// Whether `owner` is a table of Luau itself.
-priv fn is_library(document: Document, facts: HierarchyFacts, owner: Node) -> bool {
-    for library in FROZEN_LIBRARIES {
-        if is_global_named(document, owner, library) {
-            return keeps_global(facts, library)
-        }
-    }
-    false
+    edits
 }
 
 /// Whether a token of `text` may have the value `name`. An escape that is not plain may stand for
@@ -216,11 +181,12 @@ priv fn spelled_tokens(document: Document, name: str) -> Vec<u32> {
     found
 }
 
-/// Fails if the file goes through the keys of the module, looks one up that it computes, or loads data
-/// with a key that has the old or the new name.
-priv fn check_key_loops(
+/// Notes in `scope` what the file does with the table of the module. Fails if it loads data with a key that
+/// has the old or the new name.
+priv fn check_module_uses(
     mut project: Project,
     mut search: WorkspaceSearch,
+    mut scope: RenameScope,
     uri: str,
     key: ExportName,
     owner: bool,
@@ -240,18 +206,38 @@ priv fn check_key_loops(
     }
     let index = member_file(mut project, mut search, uri)?
     let document = hierarchy_source(search.files.closed[index], project.documents, uri)
-    let flow = start_flow(document, declared_exports(document), owner)
+    let own = declared_exports(document)
+    let flow = start_flow(document, own, owner)
     settle_flow(document, uri, imports, leads, owner, mut flow)?
+    if owner && (try check_own_table(document, uri, own, flow)) is .Err(_) {
+        scope.is_loose = true
+    }
     let file = parsed_file(document)
     for i in 0..file.tree.nodes.len() {
         if !(flow.nodes[i] is .Exports(_) | .Receiver) {
             continue
         }
+        scope.is_loose = scope.is_loose || !is_followed(document, own, flow, i.to_u32())
         let parent = flow.parents[i]
         let node = file.tree.nodes[parent.to_u64()]
         let around = file.tree.nodes[flow.parents[parent.to_u64()].to_u64()]
-        if node.kind == .Index && child_id(file, node, 0) == i.to_u32() && is_computed(file, last_child(file.tree, node)) {
-            fail refused_use(document, uri, node.first, COMPUTED)
+        let looked_up: Option<Node> = if node.kind == .Index && child_id(file, node, 0) == i.to_u32() {
+            .Some(last_child(file.tree, node))
+        } else if node.kind == .Arguments && is_global_named(document, first_child(file.tree, around), b"rawget") && node.child_count > 1 {
+            .Some(child_at(file, node, 1))
+        } else {
+            .None
+        }
+        if looked_up is .Some(computed) {
+            if may_compute(document, search.files.facts[index], computed, [key.name.clone(), new_name.clone()]) {
+                note_hazard(mut scope, uri, line_of(document, node.first), COMPUTED)
+            }
+            continue
+        }
+        if !owner && node.kind == .Arguments && child_id(file, node, 0) == i.to_u32()
+            && is_global_named(document, first_child(file.tree, around), b"setmetatable")
+        {
+            note_hazard(mut scope, uri, line_of(document, node.first), "the module is made to inherit from another table")
         }
         let is_listed = match node.kind {
             .Values => around.kind == .ForIn,
@@ -261,9 +247,52 @@ priv fn check_key_loops(
             _ => false,
         }
         if is_listed {
-            fail refused_use(document, uri, node.first, "the keys of the module are gone through")
+            note_hazard(mut scope, uri, line_of(document, node.first), "the keys of the module are gone through")
         }
     }
+}
+
+priv fn note_hazard(mut scope: RenameScope, uri: str, line: u64, reason: str) {
+    if scope.hazard.is_none() {
+        scope.hazard = .Some(refused_line(uri, line, reason).message)
+    }
+}
+
+/// Whether running the code can make `key` one of `names`.
+priv fn may_compute(document: Document, facts: HierarchyFacts, key: Node, names: [str]) -> bool {
+    let file = parsed_file(document)
+    let value = bare_value(file.tree, key)
+    if !is_computed(file, value) || is_forwarded_key(document, facts, value) {
+        return false
+    }
+    // What starts with a string is no name that does not.
+    let first = value
+    while first.kind == .Binary && operator_of(file, first) == .Dot2 {
+        first = bare_value(file.tree, first_child(file.tree, first))
+    }
+    if value.kind == .Binary && first.kind == .String && string_value(file.source, file.tokens[first.first.to_u64()]) is .Some(start) {
+        return names.any({ name => name.starts_with(start) })
+    }
+    true
+}
+
+/// Whether `key` is the one that Luau gives to a function for missing members. It is that of some lookup,
+/// which is looked at where it is written.
+priv fn is_forwarded_key(document: Document, facts: HierarchyFacts, key: Node) -> bool {
+    let file = parsed_file(document)
+    let .Some(id) = named_binding(document, key) else { return false }
+    let token = document.resolution.bindings[id.raw.to_u64()].token
+    if !(facts.bindings[id.raw.to_u64()] is .One(.Opaque)) {
+        return false
+    }
+    let function = function_around(facts, token) ?? return false
+    let .Some(list) = find_child(file.tree, facts.functions[function.to_u64()].body, .Parameters) else { return false }
+    let place = first_input(facts, function)
+    if facts.functions[function.to_u64()].label is .None || place > 1 || list.child_count < 2 - place || child_at(file, list, 1 - place).first != token {
+        return false
+    }
+    let name = token_str(file, file.tokens[facts.functions[function.to_u64()].name.to_u64()])
+    name == "__index" || name == "__newindex"
 }
 
 priv fn check_data_file(

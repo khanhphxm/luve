@@ -1,0 +1,652 @@
+namespace luve
+
+/// Why only running the code would tell whether a name is that of the renamed member.
+@derive(Copy, Eq)
+priv enum RenameDoubt {
+    /// It is looked up in a value that may be anything.
+    Value,
+    /// A table that is written out has it, and may get to where the renamed member is looked up.
+    Field,
+    /// A type that is written out has it.
+    Shape,
+    /// A class above or below the one with the member declares it again.
+    Override,
+    /// It is a string, which may be used as a key.
+    Text,
+}
+
+/// What a rename learns over all files to tell a member from others with its name.
+priv struct RenameScope {
+    member: MemberRename,
+    /// The table that declares the member, and the ones that it inherits from. Without `line` it is not
+    /// known, or not known for certain, what it inherits.
+    home: Option<MemberPlace> = .None,
+    line: Option<Vec<MemberPlace>> = .None,
+    /// The globals of the environment. None of them can be a table of the workspace.
+    globals: Set<str>,
+    /// The files by the name that `require` has for each, and the names of files and folders as `folded_name`
+    /// gives them.
+    modules: Map<str, Vec<u32>> = [],
+    folders: Set<str> = [],
+    /// What `is_stored` has found out.
+    stored: Map<str, bool> = [],
+    /// Whether a use looks the member up in something else than the table that declares it, such as an
+    /// object, where a class below may have put another one.
+    is_inherited: bool = false,
+    /// Whether the table of the member is handed on, or a table that is made elsewhere, or has keys that
+    /// running the code decides, becomes an object of it.
+    is_loose: bool = false,
+    /// Where the first thing is done with the table that may find the member without its name being there.
+    hazard: Option<str> = .None,
+}
+
+priv fn rename_scope(move member: MemberRename, move globals: Set<str>, uris: [str]) -> RenameScope {
+    let scope = RenameScope { member, globals }
+    for i in 0..uris.len() {
+        let path = file_path(uris[i]) ?? continue
+        let parts = path.split("/")
+        for j in 0..parts.len() - 1 {
+            let _ = scope.folders.insert(folded_name(parts[j]))
+        }
+        let name = module_stem(parts[parts.len() - 1])
+        let folder = parts.len() - 1
+        // A package has the name of its folder, whose sources can be one further down.
+        while folder > 0 && (name == "init" || name == "src" || name == "lib") {
+            folder -= 1
+            name = parts[folder].clone()
+        }
+        let _ = scope.folders.insert(folded_name(name))
+        let known = scope.modules.remove(name) ?? []
+        known.push(i.to_u32())
+        scope.modules.insert(name, known)
+    }
+    scope
+}
+
+/// The name of a source file without what only tells how to run it.
+priv fn module_stem(file: str) -> str {
+    let name = file.clone()
+    for ending in [".luau", ".lua", ".server", ".client"] {
+        if name.ends_with(ending) {
+            name = name[..name.len() - ending.len()].clone()
+        }
+    }
+    name
+}
+
+/// `name` without what differs between the spellings of a package and its folder.
+priv fn folded_name(name: str) -> str {
+    std.text.ascii_lower_str(name.replace("-", "").replace("_", ""))
+}
+
+/// Finds the table that declares the member, once.
+priv fn learn_home(
+    mut project: Project,
+    mut search: WorkspaceSearch,
+    mut scope: RenameScope,
+) needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    if scope.home.is_some() || scope.member.origin.uri.is_empty() {
+        return
+    }
+    scope.home = home_place(mut project, mut search, mut scope.member)?
+    if scope.home is .Some(home) {
+        scope.line = ancestry(mut project, mut search, mut scope.member, home)?
+    }
+}
+
+/// The table at `start` and those that it looks in for what it lacks, or `.None` if only running the code
+/// would tell.
+priv fn ancestry(
+    mut project: Project,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    start: MemberPlace,
+) -> Option<Vec<MemberPlace>> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let found: Vec<MemberPlace> = [start]
+    for _ in 0..MAX_PARENTS {
+        let at = found[found.len() - 1]
+        let .Table(table) = at.value else { return .None }
+        let uri = run.uris[at.file.to_u64()].clone()
+        let index = member_file(mut project, mut search, uri)?
+        let document = hierarchy_source(search.files.closed[index], project.documents, uri)
+        let given = metatable_of(mut search.files.facts[index], document, table)
+        check_analyzed(search.files, index)?
+        if given is .None {
+            return .Some(found)
+        }
+        let parent = parent_place(mut project, mut search, mut run, at)?
+        let .Some(next) = parent else { return .None }
+        if found.contains(next) {
+            return .Some(found)
+        }
+        found.push(next)
+    }
+    .None
+}
+
+/// How the values that code takes for one of a class stand to the table with the renamed member.
+@derive(Copy, Eq)
+priv enum Kinship {
+    None,
+    /// They find the member if they have none of that name themselves.
+    Heirs,
+    /// The table is one of them.
+    Forebears,
+    Unknown,
+}
+
+/// The values are those at `place`, which can also be of any class that inherits from that one.
+priv fn kinship(
+    mut project: Project,
+    mut search: WorkspaceSearch,
+    mut scope: RenameScope,
+    place: MemberPlace,
+) -> Kinship needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Some(home) = scope.home else { return .Unknown }
+    let .Some(line) = scope.line.clone() else { return .Unknown }
+    let found: Kinship = .None
+    for part in value_parts(mut project, mut search, mut scope.member, place)? ?? return .Unknown {
+        let lineage = ancestry(mut project, mut search, mut scope.member, part)? ?? return .Unknown
+        if lineage.contains(home) {
+            return .Heirs
+        }
+        let uri = scope.member.uris[part.file.to_u64()].clone()
+        let index = member_file(mut project, mut search, uri)?
+        let .Table(table) = part.value else { return .Unknown }
+        let class: u64 = if is_object(search.files.facts[index], table) { 1 } else { 0 }
+        if class < lineage.len() && line.contains(lineage[class]) {
+            found = .Forebears
+        }
+    }
+    found
+}
+
+/// The tables that a value has the members of: the one at `place`, or those that an intersection names.
+/// `.None` if one of them is only known by what a type lists, as any table with such keys fits that.
+priv fn value_parts(
+    mut project: Project,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    place: MemberPlace,
+) -> Option<Vec<MemberPlace>> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let parts: Vec<MemberPlace> = []
+    let pending: Vec<MemberPlace> = [place]
+    let steps: u64 = 0
+    while pending.try_pop() is .Some(at) {
+        steps += 1
+        let .Table(table) = at.value else { return .None }
+        if steps > MAX_PARENTS {
+            return .None
+        }
+        let uri = run.uris[at.file.to_u64()].clone()
+        let index = member_file(mut project, mut search, uri)?
+        let document = hierarchy_source(search.files.closed[index], project.documents, uri)
+        match search.files.facts[index].types.get_cloned(table) {
+            .None => parts.push(at),
+            .Some(.Intersection(whole)) => {
+                let members = children_of(document.tree, whole).to_vec()
+                for member in members {
+                    let next = settled_place(mut project, mut search, mut run, uri, .Node(member))?
+                    pending.push(next ?? return .None)
+                }
+            }
+            .Some(_) => return .None,
+        }
+    }
+    .Some(parts)
+}
+
+/// What a key with the name of the renamed member is.
+@derive(Copy, Eq)
+priv enum KeyMeaning {
+    /// The member itself.
+    Member,
+    Other,
+    /// It may be the member or have to change with it, for this reason.
+    Open(RenameDoubt),
+}
+
+/// What a value is rests on what makes it and on the types that are written for it, just as for the uses that
+/// `references_in` finds.
+priv fn key_meaning(
+    mut project: Project,
+    mut search: WorkspaceSearch,
+    mut scope: RenameScope,
+    uri: str,
+    key: MemberKey,
+    name: str,
+) -> KeyMeaning needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    if key.owner == MODULE_EXPORTS {
+        return .Open(.Value)
+    }
+    let index = member_file(mut project, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], project.documents, uri)
+    let owner = bare_value(document.tree, document.tree.nodes[key.owner.to_u64()])
+    if is_given_value(document, search.files.facts[index], scope.globals, owner) {
+        return .Other
+    }
+    if owner.kind == .TypeTable {
+        return .Open(.Shape)
+    }
+    if owner.kind == .Table && module_member(mut search.files.facts[index], document, []) != .Table(owner.first) {
+        let made = place_of(mut scope.member, uri, .Table(owner.first)) ?? return .Open(.Value)
+        return .Open(if kinship(mut project, mut search, mut scope, made)? == .None { .Field } else { .Override })
+    }
+    let is_fixed = is_direct_use(document, search.files.facts[index], key.owner)
+    if traced_place(mut project, mut search, mut scope.member, uri, key.owner, 0)? is .Some(place) {
+        return member_meaning(mut project, mut search, mut scope, place, name, key.declares, is_fixed)?
+    }
+    let is_other = !key.declares && is_other_module(mut project, mut search, mut scope, uri, key.owner, name)?
+    if is_other { .Other } else { .Open(.Value) }
+}
+
+/// `key_meaning` for the member `name` of the value at `place`. With `is_fixed`, the value is nothing but
+/// that, and no object of a class below it.
+priv fn member_meaning(
+    mut project: Project,
+    mut search: WorkspaceSearch,
+    mut scope: RenameScope,
+    place: MemberPlace,
+    name: str,
+    declares: bool,
+    is_fixed: bool,
+) -> KeyMeaning needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let declared = place_origin(mut project, mut search, scope.member, place, name)?
+    let .Some(other) = declared else { return .Open(.Value) }
+    if scope.home.is_none() {
+        let is_own = is_fixed && declares_itself(mut project, mut search, scope.member, place, name)?
+        let is_target = target_file(search.target, scope.member.uris[place.file.to_u64()])?
+        return if is_target || !is_own && !declares { .Open(.Value) } else if declares { .Open(.Override) } else { .Other }
+    }
+    if same_origin(other, scope.member.origin)? {
+        return .Member
+    }
+    if scope.home == .Some(place) {
+        return .Open(.Value)
+    }
+    match kinship(mut project, mut search, mut scope, place)? {
+        .None => .Other,
+        .Heirs => if is_fixed && !declares { .Other } else { .Open(.Override) },
+        .Forebears => if declares { .Open(.Override) } else if is_fixed { .Other } else { .Open(.Value) },
+        .Unknown => if declares {
+            .Open(.Override)
+        } else if is_fixed && declares_itself(mut project, mut search, scope.member, place, name)? {
+            .Other
+        } else {
+            .Open(.Value)
+        },
+    }
+}
+
+/// How many calls that hand a value through `traced_place` follows.
+priv const MAX_TRACED_STEPS: u64 = 16
+
+/// `settled_place` for the node `id`, also through functions that give back what they take, and through a
+/// local that is called `require` but is no loader that `is_loader_binding` knows.
+priv fn traced_place(
+    mut project: Project,
+    mut search: WorkspaceSearch,
+    mut run: MemberRename,
+    uri: str,
+    id: u32,
+    steps: u64,
+) -> Option<MemberPlace> needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    if settled_place(mut project, mut search, mut run, uri, .Node(id))? is .Some(known) {
+        return .Some(known)
+    }
+    if steps == MAX_TRACED_STEPS {
+        return .None
+    }
+    let index = member_file(mut project, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], project.documents, uri)
+    let file = parsed_file(document)
+    let node = file.tree.nodes[id.to_u64()]
+    while node.kind is .Group | .Cast | .Instantiate {
+        node = first_child(file.tree, node)
+    }
+    if node.kind == .Name {
+        let binding = named_binding(document, node)?
+        let .One(.Node(start)) = search.files.facts[index].bindings[binding.raw.to_u64()] else { return .None }
+        return traced_place(mut project, mut search, mut run, uri, start, steps + 1)?
+    }
+    if node.kind is .Member | .Method {
+        let name = member_name(file, node)?
+        let owner = child_id(file, node, 0)
+        let held = traced_place(mut project, mut search, mut run, uri, owner, steps + 1)?
+        let holder = held?
+        let home = run.uris[holder.file.to_u64()].clone()
+        let index = member_file(mut project, mut search, home)?
+        let document = hierarchy_source(search.files.closed[index], project.documents, home)
+        let value = member_value(mut search.files.facts[index], document, value_at(holder), name)
+        return valued_place(mut project, mut search, mut run, home, value)?
+    }
+    if node.kind != .Call {
+        return .None
+    }
+    let callee = child_id(file, node, 0)
+    if stand_in_import(document, node) is .Some(site) {
+        let .Source(loaded) = imported_file(mut project, uri, site)? else { return .None }
+        let index = member_file(mut project, mut search, loaded)?
+        let value = module_member(mut search.files.facts[index], hierarchy_source(search.files.closed[index], project.documents, loaded), [])
+        return valued_place(mut project, mut search, mut run, loaded, value)?
+    }
+    let given = children_of(file.tree, last_child(file.tree, node)).to_vec()
+    let before: u32 = if bare_value(file.tree, file.tree.nodes[callee.to_u64()]).kind == .Method { 1 } else { 0 }
+    let run_by = traced_place(mut project, mut search, mut run, uri, callee, steps + 1)?
+    let called = run_by?
+    let .Function(function) = called.value else { return .None }
+    let home = run.uris[called.file.to_u64()].clone()
+    let index = member_file(mut project, mut search, home)?
+    let document = hierarchy_source(search.files.closed[index], project.documents, home)
+    if returned_input(document, search.files.facts[index], function) is .Some(input) {
+        if input < before || (input - before).to_u64() >= given.len() {
+            return .None
+        }
+        return traced_place(mut project, mut search, mut run, uri, given[(input - before).to_u64()], steps + 1)?
+    }
+    settled_place(mut project, mut search, mut run, home, .Result(function))?
+}
+
+/// What a call to a local `require` loads that the environment does not make, if it is given a string.
+priv fn stand_in_import(document: Document, call: Node) -> Option<ImportSite> {
+    let file = parsed_file(document)
+    let callee = first_child(file.tree, call)
+    let arguments = last_child(file.tree, call)
+    if callee.kind != .Name || arguments.child_count != 1 || name_text(file, callee.first) != b"require" || module_argument(document, call).is_some() {
+        return .None
+    }
+    let argument = bare_value(file.tree, first_child(file.tree, arguments))
+    if argument.kind != .String || !(target_at(document, callee.first) is .Some(.Bound(_))) {
+        return .None
+    }
+    let text = string_value(document.text, document.tokens[argument.first.to_u64()])?
+    .Some(ImportSite { token: callee.first, import: if text.starts_with(".") { .Path(text) } else { .Named(text) } })
+}
+
+/// The position of what `function` takes and gives back, as its types tell: what it returns has a type that
+/// each call chooses, and only one of its parameters can have a value of that.
+priv fn returned_input(document: Document, facts: HierarchyFacts, function: u32) -> Option<u32> {
+    let file = parsed_file(document)
+    let result = generic_named(document, file.tree.nodes[facts.results.get_cloned(function)?.to_u64()])?
+    let list = find_child(file.tree, facts.functions[function.to_u64()].body, .Parameters)?
+    let found: Option<u32> = .None
+    for i in 0..list.child_count {
+        let parameter = child_at(file, list, i)
+        if parameter.child_count < 2 {
+            continue
+        }
+        let written = last_child(file.tree, parameter)
+        let fits = generic_named(document, written) == .Some(result)
+            || written.kind == .TypeUnion
+                && children_of(file.tree, written).any({ part => generic_named(document, file.tree.nodes[part.to_u64()]) == .Some(result) })
+        if fits && found.is_some() {
+            return .None
+        }
+        if fits {
+            found = .Some(first_input(facts, function) + i)
+        }
+    }
+    found
+}
+
+/// The type parameter that `written` is the name of.
+priv fn generic_named(document: Document, written: Node) -> Option<BindingId> {
+    let node = bare_type(document.tree, written)
+    if node.kind != .TypeName || node.child_count != 1 {
+        return .None
+    }
+    let .Some(.Bound(id)) = target_at(document, node.first) else { return .None }
+    if document.resolution.bindings[id.raw.to_u64()].kind == .Generic { .Some(id) } else { .None }
+}
+
+/// Whether the table at `place` is given the member `name` itself, so that it never looks for it in another.
+priv fn declares_itself(
+    mut project: Project,
+    mut search: WorkspaceSearch,
+    run: MemberRename,
+    place: MemberPlace,
+    name: str,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Table(table) = place.value else { return false }
+    let uri = run.uris[place.file.to_u64()]
+    let index = member_file(mut project, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], project.documents, uri)
+    let at = member_keys(mut search.files.facts[index], document, name)
+    search.files.facts[index].keys[at].direct.contains(table)
+}
+
+/// Methods and functions of the engine that give one of its own values, and never a table.
+priv const ENGINE_MAKERS: [str; 9] = [
+    "new", "GetService", "WaitForChild", "FindFirstChild", "FindFirstChildOfClass", "FindFirstChildWhichIsA",
+    "FindFirstAncestor", "FindFirstAncestorOfClass", "FindFirstAncestorWhichIsA",
+]
+
+/// Whether the environment made the value of `expression`: it is a global of it, a member of one, what the
+/// engine gives for a name, or a local for such a value.
+priv fn is_given_value(document: Document, facts: HierarchyFacts, globals: Set<str>, expression: Node) -> bool {
+    let file = parsed_file(document)
+    let node = bare_value(file.tree, expression)
+    for _ in 0..MAX_TRACED_STEPS {
+        match node.kind {
+            .Name => {
+                if is_given_global(document, facts, globals, node) {
+                    return true
+                }
+                if !is_fixed_local(document, facts, node) {
+                    return false
+                }
+                let .Some(id) = named_binding(document, node) else { return false }
+                let .One(.Node(start)) = facts.bindings[id.raw.to_u64()] else { return false }
+                node = bare_value(file.tree, file.tree.nodes[start.to_u64()])
+            }
+            .Member => node = bare_value(file.tree, first_child(file.tree, node))
+            .Call => {
+                let callee = bare_value(file.tree, first_child(file.tree, node))
+                if !(callee.kind is .Member | .Method) || !is_one_of(ENGINE_MAKERS, name_text(file, last_child(file.tree, callee).first)) {
+                    return false
+                }
+                node = bare_value(file.tree, first_child(file.tree, callee))
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether `owner` is a global of the environment that the file leaves as it is.
+priv fn is_given_global(document: Document, facts: HierarchyFacts, globals: Set<str>, owner: Node) -> bool {
+    if owner.kind != .Name || target_at(document, owner.first) != .Some(.Global) {
+        return false
+    }
+    let name = token_str(parsed_file(document), document.tokens[owner.first.to_u64()])
+    // These two are for the scripts of a game to hand tables to each other.
+    name != "_G" && name != "shared" && globals.contains(name) && keeps_global(facts, name)
+}
+
+/// Whether `owner` is a local that nothing but its own declaration gives a value, and no `self`.
+priv fn is_fixed_local(document: Document, facts: HierarchyFacts, owner: Node) -> bool {
+    let .Some(id) = named_binding(document, owner) else { return false }
+    let binding = document.resolution.bindings[id.raw.to_u64()]
+    binding.kind == .Local
+        && !facts.receivers.contains(binding.token)
+        && facts.bindings[id.raw.to_u64()] is .One(.Node(_))
+}
+
+/// Whether the node `owner` is a module that `require` names but does not find here, or a member of one,
+/// and its name says that it is another module than the one with the renamed member. A path that leads to no
+/// file may still be meant for one with its name.
+priv fn is_other_module(
+    mut project: Project,
+    mut search: WorkspaceSearch,
+    mut scope: RenameScope,
+    uri: str,
+    owner: u32,
+    name: str,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let index = member_file(mut project, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], project.documents, uri)
+    let .Import(path) = settle_goal(mut search.files.facts[index], document, .Node(owner)) else { return false }
+    let .Some((site, steps)) = unwound_path(search.files.facts[index], document, path) else { return false }
+    if steps.any({ step => !(step is .Member(_)) }) || !(imported_file(mut project, uri, site)? is .Missing) {
+        return false
+    }
+    let called = called_module(site.import) ?? return false
+    let files = scope.modules.lookup(called) ?? []
+    if files.is_empty() {
+        if !leads_nowhere(project.roots, project.documents, uri, site) && scope.folders.contains(folded_name(called)) {
+            return false
+        }
+        // The module is another one, but a file could have put the table with the member in it.
+        for step in steps {
+            if step is .Member(member) && is_stored(mut project, mut search, mut scope, member)? {
+                return false
+            }
+        }
+        return true
+    }
+    for file in files {
+        let other = search.uris[file.to_u64()].clone()
+        let index = member_file(mut project, mut search, other)?
+        let document = hierarchy_source(search.files.closed[index], project.documents, other)
+        let value = module_member(mut search.files.facts[index], document, steps)
+        let place = valued_place(mut project, mut search, mut scope.member, other, value)? ?? return false
+        if member_meaning(mut project, mut search, mut scope, place, name, false, true)? != .Other {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a file gives a member called `name` to a table that it does not make, which may be anything.
+priv fn is_stored(
+    mut project: Project,
+    mut search: WorkspaceSearch,
+    mut scope: RenameScope,
+    name: str,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    if scope.stored.lookup(name) is .Some(known) {
+        return known
+    }
+    let found = false
+    for i in 0..search.uris.len() {
+        let uri = search.uris[i].clone()
+        let opened = open_source(mut search.files, project, uri, mut search.remaining)?
+        let .Some(at) = opened else { continue }
+        if !may_spell(hierarchy_source(search.files.closed[at], project.documents, uri).text.view_of(), name) {
+            continue
+        }
+        let index = member_file(mut project, mut search, uri)?
+        let document = hierarchy_source(search.files.closed[index], project.documents, uri)
+        for key in keys_named(document, name) {
+            if !found && key.declares && key.owner != MODULE_EXPORTS {
+                found = settle_goal(mut search.files.facts[index], document, .Node(key.owner)) is .Unknown | .Import(_)
+            }
+        }
+        check_analyzed(search.files, index)?
+        if found {
+            break
+        }
+    }
+    scope.stored.insert(name.clone(), found)
+    found
+}
+
+/// The name of the module that `import` leads to, if it ends with one.
+priv fn called_module(import: Import) -> Option<str> {
+    match import {
+        .Path(path) => {
+            let parts = path.split("/")
+            let name = module_stem(parts[parts.len() - 1])
+            if name.is_empty() || name == "init" || name == "." || name == ".." || name.starts_with("@") { .None } else { .Some(name) }
+        }
+        .Named(name) => .Some(name.clone()),
+        .InstancePath(steps) => if steps.len() > 0 && steps[steps.len() - 1] is .Child(name) { .Some(name.clone()) } else { .None },
+    }
+}
+
+/// Whether a use of the member looks it up in the very table that declares it.
+priv fn is_direct_use(document: Document, facts: HierarchyFacts, owner: u32) -> bool {
+    if owner == MODULE_EXPORTS {
+        return true
+    }
+    let node = bare_value(document.tree, document.tree.nodes[owner.to_u64()])
+    node.kind == .Table || module_argument(document, node).is_some() || is_fixed_local(document, facts, node)
+}
+
+/// Globals whose functions take the names of instances and services.
+priv const ENGINE_ROOTS: [str; 4] = ["Instance", "game", "workspace", "script"]
+
+/// Functions that only show their strings.
+priv const PRINTERS: [str; 4] = ["print", "warn", "error", "assert"]
+
+priv fn is_one_of(names: [str], name: [u8]) -> bool {
+    for known in names {
+        if name == std.bytes.of_str(known) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the string at `token` is for people to read or names something else than a key, going by what
+/// gets it.
+priv fn is_plain_text(
+    mut project: Project,
+    mut search: WorkspaceSearch,
+    mut scope: RenameScope,
+    uri: str,
+    token: u32,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let index = member_file(mut project, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], project.documents, uri)
+    let file = parsed_file(document)
+    for id in search.files.facts[index].calls {
+        let call = file.tree.nodes[id.to_u64()]
+        let arguments = last_child(file.tree, call)
+        if token < arguments.first || token >= arguments.end {
+            continue
+        }
+        let given = children_of(file.tree, arguments)
+        if !given.any({ at => bare_value(file.tree, file.tree.nodes[at.to_u64()]).first == token }) {
+            continue
+        }
+        let callee = bare_value(file.tree, first_child(file.tree, call))
+        if module_argument(document, call).is_some() {
+            return true
+        }
+        if callee.kind is .Member | .Method {
+            let holder = bare_value(file.tree, first_child(file.tree, callee))
+            return is_given_global(document, search.files.facts[index], scope.globals, holder)
+                && is_one_of(ENGINE_ROOTS, name_text(file, holder.first))
+        }
+        if callee.kind != .Name {
+            return false
+        }
+        if is_given_global(document, search.files.facts[index], scope.globals, callee) {
+            return is_one_of(PRINTERS, name_text(file, callee.first))
+        }
+        let is_inert = given.all({ at =>
+            bare_value(file.tree, file.tree.nodes[at.to_u64()]).kind is .String | .Number | .Boolean | .Nil | .FunctionExpr
+        })
+        return is_inert && is_foreign_module(mut project, mut search, scope, uri, child_id(file, call, 0))?
+    }
+    false
+}
+
+/// Whether the node `value` is from a module that is not in the workspace and has the name of nothing there.
+priv fn is_foreign_module(
+    mut project: Project,
+    mut search: WorkspaceSearch,
+    scope: RenameScope,
+    uri: str,
+    value: u32,
+) -> bool needs { std.sys.Random, std.sys.Fs, ConfigFiles } fails { jsonrpc.RpcError } {
+    let index = member_file(mut project, mut search, uri)?
+    let document = hierarchy_source(search.files.closed[index], project.documents, uri)
+    let .Import(path) = settle_goal(mut search.files.facts[index], document, .Node(value)) else { return false }
+    let .Some((site, steps)) = unwound_path(search.files.facts[index], document, path) else { return false }
+    if steps.any({ step => !(step is .Member(_)) }) || !(imported_file(mut project, uri, site)? is .Missing) {
+        return false
+    }
+    called_module(site.import) is .Some(called) && !scope.modules.contains(called) && !scope.folders.contains(folded_name(called))
+}

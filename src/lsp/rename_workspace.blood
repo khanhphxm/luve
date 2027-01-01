@@ -52,9 +52,15 @@ priv fn step_rename(
         if !search.seen_owner {
             fail cross_rename_error("the declaring file is no longer available")
         }
-        for edits in run.edits {
-            write_file_edits(mut w, edits.uri, edits.version, edits.ranges, run.new_name)?
+        if run.blocker.is_none() && open_question(mut run, search.target)? is .Some((reason, can_confirm)) {
+            let found = std.mem.take(mut run.edits)
+            if can_confirm && run.confirms {
+                run.review = .Some(move found)
+            }
+            search_again(mut run, mut search, reason)
+            return false
         }
+        write_edits(mut w, run.edits, run.caution, run.new_name)?
         recheck_rename(project, run)?
         return true
     }
@@ -72,28 +78,36 @@ priv fn step_rename(
     }
     if !owner && run.blocker.is_none() && is_apart(mut search, mut project, uri, run.new_name) { return false }
     if run.blocker.is_none() && search.target.member is .Some(key) && key.space == .Value {
-        let ranges = plain_ranges(mut project, mut search, uri, owner, run.new_name) catch {
-            error => {
-                if error.code != REQUEST_FAILED { fail error }
-                // Start over, as the other way needs to know more of every file.
-                run.blocker = .Some(as_rename_error(error).message)
-                run.edits = []
-                search.next = 0
-                search.seen_owner = false
-                search.remaining = MAX_SEARCH_BYTES
-                return false
+        let scope = std.mem.take(mut run.scope) ?? new_scope(search, run)
+        let found = try plain_edits(mut project, mut search, mut scope, uri, version, owner, run.new_name)
+        run.scope = .Some(move scope)
+        match move found {
+            .Ok(edits) => {
+                if !edits.ranges.is_empty() || !edits.doubtful.is_empty() || !edits.taken.is_empty() {
+                    run.edits.push(move edits)
+                }
             },
-        }
-        if !ranges.is_empty() {
-            run.edits.push(FileEdits { uri: uri.clone(), version, ranges })
+            .Err(error) => {
+                if error.code != REQUEST_FAILED { fail error }
+                search_again(mut run, mut search, as_rename_error(error).message)
+            },
         }
         return false
     }
     let ranges = rename_file(mut project, mut search, uri, owner, run.new_name) catch {
-        error => fail joined_refusal(error, run.blocker),
+        error => {
+            if error.code == REQUEST_FAILED && std.mem.take(mut run.review) is .Some(review) {
+                run.edits = review
+                if run.scope is .Some(scope) { run.caution = scope.hazard.clone() }
+                search.next = search.uris.len()
+                search.seen_owner = true
+                return false
+            }
+            fail joined_refusal(error, run.blocker)
+        },
     }
     if !ranges.is_empty() {
-        write_file_edits(mut w, uri, version, ranges, run.new_name)?
+        run.edits.push(FileEdits { uri: uri.clone(), version, ranges })
     } else if owner {
         fail cross_rename_error("the declaration in $uri cannot be edited")
     }
@@ -133,6 +147,63 @@ priv fn is_apart(mut search: WorkspaceSearch, mut project: Project, uri: str, ne
     true
 }
 
+/// Starts over with `rename_file`, which needs to know more of every file, because of `reason`.
+priv fn search_again(mut run: RenameRun, mut search: WorkspaceSearch, reason: str) {
+    run.blocker = .Some(reason.clone())
+    run.edits = []
+    search.next = 0
+    search.seen_owner = false
+    search.remaining = MAX_SEARCH_BYTES
+}
+
+priv fn new_scope(search: WorkspaceSearch, run: RenameRun) -> RenameScope {
+    let name = if search.target.member is .Some(key) { key.name.clone() } else { "" }
+    let origin = search.origin.clone() ?? MemberOrigin { uri: "", token: 0, name, range: Range { start: TEXT_START.position, end: TEXT_START.position } }
+    rename_scope(MemberRename { origin, new_name: run.new_name.clone() }, run.globals.clone(), search.uris)
+}
+
+/// What keeps `plain_edits` from answering by itself, and whether the user could say. Drops the doubts that
+/// what it found in all files settles.
+priv fn open_question(mut run: RenameRun, target: ReferenceTarget) -> Option<(str, bool)> fails { jsonrpc.RpcError } {
+    let .Some(scope) = run.scope else { return .None }
+    let .Some(key) = target.member else { fail cross_rename_error("a module cannot be renamed") }
+    let is_loose = scope.is_loose
+    let is_inherited = scope.is_inherited
+    let has_doubt = run.edits.any({ file => file.doubtful.any({ edit => edit.doubt == .Value }) })
+    let has_taken = run.edits.any({ file => file.taken.any({ edit => edit.doubt == .Value }) })
+    let first: Option<(str, bool)> = if scope.hazard is .Some(reason) { .Some((reason.clone(), true)) } else { .None }
+    for i in 0..run.edits.len() {
+        run.edits[i].doubtful.retain { edit => matters(edit.doubt, has_doubt, is_loose, is_inherited) }
+        run.edits[i].taken.retain { edit => matters(edit.doubt, has_taken, is_loose, is_inherited) }
+        let file: view FileEdits = run.edits[i]
+        // No edit to a place that has the new name already makes that right.
+        if !file.taken.is_empty() {
+            return .Some((refused_line(file.uri, file.taken[0].line, doubt_reason(file.taken[0].doubt, run.new_name)).message, false))
+        }
+        for edit in file.doubtful {
+            if first.is_none() || !edit.is_spelled {
+                first = .Some((refused_line(file.uri, edit.line, doubt_reason(edit.doubt, key.name)).message, edit.is_spelled))
+            }
+            if !edit.is_spelled {
+                return first
+            }
+        }
+    }
+    run.edits.retain { file => !file.ranges.is_empty() || !file.doubtful.is_empty() }
+    first
+}
+
+/// Whether a doubt is left once all files are known. Without a value that may be anything, each lookup is
+/// known to be in the table that declares the member or in another one. Then it only matters what other
+/// tables have if one of them can get between a lookup and that table.
+priv fn matters(doubt: RenameDoubt, has_value: bool, is_loose: bool, is_inherited: bool) -> bool {
+    match doubt {
+        .Value | .Text => true,
+        .Field | .Shape => has_value || is_loose,
+        .Override => has_value || is_inherited,
+    }
+}
+
 /// `error` with what else stands in the way.
 priv fn joined_refusal(error: jsonrpc.RpcError, blocker: Option<str>) -> jsonrpc.RpcError {
     let .Some(other) = blocker else { return error.clone() }
@@ -148,19 +219,70 @@ priv fn origin_token(origin: Option<MemberOrigin>) -> Option<u32> {
     if origin is .Some(member) { .Some(member.token) } else { .None }
 }
 
+/// Writes the value of `documentChanges`, and after it the annotations if there is any doubt.
+priv fn write_edits(mut w: std.json.Writer, edits: [FileEdits], caution: Option<str>, new_name: str) fails { jsonrpc.RpcError } {
+    w.begin_array()
+    for file in edits {
+        write_file_edits(mut w, file, caution.is_some(), new_name)?
+    }
+    w.end_array()
+    if caution.is_none() && edits.all({ file => file.doubtful.is_empty() }) {
+        return
+    }
+    w.key("changeAnnotations")
+    w.begin_object()
+    if caution is .Some(reason) {
+        write_annotation(mut w, CAUTION_ID, "Every certain use", reason[cross_rename_error("").message.len()..])
+    }
+    for doubt in [RenameDoubt.Value, .Override, .Field, .Shape, .Text] {
+        if !edits.any({ file => file.doubtful.any({ edit => edit.doubt == doubt }) }) {
+            continue
+        }
+        let (label, description) = doubt_label(doubt)
+        write_annotation(mut w, doubt_id(doubt), label, description)
+    }
+    w.end_object()
+    check_response_size(w, 2)?
+}
+
+priv const CAUTION_ID: str = "certain"
+
+priv fn write_annotation(mut w: std.json.Writer, id: str, label: str, description: str) {
+    w.key(id)
+    w.begin_object()
+    w.field_str("label", label)
+    w.field_bool("needsConfirmation", true)
+    w.field_str("description", description)
+    w.end_object()
+}
+
+priv fn doubt_id(doubt: RenameDoubt) -> str {
+    match doubt {
+        .Value => "value",
+        .Field => "field",
+        .Shape => "type",
+        .Override => "override",
+        .Text => "string",
+    }
+}
+
+priv fn doubt_label(doubt: RenameDoubt) -> (str, str) {
+    match doubt {
+        .Value => ("Used on a value of unknown origin", "Confirm where the value is the one whose member is renamed"),
+        .Field => ("In another table", "Confirm where the table takes the place of the one whose member is renamed"),
+        .Shape => ("In a type", "Confirm where the type is for the value whose member is renamed"),
+        .Override => ("Declared again by a class that inherits it", "Confirm where the members have to keep the same name"),
+        .Text => ("In a string", "Confirm where the string is used as the name of the member"),
+    }
+}
+
 /// Writes a `TextDocumentEdit`. A closed file has no `version`, which the client is told with `null`.
-priv fn write_file_edits(
-    mut w: std.json.Writer,
-    uri: str,
-    version: Option<i32>,
-    ranges: [Range],
-    new_name: str,
-) fails { jsonrpc.RpcError } {
+priv fn write_file_edits(mut w: std.json.Writer, file: FileEdits, needs_care: bool, new_name: str) fails { jsonrpc.RpcError } {
     w.begin_object()
     w.key("textDocument")
     w.begin_object()
-    w.field_str("uri", uri)
-    if version is .Some(number) {
+    w.field_str("uri", file.uri)
+    if file.version is .Some(number) {
         w.field_i64("version", number.to_i64())
     } else {
         w.field_null("version")
@@ -168,14 +290,24 @@ priv fn write_file_edits(
     w.end_object()
     w.key("edits")
     w.begin_array()
-    for range in ranges {
-        w.begin_object()
-        w.field("range", range)
-        w.field_str("newText", new_name)
-        w.end_object()
-        // `]}]}}`
-        check_response_size(w, 5)?
+    for range in file.ranges {
+        write_rename_edit(mut w, range, new_name, if needs_care { .Some(CAUTION_ID) } else { .None })?
+    }
+    for edit in file.doubtful {
+        write_rename_edit(mut w, edit.range, new_name, .Some(doubt_id(edit.doubt)))?
     }
     w.end_array()
     w.end_object()
+}
+
+priv fn write_rename_edit(mut w: std.json.Writer, range: Range, new_name: str, annotation: Option<str>) fails { jsonrpc.RpcError } {
+    w.begin_object()
+    w.field("range", range)
+    w.field_str("newText", new_name)
+    if annotation is .Some(id) {
+        w.field_str("annotationId", id)
+    }
+    w.end_object()
+    // `]}]}}`
+    check_response_size(w, 5)?
 }
