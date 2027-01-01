@@ -1,0 +1,250 @@
+namespace luve
+
+/// The most names that count in one file, as every problem is checked against all of them.
+priv const MAX_IGNORES: u64 = 1000
+
+/// A `-- luve: ignore`, or one name in it.
+priv struct Ignore {
+    /// The name, or without one the comment.
+    place: ByteSpan,
+    /// Where another name can be added to the comment.
+    end: u32,
+    /// The code that it is about, or `.None` for all.
+    code: Option<str>,
+    /// Problems that start here are silenced.
+    cover: ByteSpan,
+    used: bool = false,
+}
+
+/// What is wrong with a filter. `related` is what comes before it and should not.
+priv struct FilterProblem {
+    span: ByteSpan,
+    message: str,
+    related: Option<ByteSpan> = .None,
+}
+
+/// What the comments of a file silence, and what is wrong with them.
+priv struct Ignores {
+    list: Vec<Ignore> = [],
+    problems: Vec<FilterProblem> = [],
+}
+
+/// A comment whose place among the code is still to be found.
+@derive(Copy)
+priv struct PlacedComment {
+    token: u64,
+    words: OwnComment,
+    /// The token that it stands above, or at the end of a line, the one after the code before it.
+    at: u32,
+    trailing: bool,
+    /// Where the line of a trailing one starts.
+    line: u32 = 0,
+}
+
+/// Reads every `-- luve:` comment in `file`. One above a line covers that line and the largest piece of code
+/// that starts there. One at the end of a line covers that line and the statement that ends there, as the
+/// formatter can spread that over more lines.
+priv fn read_ignores(file: ParsedFile) -> Ignores {
+    let found = Ignores {}
+    let source = file.source
+    if std.bytes.find(source, 0, source.len(), b"luve:") == source.len() { return found }
+    let comments: Vec<PlacedComment> = []
+    let above: Map<u32, u32> = []
+    // The first token of the statement that ends at each token.
+    let behind: Map<u32, u32> = []
+    let code: Option<u64> = .None
+    let line: u64 = 0
+    let seen: u64 = 0
+    for i in 0..file.tokens.len() {
+        let token = file.tokens[i]
+        if !(token.kind is .Comment | .BlockComment) {
+            code = .Some(i)
+            continue
+        }
+        let .Some(words) = own_comment(source, token) else { continue }
+        if text_at(source, words.verb) != b"ignore" {
+            let verb = text_at(source, words.verb)
+            let message = if verb.is_empty() { "`ignore` is missing after `luve:`" } else {
+                "Only `ignore` can follow `luve:`, not ${quoted_word(verb)}"
+            }
+            add_problem(mut found, ByteSpan { start: token.start, end: token.end }, message)
+            continue
+        }
+        if code is .Some(last) && !has_line_break(source[file.tokens[last].end.to_u64()..token.start.to_u64()]) {
+            let end = if file.tokens[last].kind == .Semicolon { token_before(file.tokens, last.to_u32()) + 1 } else { last.to_u32() + 1 }
+            behind.insert(end, end)
+            loop {
+                let stop = std.bytes.find_byte2(source, seen, token.start.to_u64(), '\r', '\n')
+                if stop == token.start.to_u64() { break }
+                seen = stop + 1
+                line = seen
+            }
+            comments.push(PlacedComment { token: i, words, at: end, trailing: true, line: line.to_u32() })
+        } else {
+            let next = skip_comments(file.tokens, i + 1).to_u32()
+            comments.push(PlacedComment { token: i, words, at: next, trailing: false })
+            above.insert(next, next)
+        }
+    }
+    if comments.is_empty() { return found }
+    widest_code(file, mut above)
+    let statements: Set<u32> = []
+    for block in file.tree.nodes {
+        if block.kind != .Block { continue }
+        for id in children_of(file.tree, block) {
+            let statement = file.tree.nodes[id.to_u64()]
+            if statement.first == statement.end { continue }
+            if behind.contains(statement.end) { behind.insert(statement.end, statement.first) }
+            if above.contains(statement.first) { let _ = statements.insert(statement.first) }
+        }
+    }
+    let measured = ByteSpan { start: std.u32.MAX, end: 0 }
+    for comment in comments {
+        let keeps = if comment.trailing { behind.lookup(comment.at) != .Some(comment.at) } else { statements.contains(comment.at) }
+        let cover = if comment.trailing {
+            let before = file.tokens[comment.token].start
+            let first = behind.lookup(comment.at) ?? comment.at
+            ByteSpan { start: if first < comment.at { std.num.min(comment.line, file.tokens[first.to_u64()].start) } else { comment.line }, end: before }
+        } else {
+            let start = file.tokens[comment.at.to_u64()].start
+            let end = above.lookup(comment.at) ?? comment.at
+            let code_end = if end > comment.at { file.tokens[token_before(file.tokens, end).to_u64()].end } else { start }
+            if measured.start != start {
+                measured = ByteSpan { start, end: std.bytes.find_byte2(source, start.to_u64(), source.len(), '\r', '\n').to_u32() }
+            }
+            ByteSpan { start, end: std.num.max(code_end, measured.end) }
+        }
+        add_ignores(mut found, file, comment, cover, keeps)
+    }
+    found
+}
+
+/// Adds what `comment` names. `keeps` is whether it stands where it can keep a statement from being formatted.
+priv fn add_ignores(mut found: Ignores, file: ParsedFile, comment: PlacedComment, cover: ByteSpan, keeps: bool) {
+    let source = file.source
+    let names = comment.words.names
+    if names.start == names.end {
+        let token = file.tokens[comment.token]
+        let _ = add_ignore(mut found, Ignore { place: ByteSpan { start: token.start, end: token.end }, end: names.end, code: .None, cover })
+        return
+    }
+    let from = names.start
+    while from <= names.end {
+        let place = name_in_comment(source, names, from)
+        from = next_name(source, names, from)
+        let name = text_at(source, place)
+        if name.is_empty() {
+            let token = file.tokens[comment.token]
+            add_problem(mut found, ByteSpan { start: token.start, end: token.end }, "The name of a rule is missing")
+            continue
+        }
+        let format = format_word(name)
+        if format != .None {
+            // Another name cannot widen what `format start` covers.
+            let whole = if format == .Next { cover } else { ByteSpan { start: 0, end: 0 } }
+            let used = format == .End || keeps && (format == .Next || !comment.trailing)
+            if !add_ignore(mut found, Ignore { place, end: names.end, code: .Some(FORMAT_WORDS[0].name.clone()), cover: whole, used }) { return }
+            continue
+        }
+        let code = if name.len() > MAX_QUOTED { "" } else { std.text.from_utf8_lossy(name) }
+        if !is_code(code) {
+            let message = if std.bytes.find_any2(name, ' ', '\t').is_some() {
+                "Put a comma between the names of rules, and nothing after them"
+            } else { "There is no rule named ${quoted_word(name)}${code_hint(name)}" }
+            add_problem(mut found, place, message)
+        } else if !can_silence(code) {
+            add_problem(mut found, place, "No comment can silence '$code'")
+        } else if !add_ignore(mut found, Ignore { place, end: names.end, code: .Some(code), cover }) {
+            return
+        }
+    }
+}
+
+priv fn is_code(name: str) -> bool {
+    if lint_named(name).is_some() { return true }
+    for i in 0..PROBLEM_COUNT {
+        if problem_name(ProblemCode.of(i)) == name { return true }
+    }
+    false
+}
+
+/// Adds `item`, unless the file has too many. Only the first that is too many is reported.
+priv fn add_ignore(mut found: Ignores, move item: Ignore) -> bool {
+    if found.list.len() < MAX_IGNORES {
+        found.list.push(move item)
+        return true
+    }
+    let message = "Only the first $MAX_IGNORES names in the comments of a file count"
+    if !found.problems.any({ problem => problem.message == message }) { add_problem(mut found, item.place, message) }
+    false
+}
+
+priv fn add_problem(mut found: Ignores, span: ByteSpan, move message: str) {
+    // No more than these are ever shown.
+    if found.problems.len() <= MAX_DIAGNOSTICS { found.problems.push(FilterProblem { span, message }) }
+}
+
+/// Widens each piece of code in `ends`, which goes from its first token to the one past its end, to the largest
+/// one that starts there.
+priv fn widest_code(file: ParsedFile, mut ends: Map<u32, u32>) {
+    let tree = file.tree
+    for node in tree.nodes {
+        // A list starts with its first item, which is what a comment there is about.
+        if node.kind is .Block | .Bindings | .Values | .Parameters | .TypeParameterList { continue }
+        widen(mut ends, node.first, node.end)
+        if node.kind == .Call {
+            // In a chain of calls, a comment can come before the `:` or `.` of one of them.
+            let callee = first_child(tree, node)
+            if callee.kind is .Method | .Member {
+                widen(mut ends, token_before(file.tokens, last_child(tree, callee).first), node.end)
+            }
+        }
+    }
+}
+
+priv fn widen(mut ends: Map<u32, u32>, first: u32, end: u32) {
+    if ends.lookup(first) is .Some(known) && end > known { ends.insert(first, end) }
+}
+
+/// Whether a comment silences a problem with `code` that starts at `start`. If `untyped`, one that is about the
+/// type error that says the same as this lint does too, as with types only that error is reported.
+priv fn is_silenced(ignores: Ignores, code: str, start: u32, untyped: bool) -> bool {
+    can_silence(code) && ignores.list.any({ item => ignore_covers(item, code, start, untyped) })
+}
+
+/// `is_silenced`, which also notes the comments that do it.
+priv fn silence(mut ignores: Ignores, code: str, start: u32, untyped: bool) -> bool {
+    if ignores.list.is_empty() || !can_silence(code) { return false }
+    let silenced = false
+    for i in 0..ignores.list.len() {
+        if !ignore_covers(ignores.list[i], code, start, untyped) { continue }
+        ignores.list[i].used = true
+        silenced = true
+    }
+    silenced
+}
+
+priv fn ignore_covers(item: Ignore, code: str, start: u32, untyped: bool) -> bool {
+    if start < item.cover.start || start >= item.cover.end { return false }
+    let .Some(named) = item.code else { return true }
+    named == code || untyped && repeats_error(code, named)
+}
+
+/// Reports with `severity` each comment in `ignores` that silenced nothing, and each such name in one.
+priv fn report_unused(mut diagnostics: Vec<Diagnostic>, mut ignores: Ignores, severity: Severity) {
+    let code = problem_name(.UnusedIgnore)
+    // A comment can silence this for those after it.
+    for back in 1..=ignores.list.len() {
+        let at = ignores.list.len() - back
+        if ignores.list[at].used { continue }
+        let place = ignores.list[at].place
+        if silence(mut ignores, code, place.start, false) { continue }
+        let message = match ignores.list[at].code {
+            .None => "There is no problem here that this comment silences.",
+            .Some(name) if name == FORMAT_WORDS[0].name => "There is no statement here that this keeps from being formatted.",
+            .Some(name) => "There is no problem of '$name' here to silence.",
+        }
+        diagnostics.push(Diagnostic { span: place, code: code.clone(), severity, message, related: .None })
+    }
+    std.slice.sort_by_key(mut diagnostics, { issue => (issue.span.start, issue.span.end) })
+}
