@@ -1,0 +1,142 @@
+namespace luve
+
+/// LSP `DocumentHighlightKind`.
+priv const HIGHLIGHT_READ: u64 = 2
+priv const HIGHLIGHT_WRITE: u64 = 3
+
+/// Answers `textDocument/documentHighlight` with the uses of the variable or type at the position. The
+/// answer for the name of a field is `null`, which has an editor mark the same words itself.
+priv fn respond_highlight(id: jsonrpc.Id, mut server: Server, params: [u8], mut out: std.bytes.Bytes) needs { std.sys.Random } {
+    try { write_highlights(id, mut server, params, mut out)? } catch { error => jsonrpc.encode_error_into(id, error, mut out) }
+}
+
+priv fn write_highlights(id: jsonrpc.Id, mut server: Server, params: [u8], mut out: std.bytes.Bytes)
+    needs { std.sys.Random }
+    fails { jsonrpc.RpcError }
+{
+    let (uri, position) = try {
+        (document_uri(params)?, std.json.Cursor.new(params).field("position")?.decode<Position>()?)
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid highlight params"),
+    }
+    let encoding = server.project.encoding
+    let document = requested_document(mut server.project.documents, uri)?
+    let uses = if requested_name(document, position, encoding)? is .Some(token) { uses_of_name(document, token) } else { [] }
+    if uses.is_empty() {
+        jsonrpc.encode_result_null_into(id, mut out)
+        return
+    }
+    let w = begin_result(id, std.mem.take(mut out))
+    w.begin_array()
+    let cursor = TEXT_START
+    for (token, writes) in uses {
+        w.begin_object()
+        w.field("range", name_range(document, encoding, token, mut cursor)?)
+        w.field_u64("kind", if writes { HIGHLIGHT_WRITE } else { HIGHLIGHT_READ })
+        w.end_object()
+        check_response_size(w, 2)?
+    }
+    w.end_array()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+/// The tokens that name what `token` does, in the order of the text, and whether each gives it a value.
+priv fn uses_of_name(document: Document, token: u32) -> Vec<(u32, bool)> {
+    let uses: Vec<(u32, bool)> = []
+    let bound = binding_at(document.resolution, token)
+    let target = target_at(document, token)
+    if bound.is_none() && !(target is .Some(.Global | .UnresolvedType)) { return uses }
+    let file = parsed_file(document)
+    let name = name_text(file, token)
+    let declared: Option<u32> = if bound is .Some(id) { definition_token(document.resolution, id) } else { .None }
+    for reference in document.resolution.references {
+        let same = if bound is .Some(id) {
+            reference.target == .Bound(id)
+        } else {
+            target == .Some(reference.target) && name_text(file, reference.token) == name
+        }
+        if !same { continue }
+        if declared is .Some(at) && at < reference.token {
+            uses.push((at, true))
+            declared = .None
+        }
+        uses.push((reference.token, reference.access != .Read))
+    }
+    if declared is .Some(at) { uses.push((at, true)) }
+    uses
+}
+
+/// Answers `textDocument/selectionRange` with the name, expression, statement and so on around each
+/// position.
+priv fn respond_selection(id: jsonrpc.Id, mut server: Server, params: [u8], mut out: std.bytes.Bytes) needs { std.sys.Random } {
+    try { write_selections(id, mut server, params, mut out)? } catch { error => jsonrpc.encode_error_into(id, error, mut out) }
+}
+
+priv fn write_selections(id: jsonrpc.Id, mut server: Server, params: [u8], mut out: std.bytes.Bytes)
+    needs { std.sys.Random }
+    fails { jsonrpc.RpcError }
+{
+    let (uri, positions) = try {
+        (document_uri(params)?, std.json.Cursor.new(params).field("positions")?.decode<Vec<Position>>()?)
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid selection range params"),
+    }
+    let encoding = server.project.encoding
+    let document = requested_document(mut server.project.documents, uri)?
+    let w = begin_result(id, std.bytes.Bytes.new())
+    w.begin_array()
+    for position in positions {
+        let spans = spans_around(document, requested_offset(document, position, encoding)?.to_u32())
+        let offsets: Vec<u32> = Vec.with_capacity(2 * spans.len())
+        for span in spans { offsets.push(span.start) }
+        spans.reverse()
+        for span in spans { offsets.push(span.end) }
+        // The starts only go up from the outside in, and the ends only from the inside out.
+        let places = positions_at(document.text, document.line_starts, offsets, encoding) catch {
+            std.Malformed { .. } => fail jsonrpc.RpcError.new(REQUEST_FAILED, "selection ranges have no valid positions"),
+        }
+        let count = spans.len()
+        for i in 0..count {
+            w.begin_object()
+            w.field("range", Range { start: places[count - 1 - i], end: places[count + i] })
+            if i + 1 < count { w.key("parent") }
+        }
+        for _ in 0..count { w.end_object() }
+        check_response_size(w, 2)?
+    }
+    w.end_array()
+    w.end_object()
+    out = std.json.Writer.finish_bytes(move w)
+}
+
+/// What is around `offset`, from the whole text to the token there. None is the same as the one before.
+priv fn spans_around(document: Document, offset: u32) -> Vec<ByteSpan> {
+    let tree: view Tree = document.tree
+    let tokens = document.tokens.view_of()
+    let spans: Vec<ByteSpan> = [ByteSpan { start: 0, end: document.text.len().to_u32() }]
+    let node = tree.nodes[tree.root.to_u64()]
+    loop {
+        let inner: Option<Node> = .None
+        for child in children_of(tree, node) {
+            let next = tree.nodes[child.to_u64()]
+            if next.end <= next.first { continue }
+            if tokens[next.first.to_u64()].start > offset { break }
+            // Between two that touch, as in `f(x)`, the later one is what a word starts at.
+            if offset <= tokens[next.end.to_u64() - 1].end { inner = .Some(next) }
+        }
+        let .Some(next) = inner else { break }
+        node = next
+        add_inner_span(mut spans, node_span(document, node))
+    }
+    let at = std.slice.partition_point(tokens, { token => token.start <= offset })
+    if at > 0 && offset <= tokens[at - 1].end {
+        add_inner_span(mut spans, ByteSpan { start: tokens[at - 1].start, end: tokens[at - 1].end })
+    }
+    spans
+}
+
+priv fn add_inner_span(mut spans: Vec<ByteSpan>, span: ByteSpan) {
+    let outer = spans[spans.len() - 1]
+    if span != outer && span.start >= outer.start && span.end <= outer.end && span.end > span.start { spans.push(span) }
+}
