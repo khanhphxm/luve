@@ -6,7 +6,7 @@ formatter, minifier and bundler on one shared core.
 ## Development
 
 Read the `blood` skill before writing Blood code.
-- Iterate with `blood test`.
+- Iterate with `blood test <file>`. The full suite takes 3 to 4 GB of memory.
 - Before finishing, run `blood check`, `blood lint`, and the development build below.
 - For development builds, use the experimental backend, which compiles faster:
   ```sh
