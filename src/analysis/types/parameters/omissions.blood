@@ -1,0 +1,122 @@
+namespace analysis
+
+/// Notes that the function fails where `ty` is nil, which makes the parameter that it comes from a required
+/// one. A parameter that is only used where a test rules out nil, as in `if x then use(x) end`, can be left out.
+priv fn need_value(mut facts: Inference, ty: TypeId) { use_value(mut facts, ty, false) }
+
+/// The same, where such a test is known to come before the use if `tested`.
+priv fn use_value(mut facts: Inference, ty: TypeId, tested: bool) {
+    if !facts.parameters.variables.is_empty() { use_part(mut facts, ty, tested, 0) }
+}
+
+priv fn use_part(mut facts: Inference, ty: TypeId, tested: bool, depth: u64) {
+    let at = ty
+    let guarded = tested
+    for _ in depth..MAX_TYPE_DEPTH {
+        let owner: Option<VariableId> = match facts.types.store.nodes[at.raw.to_u64()] {
+            .Inferred(id) => .Some(id),
+            .Table(table) => facts.parameters.tables.lookup(table),
+            .Pending(task) => {
+                let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { return }
+                at = match operation {
+                    .Narrow(input, guard) => {
+                        guarded = guarded || !passes_nil(facts, .Some(guard))
+                        input
+                    }
+                    .Property(input, _) => input,
+                    .Binary(.ReservedOr, a, b) => {
+                        use_part(mut facts, a, true, depth + 1)
+                        b
+                    }
+                    .Binary(.ReservedAnd, a, b) | .Join(a, b) => {
+                        use_part(mut facts, a, guarded, depth + 1)
+                        b
+                    }
+                    .Item(_, _) => {
+                        let source = traced_type(facts, at)
+                        if source.formal || source.ty == at { return }
+                        source.ty
+                    }
+                    _ => return,
+                }
+                continue
+            }
+            _ => .None,
+        }
+        let .Some(id) = owner else { return }
+        if guarded { facts.parameters.variables[id.raw.to_u64()].tested = true } else { facts.parameters.variables[id.raw.to_u64()].needed = true }
+        return
+    }
+}
+
+/// Whether nil passes the check at `guard`, or a plain one for truth.
+priv fn passes_nil(facts: Inference, guard: Option<u32>) -> bool {
+    let .Some(at) = guard else { return false }
+    scalar_subset(Scalar { mask: SCALAR_NIL }, facts.solver.guards[at.to_u64()])
+}
+
+/// Whether no part of `ty` is nil. What is not known yet does not refuse it.
+priv fn refuses_nil(facts: Inference, ty: TypeId, depth: u64) -> bool {
+    if depth == MAX_TYPE_DEPTH { return false }
+    match facts.types.store.nodes[unaliased(facts.types, ty).raw.to_u64()] {
+        .Primitive(.Nil | .Any | .Unknown) | .Optional(_) | .Suppressed(_) | .Named(_) | .Inferred(_) | .Pending(_) | .Applied(_)
+            | .Operation(_) | .Unavailable => false,
+        .Union(i) => {
+            for member in facts.types.store.joins.at(i.to_u64()) {
+                if !refuses_nil(facts, member, depth + 1) { return false }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Notes what a test rules out where the function throws without it, as `assert(x)` does.
+priv fn need_condition(mut facts: Inference, document: project.Document, condition: syntax.Node, sense: bool) {
+    if facts.parameters.variables.is_empty() { return }
+    let start = flow_mark(mut facts.flow)
+    facts.parameters.insists = true
+    assume_condition(mut facts, document, condition, sense)
+    facts.parameters.insists = false
+    flow_restore(mut facts.flow, start)
+}
+
+/// A parameter that only flows into another one is needed where that one is.
+priv fn spread_needs(mut facts: Inference) {
+    let changed = true
+    for _ in 0..MAX_TYPE_DEPTH {
+        if !changed { return }
+        changed = false
+        for flow in facts.parameters.flows {
+            let .Variable(below) = flow.below else { continue }
+            let .Variable(above) = flow.above else { continue }
+            if flow.partial || !facts.parameters.variables[above.raw.to_u64()].needed || facts.parameters.variables[below.raw.to_u64()].needed { continue }
+            facts.parameters.variables[below.raw.to_u64()].needed = true
+            changed = true
+        }
+    }
+}
+
+priv fn can_omit(variable: ParameterVariable) -> bool {
+    variable.tested && !variable.needed && !variable.field && !variable.rejected
+}
+
+/// Lets calls leave out each parameter that is tested before every use that needs it. Inside the function, it keeps the type that its uses
+/// ask for, as they all stand where it has a value. Call this once every result is known.
+priv fn allow_omissions(mut facts: Inference, document: project.Document) {
+    for variable in facts.parameters.variables {
+        if !can_omit(variable) || !refuses_nil(facts, variable.ty, 0)
+            || document.resolution.bindings[variable.binding.raw.to_u64()].kind != .Parameter
+        {
+            continue
+        }
+        let .Some(function) = signature_index(facts, variable.body) else { continue }
+        let pack = facts.types.store.functions[function].parameters.raw.to_u64()
+        let slot = for i in 0..facts.types.store.packs.heads.at(pack).len() {
+            if facts.types.store.packs.heads.at(pack)[i].ty == variable.ty { break i }
+        } else { continue }
+        let label = facts.types.store.packs.heads.at(pack)[slot].label
+        let ty = add_type(mut facts.types.store, .Optional(variable.ty))
+        facts.types.store.packs.heads.set_item(pack, slot, PackItem { label, ty })
+    }
+}
