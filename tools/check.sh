@@ -97,7 +97,7 @@ run_tests() {
 }
 
 build_dev() {
-    BLOOD_DEV_BACKEND=$backend blood build --dev -o "$builds/luve-dev" || return 1
+    BLOOD_DEV_BACKEND=$backend blood build luve.main --dev -o "$builds/luve-dev" || return 1
     local said
     said=$("$builds/luve-dev" --version 2>&1) && echo "$said, $backend backend" && return
     case $said in
@@ -107,11 +107,11 @@ build_dev() {
 }
 
 build_release() {
-    blood build --release --lto full -o "$builds/luve-release" && "$builds/luve-release" --version
+    blood build luve.main --release --lto full -o "$builds/luve-release" && "$builds/luve-release" --version
 }
 
 run_gate() {
-    (cd tools/gate && blood run -- check "$builds/luve-release") && echo 'parity, layers and names hold'
+    (cd tools/gate && blood run -- check "$builds/luve-release") && echo 'parity and names hold'
 }
 
 run_fuzz() { python3 tools/fuzz.py --count 300 "$builds/luve-release"; }

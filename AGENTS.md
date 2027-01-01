@@ -11,12 +11,12 @@ Read the `blood` skill before writing Blood code.
   something, use `tools/lsp.py path/to/luve path/to/project 'hover src/a.luau:3:5'`.
 - For development builds, use the experimental backend, which compiles faster:
   ```sh
-  BLOOD_DEV_BACKEND=<arm64|x64> blood build --dev
+  BLOOD_DEV_BACKEND=<arm64|x64> blood build luve.main --dev -o luve
   ```
 - For release builds, use the default optimized build. The experimental backend
   has no optimizer:
   ```sh
-  blood build --release --lto full
+  blood build luve.main --release --lto full -o luve
   ```
   Never use a release build to get around a failing development build.
 - Measure speed and memory only on the release build.
