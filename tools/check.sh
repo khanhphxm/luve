@@ -9,13 +9,13 @@ tools/gate, tools/depth.py, the 20,000 programs of tools/fuzz.py for today, and 
 this script too, so only what depends on the host can fail there alone. Prints one line for each, and more only
 for what fails.
 
-Usage: tools/check.sh [--only STEPS] [--out DIR] [--edit PROJECT]
+Usage: tools/check.sh [--only STEPS] [--release BINARY] [--out DIR] [--edit PROJECT]
                       [--against BINARY --projects DIR [--accept CODE]]
 
   --only STEPS      Only run these of: check lint tests tools dev release gate depth fuzz extension. CI divides the
                     tests into tests-editor, tests-editor-rest and tests-core. gate and what follows it need
-                    'release' as well
-
+                    'release' as well, or --release
+  --release BINARY  Check this release build, and do not make one
   --out DIR         Keep the builds 'luve-dev' and 'luve-release', and the output of each step, in DIR
   --edit PROJECT    Also edit this project with tools/oracle.py, and compare what the language server answers
                     with a new one and with analyze. About a minute if it has some hundred files
@@ -32,15 +32,16 @@ END
 
 stop() { echo "check.sh: $1" >&2; exit 2; }
 
-only='check lint tests tools dev release gate depth fuzz extension' out='' edit='' against='' projects='' accept=''
+only='check lint tests tools dev release gate depth fuzz extension' release='' out='' edit='' against='' projects='' accept=''
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) usage; exit 0 ;;
-        --only | --out | --edit | --against | --projects | --accept) [ $# -gt 1 ] || stop "$1 needs a value" ;;
+        --only | --release | --out | --edit | --against | --projects | --accept) [ $# -gt 1 ] || stop "$1 needs a value" ;;
         *) stop "unknown argument '$1', see --help" ;;
     esac
     case $1 in
         --only) only=$2 ;;
+        --release) [ -x "$2" ] || stop "no program at '$2'"; release=$(cd "$(dirname "$2")" && pwd)/$(basename "$2") ;;
         --out) mkdir -p "$2" && out=$(cd "$2" && pwd) || exit 2 ;;
         --edit) [ -d "$2" ] || stop "no directory at '$2'"; edit=$(cd "$2" && pwd) ;;
         --against) [ -x "$2" ] || stop "no program at '$2'"; against=$(cd "$(dirname "$2")" && pwd)/$(basename "$2") ;;
@@ -63,9 +64,9 @@ for name in $only; do
     esac
 done
 for name in gate depth fuzz extension; do
-    wants "$name" && ! wants release && stop "$name needs the step release"
+    wants "$name" && [ -z "$release" ] && ! wants release && stop "$name needs the step release, or --release"
 done
-[ -n "$edit$against" ] && ! wants release && stop '--edit and --against need the step release'
+[ -n "$edit$against" ] && [ -z "$release" ] && ! wants release && stop '--edit and --against need the step release, or --release'
 
 # The release is for processors without what Blood expects by default, which is AVX2 on x86-64 and dotprod on
 # arm64. v2 is everything since about 2009, and runs 1 to 4% more instructions than the default.
@@ -92,6 +93,8 @@ room=$(temporary_room 2>&1) || stop "$room, which makes tests fail. Clear it, or
 
 logs=$(mktemp -d "${TMPDIR:-/tmp}/luve-check.XXXXXX") || exit 2
 builds=${out:-$logs}
+build_it=1
+if [ -n "$release" ]; then build_it=''; else release=$builds/luve-release; fi
 # With job control each job is a process group, so that stopping this stops all that it started.
 set -m
 trap 'for job in $(jobs -p); do kill -- "-$job" 2>/dev/null; done; rm -rf "$logs"' EXIT
@@ -163,21 +166,21 @@ build_dev() {
 
 build_release() {
     # With the relative relocations of today's linkers it needs glibc 2.36, and does not start on Ubuntu 22.04 or RHEL 9.
-    BLOOD_NO_RELR=1 BLOOD_CPU=$cpu blood build luve.main --release --lto full -o "$builds/luve-release" && "$builds/luve-release" --version
+    BLOOD_NO_RELR=1 BLOOD_CPU=$cpu blood build luve.main --release --lto full -o "$release" && "$release" --version
 }
 
 run_gate() {
-    (cd tools/gate && blood run -- check "$builds/luve-release") && echo 'parity and names hold'
+    (cd tools/gate && blood run -- check "$release") && echo 'parity and names hold'
 }
 
-run_depth() { python3 tools/depth.py "$builds/luve-release"; }
-run_fuzz() { python3 tools/fuzz.py --count 20000 --seed $(($(date -u +%s) / 86400 * 20000)) "$builds/luve-release"; }
+run_depth() { python3 tools/depth.py "$release"; }
+run_fuzz() { python3 tools/fuzz.py --count 20000 --seed $(($(date -u +%s) / 86400 * 20000)) "$release"; }
 
 run_extension() {
-    (cd editors/vscode && npm ci && LUVE=$builds/luve-release npm test && npm run package) && echo 'tests pass, and it can be packaged'
+    (cd editors/vscode && npm ci && LUVE=$release npm test && npm run package) && echo 'tests pass, and it can be packaged'
 }
 
-run_edits() { python3 tools/oracle.py "$builds/luve-release" "$edit" --seeds 100 --edits 25; }
+run_edits() { python3 tools/oracle.py "$release" "$edit" --seeds 100 --edits 25; }
 
 compare() {
     local project name command status lines count=0 differ=0 old=$logs/old new=$logs/new format=''
@@ -191,7 +194,7 @@ compare() {
             # shellcheck disable=SC2086
             (cd "$project" && "$against" $command; echo "exit status $?") > "$old" 2>&1
             # shellcheck disable=SC2086
-            (cd "$project" && "$builds/luve-release" $command; echo "exit status $?") > "$new" 2>&1
+            (cd "$project" && "$release" $command; echo "exit status $?") > "$new" 2>&1
             status=$(tail -n 1 "$new")
             lines=$(diff "$old" "$new" | grep -c '^[<>]')
             [ "${status##* }" -le 2 ] && [ "$lines" = 0 ] && continue
@@ -205,10 +208,10 @@ compare() {
     [ $count -gt 0 ] && [ $differ = 0 ]
 }
 
-compare_answers() { python3 tools/answers.py "$against" "$builds/luve-release" "$projects" --show 3 --accept "$accept"; }
+compare_answers() { python3 tools/answers.py "$against" "$release" "$projects" --show 3 --accept "$accept"; }
 
 use_release() {
-    if ! step release build_release; then
+    if [ -n "$build_it" ] && ! step release build_release; then
         echo 'skip  what needs the release build'
         return
     fi
@@ -241,7 +244,7 @@ else
     if wants tests-core; then start step tests-core run_tests tests-core $(core_tests); fi
     if wants tools; then start step tools run_tools; fi
     if wants dev && [ -n "$backend" ]; then start step dev build_dev; fi
-    if wants release; then start use_release; fi
+    if wants release || [ -z "$build_it" ]; then start use_release; fi
     wait
 fi
 if [ -e "$logs/failed" ]; then
