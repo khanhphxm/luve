@@ -8,46 +8,77 @@ namespace luve
 priv fn drop_unused(
     file: ParsedFile, resolution: Resolution, nodes: [u32], mut found: NameTally, mut edits: Vec<TokenEdit>, mut made: Rewrites,
 ) {
-    let declared: Vec<u32> = Vec.filled(file.tokens.len(), NO_SLOT)
-    for i in 0..resolution.bindings.len() {
+    // The blocks that have lost a statement.
+    let blocks: Vec<u32> = []
+    // From the end on, as names are only used after they are declared. So all that could use one was looked at.
+    let i = resolution.bindings.len()
+    while i > 0 {
+        i -= 1
+        if found.counts[i] != 1 && !(resolution.bindings[i].kind == .Function && only_names_itself(file, resolution, found, i)) {
+            continue
+        }
         let binding = resolution.bindings[i]
-        if binding.kind is .Local | .Function && !binding.exported {
-            declared[binding.token.to_u64()] = i.to_u32()
+        if !(binding.kind is .Local | .Function) || binding.exported || edits[binding.token.to_u64()].dropped {
+            continue
+        }
+        let id = local_statement(file, nodes, binding.token)
+        let node = file.tree.nodes[id.to_u64()]
+        let unused = if node.kind == .LocalFunction {
+            found.counts[i] <= 1 + own_uses(resolution, i.to_u32(), node)
+        } else {
+            node.kind == .Local && declares_unused(file, resolution, found, i, node)
+        }
+        if !unused {
+            continue
+        }
+        let block = parent_of(file.tree, id)
+        let .Some(kept) = removable(file, resolution, edits, id, block) else { continue }
+        let part = if kept == id { Node { end: node.first, ..node } } else { file.tree.nodes[kept.to_u64()] }
+        forget_uses(resolution, edits, mut found, node.first, part.first)
+        drop_code(file, mut edits, node.first, part.first)
+        forget_uses(resolution, edits, mut found, part.end, node.end)
+        drop_code(file, mut edits, part.end, node.end)
+        made.unused.push((id, kept))
+        if !blocks.contains(block) {
+            blocks.push(block)
         }
     }
-    // From the end on, as names are only used after they are declared. So all that could use one was looked at.
-    let at = nodes.len()
-    while at > 0 {
-        at -= 1
-        let id = nodes[at]
-        let node = file.tree.nodes[id.to_u64()]
-        if node.kind is .Local | .LocalFunction && !edits[node.first.to_u64()].dropped
-            && is_unused(file, resolution, found, declared, node)
-            && removable(file, resolution, id) is .Some(kept)
-        {
-            let part = if kept == id { Node { end: node.first, ..node } } else { file.tree.nodes[kept.to_u64()] }
-            forget_uses(resolution, edits, mut found, node.first, part.first)
-            drop_code(file, mut edits, node.first, part.first)
-            forget_uses(resolution, edits, mut found, part.end, node.end)
-            drop_code(file, mut edits, part.end, node.end)
-            made.list.push(Rewrite { kind: .Unused, node: id, child: kept })
-        }
+    made.unused.sort_by({ a, b => a.0.cmp(b.0) })
+    for id in blocks {
+        separate_statements(file, mut edits, file.tree.nodes[id.to_u64()])
     }
 }
 
-/// Whether nothing but `node` itself names what it declares.
-priv fn is_unused(file: ParsedFile, resolution: Resolution, found: NameTally, declared: [u32], node: Node) -> bool {
-    if node.kind == .LocalFunction {
-        let id = declared[declared_name(file.tree, node).first.to_u64()]
-        if id == NO_SLOT {
-            return false
+/// Whether all uses of the local function `binding` may be in itself.
+priv fn only_names_itself(file: ParsedFile, resolution: Resolution, found: NameTally, binding: u64) -> bool {
+    let start = file.tokens[resolution.bindings[binding].token.to_u64()].start
+    let inner = std.slice.partition_point(resolution.scopes, { scope => scope.start <= start })
+    inner < resolution.scopes.len() && file.tokens[found.last[binding].to_u64()].start < resolution.scopes[inner].end
+}
+
+/// The statement that declares the local variable at `token`. Of the nodes that end after it, which are in order,
+/// it is the first that is a declaration and starts before it.
+priv fn local_statement(file: ParsedFile, nodes: [u32], token: u32) -> u32 {
+    let tree = file.tree
+    let at = std.slice.partition_point(nodes, { id => tree.nodes[id.to_u64()].end <= token })
+    loop {
+        let node = tree.nodes[nodes[at].to_u64()]
+        if node.kind is .Local | .LocalFunction && node.first < token {
+            return nodes[at]
         }
-        let uses = found.counts[id.to_u64()]
-        return uses == 1 || uses <= 1 + own_uses(resolution, id, node)
+        at += 1
     }
-    for id in children_of(file.tree, first_child(file.tree, node)) {
-        let name = declared[file.tree.nodes[id.to_u64()].first.to_u64()]
-        if name == NO_SLOT || found.counts[name.to_u64()] != 1 {
+}
+
+/// Whether nothing uses the names of `node`, and `binding` is the last of them, for which it is looked at.
+priv fn declares_unused(file: ParsedFile, resolution: Resolution, found: NameTally, binding: u64, node: Node) -> bool {
+    let names = children_of(file.tree, first_child(file.tree, node))
+    if names.len() > binding + 1 {
+        return false
+    }
+    for i in 0..names.len() {
+        let other = binding + 1 - names.len() + i
+        if resolution.bindings[other].token != file.tree.nodes[names[i].to_u64()].first || found.counts[other] != 1 {
             return false
         }
     }
@@ -78,17 +109,19 @@ priv fn forget_uses(resolution: Resolution, edits: [TokenEdit], mut found: NameT
         }
         if reference.target is .Bound(id) && !edits[reference.token.to_u64()].dropped {
             found.counts[id.raw.to_u64()] -= 1
+            // Where the last one is now is not known.
+            found.last[id.raw.to_u64()] = 0
         }
     }
 }
 
-/// What must stay of the declaration `id` if nothing uses its names: a call in it, or nothing, which is `id`
+/// What must stay of the declaration `id` in `block` if nothing uses its names: a call in it, or nothing, which is `id`
 /// itself. `.None` if more would have to.
-priv fn removable(file: ParsedFile, resolution: Resolution, id: u32) -> Option<u32> {
+priv fn removable(file: ParsedFile, resolution: Resolution, edits: [TokenEdit], id: u32, block: u32) -> Option<u32> {
     let tree = file.tree
     let node = tree.nodes[id.to_u64()]
     // That of a condition is no statement.
-    if tree.nodes[parent_of(tree, id).to_u64()].kind != .Block || sets_outer_field(file, resolution, id) {
+    if tree.nodes[block.to_u64()].kind != .Block || sets_outer_field(file, resolution, id) {
         return .None
     }
     let kept = id
@@ -107,7 +140,51 @@ priv fn removable(file: ParsedFile, resolution: Resolution, id: u32) -> Option<u
             kept = call
         }
     }
-    .Some(kept)
+    if kept != id && calls_for_later_local(file, edits, id, block) { .None } else { .Some(kept) }
+}
+
+/// Whether a local variable that stays and is declared in the same function after the statement `id` starts with a call.
+///
+/// Luau puts a variable in the register of one that is no longer used. It then has to move the result of a call
+/// there, unless the register is the last one, which that of a variable that nothing uses can change.
+priv fn calls_for_later_local(file: ParsedFile, edits: [TokenEdit], id: u32, block: u32) -> bool {
+    let tree = file.tree
+    let later = false
+    for statement in children_of(tree, tree.nodes[block.to_u64()]) {
+        if later && declares_call(tree, edits, statement) {
+            return true
+        }
+        later = later || statement == id
+    }
+    false
+}
+
+priv fn declares_call(tree: Tree, edits: [TokenEdit], id: u32) -> bool {
+    let node = tree.nodes[id.to_u64()]
+    if node.kind == .Local {
+        return !edits[node.first.to_u64()].dropped && find_child(tree, node, .Values) is .Some(values) && ends_in_call(tree, values)
+    }
+    if node.kind is .Do | .While | .Repeat | .For | .ForIn | .If | .ElseIf | .Else | .Block | .Export {
+        for child in children_of(tree, node) {
+            if declares_call(tree, edits, child) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether a value in `node`, an expression or several, can be what a call gives. An interpolated string is made
+/// by a call too.
+priv fn ends_in_call(tree: Tree, node: Node) -> bool {
+    if node.kind is .Values | .Group | .Cast | .Binary | .IfExpr | .Else | .ElseIf {
+        for child in children_of(tree, node) {
+            if ends_in_call(tree, tree.nodes[child.to_u64()]) {
+                return true
+            }
+        }
+    }
+    node.kind is .Call | .Interpolation
 }
 
 /// Whether the expression `id` does nothing but give a value. To read a global or a field can call a
