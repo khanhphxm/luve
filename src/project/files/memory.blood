@@ -16,6 +16,7 @@ pub const UNKNOWN_INPUT: u32 = std.u32.MAX
 pub struct KnownPath {
     seen: Result<std.sys.Stat, std.sys.IoKind>,
     epoch: u64,
+    settled: u64 = 0,
     /// The revision in which something came to this path, left it, or changed its kind. 0 if nobody saw that happen.
     placed: u64 = 0,
     changed: u64 = 0,
@@ -177,7 +178,7 @@ priv fn vouches(around: KnownPath, vouch: Option<Vouch>) -> bool {
 
 /// Only if the folder was looked at before in this epoch. It must not have changed lately either, as a file system can keep
 /// time so coarsely that it changes twice at one time.
-priv fn vouch_missing(mut memory: ProjectMemory, at: u64) {
+priv fn vouch_entry(mut memory: ProjectMemory, at: u64) {
     if memory.began == 0 { return }
     let folder = std.path.parent(memory.paths.keys_view()[at]) ?? return
     let .Some(above) = memory.paths.index_of_opt(folder) else { return }
@@ -314,7 +315,7 @@ priv fn learn_path(mut memory: ProjectMemory, path: str, seen: Result<std.sys.St
     }
     let at = index ?? memory.paths.len() - 1
     log_input(mut memory, 2 * at.to_u32())
-    if seen == .Err(.NotFound) { vouch_missing(mut memory, at) }
+    if seen == .Err(.NotFound) || seen is .Ok(stat) && stat.kind == .Dir { vouch_entry(mut memory, at) }
 }
 
 priv fn recall_target(mut memory: ProjectMemory, path: str) -> Option<Result<str, std.sys.IoKind>> {
@@ -366,6 +367,20 @@ priv fn release_memory(move shared: Option<std.sync.Shared<std.sync.Mutex<Vec<Pr
     if move shared is .Some(memory) { std.sync.Shared.release_mutex(move memory) }
 }
 
+priv fn settle_way(mut memory: ProjectMemory, path: str) {
+    let epoch = memory.epoch
+    let end = path.len()
+    loop {
+        end = std.bytes.rfind_byte(path[..end], '/') ?? 0
+        if end == 0 { return }
+        let .Some(at) = memory.paths.index_of_str_opt(path[..end]) else { continue }
+        let paths = memory.paths.values_view_mut()
+        if !(paths[at].seen is .Ok(stat)) || stat.kind != .Dir { continue }
+        if paths[at].settled == epoch { return }
+        paths[at].settled = epoch
+    }
+}
+
 pub fn begin_inputs(mut memory: ProjectMemory) -> u64 {
     memory.depth += 1
     memory.log.len()
@@ -408,15 +423,17 @@ pub struct PathDoubt {
     path: str,
     is_link: bool,
     is_missing: bool,
+    is_file: bool = false,
 }
 
 /// Nearly all of `inputs`, which are in order, are places where a module could be but is not, and one look at a folder
 /// settles all of those in it. So the folders come first, and what they do not settle only the next time.
-pub fn next_looks(mut memory: ProjectMemory, inputs: [u32], limit: u64) -> Vec<PathDoubt> {
+pub fn next_looks(mut memory: ProjectMemory, inputs: [u32], limit: u64, skips_way: bool = false) -> Vec<PathDoubt> {
     let looks: Vec<PathDoubt> = []
     let epoch = memory.epoch
     let last = UNKNOWN_INPUT
-    for input in inputs {
+    for i in 0..inputs.len() {
+        let input = inputs[i]
         if looks.len() == limit { break }
         // A path whose contents count is often in the list as a place too.
         if input == UNKNOWN_INPUT || input / 2 == last { continue }
@@ -425,7 +442,10 @@ pub fn next_looks(mut memory: ProjectMemory, inputs: [u32], limit: u64) -> Vec<P
         let known: view KnownPath = memory.paths.values_view()[at]
         if known.epoch == epoch { continue }
         let is_missing = known.seen == .Err(.NotFound) && !known.is_link
-        if is_missing && known.vouched is .Some(vouch) {
+        let is_way = !known.is_link && known.seen is .Ok(stat) && stat.kind == .Dir
+            && input % 2 == 0 && (i + 1 == inputs.len() || inputs[i + 1] != input + 1)
+        if is_way && (known.settled == epoch || skips_way) { continue }
+        if (is_missing || is_way) && known.vouched is .Some(vouch) {
             let folder = vouch.folder.to_u64()
             let around: view KnownPath = memory.paths.values_view()[folder]
             if around.epoch != epoch {
@@ -435,19 +455,29 @@ pub fn next_looks(mut memory: ProjectMemory, inputs: [u32], limit: u64) -> Vec<P
                 paths[folder].asked = epoch
                 continue
             }
-            if vouches(around, known.vouched) {
+            if vouches(around, known.vouched) && (is_missing || around.seen.is_ok()) {
                 let paths = memory.paths.values_view_mut()
-                paths[at].epoch = epoch
+                if is_way { paths[at].settled = epoch } else { paths[at].epoch = epoch }
                 continue
             }
         }
-        looks.push(PathDoubt { path: memory.paths.keys_view()[at].clone(), is_link: known.is_link, is_missing })
+        looks.push(PathDoubt { path: memory.paths.keys_view()[at].clone(), is_link: known.is_link, is_missing, is_file: known.seen is .Ok(stat) && stat.kind == .File })
     }
     looks
 }
 
 /// No result matters here: `Known` keeps them.
-priv fn look_again_at(memory: std.sync.Shared<std.sync.Mutex<Vec<ProjectMemory>>>, inputs: [u32]) needs { std.sys.Fs } {
+priv fn look_again_at(memory: std.sync.Shared<std.sync.Mutex<Vec<ProjectMemory>>>, inputs: [u32]) needs { std.sys.Fs, ConfigFiles } {
+    if ConfigFiles.stats_unlinked() {
+        for look in memory.with_mutex({ mut state => next_looks(mut state[0], inputs, std.u64.MAX, true) }) {
+            if look.is_file && !look.is_link && ConfigFiles.stat_unlinked(look.path) is .Some(stat) {
+                memory.with_mutex() { mut state =>
+                    learn_path(mut state[0], look.path, .Ok(stat))
+                    settle_way(mut state[0], look.path)
+                }
+            } else { look_at(memory, look) }
+        }
+    }
     for _ in 0..2 {
         let looks = memory.with_mutex() { mut state => next_looks(mut state[0], inputs, std.u64.MAX) }
         if looks.is_empty() { return }
@@ -455,11 +485,15 @@ priv fn look_again_at(memory: std.sync.Shared<std.sync.Mutex<Vec<ProjectMemory>>
     }
 }
 
+priv fn is_current(memory: ProjectMemory, known: KnownPath, input: u32) -> bool {
+    known.epoch == memory.epoch || input % 2 == 0 && known.settled == memory.epoch
+}
+
 priv fn inputs_hold(memory: ProjectMemory, inputs: [u32], revision: u64) -> bool {
     for input in inputs {
         if input == UNKNOWN_INPUT { return false }
         let known: view KnownPath = memory.paths.values_view()[(input / 2).to_u64()]
-        if known.epoch != memory.epoch { return false }
+        if !is_current(memory, known, input) { return false }
         if (if input % 2 == 1 { known.changed } else { known.placed }) > revision { return false }
     }
     true
@@ -539,7 +573,7 @@ priv fn changed_since(memory: ProjectMemory, seen: SeenInputs) -> Option<Vec<str
         if input == UNKNOWN_INPUT { return .None }
         let at = (input / 2).to_u64()
         let known: view KnownPath = memory.paths.values_view()[at]
-        if known.epoch != memory.epoch || known.placed > seen.revision { return .None }
+        if !is_current(memory, known, input) || known.placed > seen.revision { return .None }
         if input % 2 == 1 && (known.changed > seen.revision || is_timeless(known.seen)) { changed.push(memory.paths.keys_view()[at].clone()) }
     }
     .Some(changed)
