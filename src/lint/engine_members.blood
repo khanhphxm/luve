@@ -14,21 +14,84 @@ priv fn lint_engine_members(mut state: LintState, document: Document, context: L
         if !(node.kind is .Member | .Method) { continue }
         let field = last_child(tree, node)
         if field.kind != .Name { continue }
-        let .Some(class) = receiver_class(document, types, node) else { continue }
+        let name = token_str(file, file.tokens[field.first.to_u64()])
+        let owner = first_child(tree, node)
+        let .Some(class) = receiver_class(document, types, node) else {
+            let .Some(found) = searched_class(document, types, host, owner) else { continue }
+            if member_fact(host, found, name).is_some() || is_hidden_member(types, name) { continue }
+            if parents.is_empty() { parents = node_parents(tree) }
+            if !rules_out_child(document, host, parents, i.to_u32()) { continue }
+            report_misspelling(mut state, document, host, field, found, found, name)
+            continue
+        }
         let entry: view ExternClass = types.store.classes[class.to_u64()]
         if !(entry.source is .Host(_)) || entry.name == host.base || class_flags(host, entry.name).is_none() { continue }
-        let name = token_str(file, file.tokens[field.first.to_u64()])
         if has_engine_member(types, file, host, class, name) { continue }
         if parents.is_empty() { parents = node_parents(tree) }
         if !rules_out_child(document, host, parents, i.to_u32()) { continue }
-        let .Some(known) = certain_class(document, types, host, first_child(tree, node), entry.name, 0) else { continue }
-        if has_subclass_with(host, known, name) { continue }
-        let .Some(near) = misspelled_member(host, entry.name, name) else { continue }
-        emit_lint(
-            mut state, .UnknownProperty, node_span(document, field),
-            "'${entry.name}' has no member '$name'. Did you mean '$near'?",
-        )
+        let .Some(known) = certain_class(document, types, host, owner, entry.name, 0) else { continue }
+        report_misspelling(mut state, document, host, field, entry.name, known, name)
     }
+}
+
+/// `known` is the class that the value certainly has, and `class` the one that it seems to have.
+priv fn report_misspelling(mut state: LintState, document: Document, host: Host, field: Node, class: str, known: str, name: str) {
+    if has_subclass_with(host, known, name) { return }
+    let .Some(near) = misspelled_member(host, class, name) else { return }
+    emit_lint(
+        mut state, .UnknownProperty, node_span(document, field), "'$class' has no member '$name'. Did you mean '$near'?",
+    )
+}
+
+/// The class that a search by class names, where inference says nothing because it does not know what is
+/// searched. A local only counts if nothing else writes to it.
+priv fn searched_class(document: Document, types: LocalTypes, host: Host, node: Node) -> Option<str> {
+    let tree: view Tree = document.tree
+    let file = parsed_file(document)
+    let value = asserted_value(document, node)
+    for _ in 0..MAX_TYPE_DEPTH {
+        if value.kind != .Name { break }
+        let target = target_at(document, value.first)?
+        let .Bound(id) = target else { return .None }
+        if is_annotated(document, id) || is_written(document, value.first, target) { return .None }
+        value = asserted_value(document, initializer(document, id)?)
+    }
+    if value.kind != .Call || first_child(tree, value).kind != .Method { return .None }
+    let callee = first_child(tree, value)
+    let method = last_child(tree, callee)
+    let list = last_child(tree, value)
+    if method.kind != .Name || list.child_count == 0 || !has_ruled_method(host, name_text(file, method.first), .OfClass) { return .None }
+    if !is_untyped_parameter(document, first_child(tree, callee))
+        && types.receivers.lookup(token_before(file.tokens, method.first)) is .Some(ty)
+        && !(types.store.nodes[opened_part(types, ty).raw.to_u64()] is .Primitive(.Any | .Unknown) | .Suppressed(_)) { return .None }
+    let class = literal_name(document, ungrouped(tree, first_child(tree, list)))?
+    if class == host.base || class_flags(host, class).is_none() || declares_class(types, class) { .None } else { .Some(class) }
+}
+
+/// Whether `node` is a parameter without an annotation or leads on from one, so that its type only sums up
+/// how the function uses it.
+priv fn is_untyped_parameter(document: Document, node: Node) -> bool {
+    let value = ungrouped(document.tree, node)
+    while value.kind is .Member | .Index { value = ungrouped(document.tree, first_child(document.tree, value)) }
+    value.kind == .Name && target_at(document, value.first) is .Some(.Bound(id))
+        && document.resolution.bindings[id.raw.to_u64()].kind == .Parameter && !is_annotated(document, id)
+}
+
+/// What `node` gives, without the `assert` around it that rules out nil.
+priv fn asserted_value(document: Document, node: Node) -> Node {
+    let tree: view Tree = document.tree
+    let value = ungrouped(tree, node)
+    while value.kind == .Call && names_global(document, first_child(tree, value), b"assert") && last_child(tree, value).child_count > 0 {
+        value = ungrouped(tree, first_child(tree, last_child(tree, value)))
+    }
+    value
+}
+
+priv fn is_annotated(document: Document, id: BindingId) -> bool {
+    let tree: view Tree = document.tree
+    nodes_over(tree, document.resolution.bindings[id.raw.to_u64()].token).any({ at =>
+        tree.nodes[at.to_u64()].kind == .Binding && tree.nodes[at.to_u64()].child_count > 1
+    })
 }
 
 /// The parent of each node, by its index.
@@ -78,6 +141,10 @@ priv fn has_engine_member(types: LocalTypes, file: ParsedFile, host: Host, class
         }
         next = class_ancestor(types, at)
     }
+    is_hidden_member(types, name)
+}
+
+priv fn is_hidden_member(types: LocalTypes, name: str) -> bool {
     types.environment.hidden.items_view().any({ path => path.ends_with(".$name") })
 }
 
@@ -131,7 +198,7 @@ priv fn certain_class(
     if depth == MAX_TYPE_DEPTH { return .None }
     let tree: view Tree = document.tree
     let file = parsed_file(document)
-    let value = ungrouped(tree, node)
+    let value = asserted_value(document, node)
     match value.kind {
         .Name => match target_at(document, value.first)? {
             .Global => {
