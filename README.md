@@ -45,6 +45,14 @@ lava.server.luau:2:26 warning[roblox-incorrect-color3-new-bounds] Color3.new tak
 
 Roblox and Rojo projects work without any setup. To change the defaults, run `luve init`.
 
+Tab completion, for one of these shells:
+
+```sh
+echo 'luve completions fish | source' > ~/.config/fish/completions/luve.fish
+echo 'eval "$(luve completions zsh)"' >> ~/.zshrc   # has to come after compinit
+echo 'eval "$(luve completions bash)"' >> ~/.bashrc
+```
+
 ## Editors
 
 **VS Code**
