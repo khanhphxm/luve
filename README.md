@@ -64,7 +64,13 @@ npm run package
 code --install-extension luve-0.1.0.vsix
 ```
 
-**Zed**: install the Luau extension and [Rust](https://rustup.rs), then run `zed: install dev extension` and pick `editors/zed`.
+**Zed**: install the Luau extension and [Rust](https://rustup.rs), then run `zed: install dev extension` and pick `editors/zed`. Then add this to your Zed settings, or you'll see every problem twice, once from `luau-lsp`:
+
+```json
+"languages": {
+  "Luau": { "language_servers": ["luve", "!luau-lsp"] }
+}
+```
 
 **Anything else**: use `luve lsp` as the language server.
 
