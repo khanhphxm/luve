@@ -1,6 +1,8 @@
 namespace luve
 
 // More that `TokenEdit.before` can be.
+/// The token is spelled as the literal at the token whose index `name` holds.
+priv const COPIED: u8 = 5
 /// The token is spelled as `name`, which is no name but `not`, `and` or a symbol.
 priv const MARKED: u8 = 6
 /// No space comes before the token, as in `elseif`.
@@ -22,6 +24,8 @@ priv struct Move {
 
 @derive(Copy, Eq, Show)
 priv enum RegroupKind {
+    /// `local a = 1 f(a, b)` becomes `f(1, b)`. `node` is the `local`.
+    Literal,
     /// `local a = f() return a.b` becomes `return f().b`. `node` is the `local` and `other` the next statement.
     Once,
     /// `if a then return end b()` becomes `if not a then b() end`. `node` is the `if` and `other` the block.
@@ -135,7 +139,10 @@ priv fn regroup_code(file: ParsedFile, resolution: Resolution, kept: [ByteSpan],
     let nodes = nodes_with(file.tree, REGROUPED_NODES)
     let declared = declared_locals(resolution)
     let facts = local_facts(file, resolution, edits, declared, nodes)
-    let changes = find_regroupings(file, resolution, kept, edits, made, move declared, move facts, nodes)
+    let changes = place_literals(file, resolution, kept, mut edits, made, declared, facts, nodes)
+    for change in find_regroupings(file, resolution, kept, edits, made, move declared, move facts, nodes) {
+        changes.push(change)
+    }
     if changes.is_empty() {
         return nothing_regrouped(file)
     }
@@ -652,7 +659,7 @@ priv fn is_blocked(f: Regrouper, after: u32, end: u32) -> bool {
     false
 }
 
-/// Does what `changes` say to the tokens, but for their order.
+/// Does what `changes` say to the tokens, but for their order, and for what `place_literals` did.
 priv fn apply_regrouping(file: ParsedFile, mut edits: Vec<TokenEdit>, made: Rewrites, changes: [Regrouping]) {
     let tree = file.tree
     let starts = placed_values(changes)
@@ -660,6 +667,7 @@ priv fn apply_regrouping(file: ParsedFile, mut edits: Vec<TokenEdit>, made: Rewr
         let node = tree.nodes[change.node.to_u64()]
         let other = tree.nodes[change.other.to_u64()]
         match change.kind {
+            .Literal => {}
             .Once => {
                 drop_code(file, mut edits, node.first, change.start)
                 if change.wrapped {
@@ -827,4 +835,115 @@ priv fn first_written(file: ParsedFile, edits: [TokenEdit], regrouped: Regrouped
         }
     }
     file.tokens.len().to_u32() - 1
+}
+
+/// Puts short literals in place of the variables that hold them, where that is shorter.
+///
+/// Luau does so itself before it compiles. What it looks at before that stays, such as the range of a loop, and so
+/// do the names of words and of text that `share_literals` gives one.
+priv fn place_literals(
+    file: ParsedFile, resolution: Resolution, kept: [ByteSpan], mut edits: Vec<TokenEdit>, made: Rewrites, declared: [(u32, u32)],
+    facts: [LocalFacts], nodes: [u32],
+) -> Vec<Regrouping> {
+    let tree = file.tree
+    let changes: Vec<Regrouping> = []
+    // By binding, the change that is about it, or `NONE`.
+    let held: Vec<u32> = []
+    for id in nodes {
+        let node = tree.nodes[id.to_u64()]
+        if node.kind != .Local || edits[node.first.to_u64()].dropped {
+            continue
+        }
+        let .Some(token) = held_literal(file, edits, made, node) else { continue }
+        let binding = binding_of(declared, first_child(tree, node).first)
+        let known = facts[binding]
+        let len = spelling_of(file, edits, made, token).len()
+        if known.uses == 0 || known.written || resolution.bindings[binding].exported || len >= MIN_SHARED_STRING
+            || known.uses.to_u64() * (len - 1) >= 8 + len
+        {
+            continue
+        }
+        let next = kept_from(file, edits, node.end).to_u64()
+        if file.tokens[next].kind is .LParen | .Semicolon || edits[next].before != 0
+            || !kept.is_empty() && part_with(kept, file.tokens[node.first.to_u64()].start).is_some() || !is_statement(tree, id)
+        {
+            continue
+        }
+        if held.is_empty() {
+            held = Vec.filled(resolution.bindings.len(), NONE)
+        }
+        held[binding] = changes.len().to_u32()
+        changes.push(Regrouping { kind: .Literal, node: id, use: binding.to_u32(), start: token })
+    }
+    if changes.is_empty() {
+        return changes
+    }
+    for reference in resolution.references {
+        if reference.target is .Bound(id) && held[id.raw.to_u64()] != NONE && !edits[reference.token.to_u64()].dropped
+            && !fits_literal(file, resolution, edits, made, facts, reference.token, file.tokens[changes[held[id.raw.to_u64()].to_u64()].start.to_u64()].kind != .Number)
+        {
+            held[id.raw.to_u64()] = NONE
+        }
+    }
+    for reference in resolution.references {
+        if reference.target is .Bound(id) && held[id.raw.to_u64()] != NONE && !edits[reference.token.to_u64()].dropped {
+            let literal = changes[held[id.raw.to_u64()].to_u64()].start
+            edits[reference.token.to_u64()] = TokenEdit { name: ShortName { bytes: literal }, before: COPIED }
+        }
+    }
+    let done: Vec<Regrouping> = []
+    for change in changes {
+        if held[change.use.to_u64()] != NONE {
+            let node = tree.nodes[change.node.to_u64()]
+            drop_code(file, mut edits, node.first, node.end)
+            done.push(change)
+        }
+    }
+    done
+}
+
+/// Whether the `local` `id` is no condition, as in `if local a = b then`.
+priv fn is_statement(tree: Tree, id: u32) -> bool {
+    tree.nodes[parent_of(tree, id).to_u64()].kind == .Block
+}
+
+/// The literal that is the only value of the only variable of the `local` `node`.
+priv fn held_literal(file: ParsedFile, edits: [TokenEdit], made: Rewrites, node: Node) -> Option<u32> {
+    let values = find_child(file.tree, node, .Values)?
+    if values.child_count != 1 || first_child(file.tree, node).child_count != 1 {
+        return .None
+    }
+    let value = file.tree.nodes[kept_part(file, edits, made, children_of(file.tree, values)[0]).to_u64()]
+    let token = file.tokens[value.first.to_u64()].kind
+    if token is .Number | .QuotedString && value.kind is .Number | .String { .Some(value.first) } else { .None }
+}
+
+/// Whether Luau compiles a literal in place of the variable at `token` in the same way.
+priv fn fits_literal(
+    file: ParsedFile, resolution: Resolution, edits: [TokenEdit], made: Rewrites, facts: [LocalFacts], token: u32, text: bool,
+) -> bool {
+    let tree = file.tree
+    // No node ends before one that comes after it, so this is the name.
+    let inner = std.slice.partition_point(tree.nodes, { node => node.end <= token }).to_u32()
+    if tree.nodes[inner.to_u64()].kind != .Name || edits[token.to_u64()].before != 0 || is_called(file, edits, token) {
+        return false
+    }
+    let around = parent_of(tree, inner)
+    while kept_part(file, edits, made, around) != around {
+        inner = around
+        around = parent_of(tree, inner)
+    }
+    let parent = tree.nodes[around.to_u64()]
+    match parent.kind {
+        .Arguments => !text || parent.child_count > 1,
+        .Values => tree.nodes[parent_of(tree, around).to_u64()].kind is .Return | .Assign,
+        .Field => children_of(tree, parent)[parent.child_count.to_u64() - 1] == inner,
+        .Binary => {
+            let (left, right) = (first_child(tree, parent), last_child(tree, parent))
+            let other = if left.first <= token && token < left.end { right } else { left }
+            !(operator_of(file, parent) is .ReservedAnd | .ReservedOr) && (text || operator_of(file, parent) != .Dot2)
+                && !may_be_known(file, resolution, facts, other)
+        }
+        _ => false,
+    }
 }
