@@ -128,6 +128,9 @@ class Editor(lsp.Client):
             item['version'] = self.versions[item['uri']] = self.versions[item['uri']] + 1
             self.notify('textDocument/didChange', {'textDocument': item, 'contentChanges': parts})
 
+    def without_folder(self, text):
+        return text.replace(self.folder.as_uri().removeprefix('file://'), '').replace(self.folder.as_posix(), '')
+
     def ask(self, file, method, line, column):
         """The answer as text, without what may differ. Diagnostics are {path: list}."""
         lines, uri, known = self.state[file][1].split('\n'), self.uri(file), self.reports
@@ -152,7 +155,7 @@ class Editor(lsp.Client):
             reports = {report['uri']: report for report in result['items']} if method == ALL else {uri: result}
             known |= {each: report for each, report in reports.items() if report['kind'] == 'full'}
             result = {each.removeprefix(self.uri('') + '/'): known[each]['items'] for each in sorted(reports)}
-        return re.sub(r'"(resultId|version)": ("\d+"|\d+)', r'"\1": 0', json.dumps(result, ensure_ascii=False).replace(str(self.folder), ''))
+        return re.sub(r'"(resultId|version)": ("\d+"|\d+)', r'"\1": 0', self.without_folder(json.dumps(result, ensure_ascii=False)))
 
 
 def editor(copy, state):
@@ -180,7 +183,7 @@ def compare(got, new, ask):
         ran = subprocess.run(command, cwd=new.folder, capture_output=True)
         if ran.returncode not in (0, 1, 2):
             return 'analyze', want, f'it ended with status {ran.returncode}: {ran.stderr.decode()}'
-        said = json.loads((ran.stdout or b'{"files": []}').decode().replace(str(new.folder), ''))['files']
+        said = json.loads(new.without_folder((ran.stdout or b'{"files": []}').decode()))['files']
         refused = {file for report in said for file in report.get('unchecked', ())}
         if ask[2] != ALL and (ask[1] in refused) != ("This file wasn't checked" in want):
             return 'refused', want, json.dumps(said)
@@ -266,7 +269,7 @@ def scenario(seed, length):
     old = twin = None
     if r.random() < .3:
         old = r.choice([name for name in names if name.endswith(LUAU)])
-        twin = r.choice([str(Path(old).with_stem('moved')), 'moved/' + old])
+        twin = r.choice([Path(old).with_stem('moved').as_posix(), 'moved/' + old])
         names, state, texts[twin] = [*names, twin], {**state, twin: [None, texts[old]]}, texts[old]
     start, undo = state, {file: [text] for file, text in texts.items()}
     while len(steps) < length:
@@ -416,7 +419,7 @@ def prepare(binary, project, clone, share=20):
     BINARY, PROJECT, CLONE, TOUCHED, COPIES = os.path.abspath(binary), Path(project), clone, set(), tempfile.TemporaryDirectory()
     SETTINGS_SHARE = share / 100
     found = [path for path in sorted(PROJECT.rglob('*')) if path.is_file() and re.fullmatch(r'(?!.*\.d\.).*\.luau?|.luaurc|luve.jsonc', path.name)]
-    TEXTS = {str(path.relative_to(PROJECT)): path.read_bytes().decode(errors='replace') for path in found}
+    TEXTS = {path.relative_to(PROJECT).as_posix(): path.read_bytes().decode(errors='replace') for path in found}
     FILES = {Path(file).stem: file for file in TEXTS if file.endswith(LUAU) and len(TEXTS[file]) < SIZES[-1]}
     CONFIGS = [file for file in TEXTS if file.endswith(('.luaurc', 'luve.jsonc', '.config.luau'))]
     COMMITS = [entry for entry in map(str.split, git('log', '--diff-filter=M', '--name-only', '--format=%x00%H', '--', '*.lua', '*.luau')
