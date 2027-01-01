@@ -458,7 +458,7 @@ def check_waiting_case(luve, runtime, name, case):
     with tempfile.TemporaryDirectory() as directory:
         files = {**LUNE_MODULES, 'main.luau': LUNE_HEAD + LUNE_CASES[case]}
         write(directory, {path: text.replace('@lune/', f'@{name}/') for path, text in files.items()})
-        return compare(luve, runtime, directory, 'main.luau', seconds=2)
+        return compare(luve, runtime, directory, 'main.luau', seconds=2, can_wait=True)
 
 
 ANY_MODULES = {
