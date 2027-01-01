@@ -202,6 +202,12 @@ CASES = {
     '@self in paths': {
         '.luaurc': '{"aliases":{"self":"./gone"}}', 'main.luau': 'print(require("./p"))', 'p/init.luau': 'return require("@self/a") .. require("@self/../q") .. require("@SELF/./q")',
         'p/a.luau': 'return "a"', 'p/q.luau': 'return "in"', 'q.luau': 'return "out"'},
+    'equal legal notices': {
+        'main.luau': '-- Copyright X\n-- all of it\n--!strict\nprint(require("./a"), require("./b"), require("./c"))\n--[[ Licensed ]]\nprint(1)', 'a.luau': '-- Copyright X\n-- all of it\nprint("a") return 1',
+        'b.luau': '--[[ Licensed ]] --[[ Licensed ]] return select("#", ...)', 'c.luau': 'local x = 1 --[==[ Licensed\n\t]] ]==]\nreturn x --[==[ Licensed\n]] ]==]'},
+    'a file that the Rojo project leaves out': {
+        'default.project.json': '{"name":"lib","tree":{"$path":"src"}}', 'main.luau': 'print(require("./src/a"))', 'src/a.luau': 'return require("../test/mock") .. require("./b")',
+        'src/b.luau': 'return "b"', 'test/mock.luau': 'return "mock"'},
     'directives': {
         'main.luau': '--!strict\n--!native\n--!optimize 0\nlocal x: number = "a" print(x, require("./a"), require("./b"))', 'a.luau': '--!native\n--!optimize 2\nreturn math.sin(1) / 3',
         'b.luau': '-- b\n--!nonstrict\nreturn 0.1 + 0.2'},
