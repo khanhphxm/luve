@@ -1,0 +1,140 @@
+namespace luve
+
+// What a token is to the gaps around it, for statements that stay on one line.
+
+/// Nothing goes between it and the next token.
+priv const HOLDS_NEXT: u8 = 1
+/// Nothing goes between it and the token before.
+priv const HOLDS_LAST: u8 = 2
+/// Can end an operand.
+priv const ENDS_OPERAND: u8 = 4
+/// Nothing goes between it and an operand that ends before it. This is the bit above `ENDS_OPERAND`.
+priv const OPENS_SUFFIX: u8 = 8
+/// `gap_class_at` has to look at the tokens around it.
+priv const DEPENDS: u8 = 16
+/// Only the syntax tree tells.
+priv const NEEDS_LAYOUT: u8 = 32
+
+priv const GAP_CLASSES: [u8; 128] = gap_classes()
+
+priv fn gap_classes() -> [u8; 128] {
+    let classes: [u8; 128] = [NEEDS_LAYOUT; 128]
+    for i in 0..=TokenKind.ReservedWhile.index() {
+        classes[i] = gap_class(TokenKind.of(i))
+    }
+    classes
+}
+
+priv fn gap_class(kind: TokenKind) -> u8 {
+    match kind {
+        .Name | .Number | .QuotedString | .InterpStringSimple => ENDS_OPERAND,
+        .ReservedNil | .ReservedTrue | .ReservedFalse => ENDS_OPERAND,
+        .Dot => HOLDS_LAST | HOLDS_NEXT,
+        .Comma => HOLDS_LAST,
+        .Hash => HOLDS_NEXT,
+        .LParen => HOLDS_NEXT | OPENS_SUFFIX,
+        .RParen | .RBracket | .Question => HOLDS_LAST | ENDS_OPERAND,
+        .LBrace | .Assign | .SkinnyArrow | .DoubleColon => 0,
+        .Plus | .Star | .Slash | .FloorDiv | .Percent | .Caret | .Dot2 => 0,
+        .Equal | .NotEqual | .LessEqual | .GreaterEqual => 0,
+        .AddAssign | .SubAssign | .MulAssign | .DivAssign | .FloorDivAssign | .ModAssign | .PowAssign | .ConcatAssign => 0,
+        .ReservedAnd | .ReservedOr | .ReservedNot => 0,
+        .ReservedIf | .ReservedThen | .ReservedElse | .ReservedElseif => 0,
+        .ReservedLocal | .ReservedReturn | .ReservedBreak => 0,
+        .Minus | .Colon | .Dot3 | .LBracket | .RBrace | .Pipe | .Ampersand => DEPENDS,
+        _ => NEEDS_LAYOUT,
+    }
+}
+
+/// Whether the statement of the tokens `first..end` is on one line, without comments, with just the gaps
+/// that laying it out gives if all of it fits on that line. Says no if that takes more than a look at each
+/// token and its neighbors. Most statements of formatted code are such lines.
+priv fn is_plain_line(file: ParsedFile, first: u64, end: u64, limit: u64) -> bool {
+    let tokens = file.tokens[..end]
+    let start = tokens[first].start.to_u64()
+    let stop = tokens[end - 1].end.to_u64()
+    let class = GAP_CLASSES[tokens[first].kind.index()]
+    if stop - start > limit || class >= DEPENDS || !is_printable(file.source, start, stop) {
+        return false
+    }
+    let reached = tokens[first].end
+    for i in first + 1..end {
+        let token = tokens[i]
+        let next = GAP_CLASSES[token.kind.index()]
+        if next >= DEPENDS {
+            next = gap_class_at(file.source, tokens, first, i, class)
+            if next == NEEDS_LAYOUT {
+                return false
+            }
+        }
+        let touches = class & HOLDS_NEXT | next & HOLDS_LAST | class << 1 & next & OPENS_SUFFIX
+        if token.start - reached != (if touches == 0 { 1 } else { 0 }) {
+            return false
+        }
+        reached = token.end
+        class = next
+    }
+    true
+}
+
+/// The class of token `i` behind one of class `before`. `tokens` ends with the statement, which starts at
+/// `first`.
+priv fn gap_class_at(source: [u8], tokens: [Token], first: u64, i: u64, before: u8) -> u8 {
+    let next: TokenKind = if i + 1 < tokens.len() { tokens[i + 1].kind } else { .Eof }
+    match tokens[i].kind {
+        .Minus => if before & ENDS_OPERAND != 0 {
+            0
+        } else if next == .Minus {
+            NEEDS_LAYOUT
+        } else {
+            HOLDS_NEXT
+        },
+        .Colon => {
+            let calls = next == .Name && i + 2 < tokens.len()
+                && tokens[i + 2].kind is .LParen | .LBrace | .QuotedString | .RawString | .InterpStringSimple | .InterpStringBegin
+            if !calls {
+                // Before a type.
+                HOLDS_LAST
+            } else if source[tokens[i + 1].start.to_u64()..tokens[i + 1].end.to_u64()] == b"typeof" {
+                NEEDS_LAYOUT
+            } else {
+                HOLDS_LAST | HOLDS_NEXT
+            }
+        }
+        // Others are parts of a type.
+        .Dot3 => if tokens[i - 1].kind != .Name && next is .RParen | .Comma | .RBrace | .Eof { ENDS_OPERAND } else { NEEDS_LAYOUT },
+        // The name can be the `read` or `write` of an indexer in a type.
+        .LBracket => if i >= first + 2 && tokens[i - 1].kind == .Name && tokens[i - 2].kind is .LBrace | .Comma {
+            NEEDS_LAYOUT
+        } else {
+            HOLDS_NEXT | OPENS_SUFFIX
+        },
+        .RBrace => match tokens[i - 1].kind {
+            .LBrace => HOLDS_LAST | ENDS_OPERAND,
+            .Comma => NEEDS_LAYOUT,
+            _ => ENDS_OPERAND,
+        },
+        .Pipe | .Ampersand => if before & ENDS_OPERAND != 0 { 0 } else { NEEDS_LAYOUT },
+        _ => NEEDS_LAYOUT,
+    }
+}
+
+/// Whether each byte of `source[start..end]` is ASCII and no control character, so one column wide.
+priv fn is_printable(source: [u8], start: u64, end: u64) -> bool {
+    let at = start
+    while at < end && at + 32 <= source.len() {
+        let bytes = std.simd.u8x32.load(source, at) ^ std.simd.u8x32.splat(0x80)
+        let others = (bytes < std.simd.u8x32.splat(0xA0)).bitmask()
+        if others != 0 {
+            return at + others.trailing_zeros().to_u64() >= end
+        }
+        at += 32
+    }
+    while at < end {
+        if source[at] < ' ' || source[at] >= 0x80 {
+            return false
+        }
+        at += 1
+    }
+    true
+}
