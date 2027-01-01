@@ -36,7 +36,7 @@ $ luve analyze
 lava.server.luau:2:6 warning[unknown-property] 'Part' has no member 'Colour'. Did you mean 'Color'?
   2 | part.Colour = Color3.new(255, 0, 0)
     |      ^^^^^^
-  help: If the name is right, add `-- luve: ignore` above this line.
+  help: if the name is right, add `-- luve: ignore` above this line
 
 lava.server.luau:2:26 warning[roblox-incorrect-color3-new-bounds] Color3.new takes numbers from 0 to 1. Use Color3.fromRGB for numbers from 0 to 255.
   2 | part.Colour = Color3.new(255, 0, 0)

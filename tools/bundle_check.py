@@ -640,7 +640,7 @@ def uses_only_globals(body, text):
 
 def reason_of(message):
     message = message.split('\n')[0]
-    message = re.sub(r'^luve: Cannot bundle \S*?(?::\d+)?: ', '', message)
+    message = re.sub(r'^error: \S*?(?::\d+)?: ', '', message)
     message = re.sub(r"'@(\w+)[^']*'", r"'@\1'", message)
     return re.sub(r"'[^'@]*[/.][^']*'", "'PATH'", message)[:100]
 

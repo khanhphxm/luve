@@ -147,7 +147,12 @@ other_editor_tests() {
 cli_tests() { printf 'src/%s\n' cli project; }
 core_tests() { find src -mindepth 1 -maxdepth 1 -type d ! -name editor | grep -vxF "$(cli_tests)"; }
 
-run_lint() { blood lint && python3 tools/comments.py; }
+only_messages_print() {
+    ! grep -rnE 'Stdio\.e?print' src/cli --include='*.blood' --exclude='*_tests.blood' --exclude=messages.blood ||
+        { echo 'Print through src/cli/report/messages.blood, as AGENTS.md asks under "Command line output".'; return 1; }
+}
+
+run_lint() { blood lint && python3 tools/comments.py && only_messages_print; }
 
 run_tools() {
     local tool

@@ -122,6 +122,17 @@ rename it, split it or add an assertion.
 Bad:  `/// Whether all that a block does is leave the function or the loop.` above `is_jump`
 Good: `// tostring(nil) works, but tostring() fails.`
 
+## Command line output
+
+Every line goes through `src/cli/report/messages.blood`. `tools/check.sh` fails if other code prints.
+
+- **Done:** what happened, how many, how long. Capital letter, no period: `Formatted 6 files in 5ms, 2 unchanged`.
+- **Wrote one file:** its path and size on the line above: `dist/game.luau  84.2 kB`.
+- **Problem:** `error:` or `warning:`, the place, what is wrong. Lowercase, no period: `error: nope doesn't exist`.
+- **Fix:** a `help:` line, only if there is something to do: ``help: add `-o <folder>` ``.
+- Commands, options and settings go in backticks. Say "folder", "link" and "can't".
+- What a command was asked to print goes to standard output, everything else to standard error.
+
 ## Writing
 
 For help, settings, messages and docs:

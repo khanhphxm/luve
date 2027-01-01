@@ -458,7 +458,7 @@ def check_format(binary, batch, root):
     write(root, {path: batch[seed] for path, seed in paths.items()})
     failed = {}
     done = run([binary, 'format', '--write', *paths], root)
-    for path, reason in re.findall(r'^luve: (\d+\.luau)[:\d]*: (.*)', done.stderr, re.M):
+    for path, reason in re.findall(r'^error: (\d+\.luau)[:\d]*:? (.*)', done.stderr, re.M):
         if path in paths:
             failed[paths.pop(path)] = Failure('format: ' + reason, done.stderr)
     if done.returncode != (2 if failed else 0):

@@ -163,7 +163,7 @@ def compare(got, new, ask):
         return ('history', got, want) if got != want or want.startswith(('no answer', 'the server ended')) else None
     answers = [json.loads(got), json.loads(want)]
     # An editor also shows the problems of an open file that the settings exclude.
-    if 'This file was not checked' not in want and '"exclude"' not in str(new.state.get('luve.jsonc')):
+    if "This file wasn't checked" not in want and '"exclude"' not in str(new.state.get('luve.jsonc')):
         command = [BINARY, 'analyze', '--output-format', 'json', *([ask[1]] if ask[2] != ALL else [])]
         ran = subprocess.run(command, cwd=new.folder, capture_output=True)
         if ran.returncode not in (0, 1, 2):
