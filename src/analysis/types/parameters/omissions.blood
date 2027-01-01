@@ -1,19 +1,24 @@
 namespace analysis
 
+priv const SPARED_KINDS: [(u32, Primitive); 6] = [
+    (KIND_STRING, .String), (SCALAR_NUMBER, .Number), (SCALAR_BOOLEAN, .Boolean), (SCALAR_THREAD, .Thread), (SCALAR_BUFFER, .Buffer),
+    (SCALAR_VECTOR, .Vector),
+]
+
 /// Notes that the function fails where `ty` is nil, which makes the parameter that it comes from a required
 /// one. A parameter that is only used where a test rules out nil, as in `if x then use(x) end`, can be left out.
-priv fn need_value(mut facts: Inference, ty: TypeId) { use_value(mut facts, ty, false) }
+priv fn need_value(mut facts: Inference, ty: TypeId) { use_value(mut facts, ty, 0) }
 
-/// The same, where such a test is known to come before the use if `tested`.
-priv fn use_value(mut facts: Inference, ty: TypeId, tested: bool) {
+/// The same, where a test before the use keeps out the kinds in `spared`.
+priv fn use_value(mut facts: Inference, ty: TypeId, spared: u32) {
     if facts.parameters.variables.is_empty() { return }
-    let (at, guarded) = (ty, tested)
-    let open: Vec<(TypeId, bool)> = []
+    let (at, guarded) = (ty, spared)
+    let open: Vec<(TypeId, u32)> = []
     // Values share their parts and can lead back to themselves, so without this each `if` doubles the paths.
-    let seen: Set<(u32, bool)> = Set.new()
+    let seen: Set<(u32, u32)> = Set.new()
     loop {
         facts.parameters.walked += 1
-        let next: Option<(TypeId, bool)> = .None
+        let next: Option<(TypeId, u32)> = .None
         match facts.types.store.nodes[at.raw.to_u64()] {
             .Inferred(id) => mark_use(mut facts.parameters.variables[id.raw.to_u64()], guarded),
             .Table(table) => if facts.parameters.tables.lookup(table) is .Some(id) {
@@ -21,10 +26,10 @@ priv fn use_value(mut facts: Inference, ty: TypeId, tested: bool) {
             },
             .Pending(task) => if facts.solver.tasks[task.to_u64()].work is .Value { operation, .. } {
                 match operation {
-                    .Narrow(input, guard) => next = .Some((input, guarded || !passes_nil(facts, .Some(guard)))),
+                    .Narrow(input, guard) => if facts.parameters.insists || !is_choice(facts, guard) { next = .Some((input, guarded | kept_out(facts, .Some(guard)))) },
                     .Property(input, _) => next = .Some((input, guarded)),
                     .Binary(.ReservedOr, a, b) => if seen.insert((at.raw, guarded)) {
-                        open.push((a, true))
+                        open.push((a, guarded | SCALAR_NIL))
                         next = .Some((b, guarded))
                     },
                     .Binary(.ReservedAnd, a, b) | .Join(a, b) => if seen.insert((at.raw, guarded)) {
@@ -47,14 +52,9 @@ priv fn use_value(mut facts: Inference, ty: TypeId, tested: bool) {
     }
 }
 
-priv fn mark_use(mut variable: ParameterVariable, tested: bool) {
-    if tested { variable.tested = true } else { variable.needed = true }
-}
-
-/// Whether nil passes the check at `guard`, or a plain one for truth.
-priv fn passes_nil(facts: Inference, guard: Option<u32>) -> bool {
-    let .Some(at) = guard else { return false }
-    scalar_subset(Scalar { mask: SCALAR_NIL }, facts.solver.guards[at.to_u64()])
+priv fn mark_use(mut variable: ParameterVariable, spared: u32) {
+    variable.used = true
+    variable.spared &= spared
 }
 
 /// Whether no part of `ty` is nil. What is not known yet does not refuse it.
@@ -92,22 +92,34 @@ priv fn spread_needs(mut facts: Inference) {
         for flow in facts.parameters.flows {
             let .Variable(below) = flow.below else { continue }
             let .Variable(above) = flow.above else { continue }
-            if flow.partial || !facts.parameters.variables[above.raw.to_u64()].needed || facts.parameters.variables[below.raw.to_u64()].needed { continue }
-            facts.parameters.variables[below.raw.to_u64()].needed = true
+            let source = facts.parameters.variables[above.raw.to_u64()]
+            let known = facts.parameters.variables[below.raw.to_u64()]
+            if flow.partial || !source.used || known.used && known.spared & source.spared == known.spared { continue }
+            mark_use(mut facts.parameters.variables[below.raw.to_u64()], source.spared)
             changed = true
         }
     }
 }
 
-priv fn can_omit(variable: ParameterVariable) -> bool {
-    variable.tested && !variable.needed && !variable.field && !variable.rejected
+priv fn takes_more(variable: ParameterVariable) -> bool {
+    variable.used && variable.spared != 0 && !variable.field && !variable.rejected
+}
+
+/// `ty`, which refuses nil, or what the tests in the function keep out of its uses.
+priv fn spared_type(mut facts: Inference, variable: ParameterVariable, ty: TypeId) -> TypeId {
+    let members: Vec<TypeId> = [ty]
+    for (kind, name) in SPARED_KINDS {
+        if variable.spared & kind == kind { members.push(primitive_type(mut facts.types.store, name)) }
+    }
+    let all = union_of(mut facts.types.store, move members)
+    if variable.spared & SCALAR_NIL == 0 { all } else { add_type(mut facts.types.store, .Optional(all)) }
 }
 
 /// Lets calls leave out each parameter that is tested before every use that needs it. Inside the function, it keeps the type that its uses
 /// ask for, as they all stand where it has a value. Call this once every result is known.
 priv fn allow_omissions(mut facts: Inference, document: project.Document) {
     for variable in facts.parameters.variables {
-        if !can_omit(variable) || !refuses_nil(facts, variable.ty, 0)
+        if !takes_more(variable) || !refuses_nil(facts, variable.ty, 0)
             || document.resolution.bindings[variable.binding.raw.to_u64()].kind != .Parameter
         {
             continue
@@ -118,7 +130,7 @@ priv fn allow_omissions(mut facts: Inference, document: project.Document) {
             if facts.types.store.packs.heads.at(pack)[i].ty == variable.ty { break i }
         } else { continue }
         let label = facts.types.store.packs.heads.at(pack)[slot].label
-        let ty = add_type(mut facts.types.store, .Optional(variable.ty))
+        let ty = spared_type(mut facts, variable, variable.ty)
         facts.types.store.packs.heads.set_item(pack, slot, PackItem { label, ty })
     }
 }
