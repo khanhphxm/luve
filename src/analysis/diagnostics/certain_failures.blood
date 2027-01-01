@@ -1,0 +1,268 @@
+namespace analysis
+
+priv struct PassedValue {
+    parameter: u32,
+    value: Option<syntax.Node>,
+}
+
+priv struct PassedValues {
+    values: Vec<PassedValue> = [],
+    at: u64 = 0,
+}
+
+priv enum FirstUse {
+    Absent,
+    Harmless,
+    Fails(syntax.Node),
+}
+
+priv fn check_passed_values(mut facts: Inference, document: project.Document, call: syntax.Node) {
+    let file = project.parsed_file(document)
+    let callee = ungrouped(file.tree, syntax.first_child(file.tree, call))
+    if callee.kind != .Name { return }
+    let .Some(.Bound(function)) = project.target_at(document, callee.first) else { return }
+    if facts.written[function.raw.to_u64()] { return }
+    if facts.types.mode == .Nocheck || !file.tree.errors.is_empty() { return }
+    let list = syntax.last_child(file.tree, call)
+    let open = list.child_count > 0 && syntax.last_child(file.tree, list).kind is .Call | .Vararg
+    let .Some(body) = local_body(document, function) else { return }
+    let .Some(parameters) = syntax.find_child(file.tree, body, .Parameters) else { return }
+    let .Some(block) = syntax.find_child(file.tree, body, .Block) else { return }
+    let passed = PassedValues {}
+    for i in 0..parameters.child_count {
+        let parameter = syntax.child_at(file, parameters, i)
+        if parameter.kind != .Binding || open && i + 1 >= list.child_count { break }
+        let value: Option<syntax.Node> = if i < list.child_count { .Some(syntax.child_at(file, list, i)) } else { .None }
+        passed.values.push(PassedValue { parameter: parameter.first, value })
+    }
+    for i in 0..passed.values.len() {
+        let value = passed.values[i].value
+        if syntax.child_at(file, parameters, i.to_u32()).child_count > 1 { continue }
+        if !is_nil(document, value) && !(value is .Some(node) && plain_table(document, node)) { continue }
+        passed.at = i
+        let .Fails(use) = first_use(facts, document, passed, block) else { continue }
+        let whole = node_span(document, call)
+        if facts.types.issues.any({ issue => whole.start <= issue.span.start && issue.span.end <= whole.end }) { return }
+        let name = syntax.token_str(file, file.tokens[callee.first.to_u64()])
+        let missing = syntax.bare_value(file.tree, use)
+        let place = node_span(document, missing)
+        let text = std.text.from_utf8_lossy(file.source[place.start.to_u64()..place.end.to_u64()])
+        let span = if value is .Some(node) { node_span(document, node) } else { callee_span(document, call) }
+        type_problem(mut facts, document, span, .CheckedCall, "This call fails because '$name' uses '$text', which is nil.", .Some(missing.first))
+        return
+    }
+}
+
+priv fn local_body(document: project.Document, id: syntax.BindingId) -> Option<syntax.Node> {
+    let tree = document.tree
+    if project.initializer(document, id) is .Some(value) {
+        let function = ungrouped(tree, value)
+        return if function.kind == .FunctionExpr { syntax.find_child(tree, function, .FunctionBody) } else { .None }
+    }
+    let token = document.resolution.bindings[id.raw.to_u64()].token
+    let node = tree.nodes[tree.root.to_u64()]
+    while node.kind != .LocalFunction || syntax.declared_name(tree, node).first != token { node = syntax.child_over(tree, node, token)? }
+    syntax.find_child(tree, node, .FunctionBody)
+}
+
+priv fn is_nil(document: project.Document, value: Option<syntax.Node>) -> bool {
+    // `nil :: any` stands for a value that the code does not show.
+    if value is .Some(node) { ungrouped(document.tree, node).kind == .Nil } else { true }
+}
+
+priv fn plain_table(document: project.Document, value: syntax.Node) -> bool {
+    let table = syntax.bare_value(document.tree, value)
+    if table.kind != .Table { return false }
+    for id in syntax.children_of(document.tree, table) {
+        let field = document.tree.nodes[id.to_u64()]
+        if field.child_count > 1 && field_key(document, field).is_none() { return false }
+    }
+    true
+}
+
+priv fn field_key(document: project.Document, field: syntax.Node) -> Option<str> {
+    let file = project.parsed_file(document)
+    project.static_key(file, syntax.first_child(file.tree, field), document.tokens[field.first.to_u64()].kind != .LBracket)
+}
+
+priv fn given_field(document: project.Document, table: syntax.Node, name: [u8]) -> Option<syntax.Node> {
+    let found: Option<syntax.Node> = .None
+    for id in syntax.children_of(document.tree, table) {
+        let field = document.tree.nodes[id.to_u64()]
+        if field.child_count < 2 { continue }
+        let .Some(key) = field_key(document, field) else { continue }
+        let text: [u8] = key
+        if text == name { found = .Some(syntax.last_child(document.tree, field)) }
+    }
+    found
+}
+
+// Only the first use counts. It can check the value, replace it or give it to other code, and then later ones can work.
+priv fn first_use(facts: Inference, document: project.Document, passed: PassedValues, node: syntax.Node) -> FirstUse {
+    let file = project.parsed_file(document)
+    let tree = file.tree
+    if !mentions_parameter(document, passed.values[passed.at].parameter, node) {
+        let leaves = document.tokens[node.first.to_u64()..node.end.to_u64()].any({ token => token.kind == .ReservedReturn })
+        return if leaves { .Harmless } else { .Absent }
+    }
+    match node.kind {
+        .Block | .Group | .Arguments | .Values | .Interpolation | .Table | .Field | .CallStatement | .Do => {
+            first_use_in(facts, document, passed, syntax.children_of(tree, node))
+        }
+        .Return => or_harmless(first_use_in(facts, document, passed, syntax.children_of(tree, node))),
+        .Cast | .Instantiate => first_use(facts, document, passed, syntax.first_child(tree, node)),
+        .Member => {
+            let object = syntax.first_child(tree, node)
+            if lacks(document, passed, object) { return .Fails(object) }
+            if is_passed(document, passed, object) { return if lacks(document, passed, node) { .Harmless } else { .Absent } }
+            first_use(facts, document, passed, object)
+        }
+        .Index | .Method => {
+            let object = syntax.first_child(tree, node)
+            if lacks(document, passed, object) { return .Fails(object) }
+            first_use_in(facts, document, passed, syntax.children_of(tree, node))
+        }
+        .Call => {
+            let callee = syntax.first_child(tree, node)
+            if lacks(document, passed, callee) { return .Fails(callee) }
+            let list = syntax.last_child(tree, node)
+            if list.child_count > 0 && (project.names_global(document, callee, b"ipairs") || project.names_global(document, callee, b"pairs")) {
+                let value = syntax.first_child(tree, list)
+                if lacks(document, passed, value) { return .Fails(value) }
+            }
+            first_use_in(facts, document, passed, syntax.children_of(tree, node))
+        }
+        .Unary => {
+            let operand = syntax.last_child(tree, node)
+            if document.tokens[node.first.to_u64()].kind != .ReservedNot && lacks(document, passed, operand) { return .Fails(operand) }
+            first_use(facts, document, passed, operand)
+        }
+        .Binary => binary_use(facts, document, passed, node),
+        .Local => if syntax.find_child(tree, node, .Values) is .Some(values) { first_use(facts, document, passed, values) } else { .Absent },
+        .Assign => {
+            let found = first_use(facts, document, passed, syntax.last_child(tree, node))
+            if !(found is .Absent) { return found }
+            for id in syntax.children_of(tree, syntax.first_child(tree, node)) {
+                found = target_use(facts, document, passed, tree.nodes[id.to_u64()])
+                if !(found is .Absent) { return found }
+            }
+            .Absent
+        }
+        .CompoundAssign => {
+            let target = syntax.first_child(tree, node)
+            let value = syntax.last_child(tree, node)
+            if lacks(document, passed, target) { return if is_primitive(facts, document, passed, value) { .Fails(target) } else { .Harmless } }
+            if lacks(document, passed, value) && is_primitive(facts, document, passed, target) { return .Fails(value) }
+            let found = target_use(facts, document, passed, target)
+            if found is .Absent { first_use(facts, document, passed, value) } else { found }
+        }
+        .If | .While | .IfExpr => or_harmless(first_use(facts, document, passed, syntax.first_child(tree, node))),
+        .For | .ForIn => {
+            for id in syntax.children_of(tree, node) {
+                let part = tree.nodes[id.to_u64()]
+                if part.kind is .Block | .Binding | .Bindings { continue }
+                let value = if part.kind == .Values { syntax.first_child(tree, part) } else { part }
+                if lacks(document, passed, value) { return .Fails(value) }
+                let found = first_use(facts, document, passed, part)
+                if !(found is .Absent) { return found }
+            }
+            .Harmless
+        }
+        _ => .Harmless,
+    }
+}
+
+priv fn first_use_in(facts: Inference, document: project.Document, passed: PassedValues, nodes: [u32]) -> FirstUse {
+    for id in nodes {
+        let found = first_use(facts, document, passed, document.tree.nodes[id.to_u64()])
+        if !(found is .Absent) { return found }
+    }
+    .Absent
+}
+
+priv fn or_harmless(use: FirstUse) -> FirstUse {
+    if use is .Absent { .Harmless } else { use }
+}
+
+priv fn target_use(facts: Inference, document: project.Document, passed: PassedValues, target: syntax.Node) -> FirstUse {
+    if target.kind is .Member | .Index && is_passed(document, passed, syntax.first_child(document.tree, target))
+        && !lacks(document, passed, syntax.first_child(document.tree, target))
+    {
+        return .Harmless
+    }
+    first_use(facts, document, passed, target)
+}
+
+priv fn binary_use(facts: Inference, document: project.Document, passed: PassedValues, node: syntax.Node) -> FirstUse {
+    let left = syntax.first_child(document.tree, node)
+    let right = syntax.last_child(document.tree, node)
+    let op = syntax.operator_of(project.parsed_file(document), node)
+    if op is .ReservedAnd | .ReservedOr { return or_harmless(first_use(facts, document, passed, left)) }
+    let needs_both = !(op is .Equal | .NotEqual)
+    // The other operand of `+` or `..` can have a metamethod that takes nil. That of `<` cannot.
+    let orders = op is .Less | .LessEqual | .Greater | .GreaterEqual
+    if needs_both && lacks(document, passed, left) && (orders || is_primitive(facts, document, passed, right)) { return .Fails(left) }
+    let found = first_use(facts, document, passed, left)
+    if !(found is .Absent) { return found }
+    if needs_both && lacks(document, passed, right) && (orders || is_primitive(facts, document, passed, left)) { return .Fails(right) }
+    first_use(facts, document, passed, right)
+}
+
+priv fn is_passed(document: project.Document, passed: PassedValues, node: syntax.Node) -> bool {
+    let name = syntax.bare_value(document.tree, node)
+    passed.at < passed.values.len() && name.kind == .Name && project.target_at(document, name.first) is .Some(.Bound(id))
+        && document.resolution.bindings[id.raw.to_u64()].token == passed.values[passed.at].parameter
+}
+
+priv fn lacks(document: project.Document, passed: PassedValues, node: syntax.Node) -> bool {
+    let value = syntax.bare_value(document.tree, node)
+    if passed.at >= passed.values.len() { return false }
+    let .Some(table) = passed.values[passed.at].value else { return is_passed(document, passed, value) }
+    if is_nil(document, .Some(table)) { return is_passed(document, passed, value) }
+    if value.kind != .Member || !is_passed(document, passed, syntax.first_child(document.tree, value)) { return false }
+    let name = syntax.name_text(project.parsed_file(document), syntax.last_child(document.tree, value).first)
+    is_nil(document, given_field(document, syntax.bare_value(document.tree, table), name))
+}
+
+priv fn mentions_parameter(document: project.Document, parameter: u32, node: syntax.Node) -> bool {
+    let references = document.resolution.references.view_of()
+    for i in std.slice.partition_point(references, { reference => reference.token < node.first })..references.len() {
+        if references[i].token >= node.end { return false }
+        if references[i].target is .Bound(id) && document.resolution.bindings[id.raw.to_u64()].token == parameter { return true }
+    }
+    false
+}
+
+priv fn is_primitive(facts: Inference, document: project.Document, passed: PassedValues, node: syntax.Node) -> bool {
+    let tree = document.tree
+    let value = syntax.bare_value(tree, node)
+    match value.kind {
+        .Number | .String | .Boolean | .Nil | .Interpolation => true,
+        .Unary => document.tokens[value.first.to_u64()].kind != .Minus || is_primitive(facts, document, passed, syntax.last_child(tree, value)),
+        .Binary => is_primitive(facts, document, passed, syntax.first_child(tree, value))
+            && is_primitive(facts, document, passed, syntax.last_child(tree, value)),
+        .Call => project.names_global(document, syntax.first_child(tree, value), b"tostring"),
+        .Member => {
+            if lacks(document, passed, value) { return true }
+            let object = syntax.first_child(tree, value)
+            if !is_passed(document, passed, object) { return false }
+            let .Some(table) = passed.values[passed.at].value else { return false }
+            let name = syntax.name_text(project.parsed_file(document), syntax.last_child(tree, value).first)
+            given_field(document, syntax.bare_value(tree, table), name) is .Some(field) && is_primitive(facts, document, PassedValues {}, field)
+        }
+        .Name => {
+            let .Some(.Bound(id)) = project.target_at(document, value.first) else { return false }
+            let at = id.raw.to_u64()
+            if facts.annotated[at] && facts.types.bindings[at] is .Value(ty) {
+                return facts.types.store.nodes[ty.raw.to_u64()] is .Primitive(.String | .Number | .Boolean)
+            }
+            if facts.written[at] { return false }
+            for entry in passed.values {
+                if entry.parameter != document.resolution.bindings[at].token { continue }
+                return if entry.value is .Some(given) { is_primitive(facts, document, PassedValues {}, given) } else { true }
+            }
+            project.initializer(document, id) is .Some(first) && is_primitive(facts, document, PassedValues {}, first)
+        }
+        _ => false,
+    }
+}
