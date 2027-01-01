@@ -110,11 +110,13 @@ run_gate() {
 run_fuzz() { python3 tools/fuzz.py --count 300 "$builds/luve-release"; }
 
 compare() {
-    local project name command status lines count=0 differ=0 old=$logs/old new=$logs/new
+    local project name command status lines count=0 differ=0 old=$logs/old new=$logs/new format=''
+    # One line for each problem makes the count of lines mean something.
+    "$against" lint --help | grep -q -- --output-format && format=' --output-format concise'
     for project in "$projects"/*/; do
         [ -d "$project" ] || break
         name=$(basename "$project")
-        for command in analyze lint 'format --check'; do
+        for command in "analyze$format" "lint$format" 'format --check'; do
             count=$((count + 1))
             # shellcheck disable=SC2086
             (cd "$project" && "$against" $command; echo "exit status $?") > "$old" 2>&1

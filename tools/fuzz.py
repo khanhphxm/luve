@@ -366,7 +366,7 @@ def run(command, cwd):
 
 def analyze(binary, cwd, paths):
     """What is reported about each path, as (line, code, message)."""
-    done = run([binary, 'analyze', '--json', *paths], cwd)
+    done = run([binary, 'analyze', '--output-format', 'json', *paths], cwd)
     if done.returncode not in (0, 1):
         first = done.stderr.strip().split('\n')[0]
         raise Failure('crash: ' + re.sub(r'\d+', 'N', first), f'exit status {done.returncode}\n{done.stderr[:1500]}')
