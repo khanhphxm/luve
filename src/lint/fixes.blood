@@ -1,0 +1,181 @@
+namespace luve
+
+/// A way to solve `problems`. `changes` are in source order and do not overlap.
+priv struct Fix {
+    title: str,
+    changes: Vec<TextChange>,
+    problems: Vec<Diagnostic>,
+    /// Whether the program surely does the same after it, so that nobody has to look at it first.
+    safe: bool,
+}
+
+/// What can be done about `problem` alone, for the rules that have a fix which needs nothing but the file.
+priv fn rule_fix(document: Document, problem: Diagnostic) -> Option<Fix> {
+    match problem.code {
+        "parenthese-conditions" => bare_condition(document, problem),
+        "redundant-native-attribute" => drop_attribute(document, problem),
+        "roblox-manual-fromscale-or-fromoffset" => short_udim2(document, problem),
+        _ => .None,
+    }
+}
+
+/// The safe fixes for `problems`, which are all those of the file, as far as they can be made at once. Making
+/// them can allow others.
+priv fn safe_fixes(document: Document, globals: Globals, problems: [Diagnostic]) -> Vec<Fix> {
+    let fixes: Vec<Fix> = []
+    if unused_code(document, globals, problems) is .Some(fix) { fixes.push(fix) }
+    for problem in problems {
+        if rule_fix(document, problem) is .Some(fix) && fix.safe { fixes.push(fix) }
+    }
+    separate_fixes(move fixes)
+}
+
+/// Leaves out fixes until no two change the same place, the later ones first.
+priv fn separate_fixes(move fixes: Vec<Fix>) -> Vec<Fix> {
+    let places: Vec<(ByteSpan, u64)> = []
+    for i in 0..fixes.len() {
+        for change in fixes[i].changes { places.push((change.span, i)) }
+    }
+    std.slice.sort_by_key(mut places, { place => (place.0.start, place.0.end) })
+    let dropped = Vec.filled(fixes.len(), false)
+    let last: Option<(ByteSpan, u64)> = .None
+    for (span, i) in places {
+        if last is .Some((before, other)) && span.start <= before.end && i != other {
+            dropped[std.num.max(i, other)] = true
+            if i > other { continue }
+        }
+        last = .Some((span, i))
+    }
+    let kept: Vec<Fix> = []
+    let at: u64 = 0
+    for fix in move fixes {
+        if !dropped[at] { kept.push(move fix) }
+        at += 1
+    }
+    kept
+}
+
+/// `source` with all of `fixes`, which `safe_fixes` made for it.
+priv fn fixed_text(source: [u8], move fixes: Vec<Fix>) -> std.bytes.Bytes {
+    let changes: Vec<TextChange> = []
+    for fix in move fixes { changes.append_move(move fix.changes) }
+    std.slice.sort_by_key(mut changes, { change => change.span.start })
+    changed_text(source, changes)
+}
+
+/// The node of `kind` that takes up exactly `span`. Nodes are in the order of their ends.
+priv fn spanned_node(document: Document, span: ByteSpan, kind: NodeKind) -> Option<Node> {
+    let tokens = document.tokens.view_of()
+    let nodes = document.tree.nodes.view_of()
+    let first = std.slice.partition_point(tokens, { token => token.start < span.start }).to_u32()
+    let end = std.slice.partition_point(tokens, { token => token.start < span.end }).to_u32()
+    let at = std.slice.partition_point(nodes, { node => node.end < end })
+    while at < nodes.len() && nodes[at].end == end {
+        if nodes[at].kind == kind && nodes[at].first == first { return .Some(nodes[at]) }
+        at += 1
+    }
+    .None
+}
+
+/// Takes the parentheses off a condition.
+priv fn bare_condition(document: Document, problem: Diagnostic) -> Option<Fix> {
+    let group = spanned_node(document, problem.span, .Group)?
+    let source = document.text.view_of()
+    let tokens = document.tokens.view_of()
+    let open = tokens[group.first.to_u64()]
+    let close = tokens[group.end.to_u64() - 1]
+    // No blanks are left at the end of a line.
+    let before = ByteSpan { start: open.start, end: blanks_after(source, open.end) }
+    if is_line_end(source, before.end) { before.start = blanks_before(source, open.start) }
+    let after = ByteSpan { start: blanks_before(source, close.start), end: close.end }
+    if after.start == 0 || source[after.start.to_u64() - 1] == '\n' {
+        after = ByteSpan { start: close.start, end: blanks_after(source, close.end) }
+    }
+    .Some(Fix {
+        title: "Remove the parentheses",
+        changes: [removal(source, before), removal(source, after)],
+        problems: [problem.clone()],
+        safe: true,
+    })
+}
+
+/// Deletes `gone`, but for a space where the tokens on either side would else be read as one.
+priv fn removal(source: [u8], gone: ByteSpan) -> TextChange {
+    TextChange { span: gone, text: if would_join(source, gone) { " " } else { "" } }
+}
+
+priv fn blanks_before(source: [u8], start: u32) -> u32 {
+    let at = start
+    while at > 0 && source[at.to_u64() - 1] is ' ' | '\t' { at -= 1 }
+    at
+}
+
+priv fn blanks_after(source: [u8], end: u32) -> u32 {
+    let at = end
+    while byte_at(source, at.to_u64()) is ' ' | '\t' { at += 1 }
+    at
+}
+
+priv fn is_line_end(source: [u8], at: u32) -> bool { byte_at(source, at.to_u64()) is '\r' | '\n' }
+
+/// Removes an attribute, with the brackets if nothing else is in them. `.None` if a comment is beside it.
+priv fn drop_attribute(document: Document, problem: Diagnostic) -> Option<Fix> {
+    let node = spanned_node(document, problem.span, .Attribute)?
+    let tokens = document.tokens.view_of()
+    let first = node.first.to_u64()
+    let end = node.end.to_u64()
+    let gone: ByteSpan = if tokens[first].kind == .Attribute {
+        ByteSpan { start: tokens[first].start, end: tokens[end].start }
+    } else if tokens[end].kind == .Comma {
+        end += 1
+        ByteSpan { start: tokens[first].start, end: tokens[end].start }
+    } else if tokens[end].kind == .RBracket && tokens[first - 1].kind == .AttributeOpen {
+        first -= 1
+        end += 1
+        ByteSpan { start: tokens[first].start, end: tokens[end].start }
+    } else if tokens[first - 1].kind == .Comma {
+        first -= 1
+        ByteSpan { start: tokens[first].start, end: tokens[end - 1].end }
+    } else { return .None }
+    if has_comment(document, first.to_u32(), end.to_u32() + 1) { return .None }
+    .Some(Fix {
+        title: "Remove the attribute", changes: [removal(document.text, gone)], problems: [problem.clone()], safe: true,
+    })
+}
+
+/// Calls `UDim2.fromScale` or `UDim2.fromOffset` without the zeros that `UDim2.new` needs.
+priv fn short_udim2(document: Document, problem: Diagnostic) -> Option<Fix> {
+    let tree: view Tree = document.tree
+    let call = spanned_node(document, problem.span, .Call)?
+    let callee = first_child(tree, call)
+    let arguments = last_child(tree, call)
+    // Another name can stand for the function itself.
+    if callee.kind != .Member || has_comment(document, arguments.first, arguments.end) { return .None }
+    let name = simpler_udim2(document, arguments)?
+    let values = [tree.nodes[id.to_u64()] for id in children_of(tree, arguments)]
+    let scales = name == "fromScale"
+    let title = "Use UDim2.$name"
+    let changes: Vec<TextChange> = [TextChange { span: node_span(document, last_child(tree, callee)), text: name }]
+    let spans: Vec<ByteSpan> = []
+    remove_items(mut spans, document, values, [!scales, scales, !scales, scales])
+    for span in spans { changes.push(TextChange { span, text: "" }) }
+    .Some(Fix {
+        title,
+        changes,
+        problems: [problem.clone()],
+        // The functions may not treat `nil` alike, and the last value could now be several.
+        safe: gives_number(document, values[if scales { 0 } else { 1 }]) && gives_number(document, values[if scales { 2 } else { 3 }]),
+    })
+}
+
+/// Whether `value` is a number, or else what a metamethod gives in place of one.
+priv fn gives_number(document: Document, value: Node) -> bool {
+    let tree: view Tree = document.tree
+    match value.kind {
+        .Number => true,
+        .Group => gives_number(document, first_child(tree, value)),
+        .Unary => document.tokens[value.first.to_u64()].kind is .Minus | .Hash,
+        .Binary => operator_kind(document, value) is .Plus | .Minus | .Star | .Slash | .FloorDiv | .Percent | .Caret,
+        _ => false,
+    }
+}

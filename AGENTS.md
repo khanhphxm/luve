@@ -41,6 +41,10 @@ Checks beyond the tests. Each takes a `luve` you built, and explains itself with
   ```sh
   python3 tools/oracle.py path/to/luve path/to/project --seeds 200
   ```
+- After changing what `lint --fix` does, check that programs still do the same:
+  ```sh
+  python3 tools/fix_check.py path/to/luve path/to/project
+  ```
 - After a refactor or merge, also run `tools/check.sh --against OLD_LUVE --projects DIR` on the
   real projects that `tools/corpora.py` builds. Diagnostics have been lost with every test
   passing.

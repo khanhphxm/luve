@@ -48,6 +48,8 @@ priv struct LintRun {
     links: Vec<str>,
     /// The codes that the project batches on but that do nothing without types.
     skipped: Vec<str>,
+    /// What to write, if problems are to be fixed. They are not among the reports.
+    fixed: Vec<FixedFile> = [],
     /// Whether the project asks for `deprecated` with its own severity or options, which cover more with types.
     partly_deprecated: bool = false,
 }
@@ -69,18 +71,21 @@ priv struct LintPlan {
 /// Carries out `luve lint` in `cwd`, which is absolute, and gives the exit status.
 /// Definitions that the settings list and the project lacks come from `fetch`.
 priv fn run_lint(cwd: str, request: LintRequest, fetch: (str) -> Result<Download, RemoteError>, home: str = "") -> u8
-    needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, ConfigFiles }
+    needs {
+        std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, Volumes, ConfigFiles,
+    }
     fails { CommandError }
 {
     let project = select_in_project(cwd, request.root, request.paths, home)?
-    let run = lint_project(project)?
-    let shown = rendered_result(run.reports, request.format, request.colored)?
+    let run = lint_project(project, request.fix)?
+    let shown = rendered_result(run.reports, request.format, request.colored, fix_counts(run, request.fix))?
     let tried: Vec<str> = []
     if !request.offline && shown.counts.codes.contains("invalid-config") && download_missing(project, run.reports, true, mut tried, fetch)? {
-        run = lint_project(project)?
-        shown = rendered_result(run.reports, request.format, request.colored)?
+        run = lint_project(project, request.fix)?
+        shown = rendered_result(run.reports, request.format, request.colored, fix_counts(run, request.fix))?
     }
-    let LintRun { reports, links, skipped, partly_deprecated } = move run
+    let LintRun { reports, links, skipped, fixed, partly_deprecated } = move run
+    write_fixes(move fixed, project.base)?
     if !skipped.is_empty() {
         let names = std.text.join(skipped, ", ")
         std.sys.Stdio.eprintln("luve: not checked, as only 'luve analyze' has types: $names")
@@ -93,13 +98,29 @@ priv fn run_lint(cwd: str, request: LintRequest, fetch: (str) -> Result<Download
     reports_status(reports)
 }
 
-priv fn lint_project(project: ProjectSelection) -> LintRun
+/// The part of `luve analyze --fix` that changes files. What it cannot check is left for the analysis to report.
+priv fn fix_project(cwd: str, request: AnalyzeRequest, fetch: (str) -> Result<Download, RemoteError>, home: str) -> FixCounts
+    needs { std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, Volumes, ConfigFiles }
+    fails { CommandError }
+{
+    let project = select_in_project(cwd, request.root, request.paths, home)?
+    let run = lint_project(project, true)?
+    let tried: Vec<str> = []
+    if !request.offline && download_missing(project, run.reports, true, mut tried, fetch)? { run = lint_project(project, true)? }
+    let counts = counted_fixes(run.fixed)
+    write_fixes(move run.fixed, project.base)?
+    counts
+}
+
+priv fn fix_counts(run: LintRun, fix: bool) -> Option<FixCounts> { if fix { .Some(counted_fixes(run.fixed)) } else { .None } }
+
+priv fn lint_project(project: ProjectSelection, fix: bool) -> LintRun
     needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, ConfigFiles }
     fails { CommandError }
 {
     let trail = new_shared_trail(project.root)
     defer release_shared_trail(move trail)
-    let run = try { provide { ConfigFiles.Nearby(trail.share()) } { lint_sources(project.root, project.paths)? } } catch {
+    let run = try { provide { ConfigFiles.Nearby(trail.share()) } { lint_sources(project.root, project.paths, fix)? } } catch {
         AnalysisError { message } => fail CommandError { message: visible(message) },
     }
     respell_reports(mut run.reports, project.root, project.base)
@@ -107,8 +128,9 @@ priv fn lint_project(project: ProjectSelection) -> LintRun
 }
 
 /// The reports of what `select_sources` finds, in its order. One thread reads the configurations, and then
-/// several read and lint the files.
-priv fn lint_sources(root: str, inputs: [str]) -> LintRun
+/// several read and lint the files. With `fix`, the reports are about what is left after the safe fixes, but
+/// nothing is written.
+priv fn lint_sources(root: str, inputs: [str], fix: bool = false) -> LintRun
     needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, ConfigFiles }
     fails { AnalysisError }
 {
@@ -150,9 +172,9 @@ priv fn lint_sources(root: str, inputs: [str]) -> LintRun
         }
         let results = batched_results(std.tasks.for_n_bounded(useful_workers(batches.count, workers), workers) { _ =>
             let trail = trail_from(base)
-            let share: Vec<Batch<Result<FileReport, UncheckedFile>>> = []
+            let share: Vec<Batch<Result<LintedFile, UncheckedFile>>> = []
             while take_batch(batches) is .Some(first) {
-                share.push(Batch { first, results: [try lint_file(plan, mut trail, jobs[i]) for i in first..batch_end(batches, first)] })
+                share.push(Batch { first, results: [try lint_file(plan, mut trail, jobs[i], fix) for i in first..batch_end(batches, first)] })
             }
             leave_trail(mut trail)
             share
@@ -161,10 +183,14 @@ priv fn lint_sources(root: str, inputs: [str]) -> LintRun
     }
     let LintLookups { environments, .. } = std.sync.Mutex.into_inner(move lookups)
     let broken: Vec<BrokenFile> = []
+    let fixed: Vec<FixedFile> = []
     let at: u64 = 0
     for result in move results {
         match move result {
-            .Ok(report) => reports.push(move report),
+            .Ok(LintedFile { report, fixed: change }) => {
+                reports.push(move report)
+                if move change is .Some(file) { fixed.push(move file) }
+            },
             .Err(cause) => add_unchecked(mut reports, mut broken, path_below(root, jobs[at].path).to_owned(), cause),
         }
         at += 1
@@ -179,7 +205,7 @@ priv fn lint_sources(root: str, inputs: [str]) -> LintRun
     })]
     let unused = problem_name(.UnusedIgnore)
     if plan.setups.any({ setup => reported_severity(setup.policy, unused, .Off) != .Off }) { skipped.push(unused) }
-    LintRun { reports, links, skipped, partly_deprecated: plan.setups.any({ setup => replaces_untyped_deprecations(setup.settings.levels) }) }
+    LintRun { reports, links, skipped, fixed, partly_deprecated: plan.setups.any({ setup => replaces_untyped_deprecations(setup.settings.levels) }) }
 }
 
 /// What no file needs while it is checked.
@@ -278,7 +304,13 @@ priv fn chosen_roblox(mut plan: LintPlan, index: u64, move rojo: str, path: str)
     placed_in_roblox(plan.places.values_view()[at], plan.maps, plan.root, path)
 }
 
-priv fn lint_file(plan: LintPlan, mut trail: Trail, job: LintJob) -> FileReport
+priv struct LintedFile {
+    report: FileReport,
+    /// If anything was fixed.
+    fixed: Option<FixedFile> = .None,
+}
+
+priv fn lint_file(plan: LintPlan, mut trail: Trail, job: LintJob, fix: bool) -> LintedFile
     needs { std.sys.Random, std.sys.Fs, ConfigFiles }
     fails { UncheckedFile }
 {
@@ -289,28 +321,56 @@ priv fn lint_file(plan: LintPlan, mut trail: Trail, job: LintJob) -> FileReport
     }
     let setup: view LintSetup = plan.setups[choice.setup]
     if setup.policy.file.ignored {
-        return FileReport { path: name, errors: 0, diagnostics: std.bytes.Bytes.from_vec(std.bytes.of_str("[]")) }
+        return LintedFile { report: FileReport { path: name, errors: 0, diagnostics: std.bytes.Bytes.from_vec(std.bytes.of_str("[]")) } }
     }
     let text = read_lint_source(plan.root, mut trail, job.path) catch { error => fail unread_source(name, job.path, error) }
+    let (document, issues) = lint_text(plan, setup, choice, name, job.path, move text)?
+    let codes: Vec<str> = []
+    let before: Option<std.bytes.Bytes> = .None
+    // Each fix leaves less code, so this ends.
+    while fix && choice.globals is .Some(at) && document.tree.errors.is_empty() {
+        let fixes = safe_fixes(document, plan.globals[at].globals, issues)
+        if fixes.is_empty() { break }
+        for made in fixes { codes.append_move([problem.code.clone() for problem in made.problems]) }
+        let (next, left) = lint_text(plan, setup, choice, name, job.path, fixed_text(document.text, move fixes))?
+        assert next.tree.errors.is_empty()
+        if before.is_none() { before = .Some(std.mem.take(mut document.text)) }
+        document = move next
+        issues = move left
+    }
+    let positions = report_positions(document.text, document.line_starts, issues, .Utf16) catch {
+        _ => fail unread(name, "its report is too large"),
+    }
+    let problems = Problems { version: .None, diagnostics: issues, positions }
+    let report = encoded_report(name, file_uri(job.path), problems, problem_lines(problems, document.text, document.line_starts)) catch {
+        AnalysisError { message } => fail unread(name, message),
+    }
+    let fixed: Option<FixedFile> = if move before is .Some(old) {
+        .Some(FixedFile { path: job.path.clone(), before: old, after: document.text, codes })
+    } else { .None }
+    LintedFile { report, fixed }
+}
+
+/// The file `name` at `path` with `text`, and its problems.
+priv fn lint_text(
+    plan: LintPlan, setup: LintSetup, choice: LintChoice, name: str, path: str, move text: std.bytes.Bytes,
+) -> (Document, Vec<Diagnostic>)
+    needs { std.sys.Random }
+    fails { UncheckedFile }
+{
     let closed = closed_document(move text)
-    let checked = cached_resolution(mut closed, path_mode(job.path), false) catch {
+    let checked = cached_resolution(mut closed, path_mode(path), false) catch {
         std.sys.IoError { .. } => fail unread(name, "the system random source failed"),
     }
-    let .Some(document) = checked else { assert false }
-    let issues = file_report(document, setup.policy) { seen =>
+    assert checked.is_some()
+    let issues = file_report(closed, setup.policy) { seen =>
         let mode = header_mode(parsed_file(seen)) ?? setup.mode
         let lints = if choice.globals is .Some(at) {
             lint_document(seen, plan.globals[at].globals, setup.declared, setup.settings, true, mode, .None)
         } else { [] }
         Findings { lints, mode, untyped: true }
     }
-    let positions = report_positions(document.text, document.line_starts, issues, .Utf16) catch {
-        _ => fail unread(name, "its report is too large"),
-    }
-    let problems = Problems { version: .None, diagnostics: issues, positions }
-    encoded_report(name, file_uri(job.path), problems, problem_lines(problems, document.text, document.line_starts)) catch {
-        AnalysisError { message } => fail unread(name, message),
-    }
+    (move closed, issues)
 }
 
 /// The text of the file at `path`, whose directories the search has already passed without links.
