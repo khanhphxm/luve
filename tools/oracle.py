@@ -13,8 +13,8 @@ which 'analyze' reports once for all files. Of the differences that look alike, 
 
 --latency types names into so many files of each size, or into the file with that path. B is from sending a keystroke
 to having the completions for the text after it, and A asks again once its diagnostics were answered. An answer fails
-if it is stale (right for the text before), otherwise wrong, incomplete, empty, or without the name, which the finished
-text is offered there. Failures count as slower than all else. Times need a quiet machine, instructions do not, but this:
+if stale (right for the text before), otherwise wrong, incomplete, empty, or without the name, which the finished
+text is offered there. Failures count as slower than all else. Times need a quiet machine. Instructions need this:
   until [ -s DIR/pid ]; do sleep .1; done; sudo perf stat -x, -I 1 -e instructions:u -o DIR/counts -p $(cat DIR/pid)
 """
 import argparse
@@ -43,9 +43,9 @@ WAYS = ['type', 'type', 'paste', 'delete', 'cut', 'comment', 'rename', 'move', '
 UNFINISHED = ['(', '{', '"', '[[', '--[[', '`', '.', ':', '::', '<', ')', ' end', ' =', '\nif x then', '\nlocal x =',
               '\nreturn', '\nlocal function f(', '\nfor i = ', '\ntype T = {', '\nlocal x: ', '\n--!strict\n']
 TYPES, VALUES = ['number', 'string?', '{ string }', 'Missing'], ['1', '"a"', '{ a = 1 }']
-SIZES = [2_000, 8_000, 32_000, 200_000]
+SIZES, LUAU = [2_000, 8_000, 32_000, 200_000], ('.lua', '.luau')
 CAPABILITIES = {**lsp.CAPABILITIES, 'general': {'positionEncodings': ['utf-16']}, 'textDocument': {
-    **lsp.CAPABILITIES['textDocument'],  # And diagnostics with all that `luve analyze --json` has.
+    **lsp.CAPABILITIES['textDocument'],  # And diagnostics with all that `luve analyze` has as JSON.
     **dict.fromkeys(('diagnostic', 'publishDiagnostics'), {'relatedInformation': True, 'tagSupport': {'valueSet': [1, 2]}}),
     'completion': {'completionItem': {'snippetSupport': True, 'labelDetailsSupport': True}}}}
 
@@ -132,8 +132,7 @@ class Editor(lsp.Client):
             reports = {report['uri']: report for report in result['items']} if method == ALL else {uri: result}
             known |= {each: report for each, report in reports.items() if report['kind'] == 'full'}
             result = {each.removeprefix(self.uri('') + '/'): known[each]['items'] for each in sorted(reports)}
-        text = json.dumps(result, ensure_ascii=False).replace(str(self.folder), '')
-        return re.sub(r'"(resultId|version)": ("\d+"|\d+)', r'"\1": 0', text)
+        return re.sub(r'"(resultId|version)": ("\d+"|\d+)', r'"\1": 0', json.dumps(result, ensure_ascii=False).replace(str(self.folder), ''))
 
 
 def editor(copy, state):
@@ -157,9 +156,11 @@ def compare(got, new, ask):
         return ('history', got, want) if got != want or want.startswith(('no answer', 'the server ended')) else None
     answers = [json.loads(got), json.loads(want)]
     if 'invalid-config' not in want:
-        command = [BINARY, 'analyze', '--json', *([ask[1]] if ask[2] != ALL else [])]
-        said = subprocess.run(command, cwd=new.folder, capture_output=True).stdout.decode().replace(str(new.folder), '')
-        answers.append({report['path']: report['diagnostics'] for report in json.loads(said or '{"files": []}')['files']})
+        command = [BINARY, 'analyze', '--output-format', 'json', *([ask[1]] if ask[2] != ALL else [])]
+        said = subprocess.run(command, cwd=new.folder, capture_output=True).stdout or b'{"files": []}'
+        said = json.loads(said.decode().replace(str(new.folder), ''))['files']
+        answers += [{report['path']: report['diagnostics'] for report in said if report['path'].endswith(LUAU if ask[2] == ALL else ask[1])}
+                    ] if not any(report.get('unchecked') for report in said) else []
     for how, *pair in zip(('history', 'analyze'), answers, answers[1:]):
         answer, right = ({file: kept for file, items in each.items() if (kept := [
             item for item in items if item['code'] != 'unknown-loader' or how == 'history'])} for each in pair)
@@ -221,7 +222,7 @@ def scenario(seed, length):
             called = [re.findall(r'\w+', call)[-1] for call in re.findall(r'require\((.*\w.*)\)', TEXTS[names[-1]])]
             required = sorted({FILES[name] for name in called if name in FILES} - {*names})
             names += r.sample(required, min(len(required), 2))
-        names += ['luve.jsonc'] if r.random() < .1 and 'luve.jsonc' in TEXTS else []
+        names += [file for file in CONFIGS if names[0].startswith(file.rpartition('/')[0]) and file not in names][-1:] if r.random() < .15 else []
         texts = {file: TEXTS[file] for file in names}
     undo = {file: [text] for file, text in texts.items()}
     state = start = {file: [file == names[0] or r.random() < .7, text] for file, text in texts.items()}
@@ -240,18 +241,20 @@ def scenario(seed, length):
             step = [['edit', file, text, 'full' if r.random() < .1 else 'lines' if way in ('rename', 'comment') else 'range']]
             step += [[r.choice(['save', 'close', 'remove']) if state[file][0] else 'open', file]] if r.random() < .08 else []
             state = after(state, step)
-            shown, asks = [name for name in names if state[name][0] and name != 'luve.jsonc'], []
+            shown, asks = [name for name in names if state[name][0] and name.endswith(LUAU)], []
             for method in r.choices([*asked], asked.values(), k=r.randint(1, 8)) if shown else ():
                 about = r.choice([file, *shown] if file in shown else shown)
-                lines = state[about][1].split('\n')
+                lines, others = state[about][1].split('\n'), '|'.join(re.escape(Path(name).stem) for name in names if name != about)
                 line = lines[min(max(0, near + r.randint(-3, 3)), len(lines) - 1) if r.random() < .6 else r.randrange(len(lines))]
-                asks.append(['ask', about, method, line, r.choice([len(line), *(word.end() for word in re.finditer(r'\w+|[.:(]', line))])])
+                spot = [line, r.choice([len(line), *(word.end() for word in re.finditer(r'\w+|[.:(]', line))])]
+                uses = [[line, use.end()] for line in lines for use in re.finditer(rf'\b({others})\b([.:]\w+)?', line)] if others else []
+                asks.append(['ask', about, method, *(r.choice(uses) if uses and r.random() < .3 else spot)])  # Few lead there by chance.
             steps.append((step, asks))
     return start, steps
 
 
 def explore(seed, length):
-    """Takes the steps of a seed until an answer is wrong. Gives how many edits and answers, and what was wrong."""
+    """Takes the steps of a seed until an answer is wrong, maybe that of the new server. Gives how many edits and answers, and what was wrong."""
     (state, steps), r, done, answers = scenario(seed, length), random.Random(seed), [], 0
     with editor('running', state) as running:
         for number, (step, asks) in enumerate(steps, 1):
@@ -260,8 +263,7 @@ def explore(seed, length):
             with editor('new', running.state) as new:
                 for at, index in enumerate(order):
                     if wrong := compare(got[index], new, asks[index]):
-                        before = [asks[other] for other in order[:at]]  # They may be what made the new server wrong.
-                        for case in (state, done + asks[:index], asks[index]), (running.state, before, asks[index]):
+                        for case in (state, done + asks[:index], asks[index]), (running.state, [asks[i] for i in order[:at]], asks[index]):
                             if again := verdict(*case):
                                 break
                         return number, answers, (seed, again or ('unstable', *wrong[1:]), case)
@@ -271,9 +273,7 @@ def explore(seed, length):
 
 def shrink(failure):
     seed, wrong, (state, steps, ask) = failure
-    until = time.monotonic() + 120
-    # Each line with how often it came before, which tells it from equal ones.
-    number = lambda lines: [(line, lines[:row].count(line)) for row, line in enumerate(lines)]
+    number = lambda lines: [(line, lines[:row].count(line)) for row, line in enumerate(lines)]  # Equal lines differ then.
 
     def built(pieces):
         """The case with only those steps, files and lines."""
@@ -283,8 +283,8 @@ def shrink(failure):
                 [[*step[:2], less(step[2]), step[3]] if step[0] == 'edit' else step
                  for index, step in enumerate(steps) if index in keep and step[1] in keep], ask)
 
-    fails = lambda pieces: time.monotonic() < until and (verdict(*built(pieces)) or ' ')[0] == wrong[0]
-    texts = [text for _, text in state.values()] + [step[2] for step in steps if step[0] == 'edit']
+    fails = lambda pieces, until=time.monotonic() + 120: time.monotonic() < until and (verdict(*built(pieces)) or ' ')[0] == wrong[0]
+    texts = [*(text for _, text in state.values()), *(step[2] for step in steps if step[0] == 'edit')]
     pieces = [*range(len(steps)), *state, *dict.fromkeys(line for text in texts for line in number(text.split('\n')))]
     case = built(fuzz.shrink(pieces, fails, lambda all, at, size: all[:at] + all[at + size:]))
     return seed, verdict(*case) or wrong, case
@@ -294,11 +294,10 @@ def shown(failure):
     (_, got, want), (state, steps, ask), lines, at = *failure[1:], [], max(0, common(*failure[1][1:]) - 80)
     for file, (is_open, text) in state.items():
         lines += [f'{file}, {({True: "open", False: "closed"}).get(is_open, "removed")}:', *('  | ' + line for line in text.split('\n'))]
-    for step in [*steps, ask]:
-        name, file, *rest = step
+    for name, file, *rest in [*steps, ask]:
         about = change(state[file][1], rest[0]) if name == 'edit' else f'{rest[0]} after {rest[1][:rest[2]]!r}' if name == 'ask' else ''
         lines.append(f'> {name} {file} {about}')
-        state = after(state, [step])
+        state = after(state, [[name, file, *rest]])
     return '\n'.join([*lines, f'  wrong: ...{got[at:at + 400]}', f'  right: ...{want[at:at + 400]}'])
 
 
@@ -339,16 +338,16 @@ def latency(files, counts):
                     old = right
                 server.do(['edit', file, text, 'range'])
     lines = [line.split(',') for line in Path(counts, 'counts').read_text().split('\n') if ',' in line] if counts else []
-    ends = [0, *(float(line[0]) for line in lines)]
-    until = [0, *itertools.accumulate(int(line[1]) if line[1].isdigit() else 0 for line in lines)]
+    ends, ran = [0, *(float(line[0]) for line in lines)], (int(line[1]) if line[1].isdigit() else 0 for line in lines)
+    until = [0, *itertools.accumulate(ran)]
     count = lambda start, sent, arrived: until[bisect.bisect(ends, arrived - start + .001) - 1] - until[bisect.bisect_left(ends, sent - start) - 1]
     # Its times are from when perf started, which is where the most instructions fall within the questions.
     start = max((began + step / 2000 for step in range(int(waited * 2000) + 1)), key=lambda start: sum(count(start, *sample[2:4]) for sample in samples))
     print('file up to  measure      count      p50      p95      p99      max')
     for size, name, unit in itertools.product(SIZES, ('B', 'A', 'diagnostics'), ('us', 'k instructions')[:1 + bool(counts)]):
         these = [sample[2:] for sample in samples if sample[:2] == (size, name)]
-        took = lambda sent, arrived: (arrived - sent) * 1e6 if unit == 'us' else count(start, sent, arrived) / 1000
-        values = sorted(float('inf') if failure else took(sent, arrived) for sent, arrived, failure in these)
+        values = sorted(float('inf') if failure else (arrived - sent) * 1e6 if unit == 'us' else count(start, sent, arrived) / 1000
+                        for sent, arrived, failure in these)
         failures, at = [failure for *_, failure in these if failure], [int(part * (len(these) - 1) + .999) for part in (.5, .95, .99, 1)]
         if these:
             print(f'{size:>10}  {name:12}{len(these):>6}', *(f'{values[place]:8.0f}' for place in at), unit,
@@ -357,13 +356,14 @@ def latency(files, counts):
 
 
 def prepare(binary, project, clone):
-    global BINARY, PROJECT, CLONE, FILES, TEXTS, COMMITS, COPIES, TOUCHED
+    global BINARY, PROJECT, CLONE, FILES, CONFIGS, TEXTS, COMMITS, COPIES, TOUCHED
     BINARY, PROJECT, CLONE, TOUCHED, COPIES = os.path.abspath(binary), Path(project), clone, set(), tempfile.TemporaryDirectory()
-    found = [path for path in sorted(PROJECT.rglob('*.lua*')) if re.fullmatch(r'(?!.*\.d\.).*\.luau?', path.name) and path.is_file()]
-    TEXTS = {str(path.relative_to(PROJECT)): path.read_bytes().decode(errors='replace') for path in [*found, *PROJECT.glob('luve.jsonc')]}
-    FILES = {Path(file).stem: file for file in TEXTS if file != 'luve.jsonc' and len(TEXTS[file]) < SIZES[-1]}
-    log = git('log', '--diff-filter=M', '--name-only', '--format=%x00%H', '--', '*.lua', '*.luau') if clone else ''
-    COMMITS = [entry for entry in map(str.split, log.split('\0')) if 2 <= len(entry) <= 4]
+    found = [path for path in sorted(PROJECT.rglob('*')) if path.is_file() and re.fullmatch(r'(?!.*\.d\.).*\.luau?|.luaurc|luve.jsonc', path.name)]
+    TEXTS = {str(path.relative_to(PROJECT)): path.read_bytes().decode(errors='replace') for path in found}
+    FILES = {Path(file).stem: file for file in TEXTS if file.endswith(LUAU) and len(TEXTS[file]) < SIZES[-1]}
+    CONFIGS = [file for file in TEXTS if file.endswith(('.luaurc', 'luve.jsonc', '.config.luau'))]
+    COMMITS = [entry for entry in map(str.split, git('log', '--diff-filter=M', '--name-only', '--format=%x00%H', '--', '*.lua', '*.luau')
+                                      .split('\0')) if 2 <= len(entry) <= 4] if clone else []
     for copy in ('running', 'new'):
         shutil.copytree(project, Path(COPIES.name) / copy, symlinks=True, ignore=shutil.ignore_patterns('.git'))
 
