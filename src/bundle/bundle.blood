@@ -90,6 +90,8 @@ priv struct Bundler {
     joins_notices: bool,
     /// The directories whose modules are known to be in no map.
     unmapped: Set<str> = [],
+    /// Those that `examine_directories` looked at.
+    examined: Set<str> = [],
     size: u64,
     workers: u64,
     /// Of the only one of `roots`.
@@ -141,30 +143,40 @@ priv fn bundle_source(
     }
     let _ = module_index(mut b, path)?
     let refusals: Vec<BundleRefusal> = []
+    // What was prepared of the modules from `first` on.
+    let ahead: Vec<Result<PreparedModule, BundleError>> = []
     let first: u64 = 0
-    let prepared = prepare_modules(b, first)
-    while !prepared.is_empty() && refusals.len() != MAX_BUNDLE_REFUSALS {
-        let joined: Vec<Result<JoinedModule, BundleError>> = Vec.with_capacity(prepared.len())
-        let known = std.mem.take(mut prepared)
-        for module in move known {
+    while first < b.modules.len() && refusals.len() != MAX_BUNDLE_REFUSALS {
+        if ahead.is_empty() {
+            examine_directories(mut b, first)
+            ahead = prepare_modules(b, first)
+        }
+        let joined: Vec<Result<JoinedModule, BundleError>> = Vec.with_capacity(ahead.len())
+        let prepared = std.mem.take(mut ahead)
+        for module in move prepared {
             let index = first + joined.len()
             joined.push(try join_bundled(mut b, index, move module))
         }
         let next = first + joined.len()
-        let (following, scans) = if workers == 1 || next == b.modules.len() {
-            let scans = scan_joined(joined, first == 0, workers)
-            (prepare_modules(b, next), scans)
-        } else {
-            scope {
-                let ahead = fork { prepare_modules(b, next) }
-                let scans = scan_joined(joined, first == 0, workers)
-                (std.tasks.Task.join_ok(move ahead), scans)
+        let scans: Vec<Option<Result<BundleScan, BundleIssue>>> = []
+        if joined.any({ module => module is .Ok(.Open(_)) }) {
+            if workers == 1 || next == b.modules.len() {
+                scans = scan_joined(joined, first == 0, workers)
+            } else {
+                examine_directories(mut b, next)
+                let (following, found) = scope {
+                    let preparing = fork { prepare_modules(b, next) }
+                    let found = scan_joined(joined, first == 0, workers)
+                    (std.tasks.Task.join_ok(move preparing), found)
+                }
+                ahead = following
+                scans = found
             }
         }
         let at: u64 = 0
         for module in move joined {
             let outcome: Result<(), BundleError> = match move module {
-                .Ok(known) => try finish_bundled(mut b, first + at, move known, std.mem.take(mut scans[at])),
+                .Ok(known) => try finish_bundled(mut b, first + at, move known, if at < scans.len() { std.mem.take(mut scans[at]) } else { .None }),
                 .Err(error) => .Err(error),
             }
             at += 1
@@ -174,7 +186,6 @@ priv fn bundle_source(
             }
         }
         first = next
-        prepared = following
     }
     if !refusals.is_empty() {
         fail BundleError { refusals }
@@ -273,7 +284,25 @@ priv struct PreparedModule {
     /// Of its text, in bytes.
     size: u64,
     shebang: std.bytes.Bytes = std.bytes.Bytes.new(),
-    source: Result<ModuleSource, BundleError>,
+    source: Result<PreparedSource, BundleError>,
+}
+
+priv enum PreparedSource {
+    /// Only the one that joins the modules can tell what its `require`s are.
+    Open(ModuleSource),
+    /// All of them load modules, and all that is missing is which number each has.
+    Scanned(ScannedModule),
+}
+
+/// A module of which only the text and what changes in it are left. Its code takes many times the room, which the same
+/// thread can use again for the next.
+priv struct ScannedModule {
+    text: std.bytes.Bytes,
+    /// In it, the position of a site is in place of the index of the module.
+    scan: Result<BundleScan, BundleIssue>,
+    /// For each site its byte offset and the module that it loads.
+    sites: Vec<(u32, str)>,
+    notices: Vec<ModuleNotice>,
 }
 
 priv struct ModuleSource {
@@ -287,18 +316,35 @@ priv struct ModuleSource {
 }
 
 /// A module whose `require`s lead to others by their index.
-priv struct JoinedModule {
+priv enum JoinedModule {
+    Open(OpenModule),
+    Scanned(ScannedModule),
+}
+
+priv struct OpenModule {
     source: ModuleSource,
     targets: Vec<SiteTarget>,
     is_mapped: bool,
 }
 
-/// How many modules are prepared at a time, for each thread and in all. The memory of the last ones is used again for the
-/// next, which costs less than getting more.
-priv const PREPARED_BY_THREAD: u64 = 32
-priv const PREPARED_TOGETHER: u64 = 128
-/// After how many bytes no more of them are, as what is known of their code takes many times that.
-priv const MAX_PREPARED_BYTES: u64 = 1_048_576
+/// How many modules are prepared at a time.
+priv const PREPARED_TOGETHER: u64 = 512
+/// After how many bytes no more of them are. One that stays open counts for more, as its code is kept: for
+/// `OPEN_WEIGHT` times its size, which for a small one is taken to be `MIN_OPEN_BYTES`.
+priv const MAX_PREPARED_BYTES: u64 = 8_388_608
+priv const OPEN_WEIGHT: u64 = 8
+priv const MIN_OPEN_BYTES: u64 = 8_192
+
+/// Finds out which directories of the modules from `first` on no map can have, before threads work on those.
+priv fn examine_directories(mut b: Bundler, first: u64) needs { std.sys.Fs, ConfigFiles } {
+    for index in first..std.num.min(first + PREPARED_TOGETHER, b.modules.len()) {
+        let (path, label) = (b.modules[index].path.clone(), b.modules[index].label.clone())
+        if b.examined.insert(std.path.parent(path) ?? "/") {
+            // What is wrong is found again, and told, where the module is joined.
+            let _ = (try has_instance(mut b, path, label)).is_ok()
+        }
+    }
+}
 
 /// `prepare_module` for the modules from `first` on, at least one of those that there are, up to one that there is no
 /// room for.
@@ -306,7 +352,7 @@ priv fn prepare_modules(b: Bundler, first: u64) -> Vec<Result<PreparedModule, Bu
     needs { std.sys.Random, std.sys.Fs, std.tasks.Tasks, ConfigFiles }
 {
     let workers = b.workers
-    let batches = new_batches(std.num.min(b.modules.len() - first, std.num.min(workers * PREPARED_BY_THREAD, PREPARED_TOGETHER)))
+    let batches = new_batches(std.num.min(b.modules.len() - first, PREPARED_TOGETHER))
     let held: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let results = batched_results(std.tasks.for_n_bounded(useful_workers(batches.count, workers), workers) { _ =>
         let trail = trail_from(b.base)
@@ -329,7 +375,7 @@ priv fn prepare_modules(b: Bundler, first: u64) -> Vec<Result<PreparedModule, Bu
     prepared
 }
 
-/// Adds the size of the module to `held`.
+/// Adds what the module counts for to `held`.
 priv fn prepare_module(b: Bundler, mut trail: Trail, index: u64, held: std.sync.Atomic<u64>) -> PreparedModule
     needs { std.sys.Random, std.sys.Fs, ConfigFiles }
     fails { BundleError }
@@ -347,7 +393,8 @@ priv fn prepare_module(b: Bundler, mut trail: Trail, index: u64, held: std.sync.
         text = move converted
     }
     let size = text.len()
-    let _ = held.fetch_add(size, .Relaxed)
+    let is_unmapped = index != 0 && b.unmapped.contains(std.path.parent(path) ?? "/")
+    let _ = held.fetch_add(if is_unmapped { size } else { OPEN_WEIGHT * std.num.max(size, MIN_OPEN_BYTES) }, .Relaxed)
     let mark: u64 = if text.view_of().starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
     let start = if text.view_of()[mark..].starts_with(b"#!") {
         std.bytes.find_byte(text, mark, text.len(), '\n')
@@ -355,8 +402,33 @@ priv fn prepare_module(b: Bundler, mut trail: Trail, index: u64, held: std.sync.
         mark
     }
     let shebang = copied_bytes(text.view_of()[mark..start])
-    let source = try read_requires(b, path, label, is_real, if start == 0 { move text } else { copied_bytes(text.view_of()[start..]) })
+    let read = try read_requires(b, path, label, is_real, if start == 0 { move text } else { copied_bytes(text.view_of()[start..]) })
+    let source: Result<PreparedSource, BundleError> = match move read {
+        .Ok(known) => .Ok(if is_unmapped && loads_modules(b, known) { .Scanned(scan_ahead(move known)) } else { .Open(move known) }),
+        .Err(error) => .Err(error),
+    }
     PreparedModule { file, size, shebang, source }
+}
+
+/// Whether `site_target` gives a module for all sites of `source`, which no map has.
+priv fn loads_modules(b: Bundler, source: ModuleSource) -> bool {
+    for i in 0..source.found.sites.len() {
+        if !(source.files[i] is .Some(.Ok(.Some(_)))) || !is_sure_path(b, source.found.sites[i].import) { return false }
+    }
+    true
+}
+
+/// `source` without its code. `loads_modules` must be true of it.
+priv fn scan_ahead(move source: ModuleSource) -> ScannedModule {
+    let ModuleSource { document, uses, found, files, notices } = move source
+    let sites: Vec<(u32, str)> = Vec.with_capacity(files.len())
+    for file in move files {
+        let .Some(.Ok(.Some(path))) = move file else { assert false }
+        sites.push((document.tokens[found.sites[sites.len()].callee.to_u64()].start, move path))
+    }
+    let targets: Vec<SiteTarget> = [.Bundled(i) for i in 0..sites.len()]
+    let scan = try scan_bundled(document, found, targets, move uses, .Module(.None))
+    ScannedModule { text: std.mem.replace(mut document.text, std.bytes.Bytes.new()), scan, sites, notices }
 }
 
 /// The file that `specifier` leads to from the module at `path`. `start` is its `importer_cursor`, unless a link can
@@ -452,7 +524,13 @@ priv fn join_bundled(mut b: Bundler, index: u64, move prepared: Result<PreparedM
         fail bundle_error(label, "the modules have more than $MAX_BUNDLE_BYTES bytes in total")
     }
     b.modules[index].shebang = move shebang
-    let known = (move source)?
+    let known = match (move source)? {
+        .Open(open) => move open,
+        .Scanned(done) => {
+            b.noted.insert(path.clone(), .Some(file))
+            return .Scanned(number_sites(mut b, label, move done)?)
+        },
+    }
     b.noted.insert(path.clone(), .Some(file))
     let importer = file_uri(path)
     let targets: Vec<SiteTarget> = Vec.with_capacity(known.found.sites.len())
@@ -467,7 +545,29 @@ priv fn join_bundled(mut b: Bundler, index: u64, move prepared: Result<PreparedM
         }
         targets.push(target)
     }
-    JoinedModule { source: move known, targets, is_mapped }
+    .Open(OpenModule { source: move known, targets, is_mapped })
+}
+
+/// Puts the indices of the modules that `module` loads in its scan, and adds those that are new.
+priv fn number_sites(mut b: Bundler, label: str, move module: ScannedModule) -> ScannedModule fails { BundleError } {
+    let ScannedModule { text, scan, sites, notices } = move module
+    let numbers: Vec<u64> = Vec.with_capacity(sites.len())
+    for (offset, path) in sites {
+        numbers.push(module_index(mut b, path) catch {
+            BundleError { .. } => fail bundle_error_at(label, text, offset, TOO_MANY_MODULES),
+        })
+    }
+    let numbered: Result<BundleScan, BundleIssue> = match move scan {
+        .Ok(known) => {
+            for i in 0..known.edits.len() {
+                if known.edits[i].change is .Module(at, is_bare) { known.edits[i].change = .Module(numbers[at], is_bare) }
+            }
+            for i in 0..known.sites.len() { known.sites[i].target = numbers[known.sites[i].target] }
+            .Ok(move known)
+        },
+        .Err(issue) => .Err(issue),
+    }
+    ScannedModule { text, scan: move numbered, sites, notices }
 }
 
 /// `scan_bundled` for those of `joined` that no map places, as it needs the map for the others. The entry can be the
@@ -476,7 +576,7 @@ priv fn scan_joined(joined: [Result<JoinedModule, BundleError>], has_entry: bool
     needs { std.tasks.Tasks }
 {
     std.tasks.for_n_bounded(joined.len(), useful_workers(joined.len(), workers)) { i =>
-        let found: Option<Result<BundleScan, BundleIssue>> = if joined[i] is .Ok(module) && !module.is_mapped {
+        let found: Option<Result<BundleScan, BundleIssue>> = if joined[i] is .Ok(.Open(module)) && !module.is_mapped {
             let source: view ModuleSource = module.source
             let place: BundlePlace = if has_entry && i == 0 { .Entry } else { .Module(.None) }
             .Some(try scan_bundled(source.document, source.found, module.targets, source.uses.clone(), place))
@@ -491,25 +591,30 @@ priv fn finish_bundled(mut b: Bundler, index: u64, move joined: JoinedModule, mo
     needs { std.sys.Fs, ConfigFiles }
     fails { BundleError }
 {
-    let JoinedModule { source, targets, is_mapped } = move joined
-    let ModuleSource { document, uses, found, notices, .. } = move source
-    let known: Result<BundleScan, BundleIssue> = if move scanned is .Some(done) { move done } else {
-        let (root, entry, label) = (b.roots[0].clone(), b.modules[0].label.clone(), b.modules[index].label.clone())
-        let place: BundlePlace = if index == 0 { .Entry } else { .Module(mapped_place(b.documents, mut b.maps, root, entry, label)) }
-        try scan_bundled(document, found, targets, uses, place)
+    let (text, known, notices, is_mapped): (std.bytes.Bytes, Result<BundleScan, BundleIssue>, Vec<ModuleNotice>, bool) = match move joined {
+        .Scanned(ScannedModule { text, scan, notices, .. }) => (move text, move scan, move notices, false),
+        .Open(OpenModule { source, targets, is_mapped }) => {
+            let ModuleSource { document, uses, found, notices, .. } = move source
+            let done: Result<BundleScan, BundleIssue> = if move scanned is .Some(done) { move done } else {
+                let (root, entry, label) = (b.roots[0].clone(), b.modules[0].label.clone(), b.modules[index].label.clone())
+                let place: BundlePlace = if index == 0 { .Entry } else { .Module(mapped_place(b.documents, mut b.maps, root, entry, label)) }
+                try scan_bundled(document, found, targets, uses, place)
+            }
+            (std.mem.replace(mut document.text, std.bytes.Bytes.new()), move done, move notices, is_mapped)
+        },
     }
     let scan = (move known)? catch {
-        BundleIssue { offset, reason } => fail bundle_error_at(b.modules[index].label, document.text, offset, reason),
+        BundleIssue { offset, reason } => fail bundle_error_at(b.modules[index].label, text, offset, reason),
     }
     if index > 0 && scan.globals.script is .Some(offset) && (is_mapped || may_be_in_host(mut b, b.modules[index].path.clone())) {
-        fail bundle_error_at(b.modules[index].label, document.text, offset, "it uses 'script' for more than finding modules, and in a bundle that is the script of the entry. Do this in the entry and pass the result on")
+        fail bundle_error_at(b.modules[index].label, text, offset, "it uses 'script' for more than finding modules, and in a bundle that is the script of the entry. Do this in the entry and pass the result on")
     }
     for offset in scan.outside {
-        b.computed.push("${b.modules[index].label}:${bundled_line(document.text, offset)}")
+        b.computed.push("${b.modules[index].label}:${bundled_line(text, offset)}")
     }
     scan.notices = move notices
     b.modules[index].scan = move scan
-    b.modules[index].text = std.mem.replace(mut document.text, std.bytes.Bytes.new())
+    b.modules[index].text = move text
 }
 
 /// Where the module and the entry with these labels are, if one map has both.
