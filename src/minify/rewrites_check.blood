@@ -1,0 +1,239 @@
+namespace luve
+
+/// Whether each rewrite in `made` leaves the meaning of `file` as it is, and is what became of its tokens.
+///
+/// This looks at the finished text and at the tree of the original, and not at why something was rewritten:
+/// a new literal is read again, and an expression without its parentheses must be one that its parent takes
+/// as it is. Parsing the whole text again would take ten times as long.
+priv fn rewrites_hold(file: ParsedFile, resolution: Resolution, made: Minified) -> bool {
+    let literals = Definer { file, resolution, definitions: [], known: Map.new(), changes: [] }
+    for i in 0..made.rewrites.list.len() {
+        let rewrite = made.rewrites.list[i]
+        let node = file.tree.nodes[rewrite.node.to_u64()]
+        // What holds for the whole table is only looked at once.
+        let starts_table = rewrite.kind == .Key && node.kind == .Table && (i == 0 || made.rewrites.list[i - 1].node != rewrite.node)
+        if starts_table && !keeps_order(file, node) {
+            return false
+        }
+        let holds = match rewrite.kind {
+            .Literal | .Key | .Value => {
+                let edit = made.edits[rewrite.token.to_u64()]
+                // Otherwise it was dropped later, with what is around it.
+                edit.dropped || edit.before != RESPELLED || edit.name.bytes.to_u64() != i
+                    || respelling_holds(literals, made, rewrite, node)
+            }
+            .Call => drops_ends(file, made, node) && call_holds(file, made, rewrite.node, node),
+            .Ungroup => drops_ends(file, made, node) && ungrouping_holds(file, made, rewrite.node, node),
+            .Take => deciding_child(literals, node) == .Some(rewrite.child)
+                && gives_one_value(file, made, rewrite.child)
+                && keeps_only(file, made, node, file.tree.nodes[rewrite.child.to_u64()]),
+            .Branch => branch_holds(literals, made, node) || went_with_parent(file, made, rewrite.node),
+        }
+        if !holds {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the new text of a token is one that has the value of the old.
+priv fn respelling_holds(literals: Definer, made: Minified, rewrite: Rewrite, node: Node) -> bool {
+    let file = literals.file
+    let start = rewrite.at.to_u64()
+    let text = made.text.view_of()[start..start + (rewrite.end - rewrite.start).to_u64()]
+    let old = file.tokens[rewrite.token.to_u64()]
+    match rewrite.kind {
+        .Literal if old.kind == .Number => same_number(parsed_number(text), parsed_number(name_text(file, rewrite.token))),
+        .Literal => {
+            let kind = if text[0] == '[' { TokenKind.RawString } else { TokenKind.QuotedString }
+            let token = Token { kind, start: 0, end: text.len().to_u32() }
+            let .Some(new) = literal_bytes(text, token) else { return false }
+            let .Some(value) = literal_bytes(file.source, old) else { return false }
+            new.view_of() == value.view_of()
+        }
+        .Key => {
+            let .Some(name) = literal_bytes(file.source, old) else { return false }
+            is_identifier(text) && name_kind(text) == .Name && name.view_of() == text && key_holds(file, made, rewrite, node)
+        }
+        _ => {
+            let .Some(new) = literal_constant(std.text.from_utf8_lossy(text)) else { return false }
+            let .Some(value) = constant_value(literals, node) else { return false }
+            if new is .Number(number) && value is .Number(known) {
+                return same_number(.Some(number), .Some(known)) && keeps_token(file, made, node, rewrite.token)
+            }
+            new == value && keeps_token(file, made, node, rewrite.token)
+        }
+    }
+}
+
+/// 0 and -0 are equal, but not the same.
+priv fn same_number(a: Option<f64>, b: Option<f64>) -> bool {
+    let .Some(left) = a else { return false }
+    let .Some(right) = b else { return false }
+    std.f64.to_bits(left) == std.f64.to_bits(right)
+}
+
+/// Whether only the string in the brackets of an `Index` or a field of the table `around` is left of them.
+priv fn key_holds(file: ParsedFile, made: Minified, rewrite: Rewrite, around: Node) -> bool {
+    let node = if around.kind == .Table { file.tree.nodes[rewrite.child.to_u64()] } else { around }
+    let children = children_of(file.tree, node)
+    let (open, close) = if node.kind == .Index {
+        (skip_comments(file.tokens, file.tree.nodes[children[0].to_u64()].end.to_u64()), node.end.to_u64() - 1)
+    } else {
+        (node.first.to_u64(), skip_comments(file.tokens, file.tree.nodes[children[0].to_u64()].end.to_u64()))
+    }
+    if file.tokens[open].kind != .LBracket || file.tokens[close].kind != .RBracket {
+        return false
+    }
+    let dot = !made.edits[open].dropped && made.edits[open].name == ShortName { bytes: 1 << 24 | '.' }
+    for i in open + 1..=close {
+        if is_gone(file, made.edits, i.to_u32()) == (i == rewrite.token.to_u64()) {
+            return false
+        }
+    }
+    if node.kind == .Index { dot } else { made.edits[open].dropped }
+}
+
+/// Whether `token` is all that is left of `node`.
+priv fn keeps_token(file: ParsedFile, made: Minified, node: Node, token: u32) -> bool {
+    for i in node.first..node.end {
+        if i != token && !made.edits[i.to_u64()].dropped && !(file.tokens[i.to_u64()].kind is .Comment | .BlockComment) {
+            return false
+        }
+    }
+    token >= node.first && token < node.end
+}
+
+/// Whether `part` is all that is left of `node`.
+priv fn keeps_only(file: ParsedFile, made: Minified, node: Node, part: Node) -> bool {
+    for i in node.first..node.end {
+        if (i < part.first || i >= part.end) && !made.edits[i.to_u64()].dropped
+            && !(file.tokens[i.to_u64()].kind is .Comment | .BlockComment)
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `id` is one value wherever it is, or in parentheses that `ungrouping_holds` is about.
+priv fn gives_one_value(file: ParsedFile, made: Minified, id: u32) -> bool {
+    file.tree.nodes[id.to_u64()].kind == .Group
+        || !(hold_of(file, made.rewrites, kept_part(file, made.edits, made.rewrites, id)).form is .Call | .Vararg)
+}
+
+/// Whether both parentheses of `node` are gone.
+priv fn drops_ends(file: ParsedFile, made: Minified, node: Node) -> bool {
+    let (first, last) = (node.first.to_u64(), node.end.to_u64() - 1)
+    // The value of an operation around it can be spelled where it started.
+    file.tokens[first].kind == .LParen && (made.edits[first].dropped || made.edits[first].before == RESPELLED)
+        && file.tokens[last].kind == .RParen && made.edits[last].dropped
+}
+
+/// Whether the one argument of a call is a string or a table, and no type arguments are before it.
+priv fn call_holds(file: ParsedFile, made: Minified, id: u32, node: Node) -> bool {
+    let call = file.tree.nodes[parent_of(file.tree, id).to_u64()]
+    if call.kind != .Call || node.child_count != 1 {
+        return false
+    }
+    let callee = first_child(file.tree, call)
+    if callee.kind == .Instantiate && !made.edits[callee.end.to_u64() - 1].dropped {
+        return false
+    }
+    let value = file.tree.nodes[kept_part(file, made.edits, made.rewrites, children_of(file.tree, node)[0]).to_u64()]
+    value.kind == .Table || value.kind == .String && file.tokens[value.first.to_u64()].kind is .QuotedString | .RawString
+}
+
+/// Whether the parent of the `Group` `id` takes what is inside just as it takes a `Group`.
+priv fn ungrouping_holds(file: ParsedFile, made: Minified, id: u32, node: Node) -> bool {
+    let tree = file.tree
+    let inner = id
+    let around = parent_of(tree, inner)
+    // Those around it that are gone do not matter.
+    while kept_part(file, made.edits, made.rewrites, around) != around && tree.nodes[around.to_u64()].kind != .Group {
+        if rewrite_of(made.rewrites, around) is .Some(rewrite) && rewrite.kind == .Take && rewrite.child != inner {
+            // It went with what a literal decides against.
+            return true
+        }
+        inner = around
+        around = parent_of(tree, inner)
+    }
+    let parent = tree.nodes[around.to_u64()]
+    let children = children_of(tree, parent)
+    let place: u64 = 0
+    while children[place] != inner {
+        place += 1
+    }
+    let part = kept_part(file, made.edits, made.rewrites, children_of(tree, node)[0])
+    if parent.kind != .Group && changes_table_size(file, inner, tree.nodes[part.to_u64()]) {
+        return false
+    }
+    let hold = hold_of(file, made.rewrites, part)
+    let several = hold.form is .Call | .Vararg
+    match parent.kind {
+        // That one is still there, or was checked with what is inside this one.
+        .Group => true,
+        .Unary => hold.form != .Other && hold.form != .IfExpr && hold.left > UNARY_PRECEDENCE,
+        .Binary => {
+            let (left, right) = precedence(operator_of(file, parent))
+            hold.form != .Other && hold.form != .IfExpr && if place == 0 { hold.right >= left } else { hold.left > right }
+        }
+        .Member | .Method | .Call | .Instantiate => place == 0 && hold.form is .Chain | .Call,
+        .Index if place == 0 => hold.form is .Chain | .Call,
+        .Cast => hold.form is .Chain | .Literal,
+        .If | .ElseIf | .While | .IfExpr if place == 0 => hold.form != .Other,
+        .Repeat | .Index => hold.form != .Other,
+        .Field if place + 1 == children.len() && children.len() == 1 && several => {
+            let table = tree.nodes[parent_of(tree, around).to_u64()]
+            children_of(tree, table)[table.child_count.to_u64() - 1] != around
+        }
+        .Field => hold.form != .Other,
+        .Arguments | .Values => hold.form != .Other && (!several || place + 1 < children.len()),
+        .ElseIf | .IfExpr | .Else | .CompoundAssign | .Interpolation | .Typeof => hold.form != .Other && !several,
+        _ => false,
+    }
+}
+
+/// Whether nothing is left of the node `id` because of a rewrite around it.
+priv fn went_with_parent(file: ParsedFile, made: Minified, id: u32) -> bool {
+    let node = file.tree.nodes[id.to_u64()]
+    if kept_from(file, made.edits, node.first) < node.end {
+        return false
+    }
+    let at = id
+    while at != file.tree.root {
+        at = parent_of(file.tree, at)
+        if rewrite_of(made.rewrites, at) is .Some(around) && around.kind is .Branch | .Take | .Value {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether what is left of an `if` or `while` is what a literal decides to run.
+priv fn branch_holds(literals: Definer, made: Minified, node: Node) -> bool {
+    let file = literals.file
+    let tree = file.tree
+    let children = children_of(tree, node)
+    let .Some(value) = constant_value(literals, tree.nodes[children[0].to_u64()]) else { return false }
+    if is_truthy(value) {
+        return node.kind == .If && runs_only(file, made, node, tree.nodes[children[1].to_u64()])
+    }
+    if node.kind == .While || children.len() == 2 {
+        return kept_from(file, made.edits, node.first) >= node.end
+    }
+    let other = tree.nodes[children[2].to_u64()]
+    if other.kind == .Else {
+        return runs_only(file, made, node, last_child(tree, other))
+    }
+    kept_from(file, made.edits, node.first) == other.first
+        && made.edits[other.first.to_u64()].name == ShortName { bytes: 2 << 24 | 'f' << 8 | 'i' }
+}
+
+/// Whether `node` is now `do`, `body` and `end`, where `body` can have lost tokens of its own.
+priv fn runs_only(file: ParsedFile, made: Minified, node: Node, body: Node) -> bool {
+    let opener = made.edits[node.first.to_u64()]
+    !opener.dropped && opener.name == ShortName { bytes: 2 << 24 | 'o' << 8 | 'd' }
+        && kept_from(file, made.edits, node.first + 1) >= body.first
+        && kept_from(file, made.edits, body.end) == node.end - 1
+}

@@ -39,22 +39,42 @@ priv fn merge_bits(equals: u8, all: u8) -> [u8; 256] {
     bits
 }
 
-@inline(always)
-priv fn mask_if(set: bool) -> u8 {
-    if set { 0xff } else { 0 }
+/// Which of the `END_BITS` count, by the kind of the token.
+priv const KEPT_BITS: [u8; 128] = kept_bits()
+/// What counts as well, by the kind of the token.
+priv const MORE_BITS: [u8; 128] = more_bits()
+
+/// Nothing merges with a `{`, `...` or `@[`, unlike others that end in the same byte.
+priv fn kept_bits() -> [u8; 128] {
+    let bits: [u8; 128] = [0xff; 128]
+    for kind in [TokenKind.LBrace, TokenKind.Dot3, TokenKind.AttributeOpen] {
+        bits[kind.index()] = 0
+    }
+    bits
 }
 
-/// Joins the tokens that `edits` keeps, with a space between two only where they would merge.
+priv fn more_bits() -> [u8; 128] {
+    let bits: [u8; 128] = [0; 128]
+    // `1.` and `and` make a malformed number.
+    bits[TokenKind.Number.index()] = WORD | DOT
+    bits[TokenKind.Comment.index()] = LINE
+    bits
+}
+
+/// Joins the tokens that `edits` keeps, with a space between two only where they would merge. `rewrites` has
+/// the new spelling of some, and is told where that went.
 ///
 /// Whether a token is renamed and whether it needs a space are hard to predict, so neither is a branch. Nor is what
 /// it could merge with.
 // Positions cannot wrap, as `source` fits a `u32`.
 @overflow(wrap)
-priv fn write_tokens(file: ParsedFile, edits: [TokenEdit]) -> Minified {
+priv fn write_tokens(file: ParsedFile, move edits: Vec<TokenEdit>, move rewrites: Rewrites) -> Minified {
     let source = file.source
     // To index a constant copies all of it in a dev build.
     let start_bits: [u8] = START_BITS
     let end_bits: [u8] = END_BITS
+    let kept_bits: [u8] = KEPT_BITS
+    let more_bits: [u8] = MORE_BITS
     // Whole chunks are copied, which can go past the end of the text.
     let out: Vec<u8> = Vec.filled(source.len() + CHUNK + 1, 0)
     let at: u64 = 0
@@ -78,6 +98,27 @@ priv fn write_tokens(file: ParsedFile, edits: [TokenEdit]) -> Minified {
             continue
         }
         if edit.before != 0 {
+            if edit.before == RESPELLED {
+                let rewrite = rewrites.list[edit.name.bytes.to_u64()]
+                let text = rewrites.text.view_of()[rewrite.start.to_u64()..rewrite.end.to_u64()]
+                let (first, last) = (text[0], text[text.len() - 1])
+                if start_bits[first.to_u64()] & merging != 0 {
+                    out[at] = gap
+                    at += 1
+                }
+                mark_byte(mut starts, at)
+                if first == '-' {
+                    mark_byte(mut starts, at + 1)
+                }
+                rewrites.list[edit.name.bytes.to_u64()].at = at.to_u32()
+                for byte in text {
+                    out[at] = byte
+                    at += 1
+                }
+                merging = if rewrite.kind != .Key && std.text.is_ascii_digit(last) { WORD | DOT } else { end_bits[last.to_u64()] }
+                gap = ' '
+                continue
+            }
             if merging & LINE != 0 {
                 out[at] = '\n'
                 at += 1
@@ -109,18 +150,14 @@ priv fn write_tokens(file: ParsedFile, edits: [TokenEdit]) -> Minified {
         } else {
             at += copy_last(mut out, at, source[from..end], edit)
         }
-        // Nothing merges with a `{`, `...` or `@[`, unlike others that end in the same byte.
-        let closed = mask_if(token.kind == .LBrace) | mask_if(token.kind == .Dot3) | mask_if(token.kind == .AttributeOpen)
-        let line = token.kind == .Comment
-        // `1.` and `and` make a malformed number.
-        merging = (end_bits[last] & ~closed) | ((WORD | DOT) & mask_if(token.kind == .Number)) | (LINE & mask_if(line))
-        gap = if line { '\n' } else { ' ' }
+        merging = (end_bits[last] & kept_bits[token.kind.index()]) | more_bits[token.kind.index()]
+        gap = if token.kind == .Comment { '\n' } else { ' ' }
     }
     out.truncate(at)
     // The `Eof`.
     mark_byte(mut starts, at)
     starts.words.truncate(at / 64 + 2)
-    Minified { text: std.bytes.Bytes.from_vec(move out), starts }
+    Minified { text: std.bytes.Bytes.from_vec(move out), starts, edits, rewrites }
 }
 
 /// Writes a token that is too close to the end of the source to read a whole chunk. Returns its new length.
@@ -134,38 +171,4 @@ priv fn copy_last(mut out: Vec<u8>, at: u64, text: [u8], edit: TokenEdit) -> u64
         out[at + i] = text[i]
     }
     text.len()
-}
-
-/// Drops the `;` after statements, except before a `(`, which would turn into a call.
-priv fn drop_separators(file: ParsedFile, mut edits: Vec<TokenEdit>) {
-    if !has_semicolon(file) {
-        return
-    }
-    for block in file.tree.nodes {
-        if block.kind != .Block {
-            continue
-        }
-        for id in children_of(file.tree, block) {
-            let statement = file.tree.nodes[id.to_u64()]
-            let at = skip_comments(file.tokens, statement.end.to_u64())
-            if file.tokens[at].kind == .Semicolon
-                && file.tokens[skip_comments(file.tokens, at + 1)].kind != .LParen
-            {
-                edits[at].dropped = true
-            }
-        }
-    }
-}
-
-/// Whether a `;` is outside strings and comments, which is rare.
-priv fn has_semicolon(file: ParsedFile) -> bool {
-    let at: u64 = 0
-    loop {
-        at = std.bytes.find_byte(file.source, at, file.source.len(), ';')
-        let i = std.slice.partition_point(file.tokens, { token => token.end.to_u64() <= at })
-        if at == file.source.len() || file.tokens[i].kind == .Semicolon {
-            return at < file.source.len()
-        }
-        at = file.tokens[i].end.to_u64()
-    }
 }

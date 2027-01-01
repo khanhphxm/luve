@@ -4,14 +4,16 @@
 usage: minify_check.py LUVE [--count N] [--seed N] [DIR]...
 
 Every Luau file below each DIR is minified on its own, and the official compiler must make the same bytecode of
-the result:
+the result at -O1, and with --keep-types at -O2, but for:
 
-  --keep-types                always the same, at -O0 and -O2
-  by default                  the same at -O0, but for what types tell the compiler: the notes on registers, the
-                              sizes of new tables, and the order of a constant and a number in + and *
+  a faster spelling           `t["a"]` and `(f)(x)` keep Luau from using what it knows of globals, and `{["a"] = 1}`
+                              from copying a template. So there the result may have other instructions of these
+                              kinds, but never more of them
+  without --keep-types        what types tell the compiler: the notes on registers, the sizes of new tables, and
+                              the order of a constant and a number in + and *
 
-Then N random programs with casts, several values, constants and branches run before and after
---define, and must print the same. A seed always gives the same programs.
+Then N random programs with casts, several values, constants, literals, parentheses and branches run before and
+after --define, and must print the same. A seed always gives the same programs.
 
 The exit status is 1 if anything differs. Files that luau-compile refuses are only counted.
 """
@@ -25,7 +27,7 @@ import subprocess
 import sys
 import tempfile
 
-TYPE_NOTES = re.compile(rb'^[RU]\d+: .*\n|^REMARK .*\n', re.M)
+NOTES = re.compile(rb'^[RU]\d+: .*\n|^REMARK .*\n', re.M)
 TABLE_SIZE = re.compile(rb'(NEWTABLE R\d+) \d+')
 CONSTANT_LAST = re.compile(rb'^((?:L\d+: )?)(ADD|MUL)K (R\d+) (R\d+) K\d+ \[(.*)\]\n', re.M)
 CONSTANT_FIRST = re.compile(
@@ -53,15 +55,30 @@ def without_type_hints(listing):
         if left != (small or large):
             return match[0]
         return b'%s%s %s = %s and %s\n' % (label, operator, to, right, number or text)
-    listing = TABLE_SIZE.sub(rb'\1', TYPE_NOTES.sub(b'', listing))
+    listing = TABLE_SIZE.sub(rb'\1', NOTES.sub(b'', listing))
     return CONSTANT_FIRST.sub(constant_first, CONSTANT_LAST.sub(rb'\1\2 \3 = \4 and \5\n', listing))
 
 
+INSTRUCTION = re.compile(rb'^(?:L\d+: )?([A-Z][A-Z0-9]+) ', re.M)
+FASTER = {b'GETTABLEKS', b'GETIMPORT', b'SETTABLEKS', b'LOADK', b'LOADN', b'LOADB', b'NEWTABLE', b'DUPTABLE', b'MOVE', b'GETUPVAL',
+          b'FASTCALL', b'FASTCALL1', b'FASTCALL2', b'FASTCALL2K', b'FASTCALL3', b'FASTPCALL', b'CALL', b'CALLFB'}
+
+
+def is_faster(before, after):
+    """Whether only the instructions in FASTER differ, and no more of them run."""
+    old, new = (collections.Counter(INSTRUCTION.findall(NOTES.sub(b'', listing))) for listing in (before, after))
+    changed = {name for name in old | new if old[name] != new[name]}
+    skipped = sum(new[name] - old[name] for name in changed if name.startswith(b'FAST'))
+    return changed <= FASTER and new.total() - skipped <= old.total()
+
+
 def check_file(luve, path, scratch):
-    source = {level: bytecode(path, level) for level in ('-O0', '-O2')}
-    if source['-O0'] is None:
+    source = {level: bytecode(path, level) for level in ('-O1', '-O2')}
+    if source['-O1'] is None:
         return 'refused by luau-compile'
-    for options, levels in ((['--keep-types'], ['-O0', '-O2']), ([], ['-O0'])):
+    faster = False
+    # At -O2 the types also tell the compiler what to inline.
+    for options, levels in (['--keep-types'], ('-O1', '-O2')), ([], ('-O1',)):
         out = os.path.join(scratch, re.sub(r'\W', '_', path) + '.luau')
         made = run(luve, 'minify', *options, '-o', out, path)
         if made.returncode:
@@ -71,10 +88,16 @@ def check_file(luve, path, scratch):
             after = bytecode(out, level)
             if after == before:
                 continue
-            if after is None or options or without_type_hints(before) != without_type_hints(after):
-                return f'DIFFERENT {options} {level}'
+            if after is None:
+                return f'BROKEN {options} {level}'
+            if not options:
+                before, after = without_type_hints(before), without_type_hints(after)
+            if before != after:
+                if not is_faster(before, after):
+                    return f'DIFFERENT {options} {level}'
+                faster = True
         os.remove(out)
-    return 'same'
+    return 'faster' if faster else 'same'
 
 
 class Program:
@@ -128,6 +151,53 @@ class Program:
                          f'two<<{self.note()}number>>({self.number(3)})')
         return self.pick('', f'{self.number(depth + 1)}, ') + self.cast(last)
 
+    def literal(self):
+        return self.pick('1000000', '0x1F', '0.50', '0b101', '12_000', '1.5e-7', '0xffffffffffff', '100', '9007199254740993', '5.',
+                         "'a'", '"b"', "'it\\'s'", "'\\065\\x42\\u{43}'", "'\\n\\n\\n\\n\\n'", '[[x\ny]]', "'\\0001'", "'\\z   q\\t'",
+                         '[==[]]]==]', "'\\255'", 'true', 'false', 'nil')
+
+    def known(self, depth=0):
+        """An expression that may be known from its literals, but cannot fail."""
+        number = lambda: self.pick('1', '2', '10', '0.5', '(3)', '-4', '0', '(1 + 2)', '(7 // 2)', '100')
+        if depth > 2:
+            return self.pick(self.literal(), number())
+        return self.pick(
+            lambda: f'{number()} {self.pick(*"+-*/%", "//", "^", "<", "<=", ">", ">=", "==", "~=")} {number()}',
+            lambda: f'not {self.pick("", "not ")}({self.known(depth + 1)})',
+            lambda: f'({self.known(depth + 1)}) {self.pick("==", "~=", "and", "or")} ({self.known(depth + 1)})',
+            lambda: f'{self.literal()} {self.pick("and", "or")} {self.spelled(depth + 1)}',
+            lambda: f'if {self.literal()} then {self.spelled(depth + 1)} else {self.spelled(depth + 1)}',
+            lambda: f'-({number()})',
+        )()
+
+    def grouped(self, depth=0):
+        """Numbers with parentheses, where each can change what is added up first."""
+        if depth > 3:
+            return self.pick(*self.names, '3', '(0.1)', '-2')
+        inner = lambda: self.grouped(depth + 1)
+        return self.pick(
+            lambda: f'({inner()} {self.pick(*"+-*/", "^")} {inner()})',
+            lambda: f'({inner()}) {self.pick(*"+-*/", "^")} {inner()}',
+            lambda: f'(-({inner()}))', lambda: f'-({inner()})', lambda: f'({inner()})',
+            lambda: f'(if {self.pick(*self.names)} > 2 then {inner()} else {inner()})',
+            lambda: f'(two({inner()}))', lambda: f'(#(tostring({inner()})))')()
+
+    def spelled(self, depth=0):
+        if depth > 2:
+            return self.pick(self.literal(), self.pick(*self.names))
+        inner = lambda: self.spelled(depth + 1)
+        return self.pick(
+            self.literal, lambda: self.known(depth + 1), self.grouped, lambda: f'({inner()})', lambda: f'(two({inner()}))',
+            lambda: f'(two)({inner()})', lambda: f'(tostring({inner()}) .. (tostring({inner()}) .. "s"))',
+            lambda: f'show({{ {self.fields(depth)} }})', lambda: 'show({})', lambda: "two('text')",
+            lambda: f"(object)['{self.pick('kind', 'end', 'type', 'a b')}']",
+            lambda: f'(({inner()}) == ({inner()}) and (({inner()}) or {inner()}))')()
+
+    def fields(self, depth):
+        names = self.r.sample(['name', 'size', 'end', 'type', 'a b', 'kind', 'left', 'top', 'color', 'id'], self.r.randrange(1, 7))
+        entry = lambda name: self.pick(f"['{name}'] = ", f"[('{name}')] = ", f'["{name}"] = ') + self.spelled(depth + 1)
+        return ', '.join([entry(name) for name in names] + self.pick([], [], ['x = 1'], ['(two(1))'], ['two(2)', '(two(3)),']))
+
     def block(self, depth):
         kept = list(self.names)
         text = ''.join(self.statement(depth + 1) for _ in range(self.r.randrange(4)))
@@ -135,7 +205,7 @@ class Program:
         return text
 
     def statement(self, depth=0):
-        kind = self.r.randrange(10 if depth < 3 else 5)
+        kind = self.r.randrange(15 if depth < 3 else 5)
         end = self.pick('\n', '\n', ';\n')
         if kind == 0:
             name = self.fresh()
@@ -172,12 +242,20 @@ class Program:
             text = f'for {name}: number = 1, {self.r.randrange(3)} do\n{self.block(depth)}end{end}'
             self.names = kept
             return text
+        if kind in (10, 11, 12):
+            return f'print({self.pick("", "1, ")}{self.spelled()}){end}'
+        if kind == 13:
+            return f'if {self.known()} then\n{self.block(depth)}' + self.pick('', f'else\n{self.block(depth)}',
+                f'elseif {self.known()} then\n{self.block(depth)}') + f'end{self.pick(end, ";")}(print or say)({self.spelled()}){end}'
+        if kind == 14:
+            return f'while {self.pick("true", "(true)", "1 > 2", "not nil")} do\n{self.block(depth)}break end{end}'
         return f'do\n{self.block(depth)}end{end}'
 
     def text(self):
         head = ('local local_dev: boolean = _G.DEV == true\nlocal n = 3\n'
                  'local function say(x: number): number print("say", x) return x end\n'
                  'local function two(x: any): (any, any) return x, "second" end\n'
+                 'local function show(t) local r = {} for k, v in t do r[#r + 1] = tostring(k) .. "=" .. tostring(v) end return table.concat(r, ",") end\n'
                  'local object = {} function object:two<T>(x: T): (T, T) return x, x end\n')
         return head + ''.join(self.statement() for _ in range(12)) + 'print(n, ...)\n'
 
@@ -235,7 +313,7 @@ def main():
                 counts[result.split(',')[0].split(':')[0]] += 1
                 if result != 'same' and result[0].isupper():
                     failed = True
-                    if sum(counts.values()) - counts['same'] <= 5:
+                    if sum(counts.values()) - counts['same'] - counts['faster'] <= 5:
                         print(name, result)
             print(what, dict(counts))
     return failed

@@ -1,0 +1,701 @@
+namespace luve
+
+/// The `before` of a token that is spelled as the rewrite whose index `name` holds.
+priv const RESPELLED: u8 = 1
+
+@derive(Copy, Eq, Show)
+priv enum RewriteKind {
+    /// A literal is spelled in another way.
+    Literal,
+    /// `t["a"]` becomes `t.a`, or `["a"] =` becomes `a =`.
+    Key,
+    /// An operation on literals becomes its value.
+    Value,
+    /// `f("a")` or `f({})` loses its parentheses.
+    Call,
+    /// A `Group` loses its parentheses.
+    Ungroup,
+    /// Only the child `child` of an `and`, `or` or `if` expression stays, as a literal decides so.
+    Take,
+    /// Only a part of a statement stays, or nothing, as a literal decides so.
+    Branch,
+}
+
+/// What changes about the node `node`. `start..end` are the new text of `token` in `Rewrites.text`, for the
+/// first three kinds, and `at` is where `write_tokens` put it. For a `Key` of a table, `child` is the field.
+@derive(Copy)
+priv struct Rewrite {
+    kind: RewriteKind,
+    node: u32,
+    child: u32 = 0,
+    token: u32 = 0,
+    start: u32 = 0,
+    end: u32 = 0,
+    at: u32 = 0,
+}
+
+/// In the order of the tree, where children come before their parents.
+priv struct Rewrites {
+    list: Vec<Rewrite>,
+    text: std.bytes.Bytes,
+    /// The operations that have a known value, and how many of `list` are `Value` or `Take`.
+    constants: Vec<u32>,
+    folds: u64,
+}
+
+/// What can stand around an expression without parentheses.
+@derive(Copy, Eq, Show)
+priv enum Form {
+    /// Anything can: names and what is taken from them.
+    Chain,
+    /// As `Chain`, but it has several values.
+    Call,
+    /// Several values, and no suffix.
+    Vararg,
+    /// Anything but a suffix.
+    Literal,
+    /// Only operators that bind in the right way.
+    Operation,
+    /// It takes all that follows.
+    IfExpr,
+    /// Not known.
+    Other,
+}
+
+/// `left` is how tightly the first operator of an operation holds what is before it, and `right` how tightly
+/// the last one holds what is after it, as `precedence` has them.
+@derive(Copy)
+priv struct Hold {
+    form: Form,
+    left: u64 = 100,
+    right: u64 = 100,
+}
+
+priv struct Shortener {
+    file: ParsedFile,
+    edits: Vec<TokenEdit>,
+    made: Rewrites,
+    /// Knows no names, only literals.
+    literals: Definer,
+}
+
+/// The kinds of nodes that `shorten_code` looks at, one bit each.
+priv const REWRITABLE: u64 = kind_bits([
+    .Block, .Number, .String, .Group, .Unary, .Binary, .Arguments, .Index, .Table, .IfExpr, .While, .If,
+])
+
+/// Spells in fewer bytes what `edits` keeps, and drops each `;` that no statement needs. None of it changes
+/// what the code does, and each change is in the result, for `rewrites_hold`. `nodes` has at least those of
+/// the kinds in `REWRITABLE`.
+priv fn shorten_code(file: ParsedFile, resolution: Resolution, nodes: [u32], mut edits: Vec<TokenEdit>) -> Rewrites {
+    let s = Shortener {
+        file,
+        edits: std.mem.take(mut edits),
+        made: Rewrites { list: [], text: std.bytes.Bytes.new(), constants: [], folds: 0 },
+        literals: Definer { file, resolution, definitions: [], known: Map.new(), changes: [] },
+    }
+    for id in nodes {
+        let node = file.tree.nodes[id.to_u64()]
+        match node.kind {
+            .Number | .String => shorten_literal(mut s, id, node),
+            .Arguments if node.child_count == 1 && first_child(file.tree, node).kind is .String | .Table | .Group | .Cast => shorten_call(mut s, id, node),
+            .Index => shorten_index(mut s, id, node),
+            .Table => shorten_table(mut s, id, node),
+            .Group => drop_group(mut s, id, node),
+            .Unary | .Binary if starts_constant(s, node) => fold_operation(mut s, id, node),
+            .IfExpr => decide_value(mut s, id, node),
+            .If | .While => decide_statement(mut s, id, node),
+            .Block => separate_statements(file, mut s.edits, node),
+            _ => {}
+        }
+    }
+    let Shortener { edits: changed, made, .. } = move s
+    edits = move changed
+    made
+}
+
+priv fn shorten_literal(mut s: Shortener, id: u32, node: Node) {
+    let token = s.file.tokens[node.first.to_u64()]
+    if token.kind == .InterpStringSimple || token.kind == .QuotedString && token.shape & LITERAL == 0 {
+        return
+    }
+    let old = name_text(s.file, node.first)
+    if (if token.kind == .Number { is_shortest_number(old) } else { is_shortest_string(old) }) || s.edits[node.first.to_u64()].dropped {
+        return
+    }
+    let start = s.made.text.len()
+    if token.kind == .Number {
+        let .Some(number) = parsed_number(old) else { return }
+        if !std.f64.is_finite(number) {
+            return
+        }
+        spell_number(mut s.made.text, number)
+    } else {
+        let .Some(value) = literal_bytes(s.file.source, token) else { return }
+        spell_string(mut s.made.text, value)
+    }
+    let len = s.made.text.len() - start
+    let old_len = (token.end - token.start).to_u64()
+    if len < old_len || len == old_len && s.file.source[token.start.to_u64()] == '\'' && s.made.text.byte(start) != '\'' {
+        respell(mut s, .Literal, id, node.first, start)
+    } else {
+        s.made.text.truncate(start)
+    }
+}
+
+/// Spells `token` as what was added to the text from `start` on.
+priv fn respell(mut s: Shortener, kind: RewriteKind, node: u32, token: u32, start: u64) {
+    let index = s.made.list.len().to_u32()
+    s.edits[token.to_u64()] = TokenEdit { name: ShortName { bytes: index }, before: RESPELLED }
+    s.made.list.push(Rewrite { kind, node, token, start: start.to_u32(), end: s.made.text.len().to_u32() })
+}
+
+/// Drops the parentheses of a call with one string or table.
+priv fn shorten_call(mut s: Shortener, id: u32, node: Node) {
+    if s.file.tokens[node.first.to_u64()].kind != .LParen || s.edits[node.first.to_u64()].dropped {
+        return
+    }
+    let tree = s.file.tree
+    let value = tree.nodes[kept_part(s.file, s.edits, s.made, children_of(tree, node)[0]).to_u64()]
+    let can = value.kind == .Table || value.kind == .String && s.file.tokens[value.first.to_u64()].kind != .InterpStringSimple
+    if !can || tree.nodes[id.to_u64() + 1].kind != .Call || touches_comment(s.file, node) {
+        return
+    }
+    // Explicit type arguments.
+    if kept_before(s, node.first) is .Some(before) && s.file.tokens[before.to_u64()].kind == .Greater {
+        return
+    }
+    drop_ends(mut s, node)
+    s.made.list.push(Rewrite { kind: .Call, node: id })
+}
+
+priv fn drop_ends(mut s: Shortener, node: Node) {
+    s.edits[node.first.to_u64()].dropped = true
+    s.edits[node.end.to_u64() - 1].dropped = true
+}
+
+/// Whether a comment that stays is right inside the brackets of `node`. It could end up between a function and
+/// its `(`, where Luau takes no line break.
+priv fn touches_comment(file: ParsedFile, node: Node) -> bool {
+    let at = node.first.to_u64() + 1
+    while file.tokens[at].kind is .Comment | .BlockComment {
+        if comment_stays(file, at) {
+            return true
+        }
+        at += 1
+    }
+    at = node.end.to_u64() - 2
+    while file.tokens[at].kind is .Comment | .BlockComment {
+        if comment_stays(file, at) {
+            return true
+        }
+        at -= 1
+    }
+    false
+}
+
+priv fn shorten_index(mut s: Shortener, id: u32, node: Node) {
+    let children = children_of(s.file.tree, node)
+    if s.file.tree.nodes[kept_part(s.file, s.edits, s.made, children[1]).to_u64()].kind != .String || is_assigned(s.file.tree, id) {
+        return
+    }
+    let bracket = skip_comments(s.file.tokens, s.file.tree.nodes[children[0].to_u64()].end.to_u64()).to_u32()
+    if name_key(mut s, id, children[1], bracket, node.end - 1, 0) {
+        s.edits[bracket.to_u64()] = TokenEdit { name: ShortName { bytes: 1 << 24 | '.' } }
+    }
+}
+
+/// Whether nothing of the token `at` is left.
+priv fn is_gone(file: ParsedFile, edits: [TokenEdit], at: u32) -> bool {
+    edits[at.to_u64()].dropped
+        || file.tokens[at.to_u64()].kind is .Comment | .BlockComment && !comment_stays(file, at.to_u64())
+}
+
+/// Takes the brackets off the keys of a table.
+priv fn shorten_table(mut s: Shortener, id: u32, node: Node) {
+    let checked = false
+    for i in 0..node.child_count {
+        let field = child_at(s.file, node, i)
+        let first = field.first.to_u64()
+        if field.child_count != 2 || s.file.tokens[first].kind != .LBracket || s.edits[first].dropped {
+            continue
+        }
+        if !checked && !keeps_order(s.file, node) {
+            return
+        }
+        checked = true
+        let key = children_of(s.file.tree, field)[0]
+        let bracket = skip_comments(s.file.tokens, s.file.tree.nodes[key.to_u64()].end.to_u64()).to_u32()
+        if name_key(mut s, id, key, field.first, bracket, children_of(s.file.tree, node)[i.to_u64()]) {
+            s.edits[first].dropped = true
+        }
+    }
+}
+
+/// Whether `pairs` gives the keys of `table` in the same order when each that can be a name is one.
+///
+/// Luau copies a table of only such keys from a template, which has room for all of them. Otherwise it puts
+/// in one after the other, and leaves out those of which the value is nil.
+priv fn keeps_order(file: ParsedFile, table: Node) -> bool {
+    let certain = true
+    let mixed = false
+    for i in 0..table.child_count {
+        let field = child_at(file, table, i)
+        if field.child_count == 1 {
+            mixed = true
+            continue
+        }
+        let key = bare_value(file.tree, first_child(file.tree, field))
+        let bracketed = file.tokens[field.first.to_u64()].kind == .LBracket
+        if bracketed && (key.kind != .String || !is_name_string(file, key)) {
+            // With `[1] =`, it also depends on the other keys whether the table gets an array.
+            if !(key.kind is .String | .Member | .Index | .Call) {
+                return false
+            }
+            mixed = true
+            continue
+        }
+        certain = certain && is_never_nil(file, last_child(file.tree, field))
+    }
+    mixed || certain
+}
+
+priv fn is_name_string(file: ParsedFile, node: Node) -> bool {
+    let token = file.tokens[node.first.to_u64()]
+    let .Some(name) = literal_bytes(file.source, token) else { return false }
+    token.kind != .InterpStringSimple && is_identifier(name) && name_kind(name) == .Name
+}
+
+/// Arithmetic and `..` can call a metamethod that gives nil.
+priv fn is_never_nil(file: ParsedFile, node: Node) -> bool {
+    match node.kind {
+        .Number | .String | .Boolean | .Table | .FunctionExpr | .Interpolation => true,
+        .Group | .Cast => is_never_nil(file, first_child(file.tree, node)),
+        .Unary => file.tokens[node.first.to_u64()].kind == .ReservedNot,
+        .Binary => match operator_of(file, node) {
+            .Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual => true,
+            .ReservedOr => is_never_nil(file, last_child(file.tree, node)),
+            .ReservedAnd => is_never_nil(file, first_child(file.tree, node)) && is_never_nil(file, last_child(file.tree, node)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Makes a name of `key` if it is the string of one, and drops the bracket at `close`. `open` is the other.
+/// The node `id` is an `Index`, or the table that `field` is in.
+priv fn name_key(mut s: Shortener, id: u32, key: u32, open: u32, close: u32, field: u32) -> bool {
+    let value = s.file.tree.nodes[kept_part(s.file, s.edits, s.made, key).to_u64()]
+    if value.kind != .String || s.edits[value.first.to_u64()].dropped {
+        return false
+    }
+    for i in open + 1..close {
+        if i != value.first && !is_gone(s.file, s.edits, i) {
+            return false
+        }
+    }
+    if !is_name_string(s.file, value) {
+        return false
+    }
+    let .Some(name) = literal_bytes(s.file.source, s.file.tokens[value.first.to_u64()]) else { return false }
+    let start = s.made.text.len()
+    s.made.text.push_bytes(name)
+    respell(mut s, .Key, id, value.first, start)
+    s.made.list[s.made.list.len() - 1].child = field
+    s.edits[close.to_u64()].dropped = true
+    true
+}
+
+/// The node that is left of `id` without what is dropped around it.
+priv fn kept_part(file: ParsedFile, edits: [TokenEdit], made: Rewrites, id: u32) -> u32 {
+    let at = id
+    loop {
+        let node = file.tree.nodes[at.to_u64()]
+        match node.kind {
+            .Group if edits[node.first.to_u64()].dropped => at = children_of(file.tree, node)[0],
+            .Cast => {
+                let child = children_of(file.tree, node)[0]
+                if !edits[skip_comments(file.tokens, file.tree.nodes[child.to_u64()].end.to_u64())].dropped {
+                    return at
+                }
+                at = child
+            }
+            .Binary | .IfExpr if made.folds != 0 => {
+                let .Some(rewrite) = rewrite_of(made, at) else { return at }
+                if rewrite.kind != .Take {
+                    return at
+                }
+                at = rewrite.child
+            }
+            _ => return at,
+        }
+    }
+}
+
+/// Whether Luau would make a table of another size if the expression `id` were `part` without parentheses.
+///
+/// It looks at what follows `local t = {}`: each `t.a =`, `t[1] =` and `for i = 1, 9 do t[i] =` in the plainest
+/// spelling makes the table larger from the start. The size of a table can change the order of its keys.
+priv fn changes_table_size(file: ParsedFile, id: u32, part: Node) -> bool {
+    let tree = file.tree
+    if !(part.kind is .Name | .Number | .Unary | .Binary | .Table) || part.kind == .Table && part.child_count != 0 {
+        return false
+    }
+    let parent = parent_of(tree, id)
+    while tree.nodes[parent.to_u64()].kind == .Cast {
+        parent = parent_of(tree, parent)
+    }
+    match tree.nodes[parent.to_u64()].kind {
+        .Values if part.kind == .Table => true,
+        // `setmetatable({}, t)` gives the same table.
+        .Arguments => part.kind == .Table && tree.nodes[parent.to_u64()].child_count > 1,
+        .Values => part.kind != .Name && tree.nodes[parent_of(tree, parent).to_u64()].kind == .For,
+        .Index | .Member => is_assigned(tree, parent),
+        _ => false,
+    }
+}
+
+/// Whether `id` is on the left of a `=`.
+priv fn is_assigned(tree: Tree, id: u32) -> bool {
+    let targets = parent_of(tree, id)
+    tree.nodes[targets.to_u64()].kind == .Bindings && tree.nodes[parent_of(tree, targets).to_u64()].kind == .Assign
+}
+
+/// The first node after `id` that is around it is its parent, as every node comes after its children.
+priv fn parent_of(tree: Tree, id: u32) -> u32 {
+    let node = tree.nodes[id.to_u64()]
+    let at = id + 1
+    while tree.nodes[at.to_u64()].first > node.first || tree.nodes[at.to_u64()].end < node.end {
+        at += 1
+    }
+    at
+}
+
+priv fn rewrite_of(made: Rewrites, node: u32) -> Option<Rewrite> {
+    let i = std.slice.partition_point(made.list, { entry => entry.node < node })
+    if i < made.list.len() && made.list[i].node == node { .Some(made.list[i]) } else { .None }
+}
+
+/// How the node `id`, which must be a `kept_part`, holds together.
+priv fn hold_of(file: ParsedFile, made: Rewrites, id: u32) -> Hold {
+    let node = file.tree.nodes[id.to_u64()]
+    if node.kind is .Unary | .Binary && made.folds != 0 && rewrite_of(made, id) is .Some(rewrite) && rewrite.kind == .Value {
+        return if made.text.byte(rewrite.start.to_u64()) == '-' {
+            Hold { form: .Operation, right: UNARY_PRECEDENCE }
+        } else {
+            Hold { form: .Literal }
+        }
+    }
+    match node.kind {
+        .Name | .Member | .Index | .Group => Hold { form: .Chain },
+        .Call => Hold { form: .Call },
+        .Vararg => Hold { form: .Vararg },
+        .Number | .String | .Boolean | .Nil | .Table | .FunctionExpr | .Interpolation => Hold { form: .Literal },
+        .Unary => Hold { form: .Operation, right: UNARY_PRECEDENCE },
+        .Binary => {
+            let (left, right) = precedence(operator_of(file, node))
+            Hold { form: .Operation, left, right }
+        }
+        .IfExpr => Hold { form: .IfExpr },
+        _ => Hold { form: .Other },
+    }
+}
+
+/// The last token before `at` that stays and is no comment.
+priv fn kept_before(s: Shortener, at: u32) -> Option<u32> {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if !s.edits[i.to_u64()].dropped && !(s.file.tokens[i.to_u64()].kind is .Comment | .BlockComment) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The first token from `at` on that stays and is no comment, which at last is the `Eof`.
+priv fn kept_from(file: ParsedFile, edits: [TokenEdit], at: u32) -> u32 {
+    let i = at
+    while edits[i.to_u64()].dropped || file.tokens[i.to_u64()].kind is .Comment | .BlockComment {
+        i += 1
+    }
+    i
+}
+
+/// Drops parentheses that mean nothing, going by the tokens around them.
+priv fn drop_group(mut s: Shortener, id: u32, node: Node) {
+    let first = node.first.to_u64()
+    if s.edits[first].dropped || touches_comment(s.file, node) || !is_needless(s, id, node) {
+        return
+    }
+    let before = s.edits[first].before
+    drop_ends(mut s, node)
+    s.made.list.push(Rewrite { kind: .Ungroup, node: id })
+    if before != 0 {
+        // The parenthesis that stands in for a cast.
+        s.edits[kept_from(s.file, s.edits, node.first).to_u64()].before = before
+    }
+}
+
+priv fn is_needless(s: Shortener, id: u32, node: Node) -> bool {
+    let tree = s.file.tree
+    let around = tree.nodes[id.to_u64() + 1]
+    if around.kind == .Group && around.first < node.first {
+        return true
+    }
+    let part = kept_part(s.file, s.edits, s.made, children_of(tree, node)[0])
+    let hold = hold_of(s.file, s.made, part)
+    if hold.form == .Other || changes_table_size(s.file, id, tree.nodes[part.to_u64()]) {
+        return false
+    }
+    if hold.form == .Chain {
+        return true
+    }
+    let before: TokenKind = if kept_before(s, node.first) is .Some(i) { s.file.tokens[i.to_u64()].kind } else { .Semicolon }
+    let next = kept_from(s.file, s.edits, node.end)
+    let after = s.file.tokens[next.to_u64()].kind
+    let suffixed = after is .Dot | .Colon | .LBracket | .LParen | .LBrace | .QuotedString | .RawString | .DoubleColon
+    let is_operand = before is .ReservedNot | .Hash || precedence(before).0 != 0
+    match hold.form {
+        .Call | .Vararg => is_operand
+            || precedence(after).0 != 0
+            || before is .ReservedIf | .ReservedElseif | .ReservedWhile | .ReservedUntil | .LBracket && !suffixed
+            // With nothing dropped in between, it is no `(` of the next statement.
+            || suffixed && hold.form == .Call && after != .DoubleColon && skip_comments(s.file.tokens, node.end.to_u64()) == next.to_u64(),
+        .Literal => !suffixed,
+        .IfExpr => !suffixed && !is_operand && precedence(after).0 == 0,
+        // Luau joins `a .. b .. c` at once, and then does not see that `b .. c` may be constant.
+        _ if before is .Dot2 | .ConcatAssign && hold.right == precedence(.Dot2).1 => false,
+        _ => !suffixed && precedence(after).0 <= hold.right && hold.left > power_before(s, node.first, before),
+    }
+}
+
+/// How tightly the token `before`, which is the last one before `at`, holds what follows.
+priv fn power_before(s: Shortener, at: u32, before: TokenKind) -> u64 {
+    if before is .ReservedNot | .Hash {
+        return UNARY_PRECEDENCE
+    }
+    if before == .Minus {
+        let .Some(minus) = kept_before(s, at) else { return UNARY_PRECEDENCE }
+        let .Some(operand) = kept_before(s, minus) else { return UNARY_PRECEDENCE }
+        let ends = s.file.tokens[operand.to_u64()].kind is .Name | .Number | .QuotedString | .RawString | .InterpStringSimple
+            | .InterpStringEnd | .RParen | .RBracket | .RBrace | .ReservedNil | .ReservedTrue | .ReservedFalse | .Dot3 | .ReservedEnd
+        if !ends {
+            return UNARY_PRECEDENCE
+        }
+    }
+    precedence(before).1
+}
+
+/// Whether the value of the node `id` is known from literals alone.
+priv fn is_constant_value(s: Shortener, id: u32) -> bool {
+    let at = id
+    let node = s.file.tree.nodes[at.to_u64()]
+    while node.kind is .Group | .Cast {
+        at = children_of(s.file.tree, node)[0]
+        node = s.file.tree.nodes[at.to_u64()]
+    }
+    match node.kind {
+        .Number | .String | .Boolean | .Nil => true,
+        .Unary | .Binary => {
+            let i = std.slice.partition_point(s.made.constants, { entry => entry < at })
+            i < s.made.constants.len() && s.made.constants[i] == at
+        }
+        _ => false,
+    }
+}
+
+/// Whether the first operand of `node` may be constant. That of most operations is a name or a call.
+@inline(always)
+priv fn starts_constant(s: Shortener, node: Node) -> bool {
+    match s.file.tree.nodes[s.file.tree.children[node.child_start.to_u64()].to_u64()].kind {
+        .Number | .String | .Boolean | .Nil | .Group | .Cast => true,
+        .Unary | .Binary => !s.made.constants.is_empty(),
+        _ => false,
+    }
+}
+
+priv fn fold_operation(mut s: Shortener, id: u32, node: Node) {
+    let tree = s.file.tree
+    let children = children_of(tree, node)
+    if !is_constant_value(s, children[0]) || kept_from(s.file, s.edits, node.first) >= node.end {
+        return
+    }
+    let value = constant_value(s.literals, node)
+    if value.is_some() {
+        s.made.constants.push(id)
+    }
+    if node.kind == .Binary && operator_of(s.file, node) is .ReservedAnd | .ReservedOr {
+        let .Some(child) = deciding_child(s.literals, node) else { return }
+        if !has_several_values(s, child) {
+            take_child(mut s, id, node, child)
+        }
+        return
+    }
+    let .Some(known) = value else { return }
+    if changes_table_size(s.file, id, node) {
+        return
+    }
+    let start = s.made.text.len()
+    match known {
+        .Nil => s.made.text.push_str("nil"),
+        .Boolean(truth) => s.made.text.push_str(if truth { "true" } else { "false" }),
+        .Number(number) => spell_number(mut s.made.text, number),
+        .Text(_) => return,
+    }
+    let source = s.file.source
+    let from = s.file.tokens[node.first.to_u64()].start.to_u64()
+    let to = s.file.tokens[node.end.to_u64() - 1].end.to_u64()
+    let text = s.made.text.view_of()[start..]
+    // A word can need a space where a quote or a parenthesis does not, and the result must fit the source.
+    let spaces: u64 = 0
+    if is_name_continue(text[0]) && !is_name_continue(source[from]) {
+        spaces += 1
+    }
+    if is_name_continue(text[text.len() - 1]) && !is_name_continue(source[to - 1]) {
+        spaces += 1
+    }
+    if text.len() >= kept_len(s, node) || text.len() + spaces > to - from {
+        s.made.text.truncate(start)
+        return
+    }
+    drop_code(s.file, mut s.edits, node.first, node.end)
+    respell(mut s, .Value, id, node.first, start)
+    s.made.folds += 1
+}
+
+/// How many bytes the tokens of `node` have now.
+priv fn kept_len(s: Shortener, node: Node) -> u64 {
+    let len: u64 = 0
+    for i in node.first.to_u64()..node.end.to_u64() {
+        let edit = s.edits[i]
+        if edit.dropped || s.file.tokens[i].kind is .Comment | .BlockComment {
+            continue
+        }
+        len += if edit.before == RESPELLED {
+            let rewrite = s.made.list[edit.name.bytes.to_u64()]
+            (rewrite.end - rewrite.start).to_u64()
+        } else {
+            (s.file.tokens[i].end - s.file.tokens[i].start).to_u64()
+        }
+    }
+    len
+}
+
+/// The child that an `and`, an `or` or an `if` expression always has the value of, if a literal says so.
+priv fn deciding_child(literals: Definer, node: Node) -> Option<u32> {
+    let tree = literals.file.tree
+    let children = children_of(tree, node)
+    let truth = is_truthy(constant_value(literals, tree.nodes[children[0].to_u64()])?)
+    if node.kind == .Binary {
+        return .Some(if truth == (operator_of(literals.file, node) == .ReservedAnd) { children[1] } else { children[0] })
+    }
+    if truth {
+        return .Some(children[1])
+    }
+    let other = tree.nodes[children[2].to_u64()]
+    if other.kind == .Else { .Some(children_of(tree, other)[0]) } else { .None }
+}
+
+priv fn has_several_values(s: Shortener, id: u32) -> bool {
+    hold_of(s.file, s.made, kept_part(s.file, s.edits, s.made, id)).form is .Call | .Vararg
+}
+
+priv fn take_child(mut s: Shortener, id: u32, node: Node, child: u32) {
+    let part = s.file.tree.nodes[child.to_u64()]
+    if changes_table_size(s.file, id, s.file.tree.nodes[kept_part(s.file, s.edits, s.made, child).to_u64()]) {
+        return
+    }
+    drop_code(s.file, mut s.edits, node.first, part.first)
+    drop_code(s.file, mut s.edits, part.end, node.end)
+    if part.kind == .Group {
+        // Other tokens are around it now.
+        drop_group(mut s, child, part)
+    }
+    s.made.list.push(Rewrite { kind: .Take, node: id, child })
+    s.made.folds += 1
+}
+
+priv fn decide_value(mut s: Shortener, id: u32, node: Node) {
+    if !is_constant_value(s, children_of(s.file.tree, node)[0]) || s.edits[node.first.to_u64()].dropped {
+        return
+    }
+    let .Some(child) = deciding_child(s.literals, node) else { return }
+    // Anything else could need parentheses.
+    if hold_of(s.file, s.made, kept_part(s.file, s.edits, s.made, child)).form is .Chain | .Literal {
+        take_child(mut s, id, node, child)
+    }
+}
+
+/// `if true then a() end` becomes `do a() end`, and what never runs goes.
+priv fn decide_statement(mut s: Shortener, id: u32, node: Node) {
+    let condition = child_at(s.file, node, 0)
+    if !is_constant_value(s, children_of(s.file.tree, node)[0]) || s.edits[node.first.to_u64()].dropped {
+        return
+    }
+    let .Some(value) = constant_value(s.literals, condition) else { return }
+    if node.kind == .While && is_truthy(value) {
+        return
+    }
+    s.made.list.push(Rewrite { kind: .Branch, node: id })
+    let body = child_at(s.file, node, 1)
+    if !is_truthy(value) {
+        if node.child_count == 2 {
+            drop_code(s.file, mut s.edits, node.first, node.end)
+            return
+        }
+        let next = child_at(s.file, node, 2)
+        if next.kind == .ElseIf {
+            drop_code(s.file, mut s.edits, node.first, next.first)
+            s.edits[next.first.to_u64()].name = ShortName { bytes: 2 << 24 | 'f' << 8 | 'i' }
+            return
+        }
+        body = last_child(s.file.tree, next)
+    }
+    drop_code(s.file, mut s.edits, node.first + 1, body.first)
+    drop_code(s.file, mut s.edits, body.end, node.end - 1)
+    s.edits[node.first.to_u64()].name = ShortName { bytes: 2 << 24 | 'o' << 8 | 'd' }
+}
+
+/// Keeps or adds a `;` only where the `(` of the next statement would call the end of the one before.
+priv fn separate_statements(file: ParsedFile, mut edits: Vec<TokenEdit>, block: Node) {
+    let before: Option<Node> = .None
+    // The `;` after it, or 0.
+    let semicolon: u64 = 0
+    for id in children_of(file.tree, block) {
+        let statement = file.tree.nodes[id.to_u64()]
+        let at = skip_comments(file.tokens, statement.end.to_u64())
+        let separated = file.tokens[at].kind == .Semicolon && !edits[at].dropped
+        if separated {
+            edits[at].dropped = true
+        }
+        let first = statement.first
+        if edits[first.to_u64()].dropped {
+            first = kept_from(file, edits, first)
+            if first >= statement.end {
+                continue
+            }
+        }
+        if file.tokens[first.to_u64()].kind == .LParen && before is .Some(last) && takes_call(file, edits, last) {
+            if semicolon != 0 {
+                edits[semicolon].dropped = false
+            } else if edits[token_before(file.tokens, statement.first).to_u64()].dropped {
+                edits[first.to_u64()].before = ';'
+            }
+        }
+        before = .Some(statement)
+        semicolon = if separated { at } else { 0 }
+    }
+}
+
+/// Whether a `(` after `statement` could call the end of it.
+priv fn takes_call(file: ParsedFile, edits: [TokenEdit], statement: Node) -> bool {
+    if statement.kind == .Local && find_child(file.tree, statement, .Values).is_none() {
+        return false
+    }
+    let last = token_before(file.tokens, statement.end)
+    while edits[last.to_u64()].dropped {
+        last = token_before(file.tokens, last)
+    }
+    !(file.tokens[last.to_u64()].kind is .ReservedEnd | .Number | .ReservedNil | .ReservedTrue | .ReservedFalse | .Dot3)
+}
