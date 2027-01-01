@@ -212,7 +212,7 @@ run_extension() {
 run_edits() { python3 tools/oracle.py "$release" "$edit" --seeds 100 --edits 25; }
 
 compare() {
-    local project name command status lines count=0 differ=0 old=$logs/old new=$logs/new format=''
+    local project name command status lines count=0 differ=0 old=$logs/old new=$logs/new format='' untimed='s/ in [0-9.]+m?s(,|$)/\1/'
     # One line for each problem makes the count of lines mean something.
     "$against" lint --help | grep -q -- --output-format && format=' --output-format concise'
     for project in "$projects"/*/; do
@@ -221,9 +221,9 @@ compare() {
         for command in "analyze$format" "lint$format" 'format --check'; do
             count=$((count + 1))
             # shellcheck disable=SC2086
-            (cd "$project" && "$against" $command; echo "exit status $?") > "$old" 2>&1
+            (cd "$project" && "$against" $command; echo "exit status $?") 2>&1 | sed -E "$untimed" > "$old"
             # shellcheck disable=SC2086
-            (cd "$project" && "$release" $command; echo "exit status $?") > "$new" 2>&1
+            (cd "$project" && "$release" $command; echo "exit status $?") 2>&1 | sed -E "$untimed" > "$new"
             status=$(tail -n 1 "$new")
             lines=$(diff "$old" "$new" | grep -c '^[<>]')
             [ "${status##* }" -le 2 ] && [ "$lines" = 0 ] && continue
