@@ -1,0 +1,212 @@
+namespace bundle
+
+priv const MAX_LOOKED_AT: u64 = 64
+
+/// Whether the code shows that the value is a text. `seen` has the locals, fields and functions that were looked at, as
+/// they can go in circles.
+priv fn gives_text(mut seen: Set<str>, document: project.Document, written: [bool], node: syntax.Node) -> bool {
+    let file = project.parsed_file(document)
+    let value = syntax.bare_value(file.tree, node)
+    match value.kind {
+        .String | .Interpolation => true,
+        .Binary => match syntax.operator_of(file, value) {
+            .Dot2 => true,
+            .ReservedOr => !roblox.gives_instance(document, written, syntax.first_child(file.tree, value))
+                && (gives_text(mut seen, document, written, syntax.first_child(file.tree, value))
+                    || gives_text(mut seen, document, written, syntax.last_child(file.tree, value))),
+            .ReservedAnd => gives_text(mut seen, document, written, syntax.last_child(file.tree, value)),
+            _ => false,
+        },
+        .IfExpr | .ElseIf => {
+            for i in 1..value.child_count {
+                if gives_text(mut seen, document, written, syntax.child_at(file, value, i)) { return true }
+            }
+            false
+        }
+        .Else => gives_text(mut seen, document, written, syntax.first_child(file.tree, value)),
+        .Name => {
+            let .Some(.Bound(id)) = project.target_at(document, value.first) else { return false }
+            is_new(mut seen, "${id.raw}") && local_gives_text(mut seen, document, written, id)
+        }
+        .Member | .Index => {
+            let owner = syntax.first_child(file.tree, value)
+            let key = project.static_key(file, syntax.last_child(file.tree, value), value.kind == .Member)
+            local_of(document, owner) is .Some(table) && field_gives_text(mut seen, document, written, table, key)
+        }
+        .Call => call_gives_text(mut seen, document, written, value),
+        _ => false,
+    }
+}
+
+priv fn is_new(mut seen: Set<str>, move name: str) -> bool { seen.len() < MAX_LOOKED_AT && seen.insert(move name) }
+
+priv fn local_of(document: project.Document, node: syntax.Node) -> Option<syntax.BindingId> {
+    let bare = syntax.bare_value(project.parsed_file(document).tree, node)
+    if bare.kind != .Name { return .None }
+    syntax.bound_target(project.target_at(document, bare.first)?)
+}
+
+priv fn local_gives_text(mut seen: Set<str>, document: project.Document, written: [bool], id: syntax.BindingId) -> bool {
+    let file = project.parsed_file(document)
+    let binding = document.resolution.bindings[id.raw.to_u64()]
+    if written[id.raw.to_u64()] {
+        for i in 0..file.tree.nodes.len() {
+            let node = file.tree.nodes[i]
+            if node.kind != .Assign { continue }
+            let (targets, values) = (syntax.first_child(file.tree, node), syntax.last_child(file.tree, node))
+            for at in 0..std.num.min(targets.child_count, values.child_count) {
+                if local_of(document, syntax.child_at(file, targets, at)) == .Some(id)
+                    && gives_text(mut seen, document, written, syntax.child_at(file, values, at)) { return true }
+            }
+        }
+    }
+    match binding.kind {
+        .Local => project.initializer(document, id) is .Some(value) && gives_text(mut seen, document, written, value),
+        .Parameter => is_typed_text(file, binding.token) || argument_gives_text(mut seen, document, written, binding.token),
+        .Loop => item_gives_text(mut seen, document, written, binding.token),
+        _ => false,
+    }
+}
+
+priv fn is_typed_text(file: syntax.ParsedFile, token: u32) -> bool {
+    let at = token.to_u64()
+    file.tokens[at + 1].kind == .Colon && syntax.name_text(file, token + 2) == b"string"
+        && !(file.tokens[at + 3].kind is .Pipe | .Ampersand)
+}
+
+/// Whether any call gives a text to the parameter at `token`.
+priv fn argument_gives_text(mut seen: Set<str>, document: project.Document, written: [bool], token: u32) -> bool {
+    let file = project.parsed_file(document)
+    let .Some((function, position)) = function_with(file, token) else { return false }
+    for i in 0..file.tree.nodes.len() {
+        let call = file.tree.nodes[i]
+        if call.kind != .Call { continue }
+        let arguments = syntax.last_child(file.tree, call)
+        if position < arguments.child_count && is_call_of(document, syntax.first_child(file.tree, call), function)
+            && gives_text(mut seen, document, written, syntax.child_at(file, arguments, position)) { return true }
+    }
+    false
+}
+
+/// The function that has a parameter at `token`, and which one that is.
+priv fn function_with(file: syntax.ParsedFile, token: u32) -> Option<(syntax.Node, u32)> {
+    for function in file.tree.nodes {
+        if !(function.kind is .LocalFunction | .Function | .FunctionExpr) || function.first > token || function.end <= token { continue }
+        let .Some(body) = syntax.find_child(file.tree, function, .FunctionBody) else { continue }
+        let .Some(parameters) = syntax.find_child(file.tree, body, .Parameters) else { continue }
+        for at in 0..parameters.child_count {
+            if syntax.child_at(file, parameters, at).first == token { return .Some((function, at)) }
+        }
+    }
+    .None
+}
+
+priv fn is_call_of(document: project.Document, callee: syntax.Node, function: syntax.Node) -> bool {
+    let file = project.parsed_file(document)
+    let called = syntax.bare_value(file.tree, callee)
+    if function.kind == .Function {
+        let named = syntax.declared_name(file.tree, function)
+        if !(called.kind is .Member | .Method) || !(named.kind is .Member | .Method) { return false }
+        let owner = local_of(document, syntax.first_child(file.tree, named))
+        return owner.is_some() && owner == local_of(document, syntax.first_child(file.tree, called))
+            && syntax.name_text(file, syntax.last_child(file.tree, named).first) == syntax.name_text(file, syntax.last_child(file.tree, called).first)
+    }
+    let .Some(id) = local_of(document, called) else { return false }
+    if function.kind == .LocalFunction {
+        return document.resolution.bindings[id.raw.to_u64()].token == syntax.declared_name(file.tree, function).first
+    }
+    project.initializer(document, id) is .Some(value) && syntax.bare_value(file.tree, value).first == function.first
+}
+
+priv fn call_gives_text(mut seen: Set<str>, document: project.Document, written: [bool], call: syntax.Node) -> bool {
+    let file = project.parsed_file(document)
+    let callee = syntax.bare_value(file.tree, syntax.first_child(file.tree, call))
+    if project.names_global(document, callee, b"tostring") { return true }
+    if callee.kind is .Member | .Method {
+        let owner = syntax.first_child(file.tree, callee)
+        let name = syntax.token_str(file, file.tokens[syntax.last_child(file.tree, callee).first.to_u64()])
+        if name is "format" | "gsub" | "sub" | "lower" | "upper" | "rep" | "reverse" {
+            if project.names_global(document, owner, b"string") || gives_text(mut seen, document, written, owner) { return true }
+        }
+        if name == "concat" && project.names_global(document, owner, b"table") { return true }
+    }
+    for i in 0..file.tree.nodes.len() {
+        let function = file.tree.nodes[i]
+        if function.kind is .LocalFunction | .Function | .FunctionExpr && is_call_of(document, callee, function) {
+            return returns_text(mut seen, document, written, function)
+        }
+    }
+    false
+}
+
+priv fn returns_text(mut seen: Set<str>, document: project.Document, written: [bool], function: syntax.Node) -> bool {
+    let file = project.parsed_file(document)
+    let .Some(body) = syntax.find_child(file.tree, function, .FunctionBody) else { return false }
+    if !is_new(mut seen, "function ${body.first}") { return false }
+    let pending: Vec<u32> = syntax.children_of(file.tree, body).to_vec()
+    while pending.try_pop() is .Some(at) {
+        let node = file.tree.nodes[at.to_u64()]
+        if node.kind == .FunctionBody { continue }
+        if node.kind == .Return && node.child_count == 1 {
+            let values = syntax.last_child(file.tree, node)
+            if values.child_count > 0 && gives_text(mut seen, document, written, syntax.first_child(file.tree, values)) { return true }
+        }
+        for child in syntax.children_of(file.tree, node) { pending.push(child) }
+    }
+    false
+}
+
+/// Whether the table in the local `id` gets a text as the field `key`, or as any if that is unknown.
+priv fn field_gives_text(mut seen: Set<str>, document: project.Document, written: [bool], id: syntax.BindingId, key: Option<str>) -> bool {
+    if !is_new(mut seen, if key is .Some(name) { "${id.raw}.$name" } else { "${id.raw}[]" }) { return false }
+    let file = project.parsed_file(document)
+    if project.initializer(document, id) is .Some(made) && has_text(mut seen, document, written, syntax.bare_value(file.tree, made), key) { return true }
+    for i in 0..file.tree.nodes.len() {
+        let node = file.tree.nodes[i]
+        if node.kind != .Assign { continue }
+        let (targets, values) = (syntax.first_child(file.tree, node), syntax.last_child(file.tree, node))
+        for at in 0..std.num.min(targets.child_count, values.child_count) {
+            let target = syntax.child_at(file, targets, at)
+            if !(target.kind is .Member | .Index) || local_of(document, syntax.first_child(file.tree, target)) != .Some(id) { continue }
+            let set = project.static_key(file, syntax.last_child(file.tree, target), target.kind == .Member)
+            if (key.is_none() || set == key) && gives_text(mut seen, document, written, syntax.child_at(file, values, at)) { return true }
+        }
+    }
+    false
+}
+
+priv fn has_text(mut seen: Set<str>, document: project.Document, written: [bool], table: syntax.Node, key: Option<str>) -> bool {
+    let file = project.parsed_file(document)
+    if table.kind != .Table { return false }
+    for id in syntax.children_of(file.tree, table) {
+        let field = file.tree.nodes[id.to_u64()]
+        if key.is_some() {
+            if field.child_count != 2 { continue }
+            let is_label = file.tokens[field.first.to_u64()].kind != .LBracket
+            if project.static_key(file, syntax.first_child(file.tree, field), is_label) != key { continue }
+        }
+        if gives_text(mut seen, document, written, syntax.last_child(file.tree, field)) { return true }
+    }
+    false
+}
+
+/// Whether the loop with a variable at `token` goes through a table with texts.
+priv fn item_gives_text(mut seen: Set<str>, document: project.Document, written: [bool], token: u32) -> bool {
+    let file = project.parsed_file(document)
+    for i in 0..file.tree.nodes.len() {
+        let node = file.tree.nodes[i]
+        if node.kind != .ForIn { continue }
+        let (.Some(names), .Some(values)) = (syntax.find_child(file.tree, node, .Bindings), syntax.find_child(file.tree, node, .Values)) else { continue }
+        if names.child_count < 2 || values.child_count != 1 || syntax.child_at(file, names, 1).first != token { continue }
+        let list = syntax.bare_value(file.tree, syntax.first_child(file.tree, values))
+        if list.kind == .Call {
+            let callee = syntax.bare_value(file.tree, syntax.first_child(file.tree, list))
+            let arguments = syntax.last_child(file.tree, list)
+            if !(project.names_global(document, callee, b"ipairs") || project.names_global(document, callee, b"pairs")) || arguments.child_count == 0 { return false }
+            list = syntax.bare_value(file.tree, syntax.first_child(file.tree, arguments))
+        }
+        if local_of(document, list) is .Some(id) { return field_gives_text(mut seen, document, written, id, .None) }
+        return has_text(mut seen, document, written, list, .None)
+    }
+    false
+}
