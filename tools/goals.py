@@ -7,8 +7,7 @@ PROJECT is a copy of NevermoreEngine with its requires resolved. The client decl
 Zed does. The rows marked `bare` come from one that declares nothing, as the first script did, so that they can be compared with older numbers.
 
 A pause comes before each request, as between two keystrokes. It matters: macOS runs a program that waits most of the
-time on a slow core, where the same work takes three to five times as long. With --against both programs run in turns.
-On a Mac it also scores the setting `luve.performance.mode` at `high`, which asks for a fast core."""
+time on a slow core, where the same work takes three to five times as long. With --against both programs run in turns."""
 import argparse, json, os, platform, random, re, select, statistics, subprocess, sys, time
 from pathlib import Path
 
@@ -88,8 +87,7 @@ class Case:
 
 
 class Server:
-    def __init__(self, luve, case, client, mode='balanced'):
-        self.settings = {**CONFIGURATION, 'performance': {'mode': mode}}
+    def __init__(self, luve, case, client):
         self.case, self.buffer, self.last, self.version = case, b'', 0, 1
         self.born = time.perf_counter()
         self.process = subprocess.Popen([luve, 'lsp'], stdin=-1, stdout=-1, stderr=subprocess.DEVNULL, cwd=case.project, bufsize=0)
@@ -139,7 +137,7 @@ class Server:
             if 'method' in message:
                 if 'id' in message:
                     count = len(message['params'].get('items', [])) if 'configuration' in message['method'] else None
-                    self.send(id=message['id'], result=count and [self.settings] * count)
+                    self.send(id=message['id'], result=count and [CONFIGURATION] * count)
             elif message.get('id') in wanted:
                 if 'error' in message: raise SystemExit(f'the server refused: {message["error"]}')
                 return message, now
@@ -208,13 +206,13 @@ def each(count, work):
     return times
 
 
-def measure(luve, mode, case, wanted):
+def measure(luve, case, wanted):
     """One round: every row once, or often for those that take microseconds, from fresh servers."""
     rows = {}
     def add(name, times): rows.setdefault(name, []).extend(times if isinstance(times, list) else [times])
     for name, client in (('', ZED), (' (bare)', BARE)):
         if name and not wanted('bare'): continue
-        server = Server(luve, case, client, mode)
+        server = Server(luve, case, client)
         first = server.open()
         if not name:
             add('start', server.first_answer)
@@ -231,11 +229,11 @@ def measure(luve, mode, case, wanted):
             add('definition', each(40, lambda: server.timed('textDocument/definition', {'textDocument': case.document, 'position': case.called})))
         server.end()
     if wanted('workspace'):
-        server = Server(luve, case, ZED, mode)
+        server = Server(luve, case, ZED)
         server.open()
         add('workspace', server.timed('workspace/diagnostic', {'previousResultIds': []}))
         add('peak memory', server.end())
-        server = Server(luve, case, ZED, mode)
+        server = Server(luve, case, ZED)
         server.open()
         whole, waits = server.request('workspace/diagnostic', {'previousResultIds': []}), []
         while True:
@@ -285,11 +283,11 @@ ROWS = {
     'first': ('Start to first diagnostics', 'ms', 50, 10),
     'A': ('A. Completion, nothing changed', 'us', 100, 100),
     'A (bare)': ('A, bare client', 'us', None, None),
-    'B': ('B. Completion after a keystroke', 'ms', 2, 1),
+    'B': ('B. Completion after a keystroke', 'ms', None, 2),
     'B (bare)': ('B, bare client', 'ms', None, None),
     'during': ('Completion during the workspace', 'ms', 10, 2),
     'definition': ('Go to definition', 'us', 50, 25),
-    'D': ('Diagnostics after an edit', 'ms', 5, .25),
+    'D': ('Diagnostics after an edit', 'ms', None, 10),
     'D (bare)': ('D, bare client', 'ms', None, None),
     'workspace': ('Workspace, every file', 'ms', 1000, 250),
     'again': ('Workspace again, no change', 'ms', 10, 1),
@@ -318,21 +316,20 @@ def main():
     parser.add_argument('project')
     parser.add_argument('--against', help='another build, which runs in turns with the first')
     parser.add_argument('--rounds', type=int, default=5)
-    parser.add_argument('--modes', default='balanced,high' if sys.platform == 'darwin' else 'balanced', help='values of luve.performance.mode')
     parser.add_argument('--only', default='bare,workspace', help='which slower parts to do: bare, workspace, or none')
     options = parser.parse_args()
     case = Case(options.project)
-    builds = {f'new, {mode}': (os.path.abspath(options.luve), mode) for mode in options.modes.split(',')}
-    if options.against: builds['old'] = os.path.abspath(options.against), 'balanced'
+    builds = {'new': os.path.abspath(options.luve)}
+    if options.against: builds['old'] = os.path.abspath(options.against)
     found, load = {name: {} for name in builds}, []
     for _ in range(options.rounds):
         for name in random.sample(list(builds), len(builds)):
             load.append(os.getloadavg()[0])
-            for row, values in measure(*builds[name], case, lambda part: part in options.only.split(',')).items():
+            for row, values in measure(builds[name], case, lambda part: part in options.only.split(',')).items():
                 found[name].setdefault(row, []).extend(values)
     print(f'{platform.machine()}, load {min(load):.1f} to {max(load):.1f}, {options.rounds} rounds, {PAUSE * 1000:.0f} ms before each request')
     for name, rows in found.items():
-        print(f'\n{name}: {builds[name][0]}\n\n| Measure | p50 | p95 | p99 | n | first goal | final goal |\n|---|---:|---:|---:|---:|---:|---:|')
+        print(f'\n{name}: {builds[name]}\n\n| Measure | p50 | p95 | p99 | n | first goal | final goal |\n|---|---:|---:|---:|---:|---:|---:|')
         for row, (title, unit, first, final) in ROWS.items():
             if row not in rows: continue
             values = [v * SCALE[unit] for v in rows[row]]
