@@ -5,16 +5,16 @@ set -u
 usage() {
     cat <<'END'
 Runs every check that must pass before a change lands: check, lint, all tests, those of the tools, both builds,
-tools/gate, tools/depth.py, the 20,000 programs of tools/fuzz.py for today, and the VS Code extension. CI runs
+tools/gate, tools/depth.py, luve.schema.json, the 20,000 programs of tools/fuzz.py for today, and the VS Code extension. CI runs
 this script too, so only what depends on the host can fail there alone. Prints one line for each, and more only
 for what fails.
 
 Usage: tools/check.sh [--only STEPS] [--release BINARY] [--out DIR] [--edit PROJECT]
                       [--against BINARY --projects DIR [--accept CODE]]
 
-  --only STEPS      Only run these of: check lint tests tools dev release gate depth fuzz extension. CI divides the
-                    tests into tests-editor, tests-editor-rest, tests-cli and tests-core. gate and what follows it need
-                    'release' as well, or --release
+  --only STEPS      Only run these of: check lint tests tools dev release schema gate depth fuzz extension. CI divides
+                    the tests into tests-editor, tests-editor-rest, tests-cli and tests-core. schema and what follows it
+                    need 'release' as well, or --release
   --release BINARY  Check this release build, and do not make one
   --out DIR         Keep the builds 'luve-dev' and 'luve-release', and the output of each step, in DIR
   --edit PROJECT    Also edit this project with tools/oracle.py, and compare what the language server answers
@@ -32,7 +32,7 @@ END
 
 stop() { echo "check.sh: $1" >&2; exit 2; }
 
-only='check lint tests tools dev release gate depth fuzz extension' release='' out='' edit='' against='' projects='' accept=''
+only='check lint tests tools dev release schema gate depth fuzz extension' release='' out='' edit='' against='' projects='' accept=''
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) usage; exit 0 ;;
@@ -59,11 +59,11 @@ done
 wants() { case " $only " in *" $1 "*) ;; *) return 1 ;; esac; }
 for name in $only; do
     case $name in
-        check | lint | tests | tests-editor | tests-editor-rest | tests-cli | tests-core | tools | dev | release | gate | depth | fuzz | extension) ;;
+        check | lint | tests | tests-editor | tests-editor-rest | tests-cli | tests-core | tools | dev | release | schema | gate | depth | fuzz | extension) ;;
         *) stop "no step '$name', see --help" ;;
     esac
 done
-for name in gate depth fuzz extension; do
+for name in schema gate depth fuzz extension; do
     wants "$name" && [ -z "$release" ] && ! wants release && stop "$name needs the step release, or --release"
 done
 [ -n "$edit$against" ] && [ -z "$release" ] && ! wants release && stop '--edit and --against need the step release, or --release'
@@ -171,6 +171,12 @@ build_release() {
     BLOOD_NO_RELR=1 BLOOD_CPU=$cpu blood build luve.main --release --lto full -o "$release" && "$release" --version
 }
 
+run_schema() {
+    "$release" schema | diff luve.schema.json - && echo 'luve.schema.json is up to date' && return
+    echo 'luve.schema.json is out of date. Renew it with a new build: path/to/luve schema > luve.schema.json'
+    return 1
+}
+
 run_gate() {
     (cd tools/gate && blood run -- check "$release") && echo 'parity and names hold'
 }
@@ -217,6 +223,7 @@ use_release() {
         echo 'skip  what needs the release build'
         return
     fi
+    if wants schema; then step schema run_schema & fi
     if wants gate; then step gate run_gate & fi
     if wants depth; then step depth run_depth & fi
     if wants extension; then step extension run_extension & fi

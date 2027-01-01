@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -88,4 +89,15 @@ test("the server obeys each setting, and has the defaults that VS Code shows", {
       }
     });
   }
+});
+
+// VS Code only downloads a schema that is trusted, and one that an extension names is. The pattern fits no file, so that
+// settings without a link get the schema of the program.
+test("VS Code trusts the schema that luve init links to", { skip: !LUVE && "LUVE names no program" }, (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "luve-init-"));
+  t.after(() => rmSync(folder, { recursive: true }));
+  execFileSync(LUVE!, ["init"], { cwd: folder });
+  const link = /"\$schema": "(.*)"/.exec(readFileSync(join(folder, "luve.jsonc"), "utf8"))?.[1];
+  const named = manifest.contributes.jsonValidation.find((it: { url: string }) => it.url === link);
+  assert.equal(named?.fileMatch, "!luve.jsonc", `package.json has no jsonValidation for ${link}`);
 });
