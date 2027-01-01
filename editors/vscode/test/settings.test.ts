@@ -12,7 +12,8 @@ interface Setting {
 }
 
 const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-const { "luve.path": _, ...settings }: Record<string, Setting> = manifest.contributes.configuration.properties;
+// These two change no answer.
+const { "luve.path": _path, "luve.performance.mode": _mode, ...settings }: Record<string, Setting> = manifest.contributes.configuration.properties;
 
 const SOURCE = `local Module = require("./Module")
 local part = Instance.new("Part")

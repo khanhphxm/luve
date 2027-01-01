@@ -1,0 +1,93 @@
+namespace editor
+
+/// How macOS learns that somebody waits for the work of this thread.
+pub shareable extern service MacTurns {
+    @target(os: "macos") fn load(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "macos") fn find(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "macos") @indirect fn create(found: u64, name: std.ffi.CStr, clock: u32, attributes: u64) -> u64
+    @target(os: "macos") fn allocate(count: u64, size: u64) -> u64 = "calloc"
+    @target(os: "macos") fn join(interval: u64, token: u64) -> i32 = "os_workgroup_join"
+    @target(os: "macos") fn leave(interval: u64, token: u64) = "os_workgroup_leave"
+    @target(os: "macos") fn release(interval: u64) = "os_release"
+    @target(os: "macos") fn free(token: u64) = "free"
+    @target(os: "macos") fn start(interval: u64, from: u64, deadline: u64, data: u64) -> i32 = "os_workgroup_interval_start"
+    @target(os: "macos") fn finish(interval: u64, data: u64) -> i32 = "os_workgroup_interval_finish"
+    @target(os: "macos") fn now() -> u64 = "mach_absolute_time"
+}
+
+/// `RTLD_LAZY | RTLD_LOCAL`.
+priv const LOAD_FLAGS: i32 = 5
+/// `OS_CLOCK_MACH_ABSOLUTE_TIME`.
+priv const MACH_CLOCK: u32 = 32
+/// More than an `os_workgroup_join_token_s` takes.
+priv const TOKEN_BYTES: u64 = 64
+/// In ticks of that clock, which are 42 ns on Apple silicon and 1 ns on Intel. It only has to pass soon.
+priv const DEADLINE_TICKS: u64 = 24_000
+
+/// A wish for a fast core. macOS runs a program that mostly waits on a slow core at a low clock, where a request takes
+/// three to five times as long, and no quality of service, real-time policy or task role changes that. A work interval
+/// that is past its deadline does, but only one that AudioToolbox makes: those of the system library alone change nothing.
+@derive(Copy)
+priv struct FastCore {
+    asked: bool = false,
+    /// The `os_workgroup_interval_t` that the thread has joined, or 0.
+    interval: u64 = 0,
+    /// The `os_workgroup_join_token_s` for that, or 0.
+    token: u64 = 0,
+    running: bool = false,
+}
+
+/// Work begins that somebody waits for. Does nothing before `prepare_core`. Has to come from the same thread each time.
+priv fn begin_turn(mut core: FastCore) needs { MacTurns } {
+    if std.os.target() is .MacOs {
+        if core.interval == 0 || core.running { return }
+        let now = MacTurns.now()
+        core.running = MacTurns.start(core.interval, now, now + DEADLINE_TICKS, 0) == 0
+    }
+}
+
+priv fn end_turn(mut core: FastCore) needs { MacTurns } {
+    if !core.running { return }
+    core.running = false
+    if std.os.target() is .MacOs {
+        // Without an interval nothing starts again until the mode changes.
+        if MacTurns.finish(core.interval, 0) != 0 {
+            give_back_core(mut core)
+            core.asked = true
+        }
+    }
+}
+
+/// Gives back what `prepare_core` took, after `end_turn`. Only the library stays, as macOS does not unload it. Has to come from the same thread.
+priv fn give_back_core(mut core: FastCore) needs { MacTurns } {
+    if !core.asked { return }
+    if std.os.target() is .MacOs {
+        if core.interval != 0 {
+            MacTurns.leave(core.interval, core.token)
+            MacTurns.release(core.interval)
+            MacTurns.free(core.token)
+        }
+    }
+    core = FastCore {}
+}
+
+/// Takes some milliseconds the first time. Leaves `interval` at 0 if the system refuses.
+priv fn prepare_core(mut core: FastCore) needs { MacTurns } {
+    core.asked = true
+    if std.os.target() is .MacOs {
+        let library = MacTurns.load(c"/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", LOAD_FLAGS)
+        if library == 0 { return }
+        let create = MacTurns.find(library, c"AudioWorkIntervalCreate")
+        if create == 0 { return }
+        let interval = MacTurns.create(create, c"luve", MACH_CLOCK, 0)
+        if interval == 0 { return }
+        let token = MacTurns.allocate(1, TOKEN_BYTES)
+        if token != 0 && MacTurns.join(interval, token) == 0 {
+            core.interval = interval
+            core.token = token
+            return
+        }
+        MacTurns.free(token)
+        MacTurns.release(interval)
+    }
+}
