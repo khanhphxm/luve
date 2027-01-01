@@ -55,24 +55,28 @@ echo 'eval "$(luve completions bash)"' >> ~/.bashrc
 
 ## Editors
 
-**VS Code**
-
-```sh
-cd editors/vscode
-npm ci
-npm run package
-code --install-extension luve-0.1.0.vsix
-```
-
-**Zed**: install the Luau extension and [Rust](https://rustup.rs), then run `zed: install dev extension` and pick `editors/zed`. Then add this to your Zed settings, or you'll see every problem twice, once from `luau-lsp`:
+**VS Code**: install [Luau Language Server](https://marketplace.visualstudio.com/items?itemName=JohnnyMorganz.luau-lsp), then add this to your settings:
 
 ```json
-"languages": {
-  "Luau": { "language_servers": ["luve", "!luau-lsp"] }
+"luau-lsp.server.path": "/path/to/luve",
+"luau-lsp.sourcemap.autogenerate": false,
+"luau-lsp.fflags.sync": false,
+"json.schemaDownload.trustedDomains": { "https://raw.githubusercontent.com/khanhphxm/luve/": true }
+```
+
+The second and third line turn off what luve doesn't need: Rojo writing a `sourcemap.json`, and a download at every start. The last one is for completion in `luve.jsonc`.
+
+**Zed**: install the Luau extension, then add this to your settings:
+
+```json
+"lsp": {
+  "luau-lsp": {
+    "binary": { "path": "/path/to/luve", "arguments": ["lsp"] }
+  }
 }
 ```
 
-**Anything else**: use `luve lsp` as the language server.
+**Any other editor**: run `luve lsp` as the language server.
 
 ## Not there yet
 
