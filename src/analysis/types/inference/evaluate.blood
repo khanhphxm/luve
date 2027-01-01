@@ -65,7 +65,12 @@ priv fn flow_expression(mut facts: Inference, document: project.Document, node: 
 
 // Expressions nest up to `MAX_DEPTH`, and each level keeps the frames of the functions that evaluate
 // it. The native development backend copies `facts.types` or `facts.types.store` into the frame that
-// lends it to a call, which is 3 KB or 1.5 KB. So those functions lend all of `facts` instead, as to these.
+// lends it to a call, which is 5 KB or 3 KB. So those functions lend all of `facts` instead, as to these.
+// `tools/depth.py` measures it.
+
+priv fn takes_anything(facts: Inference, callee: TypeId) -> bool {
+    is_any(facts.types.store, callee)
+}
 
 priv fn type_or_unavailable(mut facts: Inference, ty: Option<TypeId>) -> TypeId {
     ty ?? unavailable_type(mut facts.types.store)
@@ -262,12 +267,11 @@ priv fn flow_deferred_call(
 priv fn flow_known_call(
     mut facts: Inference, document: project.Document, node: syntax.Node, fn_type: TypeId, fn_id: TypeId, receiver: Option<TypeId>,
 ) -> Option<PackId> {
-    let target = syntax.first_child(document.tree, node)
     let arguments = syntax.last_child(document.tree, node)
     let .Some(index) = called_signature(facts, fn_id) else {
         unsupported_parameter(mut facts, fn_id)
         visit_arguments(mut facts, document, node, fn_type, receiver)
-        return if is_any(facts.types.store, fn_id) { .Some(any_results(mut facts.types.store, fn_id)) } else { .None }
+        return if takes_anything(facts, fn_id) { .Some(any_results(mut facts.types.store, fn_id)) } else { .None }
     }
     let params = facts.types.store.functions[index].parameters
     let returns = facts.types.store.functions[index].returns
@@ -283,6 +287,28 @@ priv fn flow_known_call(
         }
         argument_list(mut facts, document, arguments, receiver)
     }
+    flow_invocation(mut facts, document, node, fn_type, CalledFunction { id: fn_id, index, returns, special, generic }, receiver, move args)
+}
+
+/// What a call goes by, as it was before its arguments were evaluated.
+@derive(Copy)
+priv struct CalledFunction {
+    id: TypeId,
+    index: u64,
+    returns: PackId,
+    /// Whether the result is more than what the signature says.
+    special: bool,
+    generic: bool,
+}
+
+/// For a call whose arguments have types.
+priv fn flow_invocation(
+    mut facts: Inference, document: project.Document, node: syntax.Node, fn_type: TypeId, called: CalledFunction, receiver: Option<TypeId>,
+    move args: TypePack,
+) -> Option<PackId> {
+    let CalledFunction { id, index, returns, special, generic } = called
+    let target = syntax.first_child(document.tree, node)
+    let arguments = syntax.last_child(document.tree, node)
     if special && facts.types.store.functions[index].builtin == .Pcall
         && protected_parameter(mut facts, document, args) is .Some(pack)
     {
@@ -308,7 +334,7 @@ priv fn flow_known_call(
         {
             return .Some(add_pack(mut facts.types.store, move pack))
         }
-        let pack = pending_invocation(mut facts, fn_id, move args, node.first, site)
+        let pack = pending_invocation(mut facts, id, move args, node.first, site)
         if kind == .Freeze && target.kind == .Member && arguments.child_count == 1 {
             freeze_argument(mut facts, document, syntax.first_child(document.tree, arguments), pack)
         }
@@ -345,48 +371,7 @@ priv fn flow_statement(mut facts: Inference, document: project.Document, node: s
         .Local => flow_local(mut facts, document, node),
         .Assign | .CompoundAssign => flow_assignment(mut facts, document, node),
         .LocalFunction | .Function | .TypeFunction => {
-            if node.kind == .Function {
-                let body = syntax.last_child(tree, node)
-                if syntax.find_child(tree, body, .Block) is .Some(block) {
-                    resolve_typeofs(mut facts, document, body.first, block.first)
-                }
-                let target = syntax.declared_name(tree, node)
-                if target.kind == .Name {
-                    let signature = body_signature(facts, document, node)
-                    assign_binding(mut facts, document, target.first, signature, .Function)
-                } else if target.kind is .Member | .Method {
-                    let (owner, member) = flow_member(mut facts, document, target)
-                    let last = facts.accesses.len()
-                    if last > 0 && facts.accesses[last - 1].node.first == target.first && facts.accesses[last - 1].node.end == target.end {
-                        facts.accesses[last - 1].write = true
-                    }
-                    let body = last_child_index(tree, node)
-                    let name = syntax.last_child(tree, target)
-                    if target.kind == .Method && owner is .Some(ty) && name.kind == .Name && constructed_receiver(facts, ty) {
-                        record_method_owner(mut facts, document, body, ty)
-                        infer_receiver(mut facts, document, target, body)
-                    } else {
-                        context_method(mut facts, document, target, body, member)
-                    }
-                    let signature = body_signature(facts, document, node)
-                    if owner is .Some(ty) && name.kind == .Name && (awaiting_write(facts, ty) || awaits_type(facts, ty)) {
-                        record_write(mut facts, document, ty, .Name(name.first), name.first, signature)
-                    } else if member is .Some(expected) && facts.types.mode == .Strict && signature is .Some(own) && owner is .Some(ty) {
-                        let given = own
-                        if target.kind == .Method {
-                            // `self` takes the first parameter of the member, as in `context_method`.
-                            let contract = opened_context(mut facts, document, expected)
-                            let first: Option<TypeId> = if signature_of(facts.types.store, contract) is .Some(i) {
-                                expected_item(facts.types.store, facts.types.store.functions[i].parameters, 0)
-                            } else { .None }
-                            given = with_receiver(mut facts.types.store, own, first ?? ty)
-                        }
-                        require_type(mut facts, document, target, .Some(given), expected, .None)
-                    }
-                } else {
-                    let _ = flow_expression(mut facts, document, target)
-                }
-            }
+            if node.kind == .Function { flow_function_name(mut facts, document, node) }
             flow_function(mut facts, document, last_child_index(tree, node))
         }
         .Return => {
@@ -409,4 +394,49 @@ priv fn flow_statement(mut facts: Inference, document: project.Document, node: s
         _ => {},
     }
     .Next
+}
+
+/// Gives what the name of a `function` statement stands for the type of its function.
+priv fn flow_function_name(mut facts: Inference, document: project.Document, node: syntax.Node) {
+    let tree = document.tree
+    let body = syntax.last_child(tree, node)
+    if syntax.find_child(tree, body, .Block) is .Some(block) {
+        resolve_typeofs(mut facts, document, body.first, block.first)
+    }
+    let target = syntax.declared_name(tree, node)
+    if target.kind == .Name {
+        let signature = body_signature(facts, document, node)
+        assign_binding(mut facts, document, target.first, signature, .Function)
+    } else if target.kind is .Member | .Method {
+        let (owner, member) = flow_member(mut facts, document, target)
+        let last = facts.accesses.len()
+        if last > 0 && facts.accesses[last - 1].node.first == target.first && facts.accesses[last - 1].node.end == target.end {
+            facts.accesses[last - 1].write = true
+        }
+        let body = last_child_index(tree, node)
+        let name = syntax.last_child(tree, target)
+        if target.kind == .Method && owner is .Some(ty) && name.kind == .Name && constructed_receiver(facts, ty) {
+            record_method_owner(mut facts, document, body, ty)
+            infer_receiver(mut facts, document, target, body)
+        } else {
+            context_method(mut facts, document, target, body, member)
+        }
+        let signature = body_signature(facts, document, node)
+        if owner is .Some(ty) && name.kind == .Name && (awaiting_write(facts, ty) || awaits_type(facts, ty)) {
+            record_write(mut facts, document, ty, .Name(name.first), name.first, signature)
+        } else if member is .Some(expected) && facts.types.mode == .Strict && signature is .Some(own) && owner is .Some(ty) {
+            let given = own
+            if target.kind == .Method {
+                // `self` takes the first parameter of the member, as in `context_method`.
+                let contract = opened_context(mut facts, document, expected)
+                let first: Option<TypeId> = if signature_of(facts.types.store, contract) is .Some(i) {
+                    expected_item(facts.types.store, facts.types.store.functions[i].parameters, 0)
+                } else { .None }
+                given = with_receiver(mut facts.types.store, own, first ?? ty)
+            }
+            require_type(mut facts, document, target, .Some(given), expected, .None)
+        }
+    } else {
+        let _ = flow_expression(mut facts, document, target)
+    }
 }

@@ -4,8 +4,8 @@ set -u
 
 usage() {
     cat <<'END'
-Runs every check that must pass before a change lands: check, lint, all tests, both builds, tools/gate and
-300 programs of tools/fuzz.py. Prints one line for each, and more only for what fails.
+Runs every check that must pass before a change lands: check, lint, all tests, both builds, tools/gate,
+tools/depth.py and 300 programs of tools/fuzz.py. Prints one line for each, and more only for what fails.
 
 Usage: tools/check.sh [--out DIR] [--edit PROJECT] [--against BINARY --projects DIR [--accept CODE]]
 
@@ -114,6 +114,7 @@ run_gate() {
     (cd tools/gate && blood run -- check "$builds/luve-release") && echo 'parity and names hold'
 }
 
+run_depth() { python3 tools/depth.py "$builds/luve-release"; }
 run_fuzz() { python3 tools/fuzz.py --count 300 "$builds/luve-release"; }
 
 run_edits() { python3 tools/oracle.py "$builds/luve-release" "$edit" --seeds 100 --edits 25; }
@@ -148,11 +149,12 @@ compare_answers() { python3 tools/answers.py "$against" "$builds/luve-release" "
 
 use_release() {
     if ! step release build_release; then
-        echo 'skip  gate, fuzz, edits, compare and answers, which need the release build'
+        echo 'skip  gate, fuzz, depth, edits, compare and answers, which need the release build'
         return
     fi
     step gate run_gate &
     step fuzz run_fuzz &
+    step depth run_depth &
     [ -z "$edit" ] || step edits run_edits &
     [ -z "$against" ] || step compare compare &
     [ -z "$against" ] || step answers compare_answers &

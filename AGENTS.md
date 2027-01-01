@@ -52,6 +52,11 @@ Checks beyond the tests. Each takes a `luve` you built, and explains itself with
   ```sh
   python3 tools/fuzz.py path/to/luve
   ```
+- After changing a function that calls itself for what is nested, run every command on programs as deep as the
+  parser accepts. Give it a development build as well, whose frames are larger:
+  ```sh
+  python3 tools/depth.py path/to/luve
+  ```
 - After changing how a `require` resolves or what the language server answers before files move, move files at
   random in the projects that `tools/corpora.py` builds:
   ```sh
