@@ -83,24 +83,15 @@ priv struct LocalFacts {
 @derive(Copy)
 priv struct RegroupScope {
     first: u32,
-    /// Where its part of `Regrouper.blockers` starts.
-    blockers: u64,
+    /// Its `FunctionBody`, or the root of the tree.
+    body: u32,
+    /// Where its part of `Regrouper.blockers` starts, or `NONE` as long as no one asked for it.
+    blockers: u32 = NONE,
     /// Luau may copy it to where it is called, and goes by how much is in it.
     inlinable: bool,
     /// The outermost `for i = ` loop around the node, which Luau may unroll.
     loop_first: u32 = 0,
     loop_end: u32 = 0,
-    /// The innermost `local` around it.
-    local_first: u32 = 0,
-    local_end: u32 = 0,
-}
-
-/// A `local` and the statement after it, in a block that ends before the token `end`.
-@derive(Copy)
-priv struct LocalNext {
-    local: u32,
-    next: u32,
-    end: u32,
 }
 
 priv struct Regrouper {
@@ -114,29 +105,24 @@ priv struct Regrouper {
     facts: Vec<LocalFacts>,
     scopes: Vec<RegroupScope>,
     /// By function, where something starts that depends on which registers are free: a `local` with a call in its
-    /// value, a loop, and the call of a known function.
+    /// value, a loop, and the call of a known function. From the last on.
     blockers: Vec<u32>,
-    neighbors: Vec<LocalNext>,
     changes: Vec<Regrouping>,
 }
-
-/// The kinds of nodes that `regroup_code` looks at, one bit each.
-priv const REGROUPED_NODES: u64 = kind_bits([.FunctionBody, .Block, .Local, .LocalFunction, .For, .ForIn, .Call, .If])
 
 /// The most guards of one block that become an `if` around the rest, which are as deep in each other.
 priv const MAX_GUARDS: u64 = 16
 
-/// Shortens what several statements do together, in what `edits` and `made` leave. `kept` are the parts that stay
-/// as they are.
+/// Shortens what several statements do together, in what `edits` and `made` leave. `nodes` are the blocks, functions,
+/// declarations, loops and conditions of the file. `kept` are the parts that stay as they are.
 ///
 /// Nothing runs in another order, and no function gets more instructions. Luau gives the register of a local that
 /// is no longer used to a later one, and then can need a `MOVE` for the result of a call. So a local stays if
 /// that could happen differently without it.
-priv fn regroup_code(file: ParsedFile, resolution: Resolution, kept: [ByteSpan], mut edits: Vec<TokenEdit>, made: Rewrites) -> Regrouped {
+priv fn regroup_code(file: ParsedFile, resolution: Resolution, nodes: [u32], kept: [ByteSpan], mut edits: Vec<TokenEdit>, made: Rewrites) -> Regrouped {
     if file.tree.mode == .Definition || !resolution.errors.is_empty() {
         return nothing_regrouped(file)
     }
-    let nodes = nodes_with(file.tree, REGROUPED_NODES)
     let declared = declared_locals(resolution)
     let facts = local_facts(file, resolution, edits, declared, nodes)
     let changes = place_literals(file, resolution, kept, mut edits, made, declared, facts, nodes)
@@ -157,9 +143,8 @@ priv fn find_regroupings(
 ) -> Vec<Regrouping> {
     let f = Regrouper {
         file, resolution, edits, made, kept, declared, facts,
-        scopes: [RegroupScope { first: 0, blockers: 0, inlinable: false }],
+        scopes: [RegroupScope { first: 0, body: file.tree.root, inlinable: false }],
         blockers: [],
-        neighbors: [],
         changes: [],
     }
     // From the end of the file to its start, each node before what is in it.
@@ -167,32 +152,18 @@ priv fn find_regroupings(
         let id = nodes[nodes.len() - back]
         let node = file.tree.nodes[id.to_u64()]
         while node.first < f.scopes[f.scopes.len() - 1].first {
-            f.blockers.truncate(f.scopes[f.scopes.len() - 1].blockers)
+            let known = f.scopes[f.scopes.len() - 1].blockers
+            if known != NONE { f.blockers.truncate(known.to_u64()) }
             f.scopes.truncate(f.scopes.len() - 1)
         }
         let top = f.scopes.len() - 1
         match node.kind {
-            .FunctionBody => f.scopes.push(RegroupScope { first: node.first, blockers: f.blockers.len(), inlinable: is_inlinable(file.tree, id) }),
+            .FunctionBody => f.scopes.push(RegroupScope { first: node.first, body: id, inlinable: is_inlinable(file.tree, id) }),
             .Block => visit_block(mut f, file, id, node),
-            .Local => {
-                visit_local(mut f, file, id, node)
-                f.scopes[top].local_first = node.first
-                f.scopes[top].local_end = node.end
-            }
-            .For | .ForIn => {
-                f.blockers.push(node.first)
-                if node.kind == .For && (node.first >= f.scopes[top].loop_end || node.end <= f.scopes[top].loop_first) {
-                    f.scopes[top].loop_first = node.first
-                    f.scopes[top].loop_end = node.end
-                }
-            }
-            .Call => {
-                if node.first >= f.scopes[top].local_first && node.first < f.scopes[top].local_end {
-                    f.blockers.push(f.scopes[top].local_first)
-                }
-                if calls_known_function(f, node) {
-                    f.blockers.push(node.first)
-                }
+            .Local => visit_local(mut f, file, id, node),
+            .For if node.first >= f.scopes[top].loop_end || node.end <= f.scopes[top].loop_first => {
+                f.scopes[top].loop_first = node.first
+                f.scopes[top].loop_end = node.end
             }
             .If => visit_if(mut f, file, id, node),
             _ => {}
@@ -310,18 +281,6 @@ priv fn is_movable(f: Regrouper, first: u32, end: u32) -> bool {
 
 priv fn visit_block(mut f: Regrouper, file: ParsedFile, id: u32, node: Node) {
     let tree = file.tree
-    let local: Option<u32> = .None
-    for i in 0..node.child_count {
-        let next = children_of(tree, node)[i.to_u64()]
-        let statement = tree.nodes[next.to_u64()]
-        if left_from(f, statement.first) >= statement.end {
-            continue
-        }
-        if local is .Some(before) {
-            f.neighbors.push(LocalNext { local: before, next, end: node.end })
-        }
-        local = if statement.kind == .Local { .Some(next) } else { .None }
-    }
     if id == tree.root {
         return
     }
@@ -495,13 +454,7 @@ priv fn is_global_path(file: ParsedFile, resolution: Resolution, node: Node) -> 
 }
 
 priv fn visit_local(mut f: Regrouper, file: ParsedFile, id: u32, node: Node) {
-    while f.neighbors.len() > 0 && f.neighbors[f.neighbors.len() - 1].local > id {
-        f.neighbors.truncate(f.neighbors.len() - 1)
-    }
-    if f.neighbors.is_empty() || f.neighbors[f.neighbors.len() - 1].local != id || f.edits[node.first.to_u64()].dropped {
-        return
-    }
-    let place = f.neighbors[f.neighbors.len() - 1]
+    if f.edits[node.first.to_u64()].dropped { return }
     let tree = file.tree
     let names = first_child(tree, node)
     let .Some(values) = find_child(tree, node, .Values) else { return }
@@ -514,13 +467,22 @@ priv fn visit_local(mut f: Regrouper, file: ParsedFile, id: u32, node: Node) {
         return
     }
     let value = kept_part(f.file, f.edits, f.made, children_of(tree, values)[0])
-    let next = tree.nodes[place.next.to_u64()]
-    use_once(mut f, file, id, value, place, facts.use, next)
+    let block = parent_of(tree, id)
+    if tree.nodes[block.to_u64()].kind != .Block { return }
+    let statements = children_of(tree, tree.nodes[block.to_u64()])
+    for i in std.slice.partition_point(statements, { other => other <= id })..statements.len() {
+        let next = statements[i]
+        let statement = tree.nodes[next.to_u64()]
+        if left_from(f, statement.first) < statement.end {
+            use_once(mut f, file, id, value, next, tree.nodes[block.to_u64()].end, facts.use, statement)
+            return
+        }
+    }
 }
 
-/// Puts the value of the `local` `id` where the statement after it uses the variable, if that is the first thing it
-/// evaluates.
-priv fn use_once(mut f: Regrouper, file: ParsedFile, id: u32, value: u32, place: LocalNext, use: u32, next: Node) {
+/// Puts the value of the `local` `id` where `next`, the statement `after` it, uses the variable, if that is the first
+/// thing it evaluates. Their block ends before the token `end`.
+priv fn use_once(mut f: Regrouper, file: ParsedFile, id: u32, value: u32, after: u32, end: u32, use: u32, next: Node) {
     let tree = file.tree
     let given = tree.nodes[value.to_u64()]
     let start = left_from(f, given.first)
@@ -539,7 +501,7 @@ priv fn use_once(mut f: Regrouper, file: ParsedFile, id: u32, value: u32, place:
     if given.kind == .Name && !is_global_path(f.file, f.resolution, given) {
         return
     }
-    let .Some(at) = first_evaluated(f.file, f.resolution, f.edits, f.made, f.facts, place.next, use) else { return }
+    let .Some(at) = first_evaluated(f.file, f.resolution, f.edits, f.made, f.facts, after, use) else { return }
     // The function or constant at the end of a global path is known to Luau, which has other instructions for it.
     if at.around is .Member | .Index | .Method | .Call && is_global_path(f.file, f.resolution, given) {
         return
@@ -558,10 +520,10 @@ priv fn use_once(mut f: Regrouper, file: ParsedFile, id: u32, value: u32, place:
         }
     }
     let wrapped = given.kind == .Call && at.around == .Return && at.alone
-    if is_blocked(f, use, place.end) {
+    if is_blocked(mut f, file, use, end) {
         return
     }
-    f.changes.push(Regrouping { kind: .Once, node: id, other: place.next, use, start, wrapped })
+    f.changes.push(Regrouping { kind: .Once, node: id, other: after, use, start, wrapped })
 }
 
 /// What the use of a variable that a statement evaluates first is in. `alone` says that it is the only one of several
@@ -647,16 +609,49 @@ priv fn calls_something(tree: Tree, id: u32) -> bool {
     false
 }
 
-/// Whether one of the `blockers` of the function is between two tokens.
-priv fn is_blocked(f: Regrouper, after: u32, end: u32) -> bool {
-    let at = f.blockers.len()
-    while at > f.scopes[f.scopes.len() - 1].blockers {
+/// Whether one of the `blockers` of the function is between two tokens, which are in one block.
+priv fn is_blocked(mut f: Regrouper, file: ParsedFile, after: u32, end: u32) -> bool {
+    let top = f.scopes.len() - 1
+    if f.scopes[top].blockers == NONE {
+        f.scopes[top].blockers = f.blockers.len().to_u32()
+        find_blockers(mut f, file, f.scopes[top].body)
+    }
+    let found = f.blockers.view_of()[f.scopes[top].blockers.to_u64()..]
+    // The last that starts after the first token.
+    let count = std.slice.partition_point(found, { first => first > after })
+    count != 0 && found[count - 1] < end
+}
+
+/// Adds the `blockers` of the function with the body `body`, without those of the functions in it.
+priv fn find_blockers(mut f: Regrouper, file: ParsedFile, body: u32) {
+    let tree = file.tree
+    let first = tree.nodes[body.to_u64()].first
+    let found: Vec<u32> = []
+    // The innermost `local` around the node.
+    let (local_first, local_end): (u32, u32) = (0, 0)
+    // Each node before what is in it.
+    let at = body.to_u64()
+    while at > 0 && tree.nodes[at - 1].first >= first {
         at -= 1
-        if f.blockers[at] > after {
-            return f.blockers[at] < end
+        let node = tree.nodes[at]
+        match node.kind {
+            .FunctionBody => {
+                while at > 0 && tree.nodes[at - 1].first >= node.first { at -= 1 }
+            }
+            .Local => {
+                local_first = node.first
+                local_end = node.end
+            }
+            .For | .ForIn => found.push(node.first),
+            .Call => {
+                if node.first >= local_first && node.first < local_end { found.push(local_first) }
+                if calls_known_function(f, node) { found.push(node.first) }
+            }
+            _ => {}
         }
     }
-    false
+    found.sort_by({ a, b => b.cmp(a) })
+    f.blockers.append_move(move found)
 }
 
 /// Does what `changes` say to the tokens, but for their order, and for what `place_literals` did.
