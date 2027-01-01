@@ -13,7 +13,7 @@ Usage: tools/check.sh [--only STEPS] [--release BINARY] [--out DIR] [--edit PROJ
                       [--against BINARY --projects DIR [--accept CODE]]
 
   --only STEPS      Only run these of: check lint tests tools dev release gate depth fuzz extension. CI divides the
-                    tests into tests-editor, tests-editor-rest and tests-core. gate and what follows it need
+                    tests into tests-editor, tests-editor-rest, tests-cli and tests-core. gate and what follows it need
                     'release' as well, or --release
   --release BINARY  Check this release build, and do not make one
   --out DIR         Keep the builds 'luve-dev' and 'luve-release', and the output of each step, in DIR
@@ -59,7 +59,7 @@ done
 wants() { case " $only " in *" $1 "*) ;; *) return 1 ;; esac; }
 for name in $only; do
     case $name in
-        check | lint | tests | tests-editor | tests-editor-rest | tests-core | tools | dev | release | gate | depth | fuzz | extension) ;;
+        check | lint | tests | tests-editor | tests-editor-rest | tests-cli | tests-core | tools | dev | release | gate | depth | fuzz | extension) ;;
         *) stop "no step '$name', see --help" ;;
     esac
 done
@@ -139,13 +139,14 @@ run_tests() {
     return $status
 }
 
-# The parts for CI. The last two are whatever the first leaves, so that nothing new is forgotten. A file, unlike a
+# The parts for CI. Two of them are whatever the others leave, so that nothing new is forgotten. A file, unlike a
 # directory, also stands for the tests elsewhere that use its helpers, so some run twice.
 editor_tests() { printf 'src/editor/%s\n' tests rename navigation search completion file_moves hierarchy; }
 other_editor_tests() {
     { find src/editor -mindepth 1 -maxdepth 1 -type d; grep -l '^test "' src/editor/*_tests.blood; } | grep -vxF "$(editor_tests)"
 }
-core_tests() { find src -mindepth 1 -maxdepth 1 -type d ! -name editor; }
+cli_tests() { printf 'src/%s\n' cli project; }
+core_tests() { find src -mindepth 1 -maxdepth 1 -type d ! -name editor | grep -vxF "$(cli_tests)"; }
 
 run_tools() {
     local tool
@@ -243,6 +244,8 @@ else
     if wants tests-editor; then start step tests-editor run_tests tests-editor $(editor_tests); fi
     # shellcheck disable=SC2046
     if wants tests-editor-rest; then start step tests-editor-rest run_tests tests-editor-rest $(other_editor_tests); fi
+    # shellcheck disable=SC2046
+    if wants tests-cli; then start step tests-cli run_tests tests-cli $(cli_tests); fi
     # shellcheck disable=SC2046
     if wants tests-core; then start step tests-core run_tests tests-core $(core_tests); fi
     if wants tools; then start step tools run_tools; fi
