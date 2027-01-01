@@ -4,10 +4,17 @@ set -u
 
 usage() {
     cat <<'END'
-Runs every check that must pass before a change lands: check, lint, all tests, both builds, tools/gate,
-tools/depth.py and 10,000 programs of tools/fuzz.py. Prints one line for each, and more only for what fails.
+Runs every check that must pass before a change lands: check, lint, all tests, those of the tools, both builds,
+tools/gate, tools/depth.py, the 20,000 programs of tools/fuzz.py for today, and the VS Code extension. CI runs
+this script too, so only what depends on the host can fail there alone. Prints one line for each, and more only
+for what fails.
 
-Usage: tools/check.sh [--out DIR] [--edit PROJECT] [--against BINARY --projects DIR [--accept CODE]]
+Usage: tools/check.sh [--only STEPS] [--out DIR] [--edit PROJECT]
+                      [--against BINARY --projects DIR [--accept CODE]]
+
+  --only STEPS      Only run these of: check lint tests tools dev release gate depth fuzz extension. CI divides the
+                    tests into tests-editor, tests-editor-rest and tests-core. gate and what follows it need
+                    'release' as well
 
   --out DIR         Keep the builds 'luve-dev' and 'luve-release', and the output of each step, in DIR
   --edit PROJECT    Also edit this project with tools/oracle.py, and compare what the language server answers
@@ -25,14 +32,15 @@ END
 
 stop() { echo "check.sh: $1" >&2; exit 2; }
 
-out='' edit='' against='' projects='' accept=''
+only='check lint tests tools dev release gate depth fuzz extension' out='' edit='' against='' projects='' accept=''
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) usage; exit 0 ;;
-        --out | --edit | --against | --projects | --accept) [ $# -gt 1 ] || stop "$1 needs a value" ;;
+        --only | --out | --edit | --against | --projects | --accept) [ $# -gt 1 ] || stop "$1 needs a value" ;;
         *) stop "unknown argument '$1', see --help" ;;
     esac
     case $1 in
+        --only) only=$2 ;;
         --out) mkdir -p "$2" && out=$(cd "$2" && pwd) || exit 2 ;;
         --edit) [ -d "$2" ] || stop "no directory at '$2'"; edit=$(cd "$2" && pwd) ;;
         --against) [ -x "$2" ] || stop "no program at '$2'"; against=$(cd "$(dirname "$2")" && pwd)/$(basename "$2") ;;
@@ -47,15 +55,41 @@ done
 # user. When it is full they print "worker pool busy" and exit, so nothing here runs one more than once.
 [ -n "$against" ] && [ "$(head -c 2 "$against")" = '#!' ] && stop "'$against' is a development build, which cannot run often enough"
 
-case $(uname -m) in
-    arm64 | aarch64) backend=arm64 ;;
-    x86_64 | amd64) backend=x64 ;;
-    *) stop "no development backend for $(uname -m)" ;;
+wants() { case " $only " in *" $1 "*) ;; *) return 1 ;; esac; }
+for name in $only; do
+    case $name in
+        check | lint | tests | tests-editor | tests-editor-rest | tests-core | tools | dev | release | gate | depth | fuzz | extension) ;;
+        *) stop "no step '$name', see --help" ;;
+    esac
+done
+for name in gate depth fuzz extension; do
+    wants "$name" && ! wants release && stop "$name needs the step release"
+done
+[ -n "$edit$against" ] && ! wants release && stop '--edit and --against need the step release'
+
+# The release is for processors without what Blood expects by default, which is AVX2 on x86-64 and dotprod on
+# arm64. v2 is everything since about 2009, and runs 1 to 4% more instructions than the default.
+case $(uname -sm) in
+    'Darwin arm64') backend=arm64 cpu=apple-m1 ;;
+    'Linux x86_64') backend=x64 cpu=x86-64-v2 ;;
+    # Blood has no direct backend for it.
+    'Linux aarch64') backend='' cpu=generic ;;
+    *) stop "no builds for $(uname -sm)" ;;
 esac
 # Set, it would also change the tests, and what `blood run` makes of tools/gate.
 unset BLOOD_DEV_BACKEND
 
 cd "$(dirname "$0")/.." || exit 2
+# Blood takes a test for failed if it cannot make a file there when the test ends, and only says 'test process exited
+# with status 0 before returning'.
+temporary_room() {
+    python3 -c 'import os, sys
+s = os.statvfs(sys.argv[1])
+if s.f_files and s.f_favail < 50000: sys.exit(f"{sys.argv[1]} has room for only {s.f_favail} more files")
+if s.f_bavail * s.f_frsize < 3 << 30: sys.exit(f"{sys.argv[1]} has only {s.f_bavail * s.f_frsize >> 20} MB left")' "${TMPDIR:-/tmp}"
+}
+room=$(temporary_room 2>&1) || stop "$room, which makes tests fail. Clear it, or set TMPDIR to a directory elsewhere"
+
 logs=$(mktemp -d "${TMPDIR:-/tmp}/luve-check.XXXXXX") || exit 2
 builds=${out:-$logs}
 # With job control each job is a process group, so that stopping this stops all that it started.
@@ -78,26 +112,47 @@ step() {
     shift
     "$@" > "$log" 2>&1 || failed=1
     if [ $failed = 0 ]; then
-        printf 'ok    %-8s %4ss  %s\n' "$name" $((SECONDS - began)) "$(tail -n 1 "$log" | cut -c 1-160)"
+        printf 'ok    %-18s %4ss  %s\n' "$name" $((SECONDS - began)) "$(tail -n 1 "$log" | cut -c 1-160)"
     else
         touch "$logs/failed"
-        printf 'FAIL  %-8s %4ss\n%s\n' "$name" $((SECONDS - began)) "$(tail -n 40 "$log" | cut -c 1-300 | sed 's/^/      /')"
+        printf 'FAIL  %-18s %4ss\n%s\n' "$name" $((SECONDS - began)) "$(tail -n 40 "$log" | cut -c 1-300 | sed 's/^/      /')"
     fi
     [ -z "$out" ] || cp "$log" "$out/"
     return $failed
 }
 
-# The slowest test is named because one that only the interpreter can run takes a hundred times as long.
+# run_tests NAME PATH...: the slowest test is named because one that only the interpreter can run takes a hundred
+# times as long.
 run_tests() {
-    local status=0
-    blood test --all-reaching --slowest 1 src > "$logs/tests.out" 2>&1 || status=1
-    sed '/^slowest tests/,$d' "$logs/tests.out"
-    echo "$(grep -o 'passed=.*' "$logs/tests.out" | tail -n 1), slowest $(sed '1,/^slowest tests/d' "$logs/tests.out" | tr -s ' ')"
+    local status=0 said=$logs/$1.out
+    shift
+    blood test --all-reaching --slowest 1 "$@" > "$said" 2>&1 || status=1
+    # Without the two lines of each test that passes.
+    sed '/^slowest tests/,$d' "$said" | awk '/^  pass / { held = ""; next } { if (held != "") print held; held = $0 } END { print held }'
+    if grep -q 'exited with status 0 before returning' "$said"; then
+        temporary_room 2>&1 || echo "a test could not make a file in ${TMPDIR:-/tmp} when it ended: was that full for a moment?"
+    fi
+    echo "$(grep -o 'passed=.*' "$said" | tail -n 1), slowest $(sed '1,/^slowest tests/d' "$said" | tr -s ' ')"
     return $status
 }
 
+# The parts for CI. The last two are whatever the first leaves, so that nothing new is forgotten. A file, unlike a
+# directory, also stands for the tests elsewhere that use its helpers, so some run twice.
+editor_tests() { printf 'src/editor/%s\n' tests rename navigation search completion file_moves hierarchy; }
+other_editor_tests() {
+    { find src/editor -mindepth 1 -maxdepth 1 -type d; grep -l '^test "' src/editor/*_tests.blood; } | grep -vxF "$(editor_tests)"
+}
+core_tests() { find src -mindepth 1 -maxdepth 1 -type d ! -name editor; }
+
+run_tools() {
+    local tool
+    for tool in gate api; do (cd "tools/$tool" && blood test) || return 1; done
+}
+
 build_dev() {
-    BLOOD_DEV_BACKEND=$backend blood build luve.main --dev -o "$builds/luve-dev" || return 1
+    BLOOD_DEV_BACKEND=$backend blood build luve.main --dev --no-fallback -o "$builds/luve-dev" || return 1
+    # Not for x64, whose builds are scripts that share a few worker processes.
+    [ $backend != arm64 ] || python3 tools/depth.py "$builds/luve-dev" || return 1
     local said
     said=$("$builds/luve-dev" --version 2>&1) && echo "$said, $backend backend" && return
     case $said in
@@ -107,7 +162,8 @@ build_dev() {
 }
 
 build_release() {
-    blood build luve.main --release --lto full -o "$builds/luve-release" && "$builds/luve-release" --version
+    # With the relative relocations of today's linkers it needs glibc 2.36, and does not start on Ubuntu 22.04 or RHEL 9.
+    BLOOD_NO_RELR=1 BLOOD_CPU=$cpu blood build luve.main --release --lto full -o "$builds/luve-release" && "$builds/luve-release" --version
 }
 
 run_gate() {
@@ -115,9 +171,11 @@ run_gate() {
 }
 
 run_depth() { python3 tools/depth.py "$builds/luve-release"; }
+run_fuzz() { python3 tools/fuzz.py --count 20000 --seed $(($(date -u +%s) / 86400 * 20000)) "$builds/luve-release"; }
 
-# A wrong report that only CI found was in one program of 2,000. Ten of ten runs of 10,000 had at least three.
-run_fuzz() { python3 tools/fuzz.py --count 10000 "$builds/luve-release"; }
+run_extension() {
+    (cd editors/vscode && npm ci && LUVE=$builds/luve-release npm test && npm run package) && echo 'tests pass, and it can be packaged'
+}
 
 run_edits() { python3 tools/oracle.py "$builds/luve-release" "$edit" --seeds 100 --edits 25; }
 
@@ -151,12 +209,13 @@ compare_answers() { python3 tools/answers.py "$against" "$builds/luve-release" "
 
 use_release() {
     if ! step release build_release; then
-        echo 'skip  gate, fuzz, depth, edits, compare and answers, which need the release build'
+        echo 'skip  what needs the release build'
         return
     fi
-    step gate run_gate &
-    step fuzz run_fuzz &
-    step depth run_depth &
+    if wants gate; then step gate run_gate & fi
+    if wants depth; then step depth run_depth & fi
+    if wants extension; then step extension run_extension & fi
+    if wants fuzz; then step fuzz run_fuzz & fi
     [ -z "$edit" ] || step edits run_edits &
     [ -z "$against" ] || step compare compare &
     [ -z "$against" ] || step answers compare_answers &
@@ -164,20 +223,26 @@ use_release() {
 }
 
 began=$SECONDS
+# One after another without this memory.
+if [ "$(free_gigabytes)" -ge 12 ]; then side_by_side=1; else side_by_side=''; fi
+start() { if [ -n "$side_by_side" ]; then "$@" & else "$@"; fi; }
+
 # First and alone: in a new checkout it also fetches the packages, which the others then find.
-if ! step check blood check; then
+if wants check && ! step check blood check; then
     echo 'skip  everything else, which needs code that compiles'
-elif [ "$(free_gigabytes)" -ge 12 ]; then
-    step lint blood lint &
-    step tests run_tests &
-    step dev build_dev &
-    use_release &
-    wait
 else
-    step lint blood lint
-    step tests run_tests
-    step dev build_dev
-    use_release
+    if wants lint; then start step lint blood lint; fi
+    if wants tests; then start step tests run_tests tests src; fi
+    # shellcheck disable=SC2046
+    if wants tests-editor; then start step tests-editor run_tests tests-editor $(editor_tests); fi
+    # shellcheck disable=SC2046
+    if wants tests-editor-rest; then start step tests-editor-rest run_tests tests-editor-rest $(other_editor_tests); fi
+    # shellcheck disable=SC2046
+    if wants tests-core; then start step tests-core run_tests tests-core $(core_tests); fi
+    if wants tools; then start step tools run_tools; fi
+    if wants dev && [ -n "$backend" ]; then start step dev build_dev; fi
+    if wants release; then start use_release; fi
+    wait
 fi
 if [ -e "$logs/failed" ]; then
     echo "FAILED after $((SECONDS - began)) s"

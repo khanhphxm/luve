@@ -28,7 +28,10 @@ package goes into `tests` there, under the path of the code: `editor/tests/analy
 
 Read the `blood` skill before writing Blood code.
 - Iterate with `blood test <file>`. The full suite takes 3 to 4 GB of memory.
-- Before finishing, run `tools/check.sh`, which makes the checks named here. To ask the language server
+- `test process exited with status 0 before returning` means that `/tmp`, or `TMPDIR`, had no room for one more file
+  when the test ended. See `df -i /tmp`.
+- Before finishing, run `tools/check.sh`, which makes the checks named here. CI runs the same script on macOS
+  and Linux, so look at `gh run list` after a push. To ask the language server
   something, use `tools/lsp.py path/to/luve path/to/project 'hover src/a.luau:3:5'`.
 - For development builds, use the experimental backend, which compiles faster:
   ```sh
