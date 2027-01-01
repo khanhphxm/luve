@@ -1,9 +1,15 @@
 namespace luve
 
 // More that `TokenEdit.before` can be.
-/// The token is spelled as `name`, which is a symbol.
+/// The token is spelled as `name`, which is no name but `not`, `and` or a symbol.
 priv const MARKED: u8 = 6
+/// No space comes before the token, as in `elseif`.
+priv const GLUED: u8 = 7
 
+priv const NOT: ShortName = ShortName { bytes: 3 << 24 | 't' << 16 | 'o' << 8 | 'n' }
+priv const AND: ShortName = ShortName { bytes: 3 << 24 | 'd' << 16 | 'n' << 8 | 'a' }
+priv const EQUAL: ShortName = ShortName { bytes: 2 << 24 | '=' << 8 | '=' }
+priv const NOT_EQUAL: ShortName = ShortName { bytes: 2 << 24 | '=' << 8 | '~' }
 priv const CLOSE: ShortName = ShortName { bytes: 1 << 24 | ')' }
 
 /// The tokens `first..end` are written right before the token `to`. Those with the same `to` keep their order.
@@ -18,6 +24,12 @@ priv struct Move {
 priv enum RegroupKind {
     /// `local a = f() return a.b` becomes `return f().b`. `node` is the `local` and `other` the next statement.
     Once,
+    /// `if a then return end b()` becomes `if not a then b() end`. `node` is the `if` and `other` the block.
+    Guard,
+    /// `if a then if b then c() end end` becomes `if a and b then c() end`. `node` is the outer `if`, `other` the inner.
+    Join,
+    /// `else if a then b() end end` becomes `elseif a then b() end`. `node` is the outer `if`, `other` the inner.
+    ElseIf,
 }
 
 @derive(Copy)
@@ -59,6 +71,8 @@ priv struct LocalFacts {
     captured: bool = false,
     /// Its value is a function, which Luau can put in place of a call.
     function: bool = false,
+    /// Luau may know its value before the code runs.
+    constant: bool = false,
 }
 
 /// The function around the node that was reached, which starts at the token `first`.
@@ -103,7 +117,10 @@ priv struct Regrouper {
 }
 
 /// The kinds of nodes that `regroup_code` looks at, one bit each.
-priv const REGROUPED_NODES: u64 = kind_bits([.FunctionBody, .Block, .Local, .LocalFunction, .For, .ForIn, .Call])
+priv const REGROUPED_NODES: u64 = kind_bits([.FunctionBody, .Block, .Local, .LocalFunction, .For, .ForIn, .Call, .If])
+
+/// The most guards of one block that become an `if` around the rest, which are as deep in each other.
+priv const MAX_GUARDS: u64 = 16
 
 /// Shortens what several statements do together, in what `edits` and `made` leave. `kept` are the parts that stay
 /// as they are.
@@ -170,6 +187,7 @@ priv fn find_regroupings(
                     f.blockers.push(node.first)
                 }
             }
+            .If => visit_if(mut f, file, id, node),
             _ => {}
         }
     }
@@ -203,6 +221,7 @@ priv fn local_facts(file: ParsedFile, resolution: Resolution, edits: [TokenEdit]
                 let value = bare_value(file.tree, file.tree.nodes[given[at].to_u64()])
                 let i = binding_of(declared, file.tree.nodes[names[at].to_u64()].first)
                 facts[i].function = value.kind == .FunctionExpr
+                facts[i].constant = !(value.kind is .FunctionExpr | .Table | .Call)
             }
         }
     }
@@ -295,6 +314,168 @@ priv fn visit_block(mut f: Regrouper, file: ParsedFile, id: u32, node: Node) {
             f.neighbors.push(LocalNext { local: before, next, end: node.end })
         }
         local = if statement.kind == .Local { .Some(next) } else { .None }
+    }
+    if id == tree.root {
+        return
+    }
+    let around = tree.nodes[id.to_u64() + 1]
+    let leaves: NodeKind = match around.kind {
+        .FunctionBody => .Return,
+        .While | .For | .ForIn => .Continue,
+        _ => return,
+    }
+    if is_counted(f, node.first) {
+        return
+    }
+    let guards: u64 = 0
+    for i in 1..node.child_count {
+        let guard = tree.nodes[children_of(tree, node)[i.to_u64() - 1].to_u64()]
+        if guard.kind != .If || guards == MAX_GUARDS || !is_guard(f, guard, leaves, tree.nodes[children_of(tree, node)[i.to_u64()].to_u64()], node) {
+            continue
+        }
+        if closes_variable(f, children_of(tree, node)[i.to_u64()..]) {
+            return
+        }
+        guards += 1
+        let change = Regrouping { kind: .Guard, node: children_of(tree, node)[i.to_u64() - 1], other: id }
+        f.changes.push(change)
+    }
+}
+
+/// Whether `guard` only leaves the block `around`, and is shorter if `next` and all after it are inside it.
+priv fn is_guard(f: Regrouper, guard: Node, leaves: NodeKind, next: Node, around: Node) -> bool {
+    let tree = f.file.tree
+    if guard.child_count != 2 || f.edits[guard.first.to_u64()].dropped || f.edits[guard.first.to_u64()].name != NO_NAME {
+        return false
+    }
+    let body = last_child(tree, guard)
+    if body.child_count != 1 {
+        return false
+    }
+    let leave = first_child(tree, body)
+    if leave.kind != leaves || leave.child_count != 0 || left_from(f, leave.first + 1) != guard.end - 1 {
+        return false
+    }
+    // Nothing may be left of the rest, and a `;` cannot start a block.
+    let rest = left_from(f, guard.end)
+    if rest >= around.end || rest < next.first || f.edits[rest.to_u64()].before == ';' {
+        return false
+    }
+    let .Some(how) = opposite(f.file, f.edits, f.made, guard) else { return false }
+    if how == .Remove {
+        // Luau compiles `not (a or nil)` in another way than `a or nil`.
+        let condition = tree.nodes[kept_part(f.file, f.edits, f.made, children_of(tree, guard)[0]).to_u64()]
+        let inside = children_of(tree, condition)[0]
+        let group = tree.nodes[inside.to_u64()]
+        if !fits_and(f, if group.kind == .Group { children_of(tree, group)[0] } else { inside }) {
+            return false
+        }
+    }
+    is_movable(f, guard.first, guard.end)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Opposite {
+    /// `not` goes.
+    Remove,
+    /// `==` becomes `~=`, or the other way around.
+    Swap,
+    /// `not` comes before it.
+    Insert,
+}
+
+/// How the condition of `node` becomes its opposite, without another instruction. A comparison with `<` is no
+/// opposite of one with `>=`, as both are false for NaN.
+priv fn opposite(file: ParsedFile, edits: [TokenEdit], made: Rewrites, node: Node) -> Option<Opposite> {
+    let condition = file.tree.nodes[kept_part(file, edits, made, children_of(file.tree, node)[0]).to_u64()]
+    if edits[condition.first.to_u64()].dropped || edits[condition.first.to_u64()].before != 0 {
+        return .None
+    }
+    match condition.kind {
+        .Unary if file.tokens[condition.first.to_u64()].kind == .ReservedNot => .Some(.Remove),
+        .Binary if operator_of(file, condition) is .Equal | .NotEqual => .Some(.Swap),
+        .Name | .Member | .Index | .Call => .Some(.Insert),
+        _ => .None,
+    }
+}
+
+/// Whether Luau has to close a variable of `statements` when their block ends, which a `return` does anyway.
+priv fn closes_variable(f: Regrouper, statements: [u32]) -> bool {
+    let tree = f.file.tree
+    for id in statements {
+        let node = tree.nodes[id.to_u64()]
+        if node.kind == .Local {
+            for name in children_of(tree, first_child(tree, node)) {
+                let facts = f.facts[binding_of(f.declared, tree.nodes[name.to_u64()].first)]
+                if facts.captured && facts.written {
+                    return true
+                }
+            }
+        } else if node.kind == .LocalFunction {
+            let facts = f.facts[binding_of(f.declared, declared_name(tree, node).first)]
+            if facts.captured && facts.written {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn visit_if(mut f: Regrouper, file: ParsedFile, id: u32, node: Node) {
+    let tree = file.tree
+    if f.edits[node.first.to_u64()].dropped || f.edits[node.first.to_u64()].name != NO_NAME || is_counted(f, node.first) {
+        return
+    }
+    let last = last_child(tree, node)
+    let body = if last.kind == .Else { last_child(tree, last) } else { last }
+    if body.kind != .Block || body.child_count != 1 || f.edits[node.end.to_u64() - 1].dropped {
+        return
+    }
+    let inner = children_of(tree, body)[0]
+    let inside = tree.nodes[inner.to_u64()]
+    if inside.kind != .If || f.edits[inside.first.to_u64()].dropped || f.edits[inside.first.to_u64()].name != NO_NAME
+        || left_from(f, inside.end) != node.end - 1 || !is_movable(f, node.first, inside.first + 1)
+    {
+        return
+    }
+    let before = token_before(f.file.tokens, inside.first)
+    if last.kind == .Else {
+        if !f.edits[before.to_u64()].dropped && f.file.tokens[before.to_u64()].kind == .ReservedElse {
+            f.changes.push(Regrouping { kind: .ElseIf, node: id, other: inner })
+        }
+        return
+    }
+    if node.child_count == 2 && inside.child_count == 2 && !f.edits[before.to_u64()].dropped
+        && fits_and(f, children_of(tree, node)[0]) && fits_and(f, children_of(tree, inside)[0])
+    {
+        f.changes.push(Regrouping { kind: .Join, node: id, other: inner })
+    }
+}
+
+/// Whether the condition `id` can be an operand of `and` as it is, and Luau compiles it the same there.
+priv fn fits_and(f: Regrouper, id: u32) -> bool {
+    let tree = f.file.tree
+    let part = kept_part(f.file, f.edits, f.made, id)
+    let node = tree.nodes[part.to_u64()]
+    if node.kind == .Binary && operator_of(f.file, node) is .ReservedAnd {
+        return fits_and(f, children_of(tree, node)[0]) && fits_and(f, children_of(tree, node)[1])
+    }
+    // The last is that of `if local a = b then`.
+    !(node.kind is .IfExpr | .Local) && !(node.kind == .Binary && operator_of(f.file, node) is .ReservedOr) && !may_be_known(f.file, f.resolution, f.facts, node)
+}
+
+/// Whether Luau may know the value of `node` before the code runs.
+priv fn may_be_known(file: ParsedFile, resolution: Resolution, facts: [LocalFacts], node: Node) -> bool {
+    let tree = file.tree
+    match node.kind {
+        .Name => reference_at(resolution, node.first) is .Some(reference) && reference.target is .Bound(id)
+            && facts[id.raw.to_u64()].constant && !facts[id.raw.to_u64()].written,
+        .Group | .Cast | .Unary => may_be_known(file, resolution, facts, first_child(tree, node)),
+        .Binary => may_be_known(file, resolution, facts, first_child(tree, node)) && may_be_known(file, resolution, facts, last_child(tree, node)),
+        .Number | .String | .Boolean | .Nil => true,
+        // As `math.pi`.
+        .Member => is_global_path(file, resolution, node) && (name_text(file, node.first) == b"math" || name_text(file, node.first) == b"vector"),
+        _ => false,
     }
 }
 
@@ -488,6 +669,32 @@ priv fn apply_regrouping(file: ParsedFile, mut edits: Vec<TokenEdit>, made: Rewr
                     edits[change.use.to_u64()].dropped = true
                 }
             }
+            .Guard => {
+                let condition = tree.nodes[kept_part(file, edits, made, children_of(tree, node)[0]).to_u64()]
+                let leave = first_child(tree, last_child(tree, node)).first.to_u64()
+                edits[leave].dropped = true
+                match guard_change(condition) {
+                    .Remove => {
+                        edits[condition.first.to_u64()].dropped = true
+                        let inside = first_child(tree, condition)
+                        if inside.kind == .Group && !edits[inside.first.to_u64()].dropped && !touches_comment(file, inside) {
+                            edits[inside.first.to_u64()].dropped = true
+                            edits[inside.end.to_u64() - 1].dropped = true
+                        }
+                    }
+                    .Swap => edits[operator_token(file, condition)] = TokenEdit { name: opposite_sign(file, condition), before: MARKED },
+                    .Insert => edits[leave] = TokenEdit { name: NOT, before: MARKED },
+                }
+            }
+            .Join => {
+                edits[token_before(file.tokens, other.first).to_u64()] = TokenEdit { name: AND, before: MARKED }
+                edits[other.first.to_u64()].dropped = true
+                edits[node.end.to_u64() - 1].dropped = true
+            }
+            .ElseIf => {
+                edits[other.first.to_u64()].before = GLUED
+                edits[node.end.to_u64() - 1].dropped = true
+            }
         }
     }
 }
@@ -503,6 +710,18 @@ priv fn moves_of(file: ParsedFile, edits: [TokenEdit], made: Rewrites, changes: 
             moves.push(Move { first: other.first, end: change.use, to: written_start(starts, change.start) })
         }
     }
+    for change in changes {
+        if change.kind != .Guard {
+            continue
+        }
+        let node = tree.nodes[change.node.to_u64()]
+        let condition = tree.nodes[kept_part(file, edits, made, children_of(tree, node)[0]).to_u64()]
+        if guard_change(condition) == .Insert {
+            let leave = first_child(tree, last_child(tree, node)).first
+            moves.push(Move { first: leave, end: leave + 1, to: written_start(starts, condition.first) })
+        }
+        moves.push(Move { first: node.end - 1, end: node.end, to: tree.nodes[change.other.to_u64()].end })
+    }
     moves
 }
 
@@ -516,6 +735,25 @@ priv fn placed_values(changes: [Regrouping]) -> Vec<(u32, u32)> {
     }
     starts.sort_by({ a, b => a.0.cmp(b.0) })
     starts
+}
+
+/// Where the operator of a `Binary` is.
+priv fn operator_token(file: ParsedFile, node: Node) -> u64 {
+    skip_comments(file.tokens, first_child(file.tree, node).end.to_u64())
+}
+
+/// What `==` or `~=` becomes.
+priv fn opposite_sign(file: ParsedFile, node: Node) -> ShortName {
+    if operator_of(file, node) == .Equal { NOT_EQUAL } else { EQUAL }
+}
+
+/// How a condition that has an `opposite` becomes it.
+priv fn guard_change(condition: Node) -> Opposite {
+    match condition.kind {
+        .Unary => .Remove,
+        .Binary => .Swap,
+        _ => .Insert,
+    }
 }
 
 /// The token that is first where a variable was at `token`, if a value took its place.
