@@ -44,11 +44,13 @@ priv fn run_format(cwd: str, request: FormatRequest, home: str = "") -> u8
             status
         },
         .Write(paths) => {
-            let FormattedFiles { changed, total, links, left_out } = format_files(place, paths, std.os.nofile_soft_limit())?
+            let FormattedFiles { changed, total, links, left_out, refusals } = format_files(place, paths, std.os.nofile_soft_limit())?
+            let status: u8 = 0
+            for refusal in refusals { status = report_command_error(refusal) }
             note_links(links, place.base)
-            if total == 0 { return no_files(paths, place.base, left_out) }
-            report_count("Formatted", changed, total)
-            0
+            if total == 0 && refusals.is_empty() { return no_files(paths, place.base, left_out) }
+            if total != 0 { report_count("Formatted", changed, total) }
+            status
         },
     }
 }
@@ -67,129 +69,86 @@ priv fn is_formatted_text(path: str, text: SourceText, style: format.FormatStyle
     format.is_formatted(text_file(text, syntax), style)
 }
 
-priv struct FormatProgress {
-    failed_step: u64 = std.u64.MAX,
-    error: Option<CommandError> = .None,
-    results: Vec<Option<FileReplacement>>,
-}
-
-priv fn is_needed(progress: std.sync.Mutex<FormatProgress>, step: u64) -> bool {
-    progress.with { mut known => step < known.failed_step }
-}
-
-priv fn note_failure(progress: std.sync.Mutex<FormatProgress>, step: u64, error: CommandError) {
-    progress.with { mut known =>
-        if step < known.failed_step {
-            known.failed_step = step
-            known.error = .Some(error.clone())
-            known.results = []
-        }
-    }
-}
-
-priv fn note_result(progress: std.sync.Mutex<FormatProgress>, file: u64, move result: Option<FileReplacement>) {
-    let made = result
-    progress.with { mut known =>
-        if known.error.is_none() {
-            known.results[file] = std.mem.take(mut made)
-        }
-    }
-}
-
-priv fn finished_results(move progress: std.sync.Mutex<FormatProgress>) -> Vec<FileReplacement>
-    fails { CommandError }
-{
-    let FormatProgress { error, results, .. } = std.sync.Mutex.into_inner(move progress)
-    if error is .Some(first) {
-        fail first
-    }
-    let made: Vec<FileReplacement> = []
-    for result in move results {
-        if result is .Some(value) {
-            made.push(value)
-        }
-    }
-    made
-}
-
 priv fn formatting_room() -> std.sync.Semaphore {
     std.sync.Semaphore.new(MAX_COMMAND_SOURCE_BYTES)
 }
 
 priv struct FormattedFiles {
     changed: u64,
+    /// Without the refused.
     total: u64,
     links: Vec<str>,
     left_out: project.LeftOut,
+    refusals: Vec<CommandError>,
 }
 
 priv fn format_files(place: FormatPlace, paths: [str], descriptors: u64) -> FormattedFiles
     needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.tasks.Tasks, Volumes, project.ConfigFiles }
     fails { CommandError }
 {
-    let FormatSelection { files: selected, searches, refusals } = select_to_format(place, paths, false)
-    let links: Vec<str> = []
-    let left_out = project.LeftOut {}
     let memory = project.new_project_memory()
     defer std.sync.Shared.release_mutex(move memory)
-    if refusals.is_empty() && !searches.is_empty() {
-        try {
-            let found = provide { project.ConfigFiles.Nearby(.None) } { provide { std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } { search_sources_to_format(searches, false)? } }
-            refusals = std.mem.take(mut found.refusals)
-            links = std.mem.take(mut found.links)
-            left_out = found.left_out.clone()
-            selected.append_move(found_files(place.base, found.files)?)
-        } catch {
-            error => refusals = [error],
-        }
-    }
-    let refused: Option<CommandError> = if refusals.is_empty() { .None } else { .Some(refusals[0].clone()) }
-    let FilesToReplace { files, refusal } = files_to_replace(move selected, move refused)
-    let styles = provide { project.ConfigFiles.Nearby(.None) } { provide { std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } {
-        format_styles(place, [file.path.clone() for file in files])?
+    let FormatSelection { files: selected, searches, refusals } = select_to_format(place, paths)
+    let (files, styles, links, left_out) = provide { project.ConfigFiles.Nearby(.None) } { provide { std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } {
+        let found = search_sources_to_format(searches, false)?
+        refusals.append_move(std.mem.take(mut found.refusals))
+        selected.append_move(found_files(place.base, found.files, mut refusals))
+        let files = files_to_replace(move selected)?
+        let styles = format_styles(place, [file.path.clone() for file in files])?
+        (files, styles, std.mem.take(mut found.links), found.left_out.clone())
     } }
-    let first_format = files.len() + 1
-    let progress = std.sync.Mutex.new(FormatProgress {
-        failed_step: if refusal.is_some() { files.len() } else { std.u64.MAX },
-        error: refusal,
-        results: [.None for _ in files],
-    })
     let room = formatting_room()
     let order = large_first(files)
     let kept_open: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let may_keep_open = most_kept_open(descriptors)
-    std.tasks.for_n_unordered(files.len(), project.useful_workers(files.len(), std.os.cpu_count())) { turn =>
+    let outcomes: Vec<Result<Option<FileReplacement>, CommandError>> = std.tasks.for_n_bounded(
+        files.len(),
+        project.useful_workers(files.len(), std.os.cpu_count()),
+    ) { turn =>
         let i = order[turn]
-        if !is_needed(progress, i) {
-            return
-        }
-        let (file, fd) = open_to_replace(files[i].name, files[i].path) catch {
-            error => return note_failure(progress, i, error),
-        }
-        let made: Option<std.bytes.Bytes> = .None
-        room.with_permit(file.text.bytes.len()) {
-            if is_needed(progress, first_format + i) {
-                match try format_text(file.name, file.text, styles[i]) {
-                    .Ok(bytes) => made = bytes,
-                    .Err(error) => note_failure(progress, first_format + i, error),
+        let (file, fd) = open_to_replace(files[i].name, files[i].path) catch { error => return .Err(error) }
+        let made = room.with_permit(file.text.bytes.len()) { try format_text(file.name, file.text, styles[i]) }
+        match move made {
+            .Ok(.Some(bytes)) => {
+                let keeps_open = Volumes.room_to_overwrite(fd).is_some() && kept_open.fetch_add(1, .Relaxed) < may_keep_open
+                let open: Option<i32> = if keeps_open {
+                    .Some(std.os.into_raw(move fd))
+                } else {
+                    std.sys.Fs.close_quiet(move fd)
+                    .None
                 }
-            }
+                .Ok(.Some(FileReplacement { file, bytes, open }))
+            },
+            .Ok(.None) => {
+                std.sys.Fs.close_quiet(move fd)
+                .Ok(.None)
+            },
+            .Err(error) => {
+                std.sys.Fs.close_quiet(move fd)
+                .Err(error)
+            },
         }
-        let .Some(bytes) = made else {
-            std.sys.Fs.close_quiet(move fd)
-            return
-        }
-        let open: Option<i32> = if Volumes.room_to_overwrite(fd).is_some() && kept_open.fetch_add(1, .Relaxed) < may_keep_open {
-            .Some(std.os.into_raw(move fd))
-        } else {
-            std.sys.Fs.close_quiet(move fd)
-            .None
-        }
-        note_result(progress, i, .Some(FileReplacement { file, bytes, open }))
     }
-    let changes = finished_results(move progress)?
+    let results: Vec<Option<Result<Option<FileReplacement>, CommandError>>> = [.None for _ in files]
+    let turn: u64 = 0
+    for outcome in move outcomes {
+        results[order[turn]] = .Some(move outcome)
+        turn += 1
+    }
+    let changes: Vec<FileReplacement> = []
+    let total = files.len()
+    for result in move results {
+        match move result {
+            .Some(.Ok(.Some(change))) => changes.push(move change),
+            .Some(.Err(error)) => {
+                refusals.push(move error)
+                total -= 1
+            },
+            _ => {},
+        }
+    }
     replace_whole(changes)?
-    FormattedFiles { changed: changes.len(), total: files.len(), links, left_out }
+    FormattedFiles { changed: changes.len(), total, links, left_out, refusals }
 }
 
 priv fn most_kept_open(descriptors: u64) -> u64 needs { std.os.Libc } {
@@ -209,7 +168,7 @@ priv fn find_command_sources(place: FormatPlace, paths: [str], takes_foreign: bo
     needs { std.sys.Random, std.sys.Fs, std.os.Libc, std.tasks.Tasks, project.ConfigFiles }
     fails { CommandError }
 {
-    let FormatSelection { files: named, searches, refusals } = select_to_format(place, paths, true)
+    let FormatSelection { files: named, searches, refusals } = select_to_format(place, paths)
     let found = search_sources_to_format(searches, takes_foreign)?
     found.files.append_move([file.path.clone() for file in named])
     found.files.sort()

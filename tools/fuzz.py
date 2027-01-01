@@ -247,6 +247,9 @@ class Syntax:
     def items(self, make, most, separator=','):
         return f'{ANY}{separator}{ANY}'.join(make() for _ in range(self.r.randrange(most + 1)))
 
+    def access(self):
+        return self.pick('', '', 'read', 'write')
+
     def type(self, depth):
         if depth <= 0 or self.r.random() < 0.3:
             return self.pick('number', 'string', 'any', 'nil', '"lit"', 'A.B', 'T?')
@@ -259,11 +262,13 @@ class Syntax:
         if shape == 2:
             return spaced('(', self.items(lambda: self.type(depth - 1), 3), ')', '->', self.pick('()', 'T', '(A, B)'))
         if shape == 3:
-            return spaced('{', self.items(lambda: spaced(self.name(), ':', self.type(depth - 1)), 3, self.pick(',', ';')), '}')
+            key = lambda: spaced(self.access(), self.pick(self.name(), self.name(), '["key"]'))
+            return spaced('{', self.items(lambda: spaced(key(), ':', self.type(depth - 1)), 3, self.pick(',', ';')), '}')
         if shape == 4:
             return spaced('Foo', '<', self.type(depth - 1), '>')
         if shape == 5:
-            return spaced('{', self.type(depth - 1), '}')
+            key = self.pick('', '', spaced('[', self.type(depth - 1), ']', ':'))
+            return spaced('{', self.access(), key, self.type(depth - 1), '}')
         return spaced('(', self.type(depth - 1), ')')
 
     def expression(self, depth):
@@ -452,14 +457,14 @@ def check_format(binary, batch, root):
     paths = {f'{seed}.luau': seed for seed in batch}
     write(root, {path: batch[seed] for path, seed in paths.items()})
     failed = {}
-    # Nothing is written if one file is refused, and only the first refused is named.
-    while (done := run([binary, 'format', '--write', *paths], root)).returncode:
-        refused = re.match(r'luve: (\d+\.luau)[:\d]*: (.*)', done.stderr)
-        if not refused or refused[1] not in paths:
-            raise Failure('format: ' + re.sub(r'\d+', 'N', done.stderr.split('\n')[0]), done.stderr[:1500])
-        failed[paths.pop(refused[1])] = Failure('format: ' + refused[2], done.stderr)
-        if not paths:
-            return failed
+    done = run([binary, 'format', '--write', *paths], root)
+    for path, reason in re.findall(r'^luve: (\d+\.luau)[:\d]*: (.*)', done.stderr, re.M):
+        if path in paths:
+            failed[paths.pop(path)] = Failure('format: ' + reason, done.stderr)
+    if done.returncode != (2 if failed else 0):
+        raise Failure('format: ' + re.sub(r'\d+', 'N', done.stderr.split('\n')[0]), done.stderr[:1500])
+    if not paths:
+        return failed
     unstable = run([binary, 'format', '--check', *paths], root)
     if unstable.returncode not in (0, 1):
         raise Failure('format: refuses its own output', unstable.stderr)
