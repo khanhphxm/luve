@@ -7,12 +7,18 @@ Every DIR is copied and fixed, first without the rule for unused variables and t
 rules. The official compiler must make the same bytecode of each file after the first. What only the second
 changes is counted, and shown with --show, as less code can only be compared by reading or running it.
 
-Then N random programs with unused code, conditions in parentheses, @native and UDim2 run before and after, and must
-print the same. A seed always gives the same programs.
+Then N random programs with every kind of binding, used or not, conditions in parentheses, @native and UDim2 run
+before and after, and must print the same. A seed always gives the same programs. The fixes may remove no function
+and no comment.
+
+For every tenth of them, the language server is asked for its code actions at each binding, for some random ranges
+and for the whole file. What each makes of the program must print the same too. A corrected name and a shorter call
+of UDim2, which are for the user to judge, must only be valid Luau.
 
 Fixing a second time must change nothing. The exit status is 1 if anything is wrong.
 """
 import argparse
+import collections
 import concurrent.futures
 import difflib
 import json
@@ -23,6 +29,7 @@ import shutil
 import sys
 import tempfile
 
+from lsp import CAPABILITIES, Client
 from minify_check import Program, run
 
 PLAIN = {'parenthese-conditions': 'warning', 'redundant-native-attribute': 'warning'}
@@ -65,8 +72,39 @@ class Messy(Program):
             f'local function {a}() return 1 end local function {b}(...) return {a}() end{end}',
         )
 
+    def binding(self, *values):
+        """A condition that declares a variable, and a statement that uses it or not."""
+        name = self.fresh()
+        condition = f'{self.pick("local", "const")} {name}{self.pick("", ": any")} = {self.pick(*values)}'
+        return self.pick(condition, condition, f'{condition} --[[ it ]]'), self.pick('', f'print({name})\n', f'local function g{name}() return {name} end\n')
+
+    def bound(self, depth, end):
+        """A statement with variables that are not declared by a statement of their own."""
+        value = ('1', 'nil', '{}', 'DEV', '"text"', 'n + 1', 'say(n)', 'two(n)', 'function() return 1 end', '(...)')
+        kind = self.r.randrange(7)
+        if kind == 0:
+            (one, use), (other, other_use) = self.binding(*value), self.binding(*value)
+            return f'if {one} then\n{use}{self.block(depth)}elseif {other} then {other_use} else print(1) end{end}'
+        if kind == 1:
+            condition, use = self.binding(*value)
+            return f'while {condition} do\n{use}{self.block(depth)}break\nend{end}'
+        if kind == 2:
+            (one, use), (other, _) = self.binding(*value), self.binding(*value)
+            used = self.pick('1', re.search(r'\b(?:local|const) (\w+)', one)[1])
+            return f'print(if {one} then {used} elseif {other} then 2 else 3){end}'
+        a, b = self.fresh(), self.fresh()
+        if kind == 3:
+            return f'for {a}, {b} in {{ n, 2 }} do {self.pick("", f"print({a})", f"print({b})")} end{end}'
+        if kind == 4:
+            return f'for {a} = 1, {self.pick("2", "n", "0")} do {self.pick("", f"print({a})")} local {b} = 1 end{end}'
+        if kind == 5:
+            return f'repeat {self.pick("local", "const")} {a} = {self.pick(*value)} local {b} = 1 until {self.pick("true", f"({a} or true)", f"not DEV or {b}")}{end}'
+        return f'const {a} = {self.pick(*value)}{end}const function {b}({self.fresh()}, ...) return {self.pick("1", "...", a)} end{end}'
+
     def statement(self, depth=0):
-        kind = self.r.randrange(9)
+        kind = self.r.randrange(11)
+        if kind > 8 and depth < 3:
+            return self.bound(depth, self.pick('\n', ';\n', ' '))
         if kind > 4 or depth > 2:
             return super().statement(depth)
         end = self.pick('\n', ';\n')
@@ -154,6 +192,19 @@ def check_directory(luve, directory, scratch, show):
     return bool(wrong)
 
 
+def printed(name, text, scratch):
+    path = os.path.join(scratch, name)
+    with open(path, 'w') as file:
+        file.write(HOST + text)
+    made = run('luau', path)
+    return made.returncode, re.sub(rb'0x[0-9a-f]+', b'', made.stdout), re.sub(rb'.*?:\d+: ', b'', made.stderr.split(b'\n')[0])
+
+
+def written(text):
+    """What no fix may remove: functions and comments."""
+    return [len(re.findall(rf'(?<!\w){word}', text)) for word in (r'function\b', '--')]
+
+
 def check_programs(luve, seeds, scratch):
     root = os.path.join(scratch, 'programs')
     os.mkdir(root)
@@ -161,26 +212,76 @@ def check_programs(luve, seeds, scratch):
     for name, text in before.items():
         with open(os.path.join(root, name), 'w') as file:
             file.write(text)
+    actions = offered(luve, root, {name: before[name] for name in list(before)[::10]})
     after, fixed = fix(luve, root, PLAIN | LESS, {})
 
-    def printed(name, text):
-        path = os.path.join(scratch, name)
-        with open(path, 'w') as file:
-            file.write(HOST + text)
-        made = run('luau', path)
-        return made.returncode, re.sub(rb'0x[0-9a-f]+', b'', made.stdout), re.sub(rb'.*?:\d+: ', b'', made.stderr.split(b'\n')[0])
-
     def check(name):
-        then, now = printed(name, before[name]), printed(name, after[name].decode())
+        then, now = printed(name, before[name], scratch), printed(name, after[name].decode(), scratch)
         if then[0]:
             return f'BROKEN GENERATOR, {name}: {then[2]}\n{before[name]}'
-        return '' if then == now else f'DIFFERENT, {name}: {now[2]}\n{before[name]}\n---\n{after[name].decode()}'
+        if then != now:
+            return f'DIFFERENT, {name}: {now[2]}\n{before[name]}\n---\n{after[name].decode()}'
+        if written(before[name]) != written(after[name].decode()):
+            return f'REMOVED, {name}\n{before[name]}\n---\n{after[name].decode()}'
+        return ''
 
-    with concurrent.futures.ThreadPoolExecutor(4) as workers:
+    def check_action(numbered):
+        number, (name, title, text) = numbered
+        made = printed(f'{number}-{name}', text, scratch)
+        compiled = run('luau-compile', '--null', os.path.join(scratch, f'{number}-{name}')).returncode == 0
+        if title.startswith(('Change ', 'Use UDim2.')) and compiled or made == printed(f'{number}-{name}', before[name], scratch):
+            return ''
+        return f'DIFFERENT, {name} after "{title}": {made[2]}\n{before[name]}\n---\n{text}'
+
+    with concurrent.futures.ThreadPoolExecutor(8) as workers:
         wrong = [result for result in workers.map(check, before) if result]
+        wrong_actions = [result for result in workers.map(check_action, enumerate(actions)) if result]
     print(f'programs {fixed} {len(before) - len(wrong)} of {len(before)} print the same')
-    print(*wrong[:3], sep='\n')
-    return bool(wrong)
+    kinds = collections.Counter(re.split("['0-9]", title)[0].strip() for _, title, _ in actions)
+    print(f'actions {dict(kinds)} {len(actions) - len(wrong_actions)} of {len(actions)} print the same')
+    print(*wrong[:3], *wrong_actions[:3], sep='\n')
+    return bool(wrong or wrong_actions)
+
+
+def offered(luve, root, programs):
+    """Each program after each action that changes it: its name, the title of the action, and the text."""
+    with open(os.path.join(root, 'luve.jsonc'), 'w') as file:
+        file.write(settings(PLAIN | LESS, {}))
+    capabilities = CAPABILITIES | {'workspace': {'workspaceEdit': {'documentChanges': True}}}
+    client = Client(luve, root, capabilities)
+    found = {}
+    for name, text in programs.items():
+        client.open(name, text)
+        rnd = random.Random(name)
+        bindings = [match.start(1) for match in re.finditer(r'\b(?:local|const|for)(?: function)? (\w)', text)]
+        tokens = [match.span() for match in re.finditer(r'\w+|[^\s\w]', text)]
+        ranges = [(at, at) for at in bindings] + [(0, len(text))]
+        for _ in range(30):
+            first = rnd.randrange(len(tokens))
+            ranges.append((tokens[first][0], tokens[min(first + rnd.randrange(12), len(tokens) - 1)][1]))
+        for start, end in ranges:
+            kinds = ['quickfix', 'refactor', 'source.fixAll'] if start == 0 else ['quickfix', 'refactor']
+            answer = client.request('textDocument/codeAction', {
+                'textDocument': {'uri': client.uri(name)}, 'range': {'start': position(text, start), 'end': position(text, end)},
+                'context': {'diagnostics': [], 'only': kinds},
+            })
+            for action in answer['result']:
+                edits = [edit for change in action['edit']['documentChanges'] for edit in change['edits']]
+                found[name, edited(text, edits)] = action['title']
+    return [(name, title, text) for (name, text), title in found.items()]
+
+
+def position(text, at):
+    return {'line': text.count('\n', 0, at), 'character': at - (text.rfind('\n', 0, at) + 1)}
+
+
+def edited(text, edits):
+    """The text, which is ASCII, after edits that do not overlap."""
+    starts = [0] + [match.end() for match in re.finditer('\n', text)]
+    places = [[starts[edit['range'][end]['line']] + edit['range'][end]['character'] for end in ('start', 'end')] for edit in edits]
+    for (start, end), edit in sorted(zip(places, edits), key=lambda item: item[0], reverse=True):
+        text = text[:start] + edit['newText'] + text[end:]
+    return text
 
 
 def main():
