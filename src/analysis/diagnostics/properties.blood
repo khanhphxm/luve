@@ -34,18 +34,9 @@ priv struct AccessParts {
     gaps: u32 = 0,
     /// Whether one of them is more than a table that this file makes.
     stated: bool = false,
+    joined: bool = false,
     fuel: u32 = MAX_ACCESS_PARTS,
     outside: Option<OutsideGap> = .None,
-}
-
-/// Where the type of an instance comes from, which decides what its missing members mean.
-@derive(Copy, Eq)
-priv enum OwnerOrigin {
-    /// The program states the type, or creates the instance.
-    Stated,
-    /// The class is exact, but the place can add children that no type shows.
-    Placed,
-    Unclear,
 }
 
 /// Facts that only a suspicious access needs, collected from the whole file at the first one.
@@ -137,7 +128,11 @@ priv fn check_property(mut facts: Inference, document: project.Document, mut wor
     let parts = AccessParts {}
     read_property(mut facts, document, mut work, owner, mut parts, 0)
     if parts.vague || !(parts.nil || parts.missing.is_some() || parts.denied.is_some()) { return }
-    if guessed_owner(facts, document, mut work) { return }
+    if parts.missing.is_some() && is_alias(facts.types, document, node) { return }
+    if guessed_owner(facts, document, mut work) {
+        if !is_instance(mut facts, document, owner) { return }
+        parts.nil = false
+    }
     let .Ok(key) = try std.text.from_utf8_slice(work.name) else { return }
     let span = node_span(document, node)
     if parts.denied is .Some(reason) {
@@ -170,7 +165,7 @@ priv fn check_property(mut facts: Inference, document: project.Document, mut wor
     let before = facts.types.issues.len()
     defer { if parts.outside is .Some(outside) && facts.types.issues.len() > before { mark_outside(mut facts, outside, key) } }
     if parts.missing is .Some(gap) {
-        if parts.found && !parts.stated && !write { return }
+        if parts.found && (parts.joined || !parts.stated && !write) { return }
         if parts.found || parts.denied.is_some() {
             report_partly_missing(mut facts, document, span, key, gap)
         } else {
@@ -243,7 +238,7 @@ priv fn read_property(mut facts: Inference, document: project.Document, mut work
         .Primitive(.Any) => parts.vague = true,
         .Primitive(.Unknown) => {
             // Inference also uses `unknown` for a value that it only knows little about.
-            if owner_origin(facts, document, mut work, true) == .Stated { add_gap(mut parts, ty) } else { parts.vague = true }
+            if is_stated_owner(facts, document, mut work) { add_gap(mut parts, ty) } else { parts.vague = true }
         }
         .Primitive(.String) | .StringLiteral(_) if !work.access.write => {
             if facts.types.environment.string_lib.is_none() {
@@ -291,7 +286,7 @@ priv fn intersected_property(
     let missing = false
     let denied: Option<DeniedAccess> = .None
     let outer = work.joined
-    work.joined = outer || work.access.write && owner_origin(facts, document, mut work, true) == .Stated
+    work.joined = outer || work.access.write && is_stated_owner(facts, document, mut work)
     defer { work.joined = outer }
     for i in 0..facts.types.store.joins.at(join).len() {
         let member = facts.types.store.joins.at(join)[i]
@@ -540,6 +535,10 @@ priv fn missing_class_member(
             unclear = if facts.types.store.mapped.get_view(at) is .Some(place) { place.ambiguous.contains(text) } else { true }
         }
         let entry: view ExternClass = facts.types.store.classes[at.to_u64()]
+        if entry.source is .Host(.Unlisted) {
+            parts.vague = true
+            return
+        }
         if entry.source is .Host(_) {
             if engine.is_none() { engine = .Some(at) }
             if facts.types.store.host is .Some(host) && entry.name == host.base { instance = true }
@@ -556,6 +555,7 @@ priv fn missing_class_member(
         let bare = class_table(facts.types.store, known) is .Some(table) && facts.types.store.tables.at(table.to_u64()).is_empty()
         let described = facts.types.store.host is .Some(host) && project.engine_row(host.classes, entry.name).is_some()
         if bare && !described { parts.vague = true } else { add_gap(mut parts, ty) }
+        if ty != work.access.owner && !is_stated_owner(facts, document, mut work) { parts.joined = true }
         return
     }
     if facts.types.store.host is .Some(host) && member_fact(host, entry.name, text) is .Some(fact) && !disabled_member(facts, text) {
@@ -564,18 +564,43 @@ priv fn missing_class_member(
     }
     // A child can be read by its name, but not called or replaced.
     let child = !work.access.write && work.access.node.kind != .Method
+    let node = work.access.node
+    let owner = syntax.first_child(document.tree, node)
     if unclear && child {
         parts.vague = true
         return
     }
-    if !facts.types.store.complete_places {
-        let origin = owner_origin(facts, document, mut work, false)
-        if origin == .Unclear || origin == .Placed && child {
+    if !is_exact(facts, document, owner, ty) {
+        let from = if copies_placed(facts, document, owner) { class_index(facts.types, base_instance(mut facts.types.store) ?? ty) ?? class } else { class }
+        if may_have(facts.types, from, text) || child && may_hold(facts.types, from, text) && !is_used_as_other(facts.types, document, node.end)
+            && (node.kind == .Index || !is_misspelled(facts.types, class, text))
+        {
             parts.vague = true
             return
         }
     }
     add_gap(mut parts, ty)
+    if ty != work.access.owner && !is_stated_owner(facts, document, mut work) { parts.joined = true }
+}
+
+/// Whether the owner is read by a name like `model.name`, which a child can have as well as the member `Name`.
+priv fn is_alias(types: LocalTypes, document: project.Document, node: syntax.Node) -> bool {
+    let owner = syntax.first_child(document.tree, node)
+    if owner.kind != .Member { return false }
+    let name = syntax.last_child(document.tree, owner)
+    let dot = syntax.skip_comments(document.tokens, syntax.first_child(document.tree, owner).end.to_u64()).to_u32()
+    let .Some(class) = class_index(types, types.receivers.lookup(dot) ?? return false) else { return false }
+    instance_class(types, class).is_some() && meant_member(types, class, syntax.token_str(project.parsed_file(document), document.tokens[name.first.to_u64()])).is_some()
+}
+
+priv fn is_instance(mut facts: Inference, document: project.Document, ty: TypeId) -> bool {
+    let at = opened_context(mut facts, document, ty)
+    if facts.types.store.nodes[at.raw.to_u64()] is .Optional(inner) { at = opened_context(mut facts, document, inner) }
+    if facts.types.store.nodes[at.raw.to_u64()] is .Intersection(join) {
+        let first = facts.types.store.joins.at(join.to_u64())[0]
+        at = opened_context(mut facts, document, first)
+    }
+    facts.types.store.nodes[at.raw.to_u64()] is .Extern(class) && instance_class(facts.types, class).is_some()
 }
 
 /// Whether the project turned off a member with this name.
@@ -690,6 +715,8 @@ priv fn check_index(mut facts: Inference, document: project.Document, mut work: 
             if indexer_access(facts, table).is_some() {
                 check_table_index(mut facts, document, mut work, ty, table, key)
             } else if class_hooks(facts.types, class).is_none() && !takes_string(mut facts, document, key)
+                // `folder[1]` finds the child `1`.
+                && !(instance_class(facts.types, class).is_some() && is_number(mut facts, document, key))
                 && !guessed_owner(facts, document, mut work)
             {
                 report_index(mut facts, document, node, ty, .Some(key))
@@ -701,7 +728,7 @@ priv fn check_index(mut facts: Inference, document: project.Document, mut work: 
             }
         }
         .Primitive(.Unknown) => {
-            if owner_origin(facts, document, mut work, true) == .Stated { report_index(mut facts, document, node, ty, .None) }
+            if is_stated_owner(facts, document, mut work) { report_index(mut facts, document, node, ty, .None) }
         }
         .Primitive(_) | .StringLiteral(_) | .BooleanLiteral(_) | .Function(_) | .Named(_) => {
             if !guessed_owner(facts, document, mut work) { report_index(mut facts, document, node, ty, .None) }
@@ -716,6 +743,11 @@ priv fn takes_string(mut facts: Inference, document: project.Document, key: Type
     let scalars = ScalarWork {}
     let .Some(values) = bounded_scalar(facts.types, document, open, mut facts.check_budget, mut scalars) else { return true }
     values.suppress || values.excluded || !values.strings.is_empty() || no_values(values)
+}
+
+priv fn is_number(mut facts: Inference, document: project.Document, key: TypeId) -> bool {
+    let at = opened_context(mut facts, document, key)
+    facts.types.store.nodes[at.raw.to_u64()] == .Primitive(.Number)
 }
 
 priv fn check_table_index(mut facts: Inference, document: project.Document, mut work: AccessWork, ty: TypeId, table: u32, key: TypeId) {
@@ -860,38 +892,27 @@ priv fn same_uses(store: TypeStore, left: TypeId, right: TypeId) -> bool {
     true
 }
 
-/// Where the owner's type comes from. With `fields`, a field of a stated type is stated too.
-priv fn owner_origin(facts: Inference, document: project.Document, mut work: AccessWork, fields: bool) -> OwnerOrigin {
+/// Whether the program states the type of the owner, or of what it is a field of.
+priv fn is_stated_owner(facts: Inference, document: project.Document, mut work: AccessWork) -> bool {
     let tree = document.tree
     let value = syntax.first_child(tree, work.access.node)
     for _ in 0..MAX_TYPE_DEPTH {
         value = ungrouped(tree, value)
-        if value.kind == .Cast { return .Stated }
-        if value.kind is .Member | .Index && fields {
+        if value.kind == .Cast { return true }
+        if value.kind is .Member | .Index {
             value = syntax.first_child(tree, value)
             continue
         }
-        if value.kind == .Call { return call_origin(facts, document, value) }
-        if value.kind != .Name { return .Unclear }
-        let .Some(.Bound(id)) = project.target_at(document, value.first) else {
-            let placed = facts.types.store.host is .Some(host) && names_placed(host, syntax.name_text(project.parsed_file(document), value.first))
-            return if placed && project.target_at(document, value.first) == .Some(.Global) { .Placed } else { .Unclear }
+        if value.kind == .Call {
+            return syntax.first_child(tree, value).kind != .Method
+                && facts.types.call_rules.lookup(syntax.last_child(tree, value).first) == .Some(CallRule.Create)
         }
-        if facts.annotated[id.raw.to_u64()] { return .Stated }
-        if facts.written[id.raw.to_u64()] { return .Unclear }
+        if value.kind != .Name { return false }
+        let .Some(.Bound(id)) = project.target_at(document, value.first) else { return false }
+        if facts.annotated[id.raw.to_u64()] { return true }
+        if facts.written[id.raw.to_u64()] { return false }
         load_origins(facts, document, mut work.origins)
-        value = work.origins.values.lookup(id.raw) ?? return .Unclear
+        value = work.origins.values.lookup(id.raw) ?? return false
     }
-    .Unclear
-}
-
-/// A call can create an instance of a class, or find one that the source map can describe. A method
-/// that a project names like the one that finds a service is taken to do the same.
-priv fn call_origin(facts: Inference, document: project.Document, call: syntax.Node) -> OwnerOrigin {
-    let callee = syntax.first_child(document.tree, call)
-    if callee.kind == .Method && facts.types.store.host is .Some(host) {
-        let name = syntax.name_text(project.parsed_file(document), syntax.last_child(document.tree, callee).first)
-        return if has_ruled_method(host, name, .Service) { .Placed } else { .Unclear }
-    }
-    if facts.types.call_rules.lookup(syntax.last_child(document.tree, call).first) == .Some(CallRule.Create) { .Stated } else { .Unclear }
+    false
 }
