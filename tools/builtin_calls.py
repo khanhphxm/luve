@@ -4,7 +4,7 @@
 usage: builtin_calls.py LUVE [--missed]
 
 Each function of src/analysis/environment/standard.blood is called with what it declares, with fewer arguments, with one
-more, and with each argument replaced by each kind of value. `luve analyze` may say "This call will fail" in a nonstrict
+more, and with each argument replaced by each kind of value. `luve analyze` may report a `checked-call` in a nonstrict
 file only of those that fail. The exit status is 1 if it says so of others. What to change then is `runtime_rule`.
 
 --missed lists the functions with calls that fail and that luve accepts. Needs luau 0.751 or later.
