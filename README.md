@@ -33,14 +33,16 @@ luve bundle main.luau -o out.luau   # bundle a script and the modules it require
 
 ```console
 $ luve analyze
-lava.server.luau:2:6 warning[unknown-property] 'Part' has no member 'Colour'. Did you mean 'Color'?
+lava.server.luau:2:6 warning[unknown-property] `Part` has no member `Colour`. Did you mean `Color`?
   2 | part.Colour = Color3.new(255, 0, 0)
     |      ^^^^^^
   help: if the name is right, add `-- luve: ignore` above this line
 
-lava.server.luau:2:26 warning[roblox-incorrect-color3-new-bounds] Color3.new takes numbers from 0 to 1. Use Color3.fromRGB for numbers from 0 to 255.
+lava.server.luau:2:26 warning[roblox-incorrect-color3-new-bounds] `Color3.new` takes numbers from 0 to 1. Use `Color3.fromRGB` for numbers from 0 to 255.
   2 | part.Colour = Color3.new(255, 0, 0)
     |                          ^^^
+
+Checked 1 file in 6ms, 2 warnings
 ```
 
 Roblox and Rojo projects work without any setup. To change the defaults, run `luve init`.

@@ -41,7 +41,7 @@ luve bundle main.luau --external './plugins/*' -o build/main.luau
 ```
 
 - The bundle has its own copy of `state.luau`, so it doesn't see what the plugin changes in it. Add `--external ./state` to share one.
-- `require("./plugins/add")` now starts at `build`, so copy what you leave out to there.
+- `require("./plugins/add")` now starts at `build`, so copy what you leave out to there, and everything it requires: `cp -r plugins state.luau build`.
 
 ## Roblox scripts
 

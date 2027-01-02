@@ -32,7 +32,14 @@ end
 load()
 ```
 
-To hide a rule in a whole file, put `--!nolint unused-variable` at the top. This only works for rules that Luau has too.
+To hide a rule in a whole file, put `--!nolint unused-variable` at the top. This works for every lint rule, also luve's own, but not for type errors. Hide those with `-- luve: ignore`:
+
+```lua
+--!strict
+-- luve: ignore type-mismatch
+local coins: number = "five"
+print(coins)
+```
 
 ## Skipping files
 
