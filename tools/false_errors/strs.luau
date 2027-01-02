@@ -1,5 +1,5 @@
 local s = "Hello World"
-print(s:upper(), s:len(), #s, s:sub(1, 5), s:byte(), s:rep(2, "-")) -- false: argument-count, checked-call*
+print(s:upper(), s:len(), #s, s:sub(1, 5), s:byte(), s:rep(2, "-")) -- false: argument-count
 print(("x"):rep(3), ("%d"):format(5))
 local first, last = s:find("World")
 print(first, last, s:sub(first, last)) -- false: type-mismatch

@@ -83,6 +83,10 @@ Checks beyond the tests. Each takes a `luve` you built, and explains itself with
   ```sh
   python3 tools/false_errors.py path/to/luve
   ```
+- After changing what `analyze` says of calls of Luau's library, call all of it with every kind of argument:
+  ```sh
+  python3 tools/builtin_calls.py path/to/luve
+  ```
 - To see what `analyze` cannot check because a type got lost on the way, count it. Above all, a member of an object that
   is known should have a type:
   ```sh

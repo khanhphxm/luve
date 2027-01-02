@@ -15,7 +15,6 @@ priv fn check_call(mut facts: Inference, document: project.Document, site: Check
     let .Some(function) = signature_of(facts.types.store, selected) else { return }
     if facts.types.mode == .Nonstrict && !facts.types.store.functions[function].checked { return }
     let params = facts.types.store.functions[function].parameters
-    let parsed = syntax.last_child(document.tree, site.call)
     let generic = facts.types.mode == .Strict && polymorphic(facts.types.store.functions[function])
     let joint: Option<JointParameters> = .None
     if generic {
@@ -34,8 +33,11 @@ priv fn check_call(mut facts: Inference, document: project.Document, site: Check
         }
     }
     let issues = facts.types.issues.len()
+    let untyped = facts.types.store.functions[function].runtime.untyped
+    let written = written_arguments(document, site)
     for i in 0..args.head.len() {
         let actual = args.head[i].ty
+        if untyped == .Some(i) && (facts.types.mode != .Strict || i >= written) { continue }
         let formal = if generic {
             generic_parameter(mut facts, document, function, joint, i, actual)
         } else { expected_item(facts.types.store, params, i) }
@@ -48,7 +50,7 @@ priv fn check_call(mut facts: Inference, document: project.Document, site: Check
             if !generic && declared_generic(facts.types, expected) is .Some(parameter) {
                 generic_argument(mut facts, document, value, actual, expected, parameter, related)
             } else { value_mismatch(mut facts, document, value, actual, expected, related) }
-        } else if i < site.offset + parsed.child_count.to_u64() {
+        } else if i < written {
             // Luau tests one value for each expression here.
             check_certain_failure(mut facts, document, value, actual, expected)
         }
@@ -62,6 +64,7 @@ priv fn check_call(mut facts: Inference, document: project.Document, site: Check
     issues = facts.types.issues.len()
     let last = if joint is .Some(chosen) { chosen.pack } else { params }
     for i in args.head.len()..facts.types.store.packs.heads.at(last.raw.to_u64()).len() + 1 {
+        if untyped == .Some(i) { continue }
         let formal = if generic {
             generic_parameter(mut facts, document, function, joint, i, rest)
         } else { expected_item(facts.types.store, params, i) }
@@ -247,9 +250,37 @@ priv fn check_count(
     if facts.types.mode == .Strict {
         let help = called_for_parameter(mut facts, document, site, params, given)
         type_problem(mut facts, document, callee_span(document, site.call), .ArgumentCount, message, .None, move help)
+    } else if given > wanted && !refuses_count(facts.types.store, function, least_arguments(mut facts, document, site, args)) {
+        if mismatched || written_arguments(document, site) <= wanted { return }
+        type_problem(mut facts, document, callee_span(document, site.call), .ArgumentCount, message, .None)
     } else {
         type_problem(mut facts, document, node_span(document, site.call), .CheckedCall, "This call will fail. $message", .None)
     }
+}
+
+priv fn written_arguments(document: project.Document, site: CheckedCall) -> u64 {
+    site.offset + syntax.last_child(document.tree, site.call).child_count.to_u64()
+}
+
+priv fn used_arguments(facts: Inference, document: project.Document, site: CheckedCall, function: u64, args: TypePack) -> Option<TypePack> {
+    let params = facts.types.store.functions[function].parameters.raw.to_u64()
+    if facts.types.store.functions[function].runtime.extra != .Ignored || facts.types.store.packs.tails[params] != .Closed { return .None }
+    let most = std.num.max(facts.types.store.packs.heads.at(params).len(), written_arguments(document, site))
+    if args.head.len() <= most { return .None }
+    .Some(TypePack { head: args.head.slice(0, most), tail: .Closed })
+}
+
+/// How many arguments the call gives for certain. `s:find(x)` can give a single nil.
+priv fn least_arguments(mut facts: Inference, document: project.Document, site: CheckedCall, args: TypePack) -> u64 {
+    let written = written_arguments(document, site)
+    let count = args.head.len()
+    while count > written && takes_nil(mut facts, document, args.head[count - 1].ty, 0) != .No { count -= 1 }
+    count
+}
+
+priv fn refuses_count(store: TypeStore, function: u64, given: u64) -> bool {
+    let params = store.functions[function].parameters.raw.to_u64()
+    store.functions[function].runtime.extra == .Refused && given > store.packs.heads.at(params).len()
 }
 
 /// Whether a call cannot leave out every parameter from `start` on.
@@ -285,12 +316,50 @@ pub fn count_message(limits: ArgumentLimits, given: u64, more: bool, hidden: u64
 /// Reports an argument that has no value in common with what a checked function takes.
 priv fn check_certain_failure(mut facts: Inference, document: project.Document, value: syntax.Node, actual: TypeId, expected: TypeId) {
     if symbolic(facts.types.store, actual) || symbolic(facts.types.store, expected) { return }
-    let .Some(given) = argument_values(mut facts, document, actual) else { return }
+    let values = argument_values(mut facts, document, actual)
+    if values.is_none() { values = table_or_function(mut facts, document, value, actual) }
+    let .Some(given) = move values else { return }
     let .Some(taken) = argument_values(mut facts, document, expected) else { return }
-    if given.suppress || taken.suppress || holds_nothing(given) { return }
+    if given.suppress || taken.suppress || holds_nothing(given) || converts(document, ungrouped(document.tree, value), given, taken) { return }
     if !holds_nothing(combine_scalars(move given, move taken, .Intersection)) { return }
     let span = node_span(document, ungrouped(document.tree, value))
     type_problem(mut facts, document, span, .CheckedCall, "This call will fail. ${expected_got(facts.types, document, expected, actual)}", .None)
+}
+
+/// Luau's library reads a string like "1.5" as a number, and writes a number as a string.
+priv fn converts(document: project.Document, value: syntax.Node, given: Scalar, taken: Scalar) -> bool {
+    if given.mask & SCALAR_NUMBER != 0 && (taken.excluded || !taken.strings.is_empty()) { return true }
+    if taken.mask & SCALAR_NUMBER == 0 { return false }
+    if value.kind == .String && syntax.literal_bytes(document.text, document.tokens[value.first.to_u64()]) is .Some(text) {
+        return can_be_number(text)
+    }
+    given.excluded || given.strings.any({ string => can_be_number(string.value) })
+}
+
+priv fn can_be_number(text: [u8]) -> bool {
+    let digits = std.bytes.trim_ascii(text)
+    if !digits.is_empty() && digits[0] is '+' | '-' { digits = digits[1..] }
+    if digits.is_empty() { return false }
+    // Luau also reads `0x1p4`, `nan` and what comes before a zero byte.
+    if digits.len() > 2 {
+        if digits[1] is 'x' | 'X' { return true }
+        for word in ["inf", "nan"] {
+            if std.bytes.eq_ignore_ascii_case(digits, 0, 3, word) { return true }
+        }
+    }
+    digits.any({ byte => byte == 0 }) || (try std.num.parse_f64_bytes(digits)).is_ok()
+}
+
+priv fn table_or_function(mut facts: Inference, document: project.Document, value: syntax.Node, ty: TypeId) -> Option<Scalar> {
+    let open = opened_context(mut facts, document, ty)
+    match facts.types.store.nodes[open.raw.to_u64()] {
+        // What is only known from its use can also be a string.
+        .Table(table) if facts.contract_tables.contains(table) => .None,
+        .Table(_) | .Metatable(_) | .Function(_) => {
+            if only_used(facts, document, ungrouped(document.tree, value), ty) { .None } else { .Some(Scalar { mask: SCALAR_OTHER }) }
+        }
+        _ => .None,
+    }
 }
 
 priv fn argument_values(mut facts: Inference, document: project.Document, ty: TypeId) -> Option<Scalar> {
