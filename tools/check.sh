@@ -5,15 +5,16 @@ set -u
 usage() {
     cat <<'END'
 Runs every check that must pass before a change lands: check, lint, all tests, those of the tools, both builds,
-tools/gate, tools/depth.py, luve.schema.json, the 20,000 programs of tools/fuzz.py for today, and bundles in luau,
-Lune and Lute if they are on the PATH. CI runs this script too, so only what depends on the host can fail there alone.
+tools/gate, tools/depth.py, luve.schema.json, the 20,000 programs of tools/fuzz.py and the edits of tools/oracle.py for
+today, tools/false_errors.py, and bundles in luau, Lune and Lute if they are on the PATH. CI runs this script too, so
+only what depends on the host can fail there alone.
 Prints one line for each, and more only for what fails.
 
 Usage: tools/check.sh [--only STEPS] [--release BINARY] [--quick | --profiled] [--out DIR]
 
-  --only STEPS      Only run these of: check lint tests tools dev release schema gate depth fuzz bundle. CI divides the
-                    tests into tests-editor, tests-editor-rest, tests-cli and tests-core. schema and what follows it
-                    need 'release' as well, or --release
+  --only STEPS      Only run these of: check lint tests tools dev release schema gate depth fuzz edits
+                    false-errors bundle. CI divides the tests into tests-editor, tests-editor-rest, tests-cli and
+                    tests-core. schema and what follows it need 'release' as well, or --release
   --release BINARY  Check this release build, and do not make one
   --quick           Make the release build without --lto full, which takes about half as long
   --profiled        Make the release build that is published, with tools/profiled_release.py. 2 to 6% faster, and takes
@@ -26,7 +27,7 @@ END
 
 stop() { echo "check.sh: $1" >&2; exit 2; }
 
-only='check lint tests tools dev release schema gate depth fuzz bundle' release='' out='' lto='--lto full' profiled=''
+only='check lint tests tools dev release schema gate depth fuzz edits false-errors bundle' release='' out='' lto='--lto full' profiled=''
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) usage; exit 0 ;;
@@ -46,11 +47,11 @@ done
 wants() { case " $only " in *" $1 "*) ;; *) return 1 ;; esac; }
 for name in $only; do
     case $name in
-        check | lint | tests | tests-editor | tests-editor-rest | tests-cli | tests-core | tools | dev | release | schema | gate | depth | fuzz | bundle) ;;
+        check | lint | tests | tests-editor | tests-editor-rest | tests-cli | tests-core | tools | dev | release | schema | gate | depth | fuzz | edits | false-errors | bundle) ;;
         *) stop "no step '$name', see --help" ;;
     esac
 done
-for name in schema gate depth fuzz bundle; do
+for name in schema gate depth fuzz edits false-errors bundle; do
     wants "$name" && [ -z "$release" ] && ! wants release && stop "$name needs the step release, or --release"
 done
 
@@ -182,10 +183,12 @@ run_schema() {
 }
 
 run_gate() {
-    (cd tools/gate && blood run -- check "$release") && echo 'parity and names hold'
+    python3 tools/luau_tests.py && (cd tools/gate && blood run -- check "$release") && echo 'parity and names hold'
 }
 
 run_depth() { python3 tools/depth.py "$release"; }
+run_edits() { python3 tools/oracle.py --first $(($(date -u +%s) / 86400 * 100)) "$release"; }
+run_false_errors() { python3 tools/false_errors.py "$release"; }
 run_fuzz() { python3 tools/fuzz.py --count 20000 --seed $(($(date -u +%s) / 86400 * 20000)) "$release"; }
 
 # The random programs differ each day.
@@ -211,6 +214,8 @@ use_release() {
     if wants gate; then step gate run_gate & fi
     if wants depth; then step depth run_depth & fi
     if wants fuzz; then step fuzz run_fuzz & fi
+    if wants edits; then step edits run_edits & fi
+    if wants false-errors; then step false-errors run_false_errors & fi
     if wants bundle; then step bundle run_bundle & fi
     wait
 }

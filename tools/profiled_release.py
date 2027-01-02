@@ -2,7 +2,7 @@
 """Makes the release build that is published, for 'tools/check.sh --profiled'.
 
 It builds luve so that it counts what it runs, lets that run every command and the language server on Luau code
-from tools/gate and tools/fuzz.py, and builds again with the counts. Then it checks that the result prints and
+from Luau's tests and tools/fuzz.py, and builds again with the counts. Then it checks that the result prints and
 writes the same as a plain release build.
 
 Exits with 1 if the two builds differ, and 2 if one of them could not be made.
@@ -22,6 +22,7 @@ from pathlib import Path
 
 import fuzz
 import lsp
+import luau_tests
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 BUILD = ['--release', '--lto', 'full']
@@ -80,10 +81,9 @@ def stop(message):
 def make_project():
     """The files to learn from, by path: Luau's own tests, and generated modules that load each other."""
     files = {'roblox/luve.jsonc': '{ "environment": "roblox" }\n'}
-    cases = (REPOSITORY / 'tools/gate/luau-tests.txt').read_text(encoding='utf8')
-    for case in cases.split('@@ ')[1:]:
+    for case in re.split('^@@ ', luau_tests.programs(), flags=re.M)[1:]:
         path, text = case.split('\n', 1)
-        files[f'cases/{path}'] = ''.join(line for line in text.splitlines(True) if not line.startswith('@'))
+        files[f'cases/{path}'] = text
     loads, long = [], []
     for seed in range(PROGRAMS):
         statements = fuzz.make_modules(random.Random(seed))
@@ -200,7 +200,6 @@ def check_tools(folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('output', help='where to put the program')
-    parser.add_argument('--plain', metavar='BINARY', help='compare with this plain release build of the same source, instead of making one')
     options = parser.parse_args()
     output = os.path.abspath(options.output)
     with tempfile.TemporaryDirectory(prefix='luve-profile.') as made:
@@ -219,10 +218,8 @@ def main():
                 stop('the build failed')
 
         profdata = step('look for the tools', check_tools, place('probe'))
-        plain = options.plain and os.path.abspath(options.plain)
-        if not plain:
-            plain = place('plain')
-            step('plain build', build, plain)
+        plain = place('plain')
+        step('plain build', build, plain)
         step('build that counts', build, place('counting'), '--pgo', f"generate={place('counts')}")
         project = make_project()
         os.environ.update(THREADS)

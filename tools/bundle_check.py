@@ -2,7 +2,7 @@
 """Compares what bundles do with what their files do, run by the official luau.
 
 usage: bundle_check.py LUVE LUAU [--cases] [--graphs N] [--seed N] [--lune LUNE] [--lute LUTE]
-                       [--conformance DIR] [--corpus DIR]... [--jobs N]
+                       [--jobs N]
 
 Each entry runs on its own and as a bundle made with every combination of options. The output, the exit status and
 the error must be the same, apart from addresses, and from names and lines of chunks. What runs for too long is
@@ -12,17 +12,13 @@ stopped, and counted as 'same-so-far' if both wrote the same until then. The ent
   --graphs N      N random sets of modules that require each other, also in cycles, late, and under pcall
   --lune LUNE     Programs for Lune, and N random sets for it, run by this program instead of luau
   --lute LUTE     Programs and N random sets for Lute. With --lune also programs for Lute, Lune and luau at once, run by all three
-  --conformance   The files of Luau's tests/conformance, each cut into modules at its top-level statements
-  --corpus        Every file below DIR with a 'require'. What only runs in Roblox must still compile
 
-With --corpus it also counts why entries are refused. The exit status is 1 if anything differs
-or if a case or a graph is refused.
+The exit status is 1 if anything differs or if a case or a graph is refused.
 """
 import argparse
 import collections
 import concurrent.futures
 import difflib
-import json
 import os
 import random
 import re
@@ -642,84 +638,6 @@ def check_graph(luve, runtime, seed, name='luau'):
         return result
 
 
-# These print how often a random sort compared or how many C calls fit, or assert their own line numbers.
-UNSTABLE = ('sort', 'errors', 'tmerror')
-
-
-def check_conformance(luve, luau, path):
-    text = open(path, encoding='latin-1').read()
-    with tempfile.TemporaryDirectory() as directory:
-        files = split_program(text)
-        for name, part in files.items():
-            with open(os.path.join(directory, name), 'w', encoding='latin-1') as file:
-                file.write(part)
-        return compare(luve, [luau], directory, 'main.luau')
-
-
-def split_program(text):
-    """The whole test as a module of its own, and each function at its top level that stands alone as another."""
-    files, kept, lines, count, i = {}, [], text.split('\n'), 0, 0
-    while i < len(lines):
-        head = re.match(r'(?:local )?function (\w+)\(', lines[i])
-        end = next((j for j in range(i + 1, len(lines)) if lines[j] and not lines[j][0].isspace()), None) if head else None
-        if end is None or lines[end] != 'end':
-            kept.append(lines[i])
-            i += 1
-            continue
-        body = '\n'.join(lines[i:end + 1])
-        if uses_only_globals(body, text):
-            files[f'part{count}.luau'] = ('' if body.startswith('local') else 'local ') + body + f'\nreturn {head[1]}\n'
-            # The lines stay where they are, since some tests look at them.
-            kept.append(('local ' if body.startswith('local') else '') + f'{head[1]} = require("./part{count}")' + '\n' * (end - i))
-            count += 1
-        else:
-            kept.append(body)
-        i = end + 1
-    files['whole.luau'] = '\n'.join(kept)
-    files['main.luau'] = 'print(pcall(require, "./whole"))\nprint("end")'
-    return files
-
-
-def uses_only_globals(body, text):
-    """Whether no local or global that the test makes is named in `body`, apart from those it makes itself."""
-    made = set(re.findall(r'(?m)^(?:local )?(?:function )?(\w+)', text)) | set(re.findall(r'(?m)^local ([\w, :]+)', text))
-    made = {word for group in made for word in re.findall(r'\w+', group)}
-    own = set(re.findall(r'^(?:local )?function (\w+)', body))
-    inside = set(re.findall(r'\w+', body)) - {'local', 'function', 'end', 'if', 'for', 'do', 'while', 'return', 'print', 'assert', 'repeat'}
-    return not (inside & made - own) and 'getfenv' not in body and 'debug' not in body
-
-
-def reason_of(message):
-    message = message.split('\n')[0]
-    message = re.sub(r'^error: \S*?(?::\d+)?: ', '', message)
-    message = re.sub(r"'@(\w+)[^']*'", r"'@\1'", message)
-    return re.sub(r"'[^'@]*[/.][^']*'", "'PATH'", message)[:100]
-
-
-def check_corpus(luve, luau, root, pool, limit, external):
-    options = ('--root', '.', *(part for name in external for part in ('--external', name)))
-    entries = []
-    for directory, inner, files in os.walk(root):
-        inner[:] = sorted(name for name in inner if name not in ('.git', 'node_modules', 'extern', 'templates'))
-        for name in sorted(files):
-            path = os.path.join(directory, name)
-            if name.endswith(('.lua', '.luau')) and not name.startswith('.bundle-') and re.search(r'\brequire\b', open(path, errors='replace').read()):
-                entries.append(os.path.relpath(path, root))
-    counts, reasons, different = collections.Counter(), collections.Counter(), []
-    results = pool.map(lambda entry: compare(luve, [luau], root, entry, options, MODES[:limit], True), entries)
-    for entry, result in zip(entries, results):
-        kind = result.split(':')[0].split(' ')[0] if result != 'for another runtime' else result
-        counts[kind] += 1
-        if kind == 'refused':
-            reasons[reason_of(result[9:])] += 1
-        elif kind == 'DIFFERENT':
-            different.append((entry, result))
-    print(root, dict(counts))
-    for reason, count in reasons.most_common():
-        print(f'  {count:5} {reason}')
-    return different
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('luve')
@@ -729,10 +647,6 @@ def main():
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--lune')
     parser.add_argument('--lute')
-    parser.add_argument('--conformance')
-    parser.add_argument('--corpus', action='append', default=[])
-    parser.add_argument('--corpus-modes', type=int, default=len(MODES), help='how many of the combinations of options to try there')
-    parser.add_argument('--external', action='append', default=[], metavar='NAME', help='what to leave for the runtime there, as in luve bundle')
     parser.add_argument('--jobs', type=int, default=1)
     given = parser.parse_args()
     luve, luau = os.path.abspath(given.luve), os.path.abspath(given.luau)
@@ -760,25 +674,16 @@ def main():
             if given.lune:
                 runtimes = [[lune, 'run'], lute, [luau]]
                 groups.append(('cases for any runtime', list(ANY_CASES), lambda name: check_any_case(luve, runtimes, name)))
-        if given.conformance:
-            tests = sorted(os.path.join(given.conformance, name) for name in os.listdir(given.conformance)
-                           if name.endswith(('.lua', '.luau')) and name.split('.')[0] not in UNSTABLE)
-            groups.append(('conformance', tests, lambda path: check_conformance(luve, luau, path)))
         for what, items, check in groups:
             counts = collections.Counter()
             for item, result in zip(items, pool.map(check, items)):
                 kind = re.split(r'[:\s]', result)[0]
                 counts[kind] += 1
                 if kind not in ('same', 'same-so-far', 'interrupted', 'timing'):
-                    failed = failed or kind == 'DIFFERENT' or kind == 'refused' and what != 'conformance'
+                    failed = failed or kind == 'DIFFERENT' or kind == 'refused'
                     if counts[kind] <= 8:
                         print(f'{what} {item}: {result}')
             print(what, dict(counts), flush=True)
-        for root in given.corpus:
-            different = check_corpus(luve, luau, root, pool, given.corpus_modes, given.external)
-            failed = failed or bool(different)
-            for entry, result in different[:12]:
-                print(f'{entry}: {result}')
     return failed
 
 

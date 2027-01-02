@@ -455,14 +455,6 @@ def analyze(binary, cwd, paths):
     return {path: sorted(reports) for path, reports in found.items()}
 
 
-def luau_analyze(oracle, cwd, paths):
-    done = run([oracle, '--formatter=gnu', *(os.path.join(cwd, path) for path in paths)], cwd)
-    found = {path: set() for path in paths}
-    for path, line, code, message in re.findall(r'^(.+?\.luau):(\d+)\.[\d.-]+: (\w+): (.*)$', done.stdout + done.stderr, re.M):
-        found[os.path.relpath(path, cwd)].add((int(line) - 1, code, message))
-    return found
-
-
 def by_statement(reports, places, folder):
     """Reports as (statement, line in it, code). Those about the lines that join modules have no counterpart."""
     found = collections.Counter()
@@ -473,7 +465,7 @@ def by_statement(reports, places, folder):
     return found
 
 
-def check_modules(binary, oracle, batch, root):
+def check_modules(binary, batch, root):
     """The failures in a batch of {seed: statements}. Raises one that could be of any program."""
     texts, forms = {}, {}
     for seed, statements in batch.items():
@@ -494,10 +486,6 @@ def check_modules(binary, oracle, batch, root):
         a, b = by_statement(together, one, seed), by_statement(together, split, seed)
         if a == b:
             continue
-        if oracle:
-            theirs = luau_analyze(oracle, root, [path for path in texts if path.startswith(f'{seed}/')])
-            if by_statement(theirs, one, seed) != by_statement(theirs, split, seed):
-                continue
         lines = [f'{what}: {code} in line {at + 1} of {batch[seed][number].text!r}'
                  for what, extra in (('only in one file', a - b), ('only when split', b - a)) for number, at, code in extra]
         codes = sorted({code for extra in (a - b, b - a) for _, _, code in extra})
@@ -617,13 +605,11 @@ def main():
     parser.add_argument('binary', help='a build of luve')
     parser.add_argument('--seed', type=int, default=0, help='the first seed')
     parser.add_argument('--count', type=int, default=500, help='how many programs of each sort')
-    parser.add_argument('--oracle', metavar='LUAU_ANALYZE', help='excuse what Luau itself reports differently when split')
     options = parser.parse_args()
     binary = os.path.realpath(options.binary)
-    oracle = options.oracle and os.path.realpath(options.oracle)
 
     def modules_check(batch, root):
-        return check_modules(binary, oracle, batch, root)
+        return check_modules(binary, batch, root)
 
     def format_check(batch, root):
         return check_format(binary, {seed: text if isinstance(text, str) else ''.join(text) for seed, text in batch.items()}, root)

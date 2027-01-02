@@ -8,12 +8,11 @@ skip=$all
 for file; do
     case $file in
         LICENSE | NOTICE | README.md | docs/* | AGENTS.md | .omp/* | .github/dependabot.yml | .github/workflows/release.yml | .github/workflows/roblox.yml) needless=$all ;;
-        tools/api/* | tools/answers.py | tools/corpora.py | tools/fix_check.py | \
-            tools/goals.py | tools/minify_check.py | tools/minify_order_check.py | tools/mistakes.py | tools/moves.py | \
-            tools/oracle.py | tools/unknowns.py) needless=$all ;;
+        tools/api/*) needless=$all ;;
         tools/gate/*) needless='test fuzz windows bundle' ;;
-        tools/fuzz.py) needless='test conformance windows bundle' ;;
-        tools/bundle_check.py) needless='test conformance fuzz windows' ;;
+        tools/luau_tests.py) needless='test windows bundle' ;;
+        tools/oracle.py | tools/fuzz.py) needless='test conformance windows bundle' ;;
+        tools/bundle_check.py | tools/false_errors*) needless='test conformance fuzz windows' ;;
         tools/windows_check.py) needless='test conformance fuzz bundle' ;;
         *) needless='' ;;
     esac

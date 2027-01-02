@@ -8,7 +8,6 @@ priv const RUN_TIMEOUT_NS: u64 = 60_000_000_000
 priv const SHOWN_DIFFERENCES: u64 = 60
 
 /// One report about a program. Reports are the same if `place` is: the two tools word them differently.
-@derive(Eq)
 priv struct Report {
     /// Range and category as luau-analyze prints them, such as "3.5-3.9 TypeError".
     place: str,
@@ -18,15 +17,27 @@ priv struct Report {
 priv struct Program {
     path: str,
     source: str,
-    expected: Vec<Report>,
+}
+
+/// What reports.txt says of a program.
+priv struct Recorded {
+    /// The places that Luau reports.
+    luau: Vec<str> = [],
+    known: Vec<Difference> = [],
     /// luau-analyze does not always report the same, so there is nothing to compare with.
-    unstable: bool,
+    varies: bool = false,
+}
+
+priv struct Record {
+    /// The lines before the programs, with the reasons.
+    head: Vec<str> = [],
+    programs: Map<str, Recorded> = [],
 }
 
 /// One found just now has no reason yet.
 priv struct Difference {
     path: str,
-    /// "- 3.5-3.9 TypeError" if only Luau reports it, "+ ..." if only we do.
+    /// "-3.5-3.9 TypeError" if only Luau reports it, "+..." if only we do.
     what: str,
     reason: str,
     message: str,
@@ -37,100 +48,98 @@ priv struct Change {
     line: str,
 }
 
-priv const PROGRAM_FILES: [str; 2] = ["luau-tests.txt", "cases.txt"]
+/// The first is what tools/luau_tests.py makes.
+priv const PROGRAM_FILES: [str; 2] = ["../.cache/luau-tests.txt", "cases.txt"]
+
+priv const RECORD: str = "reports.txt"
 
 priv const UNREVIEWED: str = "unreviewed"
 
 priv fn check_parity(binary: str) -> Outcome needs { std.sys.Host } fails { Failure, std.sys.IoError } {
     let programs = read_programs()?
-    let known = parse_differences(read_data("differences.txt")?)?
+    let record = parse_record(read_data(RECORD)?)?
     let ours = analyze_programs(binary, programs) catch {
         Failure { message } => return Outcome { passed: false, report: message },
         std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
     }
-    compare_differences(known, differences(programs, ours))
+    compare_reports(programs, record, ours)
 }
 
-priv fn record_differences(binary: str) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+/// Writes reports.txt anew, with the reasons that it had.
+priv fn record_reports(binary: str, oracle: Option<str>) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
     let programs = read_programs()?
-    let text = read_data("differences.txt")?
-    let known = parse_differences(text)?
-    let found = differences(programs, analyze_programs(binary, programs)?)
+    let record = parse_record(read_data(RECORD)?)?
     let reasons: Map<str, Vec<str>> = Map.new()
-    // Last first, because they are taken from the end.
-    for i in 0..known.len() {
-        let old = known[known.len() - 1 - i]
-        reasons.push_entry("${old.path} ${old.what}", old.reason.clone())
-    }
-    let lines: Vec<str> = []
-    for line in text.lines() {
-        if line.starts_with("#") || line.starts_with("reason ") {
-            lines.push(line.clone())
+    for program in programs {
+        let recorded = record.programs.lookup(program.path) ?? Recorded {}
+        // Last first, because they are taken from the end.
+        for i in 0..recorded.known.len() {
+            let known = recorded.known[recorded.known.len() - 1 - i]
+            reasons.push_entry("${program.path} ${known.what}", known.reason.clone())
         }
     }
-    let path = ""
-    for difference in found {
-        if difference.path != path {
-            path = difference.path.clone()
-            lines.push("@@ $path")
+    if oracle is .Some(path) { record.programs = ask_luau(path, programs)? }
+    let ours = analyze_programs(binary, programs)?
+    let lines = record.head.clone()
+    for program in programs {
+        let recorded = record.programs.lookup(program.path) ?? Recorded {}
+        if recorded.varies {
+            lines.push("${program.path}: varies")
+            continue
         }
-        let known_at = reasons.index_of_opt("$path ${difference.what}")
-        let reason = if known_at is .Some(i) { reasons.pop_at(i) ?? UNREVIEWED } else { UNREVIEWED }
-        lines.push("$reason ${difference.what}")
+        let found = differences(program, recorded.luau, ours.lookup(program.path) ?? [])
+        for i in 0..found.len() {
+            let known_at = reasons.index_of_opt("${program.path} ${found[i].what}")
+            found[i].reason = if known_at is .Some(at) { reasons.pop_at(at) ?? UNREVIEWED } else { UNREVIEWED }
+        }
+        let entries = recorded_entries(recorded.luau, found)
+        if !entries.is_empty() { lines.push("${program.path}: ${std.text.join(entries, ", ")}") }
     }
-    write_data("differences.txt", "${std.text.join(lines, "\n")}\n")?
+    std.sys.Fs.write(RECORD, std.bytes.of_str("${std.text.join(lines, "\n")}\n"))?
 }
 
-/// Runs luau-analyze several times, half of them with the files in the opposite order, and rewrites the
-/// expected reports.
-priv fn refresh_reports(oracle: str) needs { std.sys.Host } fails { Failure, std.sys.IoError } {
-    for name in PROGRAM_FILES {
-        let programs = parse_programs(read_data(name)?)
-        let temp = unpack(programs)?
-        defer std.r#test.TempDir.close_quiet(move temp)
-        // Under a relative name, a module that another file requires would be checked and reported twice.
-        let paths = ["${temp.path()}/${program.path}" for program in programs]
-        let runs: Vec<Map<str, Vec<Report>>> = []
-        for run in 0..ORACLE_RUNS {
-            paths.reverse()
-            let args: Vec<str> = ["--formatter=gnu"]
-            args.append_cloned(paths)
-            let output = run_in(temp.path(), oracle, move args)?
-            if output.status != .Code(0) && output.status != .Code(1) {
-                fail Failure { message: "$oracle failed on $name:\n${output.stderr}" }
-            }
-            let text = "${output.stdout}\n${output.stderr}"
-            runs.push(oracle_reports(text.replace("${temp.path()}/", "")))
-        }
-        let out = ""
-        for program in programs {
-            let text = "@@ ${program.path}\n${program.source}"
-            out.push(text)
-            out.push(expected_lines(program.path, runs))
-        }
-        write_data(name, out)?
+/// What both report as its place, and the rest as "-PLACE REASON" or "+PLACE REASON".
+priv fn recorded_entries(luau: [str], found: [Difference]) -> Vec<str> {
+    let missed: Vec<str> = []
+    for difference in found { if difference.what.starts_with("-") { missed.push(difference.what[1..].clone()) } }
+    let entries: Vec<str> = []
+    let at: u64 = 0
+    for place in luau {
+        // Both are sorted.
+        if at < missed.len() && missed[at] == place { at += 1 } else { entries.push(place.clone()) }
     }
+    for difference in found { entries.push("${difference.what} ${difference.reason}") }
+    entries
 }
 
-priv fn expected_lines(path: str, runs: [Map<str, Vec<Report>>]) -> str {
-    let first = runs[0].lookup(path) ?? []
-    let same_words = true
-    for i in 1..runs.len() {
-        let other = runs[i].lookup(path) ?? []
-        if places(first) != places(other) {
-            return "@? luau-analyze does not always report the same\n"
+/// Runs luau-analyze several times, half of them with the files in the opposite order.
+priv fn ask_luau(oracle: str, programs: [Program]) -> Map<str, Recorded> needs { std.sys.Host } fails { Failure, std.sys.IoError } {
+    let temp = unpack(programs)?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    // Under a relative name, a module that another file requires would be checked and reported twice.
+    let paths = ["${temp.path()}/${program.path}" for program in programs]
+    let recorded: Map<str, Recorded> = Map.new()
+    for run in 0..ORACLE_RUNS {
+        paths.reverse()
+        let args: Vec<str> = ["--formatter=gnu"]
+        args.append_cloned(paths)
+        let output = run_in(temp.path(), oracle, move args)?
+        if output.status != .Code(0) && output.status != .Code(1) {
+            fail Failure { message: "$oracle failed:\n${output.stderr}" }
         }
-        same_words = same_words && first == other
+        let text = "${output.stdout}\n${output.stderr}"
+        add_run(mut recorded, programs, oracle_places(text.replace("${temp.path()}/", "")), run == 0)
     }
-    let lines = ""
-    for report in first {
-        lines.push(if same_words { "@= ${report.place}: ${report.message}\n" } else { "@= ${report.place}: (varies)\n" })
-    }
-    lines
+    recorded
 }
 
-priv fn places(reports: [Report]) -> Vec<str> {
-    [report.place.clone() for report in reports]
+priv fn add_run(mut recorded: Map<str, Recorded>, programs: [Program], places: Map<str, Vec<str>>, first: bool) {
+    for program in programs {
+        let luau = places.lookup(program.path) ?? []
+        let before = recorded.lookup(program.path) ?? Recorded {}
+        let varies = before.varies || !first && before.luau != luau
+        recorded.insert(program.path.clone(), Recorded { luau, varies })
+    }
 }
 
 priv fn read_programs() -> Vec<Program> needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
@@ -141,53 +150,51 @@ priv fn read_programs() -> Vec<Program> needs { std.sys.Fs } fails { Failure, st
     programs
 }
 
-/// "@@ PATH", the lines of the source, then one "@= PLACE: MESSAGE" for each report.
+/// "@@ PATH", then the lines of the source.
 priv fn parse_programs(text: str) -> Vec<Program> {
     let programs: Vec<Program> = []
     for line in text.lines() {
         if line.starts_with("@@ ") {
-            programs.push(Program { path: line[3..].clone(), source: "", expected: [], unstable: false })
+            programs.push(Program { path: line[3..].clone(), source: "" })
             continue
         }
         let last = programs.len() - 1
-        if line.starts_with("@= ") {
-            let std.text.Pair { before: place, after: message } = std.text.split_once(line[3..], ": ") ?? std.text.Pair { before: line[3..].clone(), after: "" }
-            programs[last].expected.push(Report { place, message })
-        } else if line.starts_with("@? ") {
-            programs[last].unstable = true
-        } else {
-            programs[last].source.push(line)
-            programs[last].source.push("\n")
-        }
+        programs[last].source.push(line)
+        programs[last].source.push("\n")
     }
     programs
 }
 
-/// "reason NAME: EXPLANATION" lines, then "@@ PATH" and one "NAME - PLACE" or "NAME + PLACE" for each
-/// difference in that file.
-priv fn parse_differences(text: str) -> Vec<Difference> fails { Failure } {
+/// "# COMMENT" and "reason NAME: EXPLANATION" lines, then "PATH: ENTRY, ENTRY..." for each program with a report.
+priv fn parse_record(text: str) -> Record fails { Failure } {
     let reasons: Set<str> = Set.new()
-    let found: Vec<Difference> = []
-    let path = ""
+    let record = Record {}
     for line in text.lines() {
-        if line.is_empty() || line.starts_with("#") {
+        let std.text.Pair { before: path, after: rest } = std.text.split_once(line, ": ") ?? std.text.Pair { before: line.clone(), after: "" }
+        if line.starts_with("#") || line.starts_with("reason ") {
+            record.head.push(line.clone())
+            let _ = reasons.insert(std.text.strip_prefix(path, "reason ") ?? "")
             continue
         }
-        let std.text.Pair { before: first, after: rest } = std.text.split_once(line, " ") catch {
-            _ => fail Failure { message: "differences.txt: cannot read '$line'" },
+        if record.programs.contains(path) { fail Failure { message: "$RECORD: $path has two lines" } }
+        let recorded = Recorded { varies: rest == "varies" }
+        for entry in if recorded.varies { [] } else { rest.split(", ") } {
+            let words = entry.split(" ")
+            let differs = entry.starts_with("-") || entry.starts_with("+")
+            if words.len() != (if differs { 3 } else { 2 }) { fail Failure { message: "$RECORD: cannot read '$entry' of $path" } }
+            if !differs {
+                recorded.luau.push(entry.clone())
+                continue
+            }
+            if words[2] != UNREVIEWED && !reasons.contains(words[2]) { fail Failure { message: "$RECORD: no reason is called '${words[2]}'\n  $path\n    $entry" } }
+            let what = "${words[0]} ${words[1]}"
+            if what.starts_with("-") { recorded.luau.push(what[1..].clone()) }
+            recorded.known.push(Difference { path: path.clone(), what, reason: words[2].clone(), message: "" })
         }
-        if first == "reason" {
-            let std.text.Pair { before: name, after: _ } = std.text.split_once(rest, ":") ?? std.text.Pair { before: rest, after: "" }
-            let _ = reasons.insert(name)
-        } else if first == "@@" {
-            path = rest
-        } else if !reasons.contains(first) {
-            fail Failure { message: "differences.txt: no reason is called '$first'\n  $path\n    $line" }
-        } else {
-            found.push(Difference { path: path.clone(), what: rest, reason: first, message: "" })
-        }
+        recorded.luau.sort()
+        record.programs.insert(path, recorded)
     }
-    found
+    record
 }
 
 priv fn unpack(programs: [Program]) -> std.r#test.TempDir needs { std.sys.Host } fails { std.sys.IoError } {
@@ -297,19 +304,18 @@ priv fn find_culprit(binary: str, directory: str, files: Vec<str>) -> str needs 
     paths[0].clone()
 }
 
-/// What luau-analyze printed with --formatter=gnu: "./PATH:3.5-3.9: CATEGORY: MESSAGE". A message can go on
-/// over several lines, of which only the first is kept.
-priv fn oracle_reports(text: str) -> Map<str, Vec<Report>> {
-    let reports: Map<str, Vec<Report>> = Map.new()
+/// What luau-analyze printed with --formatter=gnu: "./PATH:3.5-3.9: CATEGORY: MESSAGE", which can go on over
+/// several lines.
+priv fn oracle_places(text: str) -> Map<str, Vec<str>> {
+    let places: Map<str, Vec<str>> = Map.new()
     for line in text.lines() {
         let std.text.Pair { before: path, after: rest } = std.text.split_once(line, ".luau:") catch { std.NotFound { .. } => continue }
-        let std.text.Pair { before: range, after: tail } = std.text.split_once(rest, ": ") catch { std.NotFound { .. } => continue }
-        let std.text.Pair { before: category, after: message } = std.text.split_once(tail, ": ") catch { std.NotFound { .. } => continue }
-        let name = "${std.text.strip_prefix(path, "./") ?? path}.luau"
-        reports.push_entry(name, Report { place: "$range $category", message })
+        let parts = rest.split(": ")
+        if parts.len() < 3 { continue }
+        places.push_entry("${std.text.strip_prefix(path, "./") ?? path}.luau", "${parts[0]} ${parts[1]}")
     }
-    sort_reports(mut reports)
-    reports
+    places.for_each_mut() { _, mut list => list.sort() }
+    places
 }
 
 priv fn our_reports(json: str, programs: [Program]) -> Map<str, Vec<Report>> fails { std.json.Bad } {
@@ -396,31 +402,50 @@ priv fn sort_reports(mut reports: Map<str, Vec<Report>>) {
     }
 }
 
-/// What only one of the tools reports, in the order of the programs. Two reports at one place need two.
-priv fn differences(programs: [Program], ours: Map<str, Vec<Report>>) -> Vec<Difference> {
+/// What only one of the tools reports. Two reports at one place need two.
+priv fn differences(program: Program, luau: [str], ours: [Report]) -> Vec<Difference> {
     let found: Vec<Difference> = []
-    for program in programs {
-        if program.unstable {
-            continue
-        }
-        let mine = ours.lookup(program.path) ?? []
-        let theirs = program.expected
-        let i: u64 = 0
-        let j: u64 = 0
-        while i < theirs.len() || j < mine.len() {
-            if i < theirs.len() && j < mine.len() && theirs[i].place == mine[j].place {
-                i += 1
-                j += 1
-            } else if j == mine.len() || i < theirs.len() && theirs[i].place < mine[j].place {
-                found.push(Difference { path: program.path.clone(), what: "- ${theirs[i].place}", reason: "", message: theirs[i].message.clone() })
-                i += 1
-            } else {
-                found.push(Difference { path: program.path.clone(), what: "+ ${mine[j].place}", reason: "", message: mine[j].message.clone() })
-                j += 1
-            }
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < luau.len() || j < ours.len() {
+        if i < luau.len() && j < ours.len() && luau[i] == ours[j].place {
+            i += 1
+            j += 1
+        } else if j == ours.len() || i < luau.len() && luau[i] < ours[j].place {
+            if lines.is_empty() { lines = program.source.split("\n") }
+            let row = std.num.parse_u64(luau[i].split(".")[0]) ?? 0
+            let source = if row > 0 && row <= lines.len() { lines[row - 1].trim() } else { "" }
+            found.push(Difference { path: program.path.clone(), what: "-${luau[i]}", reason: "", message: "in '$source'" })
+            i += 1
+        } else {
+            found.push(Difference { path: program.path.clone(), what: "+${ours[j].place}", reason: "", message: ours[j].message.clone() })
+            j += 1
         }
     }
     found
+}
+
+priv fn compare_reports(programs: [Program], record: Record, ours: Map<str, Vec<Report>>) -> Outcome {
+    let known: Vec<Difference> = []
+    let found: Vec<Difference> = []
+    let listed: u64 = 0
+    for program in programs {
+        let recorded = record.programs.lookup(program.path) ?? Recorded {}
+        if record.programs.contains(program.path) { listed += 1 }
+        if recorded.varies { continue }
+        found.append_move(differences(program, recorded.luau, ours.lookup(program.path) ?? []))
+        for difference in recorded.known {
+            if difference.reason == UNREVIEWED {
+                return Outcome { passed: false, report: "parity: give a reason for ${difference.what} of ${difference.path} in $RECORD" }
+            }
+        }
+        known.append_move(recorded.known)
+    }
+    if listed != record.programs.len() {
+        return Outcome { passed: false, report: "parity: $RECORD names ${record.programs.len() - listed} programs that there are not" }
+    }
+    compare_differences(known, found)
 }
 
 priv fn compare_differences(known: [Difference], found: [Difference]) -> Outcome {

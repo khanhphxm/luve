@@ -84,7 +84,7 @@ The second and third line turn off what luve doesn't need: Rojo writing a `sourc
 
 ## Not there yet
 
-- luve misses some type errors that Luau finds. Here are [the ones we know of](tools/gate/differences.txt).
+- luve misses some type errors that Luau finds. Here are [the ones we know of](tools/gate/reports.txt).
 - Type functions don't run.
 
 ## License
