@@ -11,6 +11,8 @@ priv struct Export {
     space: syntax.Space,
     start: syntax.Position,
     end: syntax.Position,
+    /// The variable that a field like `run = run` only passes on.
+    source: Option<syntax.Range>,
 }
 
 priv struct Declared {
@@ -18,6 +20,7 @@ priv struct Declared {
     space: syntax.Space,
     token: u32,
     exported: bool,
+    source: Option<u32> = .None,
 }
 
 pub struct DeclaredExports {
@@ -28,18 +31,21 @@ pub struct DeclaredExports {
 
 pub fn summarize(document: Document, encoding: syntax.Encoding) -> ModuleSummary fails { std.Malformed } {
     let own = declared_exports(document)
-    let offsets: Vec<u32> = Vec.with_capacity(own.exports.len() * 2)
+    let offsets: Vec<u32> = Vec.with_capacity(own.exports.len() * 4)
     for declared in own.exports {
-        let token = document.tokens[declared.token.to_u64()]
-        offsets.push(token.start)
-        offsets.push(token.end)
+        for name in [declared.token, declared.source ?? declared.token] {
+            let token = document.tokens[name.to_u64()]
+            offsets.push(token.start)
+            offsets.push(token.end)
+        }
     }
     let positions = syntax.positions_at(document.text, document.line_starts, offsets, encoding)?
     let exports: Vec<Export> = Vec.with_capacity(own.exports.len())
     for i in 0..own.exports.len() {
         let name = std.mem.take(mut own.exports[i].name)
         let space = own.exports[i].space
-        exports.push(Export { name, space, start: positions[i * 2], end: positions[i * 2 + 1] })
+        let source = own.exports[i].source.map { move _ => syntax.Range { start: positions[i * 4 + 2], end: positions[i * 4 + 3] } }
+        exports.push(Export { name, space, start: positions[i * 4], end: positions[i * 4 + 1], source })
     }
     let forwarded = std.mem.replace(mut own.forwarded, .None)
     ModuleSummary { exports, forwarded, invalid: !document.tree.errors.is_empty() }
@@ -54,12 +60,12 @@ pub fn declared_exports(document: Document) -> DeclaredExports {
     let forwarded: Option<ImportSite> = .None
     let module: Option<syntax.BindingId> = .None
     if returned_value(file.tree) is .Some(value) {
-        declare_fields(mut declared, file, value)
+        declare_fields(mut declared, document, value)
         forwarded = module_site(document, value)
         module = returned_local(document, value)
     }
     if module is .Some(id) && initializer(document, id) is .Some(value) {
-        declare_fields(mut declared, file, syntax.bare_value(file.tree, value))
+        declare_fields(mut declared, document, syntax.bare_value(file.tree, value))
     }
     declare_types(mut declared, document)
     for id in syntax.children_of(file.tree, file.tree.nodes[file.tree.root.to_u64()]) {
@@ -68,8 +74,14 @@ pub fn declared_exports(document: Document) -> DeclaredExports {
             .Export => declare_exported(mut declared, file, syntax.last_child(file.tree, statement)),
             .Function => declare_member(mut declared, document, syntax.declared_name(file.tree, statement), module),
             .Assign => {
-                for target in syntax.children_of(file.tree, syntax.first_child(file.tree, statement)) {
-                    declare_member(mut declared, document, file.tree.nodes[target.to_u64()], module)
+                let targets = syntax.first_child(file.tree, statement)
+                let values = syntax.last_child(file.tree, statement)
+                for i in 0..targets.child_count {
+                    let before = declared.len()
+                    declare_member(mut declared, document, syntax.child_at(file, targets, i), module)
+                    if declared.len() > before && i < values.child_count {
+                        declared[before].source = passed_on(document, syntax.child_at(file, values, i))
+                    }
                 }
             }
             _ => {}
@@ -84,7 +96,7 @@ pub fn declared_exports(document: Document) -> DeclaredExports {
         while next < declared.len() && compare_declared(declared[at], declared[next]) == .Equal {
             next += 1
         }
-        let Declared { space, token, exported, .. } = declared[at]
+        let Declared { space, token, exported, source, .. } = declared[at]
         if next > at + 1 {
             // Looking further would find a value that this module replaces.
             if space == .Value {
@@ -92,7 +104,7 @@ pub fn declared_exports(document: Document) -> DeclaredExports {
             }
         } else if exported {
             let name = std.mem.take(mut declared[at].name)
-            exports.push(Declared { name, space, token, exported })
+            exports.push(Declared { name, space, token, exported, source })
         }
         at = next
     }
@@ -142,12 +154,19 @@ pub fn returned_value(tree: syntax.Tree) -> Option<syntax.Node> {
         if node.first < function_start {
             if node.kind == .FunctionBody {
                 function_start = node.first
-            } else if node.kind == .Return && node.first != last.first {
+            } else if node.kind == .Return && node.first != last.first && gives_value(tree, node) {
                 return .None
             }
         }
     }
     .Some(syntax.bare_value(tree, syntax.first_child(tree, values)))
+}
+
+// `require` fails then, so whoever gets something gets it from another `return`.
+priv fn gives_value(tree: syntax.Tree, node: syntax.Node) -> bool {
+    if node.child_count == 0 { return false }
+    let values = syntax.first_child(tree, node)
+    values.child_count != 1 || syntax.first_child(tree, values).kind != .Nil
 }
 
 priv fn returned_local(document: Document, value: syntax.Node) -> Option<syntax.BindingId> {
@@ -187,15 +206,24 @@ priv fn declare_exported(mut declared: Vec<Declared>, file: syntax.ParsedFile, s
     }
 }
 
-priv fn declare_fields(mut declared: Vec<Declared>, file: syntax.ParsedFile, value: syntax.Node) {
+priv fn passed_on(document: Document, value: syntax.Node) -> Option<u32> {
+    let name = syntax.bare_value(document.tree, value)
+    if name.kind != .Name { return .None }
+    syntax.definition_token(document.resolution, syntax.bound_target(target_at(document, name.first)?)?)
+}
+
+priv fn declare_fields(mut declared: Vec<Declared>, document: Document, value: syntax.Node) {
     if value.kind != .Table {
         return
     }
+    let file = parsed_file(document)
     for id in syntax.children_of(file.tree, value) {
         let field = file.tree.nodes[id.to_u64()]
         if field.child_count == 2 {
             let key = syntax.first_child(file.tree, field)
+            let before = declared.len()
             declare_key(mut declared, file, key, key.first == field.first)
+            if declared.len() > before { declared[before].source = passed_on(document, syntax.last_child(file.tree, field)) }
         }
     }
 }
