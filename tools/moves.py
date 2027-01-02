@@ -138,7 +138,7 @@ def apply(root, edit):
 def make_moves(root, moves):
     """All at once, by way of a folder outside."""
     made = []
-    with tempfile.TemporaryDirectory(dir=os.path.dirname(root)) as aside:
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(root), prefix='.moves-') as aside:
         for i, (old, _) in enumerate(moves):
             os.rename(os.path.join(root, old), os.path.join(aside, str(i)))
         for i, (_, new) in enumerate(moves):

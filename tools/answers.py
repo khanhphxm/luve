@@ -125,7 +125,7 @@ class Build:
 
 def projects(root):
     marks = ('luve.jsonc', '.luaurc', '.git')
-    for first in sorted(path for path in root.iterdir() if path.is_dir()):
+    for first in sorted(path for path in root.iterdir() if path.is_dir() and not path.name.startswith('.')):
         inner = [] if any((first / mark).exists() for mark in marks) else [path for path in first.iterdir() if path.is_dir()]
         yield from sorted(inner) if inner and not any(first.glob('*.lua*')) else [first]
 

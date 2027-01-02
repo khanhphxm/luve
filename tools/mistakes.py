@@ -298,7 +298,7 @@ def main():
     project = args.project.resolve()
     files = sorted(str(path.relative_to(project)) for path in project.rglob('*') if path.suffix in ('.lua', '.luau')
                    and path.is_file() and not path.name.endswith('.d.luau'))
-    with tempfile.TemporaryDirectory(dir=project.parent) as place:
+    with tempfile.TemporaryDirectory(dir=project.parent, prefix='.mistakes-') as place:
         folders = queue.Queue()
         for i in range(args.jobs):
             shutil.copytree(project, f'{place}/{i}', copy_function=os.link)
