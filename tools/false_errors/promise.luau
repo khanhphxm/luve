@@ -28,13 +28,13 @@ function Promise.new(executor)
 end
 function Promise.resolve(...)
 	local values = table.pack(...)
-	return Promise.new(function(resolve) -- false: type-mismatch
+	return Promise.new(function(resolve)
 		resolve(table.unpack(values, 1, values.n))
 	end)
 end
 function Promise.reject(...)
 	local values = table.pack(...)
-	return Promise.new(function(_, reject) -- false: type-mismatch
+	return Promise.new(function(_, reject)
 		reject(table.unpack(values, 1, values.n))
 	end)
 end
@@ -66,7 +66,7 @@ function Promise:_settle(status, ...)
 	self._queue = nil
 end
 function Promise:andThen(onOk, onErr)
-	return Promise.new(function(resolve, reject) -- false: type-mismatch
+	return Promise.new(function(resolve, reject)
 		local function run()
 			local handler = if self._status == Promise.Status.Resolved then onOk else onErr
 			if not handler then
@@ -107,7 +107,7 @@ function Promise:getStatus()
 	return self._status
 end
 function Promise.all(list)
-	return Promise.new(function(resolve, reject) -- false: type-mismatch
+	return Promise.new(function(resolve, reject)
 		local results = {}
 		local left = #list
 		if left == 0 then
@@ -127,7 +127,7 @@ function Promise.all(list)
 end
 
 local later
-local p = Promise.new(function(resolve) -- false: type-mismatch
+local p = Promise.new(function(resolve)
 	later = resolve
 end)
 p:andThen(function(v)
