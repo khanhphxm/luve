@@ -101,6 +101,7 @@ def ask_server(luve, folder, source, deep):
             })
     client.request('shutdown', None)
     client.notify('exit', None)
+    client.server.wait()
 
 
 def failures(luve, form):

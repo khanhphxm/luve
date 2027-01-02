@@ -91,6 +91,7 @@ class Client:
                     return answer
         except queue.Empty:
             self.server.kill()
+            self.server.wait()
             raise TimeoutError(f'no answer to {method} within {self.timeout} s') from None
         raise EOFError(f'the server ended with status {self.server.wait()} before it answered {method}')
 
