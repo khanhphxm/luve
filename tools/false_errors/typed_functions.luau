@@ -77,7 +77,7 @@ end
 
 do
 	local function on(f: (string, number) -> ...any) f("a", 1) end
-	local function run(cb: () -> ()) on(cb) end -- false: type-mismatch
+	local function run(cb: () -> ()) on(cb) end
 	run(function() print("x") end)
 end
 
