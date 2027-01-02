@@ -35,9 +35,14 @@ priv fn compare_tables(
     let fields = FieldVerdict { all: verdict(true) }
     let origin = if state.settled { table_source(types.store, state.origins, left, right) } else { TableSource {} }
     let listed = origin.open && types.store.tables.at(right).any({ field => !(field.key is .Name(_)) })
+    let stated = state.gives && is_stated_table(types.store, right)
+    let found: u64 = 0
+    let missing: u64 = 0
     for i in 0..types.store.tables.at(right).len() {
         let wanted = types.store.tables.at(right)[i]
         if wanted.taken { wanted.access = .Read }
+        let writable = wanted.access == .Both
+        if stated && writable { wanted.access = .Read }
         let given = aligned_field(types.store, document, mut work, left, wanted.key, i)
         if given.is_none() && wanted.key is .Name(_) {
             given = string_indexer(types, document, mut work, mut state, a, left, depth) catch { Unsettled => {
@@ -54,6 +59,7 @@ priv fn compare_tables(
             if wanted.key is .Name(_) && wanted.access == .Read && meta is .Some(methods) {
                 let value = inherited_field(types, document, mut work, methods, wanted.key)
                 if value is .Some(source) {
+                    found += 1
                     record_field(mut fields, compare_types(types, document, mut work, mut state, .Type(source), y, depth + 1))
                     continue
                 }
@@ -67,7 +73,13 @@ priv fn compare_tables(
             }
             let list = wanted.key is .Array || wanted.key is .Index(key) && types.store.nodes[key.raw.to_u64()] == .Primitive(.Number)
             if origin.open && !(wanted.key is .Name(_)) && !(list && origin.frozen) { continue }
-            let absent = if !(wanted.key is .Name(_)) || wanted.access == .Both {
+            if stated && wanted.key is .Name(_) && is_optional(types, document, mut work, y) {
+                missing += 1
+                continue
+            }
+            let absent = if stated && !(wanted.key is .Name(_)) {
+                compare_names(types, document, mut work, mut state, a, left, right, wanted, b.scope, depth)
+            } else if !(wanted.key is .Name(_)) || writable {
                 verdict(false)
             } else if wanted.access == .Read {
                 compare_types(types, document, mut work, mut state, .Primitive(.Unknown), y, depth + 1)
@@ -78,12 +90,13 @@ priv fn compare_tables(
             if state.settled { fields.all = both_verdicts(fields.all, absent) } else { record_field(mut fields, absent) }
             continue
         }
+        found += 1
         let x = Operand.Type(Term { ty: field.value, scope: a.scope })
         let answer = if wanted.key is .Name(_) {
             let access = if origin.split && field.access == .Read { wanted.access } else { field.access }
             compare_access(types, document, mut work, mut state, x, access, y, wanted.access, depth + 1)
         } else {
-            compare_indexers(types, document, mut work, mut state, field, a.scope, wanted, b.scope, depth)
+            compare_indexers(types, document, mut work, mut state, field, a.scope, wanted, b.scope, stated, depth)
         }
         if state.settled && answer.relation == .No && !answer.suppress {
             // A field that code makes with nil in it is only empty so far.
@@ -97,7 +110,51 @@ priv fn compare_tables(
         }
         record_field(mut fields, answer)
     }
+    // A table with none of the fields is most likely meant for something else.
+    if missing != 0 && found == 0 && types.store.tables.at(left).any({ field => field.key is .Name(_) }) { return verdict(false) }
     fields_verdict(fields)
+}
+
+/// Whether somebody wrote the type down. What a value of it holds then only has to be right where it is read. The type that
+/// inference made of what a function does with a parameter also says what the function writes.
+priv fn is_stated_table(store: TypeStore, table: u64) -> bool {
+    !store.unstated_tables.contains(table.to_u32()) && !store.asked.contains(table.to_u32())
+}
+
+priv fn is_optional(types: LocalTypes, document: project.Document, mut work: GenericMatch, field: Operand) -> bool {
+    let options: Vec<Operand> = []
+    push_options(types, document, mut work, field, mut options, 0)
+    options.any({ option => option == Operand.Primitive(.Nil) })
+}
+
+priv fn compare_names(
+    types: LocalTypes, document: project.Document, mut work: GenericMatch, mut state: RelationWork, a: Term, left: u64, right: u64,
+    wanted: TypeField, outer: u32, depth: u64,
+) -> Verdict {
+    let key = index_operand(wanted.key, outer)
+    let value = Operand.Type(Term { ty: wanted.value, scope: outer })
+    let fields = FieldVerdict { all: verdict(true) }
+    let .Some(keys) = closed_values(types, document, mut work, mut state, key, depth) else { return unsure() }
+    for i in 0..types.store.tables.at(left).len() {
+        let field = types.store.tables.at(left)[i]
+        let .Name(token) = field.key else { return verdict(false) }
+        if !matching_step(mut work, depth) { return unsure() }
+        if matching_field(types.store, document, mut work, right, field.key).is_some() { continue }
+        let .Some(name) = type_field_name(types.store, document, token) else { return unsure() }
+        if !takes_text(keys, name) { return verdict(false) }
+        if field.access == .Write { continue }
+        let given = given_entry(types, document, mut work, .Type(Term { ty: field.value, scope: a.scope }))
+        record_field(mut fields, compare_types(types, document, mut work, mut state, given, value, depth + 1))
+    }
+    fields_verdict(fields)
+}
+
+/// To read a key that is not there gives nil as well, and a loop leaves such a value out.
+priv fn given_entry(types: LocalTypes, document: project.Document, mut work: GenericMatch, value: Operand) -> Operand {
+    if opened_operand(types, document, mut work, value) is .Type(open) && types.store.nodes[open.ty.raw.to_u64()] is .Optional(inner) {
+        return .Type(Term { ty: inner, scope: open.scope })
+    }
+    value
 }
 
 /// `matching_field`, which looks at one place first. Versions of one table list their fields alike,
@@ -194,6 +251,7 @@ priv fn compare_indexers(
     inner: u32,
     wanted: TypeField,
     outer: u32,
+    stated: bool,
     depth: u64,
 ) -> Verdict {
     let entry = FieldVerdict { all: verdict(true) }
@@ -201,7 +259,12 @@ priv fn compare_indexers(
     let second = index_operand(wanted.key, outer)
     let x = Operand.Type(Term { ty: given.value, scope: inner })
     let y = Operand.Type(Term { ty: wanted.value, scope: outer })
-    record_field(mut entry, compare_both_ways(types, document, mut work, mut state, first, second, depth + 1))
+    if stated {
+        record_field(mut entry, compare_types(types, document, mut work, mut state, first, second, depth + 1))
+        x = given_entry(types, document, mut work, x)
+    } else {
+        record_field(mut entry, compare_both_ways(types, document, mut work, mut state, first, second, depth + 1))
+    }
     record_field(mut entry, compare_access(types, document, mut work, mut state, x, given.access, y, wanted.access, depth + 1))
     fields_verdict(entry)
 }
@@ -226,7 +289,10 @@ priv fn compare_class(
     depth: u64,
 ) -> Verdict {
     let fields = FieldVerdict { all: verdict(true) }
-    for wanted in types.store.tables.at(right) {
+    let stated = state.gives && is_stated_table(types.store, right)
+    for field in types.store.tables.at(right) {
+        let wanted = field
+        if stated && wanted.access == .Both { wanted.access = .Read }
         let .Name(token) = wanted.key else {
             // Luau does not look for the indexer of a parent.
             let .Some(own) = class_table(types.store, class) else { return unsure() }
@@ -239,7 +305,7 @@ priv fn compare_class(
                 record_field(mut fields, answer)
                 continue
             }
-            record_field(mut fields, compare_indexers(types, document, mut work, mut state, field, 0, wanted, b.scope, depth))
+            record_field(mut fields, compare_indexers(types, document, mut work, mut state, field, 0, wanted, b.scope, stated, depth))
             continue
         }
         let member = class_access(types, document, mut work, class, token)
@@ -258,8 +324,8 @@ priv fn compare_class(
         }
         // Luau only minds a missing half if the table asks for both.
         if given.read.is_none() || given.write.is_none() {
-            let whole = wanted.access == .Both
-            if !whole && table_access(types.store, document, mut work, right, token) is .Some(pair) {
+            let whole = if stated { (if wanted.access == .Read { given.read } else { given.write }).is_none() } else { wanted.access == .Both }
+            if !whole && !stated && table_access(types.store, document, mut work, right, token) is .Some(pair) {
                 whole = pair.read.is_some() && pair.write.is_some()
             }
             if !work.complete { return unsure() }
@@ -419,7 +485,8 @@ priv fn compare_both_ways(
     let second = compare_types(types, document, mut work, mut state, b, a, depth)
     // A check such as `name ~= "Parent"` left the value its type. Nobody meant to keep the field from ever being "Parent",
     // although Luau takes it so.
-    if state.settled && first.relation == .Yes && second.relation == .No && has_exception(types.store, a) { return unsure() }
+    if state.settled && (first.relation == .Yes && second.relation == .No && has_exception(types.store, a)
+        || first.relation == .No && second.relation == .Yes && has_exception(types.store, b)) { return unsure() }
     both_verdicts(first, second)
 }
 

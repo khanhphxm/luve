@@ -52,7 +52,7 @@ priv struct KnownAnswer {
 
 @derive(Copy)
 priv struct BoundReceiver {
-    table: u32,
+    node: TypeNode,
     scope: u32,
     object: Term,
 }
@@ -94,6 +94,9 @@ priv struct RelationWork {
     budget: ScalarBudget,
     /// Whether `origins` counts. Every other relation takes a table for one that somebody wrote.
     settled: bool = false,
+    /// A value of the left type is given to what has the right one. So a table that somebody wrote the type of only has to be
+    /// right where it is read. Without this, both can be written through.
+    gives: bool = false,
     origins: TableOrigins = TableOrigins {},
 }
 
@@ -113,18 +116,19 @@ priv fn callable_subtype(types: LocalTypes, document: project.Document, left: Ty
     if !is_comparable(types, left, mut fuel) && !is_comparable(types, right, mut fuel) {
         return Subtype { relation: .Undetermined }
     }
-    structural_subtype(types, document, left, right, mut budget, mut memory)
+    structural_subtype(types, document, left, right, false, mut budget, mut memory)
 }
 
 /// Compares two types of any kind, tables included.
 pub fn structural_subtype(
-    types: LocalTypes, document: project.Document, left: TypeId, right: TypeId, mut budget: ScalarBudget, mut memory: TypeMemory,
+    types: LocalTypes, document: project.Document, left: TypeId, right: TypeId, gives: bool, mut budget: ScalarBudget,
+    mut memory: TypeMemory,
 ) -> Subtype {
     // A relation has no arguments, and never reads the last parameter.
     let work = new_match(0, [], .Closed, left)
     work.steps = budget.nodes
     std.mem.swap(mut work.memory, mut memory)
-    let answer = relate_terms(types, document, mut work, mut budget, Term { ty: left }, Term { ty: right })
+    let answer = relate_terms(types, document, mut work, mut budget, Term { ty: left }, Term { ty: right }, gives)
     std.mem.swap(mut work.memory, mut memory)
     budget.nodes = std.num.min(budget.nodes, work.steps)
     if answer.vague || answer.relation == .Undetermined { return Subtype { relation: .Undetermined } }
@@ -139,7 +143,7 @@ priv fn settled_relation(
     let work = new_match(0, [], .Closed, left)
     work.steps = std.num.min(budget.nodes, RELATION_STEPS)
     let given = work.steps
-    let state = RelationWork { first_type: 0, first_pack: 0, budget, settled: true }
+    let state = RelationWork { first_type: 0, first_pack: 0, budget, settled: true, gives: true }
     std.mem.swap(mut state.origins, mut origins)
     std.mem.swap(mut work.memory, mut memory)
     let answer = compare_types(types, document, mut work, mut state, .Type(Term { ty: left }), .Type(Term { ty: right }), 0)
@@ -193,13 +197,14 @@ priv fn relate_terms(
     mut budget: ScalarBudget,
     a: Term,
     b: Term,
+    gives: bool = false,
 ) -> Verdict {
     let limit = work.steps
     let steps = std.num.min(limit, RELATION_STEPS)
     let scopes = work.scopes.len()
     let complete = work.complete
     work.steps = steps
-    let state = RelationWork { first_type: work.types.len(), first_pack: work.packs.len(), budget }
+    let state = RelationWork { first_type: work.types.len(), first_pack: work.packs.len(), budget, gives }
     let answer = compare_types(types, document, mut work, mut state, .Type(a), .Type(b), 0)
     work.scopes.truncate(scopes)
     work.types.truncate(state.first_type)
@@ -252,7 +257,8 @@ priv fn compare_types(
 ) -> Verdict {
     if sub == sup && sub != Operand.Gap { return verdict(true) }
     if !matching_step(mut work, depth) { return unsure() }
-    let a = bound_receiver(types, state, opened_operand(types, document, mut work, sub))
+    let given = opened_operand(types, document, mut work, sub)
+    let a = bound_receiver(types.store, work, state, given)
     if sup is .Type(to) && types.store.nodes[to.ty.raw.to_u64()] is .Late(_) {
         if a == Operand.Primitive(.Nil) { return verdict(true) }
         if a is .Type(from) && types.store.nodes[from.ty.raw.to_u64()] is .Optional(inner) {
@@ -306,7 +312,7 @@ priv fn compare_types(
     let own = state.open.len() + 1
     state.open.insert(pair, own)
     let receivers = state.receivers.len()
-    bind_receiver(types, mut state, x, y)
+    bind_receiver(types, document, mut work, mut state, x, y)
     let blurred = state.blurred
     let around = std.mem.replace(mut state.leaned, std.u64.MAX)
     let first = state.leaning.len()
@@ -715,7 +721,9 @@ priv fn compare_functions(
     let expected = PackView { part: PackPart { source: .Stored(wanted.returns), scope: b.scope } }
     // An `any` that is passed does not excuse a wrong result.
     if all.excused && pack_tip(types.store, work, state, passed) is .Repeated(_, _) { all = verdict(true) }
-    all = both_verdicts(all, compare_packs(types, document, mut work, mut state, returned, expected, depth + 1, true))
+    if !(state.gives && given.has_body && only_fails(types.store, given.returns)) {
+        all = both_verdicts(all, compare_packs(types, document, mut work, mut state, returned, expected, depth + 1, true))
+    }
     if state.settled && all.relation == .No {
         // A body takes any extra arguments, and Luau does not hold a generic pack to a fixed list.
         let ignores = passed.part.lenient && types.store.packs.heads.at(wanted.parameters.raw.to_u64()).len()
@@ -794,32 +802,8 @@ priv fn declared_count(store: TypeStore, document: project.Document, signature: 
     count
 }
 
-/// `s:visit()` in a function that takes `s` requires of it a `visit` that takes `s` itself. Inference can only
-/// write that receiver as what it knows of `s`. While the object in `x` is compared with the record in `y`, the
-/// receiver is that object, and not one with no more than the members that the function uses. A type that
-/// somebody wrote names itself instead of holding itself.
-priv fn bind_receiver(types: LocalTypes, mut state: RelationWork, x: Term, y: Term) {
-    let .Table(table) = types.store.nodes[y.ty.raw.to_u64()] else { return }
-    for field in types.store.tables.at(table.to_u64()) {
-        if field.access != .Read { continue }
-        let .Function(index) = types.store.nodes[field.value.raw.to_u64()] else { continue }
-        let first = pack_type(types.store, types.store.functions[index.to_u64()].parameters, 0)
-        if first is .Some(receiver) && types.store.nodes[receiver.raw.to_u64()] == .Table(table) {
-            state.receivers.push(BoundReceiver { table, scope: y.scope, object: x })
-            return
-        }
-    }
-}
-
-priv fn bound_receiver(types: LocalTypes, state: RelationWork, part: Operand) -> Operand {
-    if state.receivers.is_empty() { return part }
-    let .Type(term) = part else { return part }
-    let .Table(table) = types.store.nodes[term.ty.raw.to_u64()] else { return part }
-    let i = state.receivers.len()
-    while i > 0 {
-        i -= 1
-        let known = state.receivers[i]
-        if known.table == table && known.scope == term.scope { return .Type(known.object) }
-    }
-    part
+/// Inference gives a body that always ends with an error any number of unknown results.
+priv fn only_fails(store: TypeStore, returns: PackId) -> bool {
+    store.packs.heads.at(returns.raw.to_u64()).is_empty() && store.packs.tails[returns.raw.to_u64()] is .Variadic(each)
+        && store.nodes[each.raw.to_u64()] == .Primitive(.Unknown)
 }

@@ -10,7 +10,7 @@ local bag = Inventory.new({
 print(bag:add({ id = "sword", kind = "weapon", amount = 1, damage = 5 }))
 print(bag:add({ id = "apple", kind = "food", amount = 3, heals = 2, tags = { "fruit" } }))
 local stone = { id = "stone", kind = "misc" :: "misc", amount = 9 }
-local ok, problem = bag:add(stone) -- false: type-mismatch
+local ok, problem = bag:add(stone)
 print(ok, problem)
 if not ok and problem then
 	print(problem:upper())

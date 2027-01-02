@@ -1,6 +1,6 @@
 do
 	type Names = { one: string, other: string }
-	local A: Names = table.freeze({ one = "a", other = "b" }) -- false: type-mismatch
+	local A: Names = table.freeze({ one = "a", other = "b" })
 	print(A.one)
 end
 
@@ -8,7 +8,7 @@ do
 	type Config = { url: string, org: string? }
 	local function new(c: Config) return c.url end
 	local CONFIG = { url = "a" }
-	print(new(CONFIG)) -- false: type-mismatch
+	print(new(CONFIG))
 end
 
 do
@@ -188,7 +188,7 @@ do
 	local level = "info"
 	log({ type = level, text = "a" })
 	local m = { type = "warn" :: "warn", text = "b" }
-	log(m) -- false: type-mismatch
+	log(m)
 end
 
 do
@@ -227,13 +227,13 @@ do
 	type Config = { url: string, org: string? }
 	local function new(c: Config) return c.url end
 	local function make() return { url = "a" } end
-	print(new(make())) -- false: type-mismatch
+	print(new(make()))
 end
 
 do
 	type Config = { url: string, org: string? }
 	local base = { url = "a" }
-	local c: Config = base -- false: type-mismatch
+	local c: Config = base
 	print(c.url, c.org)
 end
 
@@ -241,7 +241,7 @@ do
 	type Item = { id: number, note: string? }
 	local items: { Item } = {}
 	local a = { id = 1 }
-	table.insert(items, a) -- false: type-mismatch
+	table.insert(items, a)
 	items[2] = { id = 2 }
 	print(#items)
 end
@@ -250,19 +250,19 @@ do
 	type N = { n: number? }
 	local function f(x: N) return x.n end
 	local x = { n = 1 }
-	print(f(x)) -- false: type-mismatch
+	print(f(x))
 end
 
 do
 	local function f(x: { number? }) return #x end
 	local x = { 1, 2 }
-	print(f(x)) -- false: type-mismatch
+	print(f(x))
 end
 
 do
 	local function f(x: { string | number }) return #x end
 	local x = { "a", "b" }
-	print(f(x)) -- false: type-mismatch
+	print(f(x))
 end
 
 do
@@ -288,14 +288,14 @@ end
 
 do
 	type Conf = { a: { b: number } }
-	local C: Conf = table.freeze({ a = table.freeze({ b = 1 }) }) -- false: type-mismatch
+	local C: Conf = table.freeze({ a = table.freeze({ b = 1 }) })
 	print(C.a.b)
 end
 
 do
 	type Opt = { digits: number? }
 	local function f(o: Opt?) return o and o.digits end
-	print(f(table.freeze({ digits = 4 }))) -- false: type-mismatch
+	print(f(table.freeze({ digits = 4 })))
 end
 
 do
@@ -316,7 +316,7 @@ do
 	type Player = { name: string }
 	local function has(list: { unknown }, v: unknown): boolean return table.find(list, v) ~= nil end
 	local ps: { Player } = { { name = "a" } }
-	print(has(ps, ps[1])) -- false: type-mismatch
+	print(has(ps, ps[1]))
 end
 
 do
@@ -324,7 +324,7 @@ do
 	local function make(): { [string]: { Info }? }
 		local out: { [string]: { Info } } = {}
 		out.a = { { n = 1 } }
-		return out -- false: type-mismatch
+		return out
 	end
 	print(#(make().a or {}))
 end
@@ -343,7 +343,7 @@ end
 do
 	type S = { volume: number, speed: number }
 	local s: S = { volume = 1, speed = 2 }
-	for _, k in { "volume", "speed" } do print(s[k]) end -- false: invalid-index
+	for _, k in { "volume", "speed" } do print(s[k]) end
 	local function set(t: S, k: string, v: number) t[k] = v end -- false: invalid-index
 	set(s, "speed", 5)
 	print(s.speed)

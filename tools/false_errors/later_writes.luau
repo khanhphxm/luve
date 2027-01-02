@@ -230,21 +230,21 @@ end
 
 do
 	local ESC = { ["<"] = "&lt;", [">"] = "&gt;" }
-	print((string.gsub("<a>", "[<>]", ESC))) -- false: type-mismatch
-	print((("<a>"):gsub("[<>]", ESC))) -- false: type-mismatch
+	print((string.gsub("<a>", "[<>]", ESC)))
+	print((("<a>"):gsub("[<>]", ESC)))
 end
 
 do
 	local ESC = { ["<"] = "&lt;", [">"] = "&gt;" }
 	local function esc(text: string): string
-		return (string.gsub(text, "[<>]", ESC)) -- false: type-mismatch
+		return (string.gsub(text, "[<>]", ESC))
 	end
 	print(esc("<"))
 end
 
 do
 	local ESC = table.freeze({ ["<"] = "&lt;" })
-	print((string.gsub("<a>", "<", ESC))) -- false: type-mismatch
+	print((string.gsub("<a>", "<", ESC)))
 end
 
 do
