@@ -76,9 +76,9 @@ end)
 print(m:send("push"))
 print(m:send("coin", 1))
 print(m:send("coin", 1))
-print(m.data.coins, m.data.opened) -- false: missing-union-property, unknown-property
+print(m.data.coins, m.data.opened) -- false: unknown-property
 print(m:send("push"))
-print(m.data.coins) -- false: missing-union-property
+print(m.data.coins)
 print(m:undo(), m.current)
 m.current = "broken"
 print(m:can("x"))

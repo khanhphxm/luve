@@ -76,7 +76,7 @@ end)
 print(people[1].name, people[3].name)
 local groups = {}
 for _, p in people do
-	local key = if p.age and p.age > 5 then "old" else "young" -- false: missing-union-property
+	local key = if p.age and p.age > 5 then "old" else "young"
 	if not groups[key] then
 		groups[key] = {}
 	end

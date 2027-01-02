@@ -20,8 +20,8 @@ end
 
 local events = { { type = "hit", from = 1 }, { type = "tick", share = 5 } }
 for _, event in events do
-	if event.from then -- false: missing-union-property
-		print(event.from) -- false: missing-union-property
+	if event.from then
+		print(event.from)
 	end
 end
 
