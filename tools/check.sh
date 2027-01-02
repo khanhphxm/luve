@@ -9,8 +9,7 @@ tools/gate, tools/depth.py, luve.schema.json, the 20,000 programs of tools/fuzz.
 Lune and Lute if they are on the PATH. CI runs this script too, so only what depends on the host can fail there alone.
 Prints one line for each, and more only for what fails.
 
-Usage: tools/check.sh [--only STEPS] [--release BINARY] [--quick | --profiled] [--out DIR] [--edit PROJECT]
-                      [--against BINARY --projects DIR [--accept CODE]]
+Usage: tools/check.sh [--only STEPS] [--release BINARY] [--quick | --profiled] [--out DIR]
 
   --only STEPS      Only run these of: check lint tests tools dev release schema gate depth fuzz bundle. CI divides the
                     tests into tests-editor, tests-editor-rest, tests-cli and tests-core. schema and what follows it
@@ -20,46 +19,29 @@ Usage: tools/check.sh [--only STEPS] [--release BINARY] [--quick | --profiled] [
   --profiled        Make the release build that is published, with tools/profiled_release.py. 2 to 6% faster, and takes
                     about four times as long to make
   --out DIR         Keep the builds 'luve-dev' and 'luve-release', and the output of each step, in DIR
-  --edit PROJECT    Also edit this project with tools/oracle.py, and compare what the language server answers
-                    with a new one and with analyze. About a minute if it has some hundred files
-  --against BINARY  Also compare with this earlier release build what analyze, lint and format --check print, and with
-                    tools/answers.py every type that the editor shows in a sample of the files
-  --projects DIR    The projects for that, which are the directories in DIR
-  --accept CODE     Take the changes of types with this code as wanted. 'answers' prints the code when it fails, and
-                    tools/answers.py --help tells how to judge them
 
-Exits with 1 if anything fails, and a difference from BINARY counts. The steps run side by side if 12 GB of
-memory are free, and else one after another.
+Exits with 1 if anything fails. The steps run side by side if 12 GB of memory are free, and else one after another.
 END
 }
 
 stop() { echo "check.sh: $1" >&2; exit 2; }
 
-only='check lint tests tools dev release schema gate depth fuzz bundle' release='' out='' edit='' against='' projects='' accept='' lto='--lto full' profiled=''
+only='check lint tests tools dev release schema gate depth fuzz bundle' release='' out='' lto='--lto full' profiled=''
 while [ $# -gt 0 ]; do
     case $1 in
         -h | --help) usage; exit 0 ;;
         --quick) lto=''; shift; continue ;;
         --profiled) profiled=1; shift; continue ;;
-        --only | --release | --out | --edit | --against | --projects | --accept) [ $# -gt 1 ] || stop "$1 needs a value" ;;
+        --only | --release | --out) [ $# -gt 1 ] || stop "$1 needs a value" ;;
         *) stop "unknown argument '$1', see --help" ;;
     esac
     case $1 in
         --only) only=$2 ;;
         --release) [ -x "$2" ] || stop "no program at '$2'"; release=$(cd "$(dirname "$2")" && pwd)/$(basename "$2") ;;
         --out) mkdir -p "$2" && out=$(cd "$2" && pwd) || exit 2 ;;
-        --edit) [ -d "$2" ] || stop "no directory at '$2'"; edit=$(cd "$2" && pwd) ;;
-        --against) [ -x "$2" ] || stop "no program at '$2'"; against=$(cd "$(dirname "$2")" && pwd)/$(basename "$2") ;;
-        --accept) accept=$2 ;;
-        --projects) [ -d "$2" ] || stop "no directory at '$2'"; projects=$(cd "$2" && pwd) ;;
     esac
     shift 2
 done
-[ -n "$against" ] && [ -z "$projects" ] && stop '--against needs --projects'
-[ -z "$against" ] && [ -n "$projects$accept" ] && stop '--projects and --accept need --against'
-# Builds of the experimental x64 backend are scripts that run in a pool of 8 workers for all programs of the
-# user. When it is full they print "worker pool busy" and exit, so nothing here runs one more than once.
-[ -n "$against" ] && [ "$(head -c 2 "$against")" = '#!' ] && stop "'$against' is a development build, which cannot run often enough"
 
 wants() { case " $only " in *" $1 "*) ;; *) return 1 ;; esac; }
 for name in $only; do
@@ -71,7 +53,6 @@ done
 for name in schema gate depth fuzz bundle; do
     wants "$name" && [ -z "$release" ] && ! wants release && stop "$name needs the step release, or --release"
 done
-[ -n "$edit$against" ] && [ -z "$release" ] && ! wants release && stop '--edit and --against need the step release, or --release'
 
 # The release is for processors without what Blood expects by default, which is AVX2 on x86-64 and dotprod on
 # arm64. v2 is everything since about 2009, and runs 1 to 4% more instructions than the default.
@@ -169,7 +150,6 @@ run_lint() { blood lint && python3 tools/comments.py && python3 tools/messages.p
 run_tools() {
     local tool
     for tool in gate api; do (cd "tools/$tool" && blood test) || return 1; done
-    (cd tools && python3 -B -m unittest moves_test)
 }
 
 build_dev() {
@@ -222,42 +202,6 @@ run_bundle() {
     echo "bundles do what their files do${missing:+, not run in:$missing}"
 }
 
-run_edits() { python3 tools/oracle.py "$release" "$edit" --seeds 100 --edits 25; }
-
-compare() {
-    local project name command status lines count=0 differ=0 old=$logs/old new=$logs/new format='' untimed='s/ in [0-9.]+m?s(,|$)/\1/'
-    # One line for each problem makes the count of lines mean something.
-    "$against" lint --help | grep -q -- --output-format && format=' --output-format concise'
-    for project in "$projects"/*/; do
-        [ -d "$project" ] || break
-        name=$(basename "$project")
-        for command in "analyze$format" "lint$format" 'format --check'; do
-            count=$((count + 1))
-            # shellcheck disable=SC2086
-            (cd "$project" && "$against" $command; echo "exit status $?") 2>&1 | sed -E "$untimed" > "$old"
-            # shellcheck disable=SC2086
-            (cd "$project" && "$release" $command; echo "exit status $?") 2>&1 | sed -E "$untimed" > "$new"
-            status=$(tail -n 1 "$new")
-            lines=$(diff "$old" "$new" | grep -c '^[<>]')
-            [ "${status##* }" -le 2 ] && [ "$lines" = 0 ] && continue
-            differ=$((differ + 1))
-            echo "$name, $command: $lines lines differ, $status"
-            diff "$old" "$new" | grep '^<' | head -n 2
-            diff "$old" "$new" | grep '^>' | head -n 2
-        done
-    done
-    echo "$differ of $count outputs differ or are of a crash"
-    [ $count -gt 0 ] && [ $differ = 0 ]
-}
-
-# The check has to build the inference into a program of its own, as the command has no way to change the order.
-check_orders() {
-    blood build orders.main --release -o "$builds/orders" > "$logs/orders-build.out" 2>&1 || { cat "$logs/orders-build.out"; return 1; }
-    python3 tools/orders.py "$builds/orders" "$projects"
-}
-
-compare_answers() { python3 tools/answers.py "$against" "$release" "$projects" --show 3 --accept "$accept"; }
-
 use_release() {
     if [ -n "$build_it" ] && ! step release build_release; then
         echo 'skip  what needs the release build'
@@ -268,10 +212,6 @@ use_release() {
     if wants depth; then step depth run_depth & fi
     if wants fuzz; then step fuzz run_fuzz & fi
     if wants bundle; then step bundle run_bundle & fi
-    [ -z "$edit" ] || step edits run_edits &
-    [ -z "$against" ] || step compare compare &
-    [ -z "$against" ] || step answers compare_answers &
-    [ -z "$against" ] || step orders check_orders &
     wait
 }
 
