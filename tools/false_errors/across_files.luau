@@ -4,8 +4,8 @@ local helpers = require("./lib/helpers")
 local d = Derived.new("x")
 print(d:hello(), d.name, d:getObject()) -- false: unknown-property
 print(a.go())
-print(helpers.stored().n) -- false: argument-count
-print(helpers.default().n, helpers.default(2).n) -- false: argument-count
+print(helpers.stored().n)
+print(helpers.default().n, helpers.default(2).n)
 print(helpers.assigned().n) -- false: argument-count
 print(helpers.try(function() -- false: type-mismatch
 	print("no result")

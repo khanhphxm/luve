@@ -1,7 +1,7 @@
 local Counter = require("./lib/counter")
 local config = require("./lib/config")
 local state = require("./lib/state")
-local c = Counter.new() -- false: argument-count
+local c = Counter.new()
 c:inc()
 c:inc(5)
 print(c.n, c:last() + 1, Counter.instances)
