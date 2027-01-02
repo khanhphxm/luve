@@ -13,7 +13,7 @@ Measured on an M3 Pro.
 
 ## Install
 
-To build luve you need Linux or a Mac with Apple silicon, Clang 16 or newer, and [Blood](https://github.com/anomalyco/blood) 0.0.26.
+To build luve you need Linux, a Mac with Apple silicon, or Windows 10 or 11 on x64. You also need Clang 16 or newer, on Windows with the C++ tools of Visual Studio, and [Blood](https://github.com/anomalyco/blood) 0.0.26.
 
 ```sh
 git clone https://github.com/khanhphxm/luve
@@ -66,6 +66,8 @@ echo 'eval "$(luve completions bash)"' >> ~/.bashrc
 "json.schemaDownload.trustedDomains": { "https://raw.githubusercontent.com/khanhphxm/luve/": true }
 ```
 
+On Windows, write the path with `/`: `"C:/path/to/luve.exe"`.
+
 The second and third line turn off what luve doesn't need: Rojo writing a `sourcemap.json`, and a download at every start. The last one is for completion in `luve.jsonc`.
 
 **Zed**: install the Luau extension, then add this to your settings:
@@ -84,7 +86,6 @@ The second and third line turn off what luve doesn't need: Rojo writing a `sourc
 
 - luve misses some type errors that Luau finds. Here are [the ones we know of](tools/gate/differences.txt).
 - Type functions don't run.
-- Windows isn't supported.
 
 ## License
 
