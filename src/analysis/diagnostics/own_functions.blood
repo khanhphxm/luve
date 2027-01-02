@@ -1,0 +1,89 @@
+namespace analysis
+
+priv struct OwnFunctions {
+    /// By the variable with the table and the name. `.None` if more than one thing was written there.
+    bodies: Map<(u32, str), Option<OwnFunction>> = [],
+    /// The variable with the table, by the `self` of each method.
+    receivers: Map<u32, u32> = [],
+    passes: Vec<PassedOn> = [],
+}
+
+@derive(Copy)
+priv struct OwnFunction {
+    body: u32,
+    method: bool,
+}
+
+@derive(Copy)
+priv struct PassedOn {
+    function: u64,
+    count: u16,
+    body: u32,
+    parameter: u32,
+}
+
+priv fn table_field(document: project.Document, target: syntax.Node) -> Option<(u32, str)> {
+    let object = ungrouped(document.tree, syntax.first_child(document.tree, target))
+    let name = syntax.last_child(document.tree, target)
+    if object.kind != .Name || name.kind != .Name { return .None }
+    let .Some(.Bound(id)) = project.target_at(document, object.first) else { return .None }
+    .Some((id.raw, std.text.from_utf8_lossy(syntax.name_text(project.parsed_file(document), name.first))))
+}
+
+priv fn add_own_function(mut facts: Inference, move key: (u32, str), function: Option<OwnFunction>) {
+    let only: Option<OwnFunction> = if facts.own_functions.bodies.contains(key) { .None } else { function }
+    facts.own_functions.bodies.insert(move key, only)
+}
+
+priv fn note_own_function(mut facts: Inference, document: project.Document, target: syntax.Node, body: u32) {
+    let .Some(key) = table_field(document, target) else { return }
+    let method = target.kind == .Method
+    if method {
+        let colon = syntax.token_before(document.tokens, syntax.last_child(document.tree, target).first)
+        if declared_binding(facts.types.store, colon) is .Some(receiver) { facts.own_functions.receivers.insert(receiver.raw, key.0) }
+    }
+    add_own_function(mut facts, move key, .Some(OwnFunction { body, method }))
+}
+
+priv fn note_replaced(mut facts: Inference, document: project.Document, assign: syntax.Node) {
+    let values = syntax.last_child(document.tree, assign)
+    let places = syntax.first_child(document.tree, assign)
+    for i in 0..places.child_count {
+        let target = syntax.child_at(project.parsed_file(document), places, i)
+        if target.kind != .Member { continue }
+        let .Some(key) = table_field(document, target) else { continue }
+        let function: Option<OwnFunction> = .None
+        if i < values.child_count {
+            let value = ungrouped(document.tree, syntax.child_at(project.parsed_file(document), values, i))
+            if value.kind == .FunctionExpr { function = .Some(OwnFunction { body: last_child_index(document.tree, value), method: false }) }
+        }
+        add_own_function(mut facts, move key, function)
+    }
+}
+
+priv fn passed_to_own(facts: Inference, document: project.Document, passed: PassedValues, call: syntax.Node) -> Option<FirstUse> {
+    let callee = ungrouped(document.tree, syntax.first_child(document.tree, call))
+    if !(callee.kind is .Member | .Method) || facts.own_functions.bodies.is_empty() { return .None }
+    let (table, name) = table_field(document, callee)?
+    let owner = facts.own_functions.receivers.lookup(table) ?? table
+    let known = (facts.own_functions.bodies.lookup((owner, move name)) ?? .None)?
+    let list = syntax.last_child(document.tree, call)
+    for i in 0..list.child_count {
+        let value = syntax.child_at(project.parsed_file(document), list, i)
+        if !lacks(document, passed, value) {
+            if mentions_passed(document, passed, value) { return .None }
+            continue
+        }
+        let at = if callee.kind == .Method && !known.method { i + 1 } else if callee.kind == .Member && known.method {
+            if i == 0 { return .None }
+            i - 1
+        } else { i }
+        let function = signature_index(facts, known.body)?
+        let declared = syntax.find_child(document.tree, document.tree.nodes[known.body.to_u64()], .Parameters)?.child_count.to_u64()
+        // A method counts `self` once its table is known.
+        let hidden = if known.method && declared_parameters(facts.types.store, function) > declared { 1u32 } else { 0 }
+        let needed = facts.types.store.functions[function].needed.always.to_u32()
+        return .Some(if needed == at + 1 + hidden { .Fails(value) } else { .Passes(known.body, at) })
+    }
+    .None
+}
