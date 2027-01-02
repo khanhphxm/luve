@@ -9,6 +9,8 @@ rm -rf build
 luve minify src -o build
 ```
 
+Add `build` to `.gitignore`, or to `exclude` in `luve.jsonc`. Otherwise `luve analyze` checks it too, and `luve format --write` undoes the minifying.
+
 Minifying removes license comments too. If you have to keep one, add it to the result.
 
 ## Removing debug code
