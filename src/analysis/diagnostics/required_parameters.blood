@@ -1,33 +1,65 @@
 namespace analysis
 
-priv fn note_needed(mut facts: Inference, document: project.Document) {
-    let failing: Set<u32> = []
-    for variable in facts.parameters.variables {
-        if variable.field || variable.binding.raw.to_u64() >= document.resolution.bindings.len() { continue }
-        let label = document.resolution.bindings[variable.binding.raw.to_u64()].token
-        let .Some(block) = syntax.find_child(document.tree, document.tree.nodes[variable.body.to_u64()], .Block) else { continue }
-        let passed = PassedValues { values: [PassedValue { parameter: label, value: .None }] }
-        if first_use(facts, document, passed, block) is .Fails(_) { let _ = failing.insert(label) }
-    }
-    if failing.is_empty() { return }
-    for i in 0..facts.types.store.functions.len() {
-        if !facts.types.store.functions[i].has_body || facts.types.store.functions[i].writer != 0 { continue }
-        let head = facts.types.store.packs.heads.at(facts.types.store.functions[i].parameters.raw.to_u64())
-        let needed: u32 = 0
-        for at in 0..head.len() {
-            if head[at].label is .Some(label) && failing.contains(label) { needed = at.to_u32() + 1 }
+/// Tells each function in the file how many arguments its body cannot do without. Copies of its type keep that.
+priv fn note_all_needed(mut facts: Inference, document: project.Document) {
+    for i in 0..facts.signatures.len() {
+        if signature_of(facts.types.store, facts.signatures[i].ty) is .Some(function) {
+            note_needed(mut facts, document, function, facts.signatures[i].body)
         }
-        facts.types.store.functions[i].needed = needed
     }
 }
 
-priv fn calls_omitted(facts: Inference, document: project.Document, call: syntax.Node, function: u64, given: u64) -> Option<u64> {
+priv fn note_needed(mut facts: Inference, document: project.Document, function: u64, body: u32) {
+    if !document.tree.errors.is_empty() { return }
+    let file = project.parsed_file(document)
+    let node = document.tree.nodes[body.to_u64()]
+    let .Some(list) = syntax.find_child(document.tree, node, .Parameters) else { return }
+    let .Some(block) = syntax.find_child(document.tree, node, .Block) else { return }
+    let passed = PassedValues {}
+    if list.child_count == 0 { return }
+    for i in 0..list.child_count {
+        passed.values.push(PassedValue { parameter: syntax.child_at(file, list, i).first, value: .None })
+    }
+    let needed = NeededArguments {}
+    let at = passed.values.len()
+    while at > 0 && needed.always == 0 {
+        at -= 1
+        let parameter = syntax.child_at(file, list, at.to_u32())
+        if !takes_all(document, parameter) || !(name_binding(facts, syntax.first_child(file.tree, parameter)) is .Some(id)) || !facts.used[id.raw.to_u64()] { continue }
+        passed.at = at
+        // Here the other parameters count as plain values too.
+        if !(first_use(facts, document, passed, block) is .Fails(_)) { continue }
+        let count = at.to_u32() + 1
+        if needed.by_plain == 0 { needed.by_plain = count }
+        if passed.values.len() == 1 || fails_without(facts, document, passed.values[at].parameter, block) { needed.always = count }
+    }
+    facts.types.store.functions[function].needed = needed
+}
+
+/// Whether nothing but the body says what the parameter has to be.
+priv fn takes_all(document: project.Document, parameter: syntax.Node) -> bool {
+    if parameter.kind != .Binding { return false }
+    if parameter.child_count < 2 { return true }
+    let stated = syntax.last_child(document.tree, parameter)
+    stated.end == stated.first + 1 && syntax.name_text(project.parsed_file(document), stated.first) == b"any"
+}
+
+priv fn fails_without(facts: Inference, document: project.Document, parameter: u32, block: syntax.Node) -> bool {
+    let passed = PassedValues { values: [PassedValue { parameter, value: .None }] }
+    first_use(facts, document, passed, block) is .Fails(_)
+}
+
+priv fn calls_omitted(facts: Inference, document: project.Document, call: syntax.Node, function: u64, args: [PackItem], offset: u64) -> Option<u64> {
+    let given = args.len()
     let known: view Signature = facts.types.store.functions[function]
-    if known.writer != 0 { return if given < known.needed.to_u64() { .Some(known.needed.to_u64() - 1) } else { .None } }
     let callee = ungrouped(document.tree, syntax.first_child(document.tree, call))
-    let own: Option<syntax.Node> = if callee.kind == .Name && project.target_at(document, callee.first) is .Some(.Bound(id)) && !facts.written[id.raw.to_u64()] {
-        local_body(document, id)
-    } else { .None }
+    let own = callee.kind == .Name && project.target_at(document, callee.first) is .Some(.Bound(id)) && !facts.written[id.raw.to_u64()]
+        && local_body(document, id).is_some()
+    if known.writer != 0 || own {
+        let plain = known.writer != 0 && given >= offset && all_plain(facts.types.store, args[offset..])
+        let needed = (if plain { known.needed.by_plain } else { known.needed.always }).to_u64()
+        return if given < needed { .Some(needed - 1) } else { .None }
+    }
     if !facts.types.store.functions[function].has_body { return .None }
     let head = facts.types.store.packs.heads.at(facts.types.store.functions[function].parameters.raw.to_u64())
     for i in given..head.len() {
@@ -42,10 +74,6 @@ priv fn calls_omitted(facts: Inference, document: project.Document, call: syntax
             let body = document.tree.nodes[variable.body.to_u64()]
             let .Some(block) = syntax.find_child(document.tree, body, .Block) else { continue }
             let passed = PassedValues { values: [PassedValue { parameter: label, value: .None }] }
-            if own == .Some(body) {
-                if first_use(facts, document, passed, block) is .Fails(_) { return .Some(i) }
-                continue
-            }
             // Another module can replace a field or method, so it has to be plain that this one only takes a callback.
             if block.child_count == 0 { continue }
             let .Fails(use) = first_use(facts, document, passed, syntax.first_child(document.tree, block)) else { continue }
@@ -53,4 +81,22 @@ priv fn calls_omitted(facts: Inference, document: project.Document, call: syntax
         }
     }
     .None
+}
+
+/// The same for a callback that the call passes its other arguments on to, as `pcall` does.
+priv fn callback_omitted(mut facts: Inference, document: project.Document, function: u64, args: [PackItem]) -> Option<u64> {
+    let fixed = declared_parameters(facts.types.store, function)
+    if facts.types.mode != .Strict || args.len() < fixed { return .None }
+    for i in 0..fixed {
+        if !passes_pack(mut facts, document, function, i) { continue }
+        let callback = signature_of(facts.types.store, opened_context(mut facts, document, args[i].ty))?
+        let NeededArguments { always, by_plain } = facts.types.store.functions[callback].needed
+        let needed = fixed + (if all_plain(facts.types.store, args[fixed..]) { by_plain } else { always }).to_u64()
+        return if args.len() < needed { .Some(needed - 1) } else { .None }
+    }
+    .None
+}
+
+priv fn all_plain(store: TypeStore, items: [PackItem]) -> bool {
+    !items.any({ item => !(store.nodes[item.ty.raw.to_u64()] is .Primitive(.String | .Number | .Boolean | .Nil) | .StringLiteral(_) | .BooleanLiteral(_)) })
 }
