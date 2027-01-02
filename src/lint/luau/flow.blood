@@ -32,6 +32,7 @@ priv fn luau_flow(mut state: LintState, document: project.Document, context: Lin
     let returns: Vec<syntax.Node> = []
     let choices: Vec<u32> = []
     let crowded: Vec<CrowdedStatement> = []
+    let ends = KnownEnds {}
     for i in 0..tree.nodes.len() {
         let node = tree.nodes[i]
         if multi_line { track_expression(tree, node, mut expressions) }
@@ -49,7 +50,7 @@ priv fn luau_flow(mut state: LintState, document: project.Document, context: Lin
                     first = .Some(returns[returns.len() - 1])
                     returns.truncate(returns.len() - 1)
                 }
-                if first is .Some(value) && last_reached(context, document, block) is .Some(last) {
+                if first is .Some(value) && last_reached(mut ends, context, document, block, 0) is .Some(last) {
                     lint_implicit_return(mut state, document, tree.nodes[i + 1], value, last)
                 }
             }
@@ -237,42 +238,109 @@ priv fn is_terminating(context: LintContext, document: project.Document, call: s
     analysis.ending_global(document, call) is .Some(name) && is_standard(context, name)
 }
 
-/// As in Luau, and unlike in `never_ends`, only a bare `true` or `false` makes a loop endless.
-priv fn last_reached(context: LintContext, document: project.Document, node: syntax.Node) -> Option<syntax.Node> {
+priv const MAX_FAILING_CALLS: u64 = 8
+
+priv struct KnownEnds {
+    written: Option<Set<u32>> = .None,
+    /// Whether a call of each function that was looked at never comes back.
+    functions: Map<u32, bool> = [],
+}
+
+priv fn never_returns(mut ends: KnownEnds, context: LintContext, document: project.Document, call: syntax.Node, depth: u64) -> bool {
+    if is_terminating(context, document, call) { return true }
+    if call.kind != .Call || depth == MAX_FAILING_CALLS { return false }
+    let callee = analysis.ungrouped(document.tree, syntax.first_child(document.tree, call))
+    if callee.kind != .Name { return false }
+    let .Some(.Bound(id)) = project.target_at(document, callee.first) else { return false }
+    if ends.functions.lookup(id.raw) is .Some(known) { return known }
+    // For a function that calls itself.
+    ends.functions.insert(id.raw, false)
+    let fails = always_fails(mut ends, context, document, id, depth)
+    ends.functions.insert(id.raw, fails)
+    fails
+}
+
+priv fn always_fails(mut ends: KnownEnds, context: LintContext, document: project.Document, id: syntax.BindingId, depth: u64) -> bool {
+    let tree: view syntax.Tree = document.tree
+    if ends.written.is_none() { ends.written = .Some(roblox_names(document).written) }
+    if ends.written is .Some(written) && written.contains(id.raw) { return false }
+    let binding = document.resolution.bindings[id.raw.to_u64()]
+    let function = if binding.kind == .Function {
+        let path = syntax.nodes_over(tree, binding.token)
+        let found = tree.nodes[tree.root.to_u64()]
+        for at in path { if tree.nodes[at.to_u64()].kind == .LocalFunction { found = tree.nodes[at.to_u64()] } }
+        found
+    } else {
+        let .Some(value) = project.initializer(document, id) else { return false }
+        let bare = syntax.bare_value(tree, value)
+        if project.names_global(document, bare, b"error") { return is_standard(context, "error") }
+        bare
+    }
+    if !(function.kind is .LocalFunction | .FunctionExpr) { return false }
+    let children = syntax.children_of(tree, function)
+    let body = children[children.len() - 1]
+    !has_return(tree, body)
+        && last_reached(mut ends, context, document, syntax.last_child(tree, tree.nodes[body.to_u64()]), depth + 1).is_none()
+}
+
+priv fn has_return(tree: syntax.Tree, body: u32) -> bool {
+    let first = tree.nodes[body.to_u64()].first
+    let inner = std.u32.MAX
+    let at = body.to_u64()
+    while at > 0 && tree.nodes[at - 1].first >= first {
+        at -= 1
+        let node = tree.nodes[at]
+        if node.first >= inner { continue }
+        if node.kind == .Return { return true }
+        if node.kind == .FunctionBody { inner = node.first }
+    }
+    false
+}
+
+priv fn last_reached(
+    mut ends: KnownEnds, context: LintContext, document: project.Document, node: syntax.Node, depth: u64,
+) -> Option<syntax.Node> {
     let tree: view syntax.Tree = document.tree
     match node.kind {
         .Block => {
             let last = node
-            for id in syntax.children_of(tree, node) { last = last_reached(context, document, tree.nodes[id.to_u64()])? }
+            for id in syntax.children_of(tree, node) { last = last_reached(mut ends, context, document, tree.nodes[id.to_u64()], depth)? }
             .Some(last)
         }
         .Do => {
             let block = syntax.first_child(tree, node)
-            if block.child_count == 0 { .Some(node) } else { last_reached(context, document, block) }
+            if block.child_count == 0 { .Some(node) } else { last_reached(mut ends, context, document, block, depth) }
         }
         .If => {
             for id in syntax.children_of(tree, node)[1..] {
                 let part = tree.nodes[id.to_u64()]
                 let block = if part.kind == .Block { part } else { syntax.last_child(tree, part) }
-                if last_reached(context, document, block) is .Some(last) { return .Some(last) }
+                if last_reached(mut ends, context, document, block, depth) is .Some(last) { return .Some(last) }
             }
             if syntax.last_child(tree, node).kind == .Else { .None } else { .Some(node) }
         }
         .Return => .None,
-        .CallStatement if is_terminating(context, document, syntax.first_child(tree, node)) => .None,
-        .While if is_bare_boolean(document, syntax.first_child(tree, node), .ReservedTrue) && !analysis.breaks_out(tree, syntax.last_child(tree, node)) => .None,
+        .CallStatement => if never_returns(mut ends, context, document, syntax.first_child(tree, node), depth) { .None } else { .Some(node) },
+        .While if is_always_true(document, syntax.first_child(tree, node)) && !analysis.breaks_out(tree, syntax.last_child(tree, node)) => .None,
         .Repeat => {
             let block = syntax.first_child(tree, node)
-            if is_bare_boolean(document, syntax.last_child(tree, node), .ReservedFalse) && !analysis.breaks_out(tree, block) { return .None }
-            let _ = last_reached(context, document, block)?
+            if is_always_false(document, syntax.last_child(tree, node)) && !analysis.breaks_out(tree, block) { return .None }
+            let _ = last_reached(mut ends, context, document, block, depth)?
             .Some(node)
         }
         _ => .Some(node),
     }
 }
 
-priv fn is_bare_boolean(document: project.Document, node: syntax.Node, value: syntax.TokenKind) -> bool {
-    node.kind == .Boolean && document.tokens[node.first.to_u64()].kind == value
+priv fn is_always_true(document: project.Document, condition: syntax.Node) -> bool {
+    let value = syntax.bare_value(document.tree, condition)
+    value.kind is .Number | .String | .Table | .FunctionExpr
+        || value.kind == .Boolean && document.tokens[value.first.to_u64()].kind == .ReservedTrue
+}
+
+priv fn is_always_false(document: project.Document, condition: syntax.Node) -> bool {
+    let value = syntax.bare_value(document.tree, condition)
+    value.kind == .Nil || value.kind == .Boolean && document.tokens[value.first.to_u64()].kind == .ReservedFalse
 }
 
 priv fn lint_implicit_return(mut state: LintState, document: project.Document, function: syntax.Node, value: syntax.Node, last: syntax.Node) {
@@ -328,6 +396,25 @@ priv fn lint_range(mut state: LintState, document: project.Document, at: u64, no
     if !message.is_empty() { emit_lint(mut state, .ForRange, analysis.node_span(document, range), move message) }
 }
 
+/// Whether a loop reads `list[i]`. Others start at 0 for a reason: `for i = 0, #s do print(s:sub(1, i)) end`.
+priv fn reads_item(document: project.Document, id: u64, list: syntax.Node) -> bool {
+    let tree: view syntax.Tree = document.tree
+    let file = project.parsed_file(document)
+    let around = tree.nodes[id]
+    let counter = syntax.name_text(file, syntax.first_child(tree, around).first)
+    let left = MAX_CHAIN_STEPS
+    let at = id
+    while at > 0 && tree.nodes[at - 1].first >= around.first {
+        at -= 1
+        let node = tree.nodes[at]
+        if node.kind != .Index { continue }
+        let key = syntax.last_child(tree, node)
+        if key.kind == .Name && syntax.name_text(file, key.first) == counter
+            && same_code(document, syntax.first_child(tree, node), list, mut left) { return true }
+    }
+    false
+}
+
 priv fn plain_number(document: project.Document, node: syntax.Node) -> Option<f64> {
     if node.kind == .Number { syntax.parsed_number(syntax.name_text(project.parsed_file(document), node.first)) } else { .None }
 }
@@ -357,22 +444,3 @@ priv fn lint_value_count(mut state: LintState, document: project.Document, node:
     }
     emit_lint(mut state, .UnbalancedAssignment, analysis.node_span(document, node), "There ${if given == 1 { "is 1 value" } else { "are $given values" }} for ${if wanted == 1 { "1 variable" } else { "$wanted variables" }}$effect")
 }
-/// Whether a loop reads `list[i]`. Others start at 0 for a reason: `for i = 0, #s do print(s:sub(1, i)) end`.
-priv fn reads_item(document: project.Document, id: u64, list: syntax.Node) -> bool {
-    let tree: view syntax.Tree = document.tree
-    let file = project.parsed_file(document)
-    let around = tree.nodes[id]
-    let counter = syntax.name_text(file, syntax.first_child(tree, around).first)
-    let left = MAX_CHAIN_STEPS
-    let at = id
-    while at > 0 && tree.nodes[at - 1].first >= around.first {
-        at -= 1
-        let node = tree.nodes[at]
-        if node.kind != .Index { continue }
-        let key = syntax.last_child(tree, node)
-        if key.kind == .Name && syntax.name_text(file, key.first) == counter
-            && same_code(document, syntax.first_child(tree, node), list, mut left) { return true }
-    }
-    false
-}
-
