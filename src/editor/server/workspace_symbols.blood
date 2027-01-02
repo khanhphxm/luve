@@ -2,6 +2,8 @@ namespace editor
 
 priv const MAX_SYMBOL_REPLY_BYTES: u64 = 4_194_304
 
+priv const SYMBOL_FILES_PER_STEP: u64 = 1_024
+
 priv fn start_symbols(mut project_settings: Project, params: [u8]) -> WorkspaceJob
     needs { std.sys.Fs, project.ConfigFiles }
     fails { jsonrpc.RpcError }
@@ -15,45 +17,67 @@ priv fn start_symbols(mut project_settings: Project, params: [u8]) -> WorkspaceJ
 }
 
 priv fn advance_symbols(mut job: WorkspaceJob, mut server: Server, mut w: std.json.Writer) -> bool
-    needs { std.sys.Fs, project.ConfigFiles }
+    needs { std.sys.Fs, FileWorkers, project.ConfigFiles }
     fails { jsonrpc.RpcError }
 {
-    if job.next == job.uris.len() || w.len() > MAX_SYMBOL_REPLY_BYTES {
-        return true
-    }
     let .Symbols(query) = job.kind else { assert false }
     let encoding = server.project.encoding
     let object_kind = server.client.object_kind
-    let uri = job.uris[job.next]
-    job.next += 1
-    let mode = syntax.parse_mode(uri)
-    if server.project.documents.index_of_str_opt(uri).is_some() {
-        let .Some(document) = document_tree(mut server.project.documents, uri, mode) else {
-            fail workspace_error("$uri is out of sync")
+    let end = std.num.min(job.next + SYMBOL_FILES_PER_STEP, job.uris.len())
+    let paths = [if server.project.documents.index_of_str_opt(uri).is_some() { "" } else { project.file_path(uri) ?? "" } for uri in job.uris[job.next..end]]
+    FileWorkers.look(project.looks_at(paths))
+    let known = [project.recall_symbols(path, encoding, { name => fits_query(name, query) }) for path in paths]
+    let unknown = [i for i in 0..paths.len() if known[i].is_none() && !paths[i].is_empty()]
+    let outlines = FileWorkers.outline(server.project.roots, encoding, [paths[i].clone() for i in unknown])
+    let first = job.next
+    let outlined: u64 = 0
+    while job.next < end {
+        if w.len() > MAX_SYMBOL_REPLY_BYTES { return true }
+        let uri = job.uris[job.next]
+        if server.project.documents.index_of_str_opt(uri).is_some() {
+            let .Some(document) = document_tree(mut server.project.documents, uri, syntax.parse_mode(uri)) else {
+                fail workspace_error("$uri is out of sync")
+            }
+            spend_job(mut job.remaining, document.text.len())?
+            write_symbols(mut w, uri, document_symbols(document, uri, encoding, query)?, object_kind)?
+        } else if known[job.next - first] is .Some(symbols) {
+            write_symbols(mut w, uri, symbols, object_kind)?
+        } else if !paths[job.next - first].is_empty() {
+            let .Some(outline) = outlines[outlined] else { return false }
+            outlined += 1
+            match outline {
+                .Ok(file) => {
+                    spend_job(mut job.remaining, file.bytes)?
+                    if file.stamp is .Some(stamp) { project.learn_symbols(paths[job.next - first], stamp, encoding, file.symbols) }
+                    write_symbols(mut w, uri, fitting_symbols(file.symbols, query), object_kind)?
+                },
+                .Err(error) => fail error.clone(),
+            }
         }
-        spend_job(mut job.remaining, document.text.len())?
-        write_symbols(mut w, uri, document_symbols(document, uri, encoding, query)?, object_kind)?
-        return false
+        job.next += 1
     }
-    let .Some(path) = project.file_path(uri) else { return false }
-    let stamp = try std.sys.Fs.stat(path)
-    if stamp is .Ok(now) && (project.recall_symbols(path, now, encoding, { name => fits_query(name, query) })) is .Some(known) {
-        write_symbols(mut w, uri, known, object_kind)?
-        return false
+    job.next == job.uris.len()
+}
+
+@derive(std.Default)
+priv struct FileOutline {
+    stamp: Option<std.sys.Stat> = .None,
+    symbols: Vec<project.FoundSymbol> = [],
+    bytes: u64 = 0,
+}
+
+priv fn closed_outline(roots: [str], encoding: syntax.Encoding, path: str) -> FileOutline
+    needs { std.sys.Fs, project.ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    let source = listed_document(roots, path) catch {
+        project.ModuleError.Unavailable | project.ModuleError.Limit | project.ModuleError.InvalidText => .None,
     }
-    let source = listed_document(server.project.roots, path) catch {
-        project.ModuleError.Unavailable | project.ModuleError.Limit | project.ModuleError.InvalidText => return false,
-    }
-    let .Some(closed) = source else { return false }
+    let .Some(closed) = move source else { return FileOutline {} }
     project.learn_words(closed)
-    spend_job(mut job.remaining, closed.text.len())?
-    let .Some(document) = project.cached_tree(mut closed, mode) else { return false }
-    let symbols = document_symbols(document, uri, encoding, "")?
-    if stamp is .Ok(before) {
-        project.learn_symbols(path, before, encoding, symbols)
-    }
-    write_symbols(mut w, uri, fitting_symbols(symbols, query), object_kind)?
-    false
+    let (stamp, bytes) = (closed.stamp, closed.text.len())
+    let .Some(document) = project.cached_tree(mut closed, syntax.parse_mode(path)) else { return FileOutline { bytes } }
+    FileOutline { stamp, symbols: document_symbols(document, path, encoding, "")?, bytes }
 }
 
 priv fn write_symbols(
