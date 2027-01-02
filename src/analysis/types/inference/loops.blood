@@ -1,69 +1,104 @@
 namespace analysis
 
-/// Luau visits a body once, so what a pass assigns does not show at the start of the next.
 priv fn flow_loop(mut facts: Inference, document: project.Document, node: syntax.Node) -> FlowExit {
-    if node.kind is .For | .ForIn {
-        flow_iterators(mut facts, document, node)
-    }
-    let outer = facts.flow.in_loop
-    let leaves = std.mem.replace(mut facts.flow.leaves, false)
-    let loops = facts.captures.loops.len()
-    facts.flow.in_loop = true
-    let exit = if node.kind == .Repeat {
-        flow_repeat(mut facts, document, node)
-    } else {
-        flow_optional_loop(mut facts, document, node)
-        FlowExit.Next
-    }
-    facts.flow.in_loop = outer
-    facts.flow.leaves = leaves
-    if !facts.unset.is_empty() && surely_runs(document, node) {
-        let left = std.mem.take(mut facts.captures.loops[loops].unset)
-        settle_unset(mut facts, document, left)
-    }
-    facts.captures.loops.truncate(loops)
-    for id in looped_nils(facts, document, node) { forget_value(mut facts, id) }
-    exit
-}
-
-priv fn flow_optional_loop(mut facts: Inference, document: project.Document, node: syntax.Node) {
+    if node.kind == .Repeat { return flow_repeat(mut facts, document, node) }
     let condition = syntax.first_child(document.tree, node)
-    if node.kind == .While {
-        flow_condition(mut facts, document, condition)
-    }
+    if node.kind == .While { flow_condition(mut facts, document, condition) } else { flow_iterators(mut facts, document, node) }
     let start = flow_mark(mut facts.flow)
     loop_fields(mut facts, document, node)
-    if node.kind == .While {
-        assume_condition(mut facts, document, condition, true)
-    }
-    enter_loop(mut facts, document, node)
+    if node.kind == .While { assume_condition(mut facts, document, condition, true) }
+    enter_loop(mut facts, document, node, start)
     let exit = flow_body(mut facts, document, node)
-    if exit == .Next { note_leaving(mut facts, document, .Continue) }
-    if exit is .Return | .Throw | .RepeatExit {
-        flow_restore(mut facts.flow, start)
-    } else {
-        let changes = flow_take(mut facts.flow, start)
-        if facts.flow.leaves { drop_checks(facts.flow, mut changes) }
-        flow_merge(mut facts, document, changes, FlowDelta { start: changes.start, end: changes.start })
+    let OpenLoop { breaks, continues: passes, .. } = facts.captures.loops.pop() ?? assert false
+    if exit == .Next { passes.push(flow_take(mut facts.flow, start)) } else { flow_restore(mut facts.flow, start) }
+    let unfound: Vec<syntax.BindingId> = []
+    if !loops_forever(document, node) {
+        let end = flow_mark(mut facts.flow)
+        if joined_paths(mut facts, document, move passes) is .Some(passed) {
+            if surely_runs(document, node) { flow_apply(mut facts.flow, passed) } else {
+                flow_merge(mut facts, document, passed, FlowDelta { start: passed.start, end: passed.start })
+            }
+        }
+        if node.kind == .While { assume_condition(mut facts, document, condition, false) }
+        if !breaks.is_empty() { unfound = looped_nils(facts, document, node) }
+        breaks.push(flow_take(mut facts.flow, end))
     }
+    if joined_paths(mut facts, document, move breaks) is .Some(after) { flow_apply(mut facts.flow, after) }
+    for id in unfound {
+        if !starts_as_nil(facts, id) { continue }
+        let held = flow_value(facts.flow, id)
+        if is_plain_nil(facts.types, held) { continue }
+        let found: Option<TypeId> = if held is .Some(ty) { narrowed_type(mut facts, document, ty, matching(Scalar { mask: SCALAR_NIL }, false)) } else { .None }
+        let late = late_value(mut facts, found)
+        flow_narrow(mut facts.flow, id, late)
+    }
+    .Next
 }
 
 priv fn flow_repeat(mut facts: Inference, document: project.Document, node: syntax.Node) -> FlowExit {
     let start = flow_mark(mut facts.flow)
     loop_fields(mut facts, document, node)
-    enter_loop(mut facts, document, node)
+    enter_loop(mut facts, document, node, start)
     let exit = flow_body(mut facts, document, node)
-    let _ = flow_expression(mut facts, document, syntax.last_child(document.tree, node))
-    let changes = flow_take(mut facts.flow, start)
-    if facts.flow.leaves { drop_checks(facts.flow, mut changes) }
-    flow_keep_writes(mut facts, document, changes)
-    // Luau does not use these exits to prove the guards of an `if` around the loop.
-    if exit is .Return | .Throw | .RepeatExit { .RepeatExit } else { .Next }
+    let OpenLoop { breaks, continues: passes, .. } = facts.captures.loops.pop() ?? assert false
+    let passed = exit == .Next || !passes.is_empty()
+    if !passes.is_empty() {
+        if exit == .Next { passes.push(flow_take(mut facts.flow, start)) } else { flow_restore(mut facts.flow, start) }
+        start = flow_mark(mut facts.flow)
+        if joined_paths(mut facts, document, move passes) is .Some(all) { flow_apply(mut facts.flow, all) }
+    }
+    let condition = syntax.last_child(document.tree, node)
+    let _ = flow_expression(mut facts, document, condition)
+    assume_condition(mut facts, document, condition, true)
+    let end = flow_take(mut facts.flow, start)
+    if passed && !constant_condition(document, condition, .ReservedFalse) { breaks.push(move end) }
+    let leaves = passed || !breaks.is_empty()
+    if joined_paths(mut facts, document, move breaks) is .Some(after) { flow_apply(mut facts.flow, after) }
+    if leaves { .Next } else { exit }
 }
 
-priv fn drop_checks(flow: Flow, mut delta: FlowDelta) {
-    for i in 0..delta.changes.len() {
-        let FlowChange { id, slot } = delta.changes[i]
-        if slot.def != flow.slots[id.raw.to_u64()].def { delta.changes[i].slot.current = slot.assigned }
+priv fn leave_pass(mut facts: Inference, document: project.Document, jump: syntax.NodeKind) {
+    if facts.captures.loops.is_empty() { return }
+    let at = facts.captures.loops.len() - 1
+    let OpenLoop { first, start, .. }: view OpenLoop = facts.captures.loops[at]
+    let changes: Vec<FlowChange> = []
+    for i in start.trail..facts.flow.trail.len() {
+        let id = facts.flow.trail[i].id
+        let is_gone = jump == .Break && id.raw < first_field(document) && document.resolution.bindings[id.raw.to_u64()].token >= first
+        if !is_gone { changes.push(FlowChange { id, slot: facts.flow.slots[id.raw.to_u64()] }) }
     }
+    let nils = facts.captures.loops[at].nils.clone()
+    for id in nils {
+        if jump != .Break || !facts.captures.loops[at].endless || !is_plain_nil(facts.types, flow_value(facts.flow, id)) { continue }
+        let none = flow_value(facts.flow, id)
+        let earlier: Option<TypeId> = if facts.annotated[id.raw.to_u64()] { flow_union(mut facts, document, none, contract_of(facts, id)) } else { .None }
+        let slot = facts.flow.slots[id.raw.to_u64()]
+        facts.flow.defs += 1
+        slot.def = facts.flow.defs
+        slot.assigned = earlier
+        slot.current = earlier
+        changes.retain() { change => change.id != id }
+        changes.push(FlowChange { id, slot })
+    }
+    std.slice.sort_by_key(mut changes, { change => change.id.raw })
+    let kept: Vec<FlowChange> = Vec.with_capacity(changes.len())
+    for change in changes { if kept.is_empty() || kept[kept.len() - 1].id != change.id { kept.push(change) } }
+    let path = FlowDelta { changes: kept, start: start.calls, end: facts.flow.calls }
+    if jump == .Break { facts.captures.loops[at].breaks.push(path) } else { facts.captures.loops[at].continues.push(path) }
+}
+
+priv fn joined_paths(mut facts: Inference, document: project.Document, move paths: Vec<FlowDelta>) -> Option<FlowDelta> {
+    let joined: Option<FlowDelta> = .None
+    for path in paths {
+        let .Some(known) = joined else {
+            joined = .Some(path.clone())
+            continue
+        }
+        let start = flow_mark(mut facts.flow)
+        flow_merge(mut facts, document, known, path)
+        let both = flow_take(mut facts.flow, start)
+        both.start = known.start
+        joined = .Some(both)
+    }
+    joined
 }

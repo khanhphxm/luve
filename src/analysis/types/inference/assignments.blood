@@ -39,6 +39,9 @@ priv fn flow_local(mut facts: Inference, document: project.Document, node: synta
     }
     if list is .Some(given) {
         note_failures(mut facts, document, names, given)
+        let ids: Vec<Option<syntax.BindingId>> = []
+        for i in 0..names.child_count { ids.push(name_binding(facts, syntax.first_child(file.tree, syntax.child_at(file, names, i)))) }
+        note_captures(mut facts, document, given, ids, source)
         note_kinds(mut facts, document, names, given)
     }
 }
@@ -47,19 +50,30 @@ priv fn flow_assignment(mut facts: Inference, document: project.Document, node: 
     let file = project.parsed_file(document)
     let first = syntax.first_child(file.tree, node)
     if node.kind == .CompoundAssign {
-        // Luau gives the variable no new type here, and reads it after the value.
         let value = flow_expression(mut facts, document, syntax.last_child(file.tree, node))
         let held = flow_expression(mut facts, document, first)
         if first.kind is .Member | .Index { facts.flow.calls += 1 }
+        let declared: Option<TypeId> = .None
+        if first.kind == .Name && project.target_at(document, first.first) is .Some(.Bound(id)) && facts.annotated[id.raw.to_u64()] {
+            declared = contract_of(facts, id)
+        }
         if facts.types.mode == .Strict && first.kind is .Member | .Index && facts.accesses.len() > 0 {
             let read = facts.accesses[facts.accesses.len() - 1]
             if read.node == first {
                 if read.key is .Index(key) { need_value(mut facts, key) }
+                declared = field_contract(mut facts, document, meta_base(facts.types, read.owner), read.key).map { move own => own.ty }
                 facts.accesses.push(CheckedAccess { node: read.node, owner: read.owner, key: read.key, write: true })
             }
         }
         if held is .Some(left) && value is .Some(right) && compound_operator(operator_kind(document, node)) is .Some(op) {
+            let recorded = facts.operators.len()
             record_operator(mut facts, document, node, op, left, .Some(right), .None)
+            if facts.operators.len() > recorded { facts.operators[recorded].declared = declared }
+            if first.kind == .Name && !awaits_type(facts, left) && !symbolic(facts.types.store, left) && !symbolic(facts.types.store, right)
+                && binary_type(mut facts, document, op, left, right) is .Some(result) && result != left
+            {
+                assign_binding(mut facts, document, first.first, .Some(result), .Value)
+            }
         }
         return
     }
@@ -85,6 +99,14 @@ priv fn flow_assignment(mut facts: Inference, document: project.Document, node: 
             let _ = flow_expression(mut facts, document, target)
             if value is .Some(ty) { unsupported_parameter(mut facts, ty) }
         }
+    }
+    if first.child_count > list.child_count {
+        let ids: Vec<Option<syntax.BindingId>> = []
+        for i in 0..first.child_count {
+            let target = syntax.child_at(file, first, i)
+            ids.push(if target.kind == .Name && project.target_at(document, target.first) is .Some(.Bound(id)) { .Some(id) } else { .None })
+        }
+        note_captures(mut facts, document, list, ids, source)
     }
 }
 
@@ -144,25 +166,37 @@ priv fn assign_binding(mut facts: Inference, document: project.Document, token: 
         }
         expect_parameter(mut facts, document, written, declared)
     }
-    if reference.captured { capture_inner_write(mut facts, id, token, value) }
-    if reference.captured && facts.flow.slots[at].accessed && write == .Value { return }
-    // In a loop, Luau gives the next read of an upvalue the enclosing function's versions.
-    if !reference.captured || !facts.flow.in_loop || write == .Function {
-        let held = if facts.annotated[at] && kind != .Declared {
-            let stated = stated_type(mut facts, document, facts.types.bindings[at], source)
-            if stated.is_some() { stated } else { held_type(mut facts, document, facts.types.bindings[at], value) }
-        } else { value }
-        flow_assign(mut facts.flow, id, held)
-        if source is .Some(expression) && !reference.captured { hold_binding(mut facts, document, id, expression, value) }
-        if reference.captured {
-            facts.flow.slots[at].accessed = true
-        } else {
-            capture_write(mut facts, id, token, held)
-        }
+    let held = if facts.annotated[at] && kind != .Declared {
+        let stated = stated_type(mut facts, document, facts.types.bindings[at], source)
+        if stated.is_some() { stated } else { held_type(mut facts, document, facts.types.bindings[at], value) }
+    } else { value }
+    if facts.annotated[at] && is_made_table(facts, held) {
+        if declared_table(mut facts, document, id) is .Some(stated) { held = .Some(stated) }
+    }
+    // Functions that share a variable also share the fields that they add to each new table in it.
+    if reference.captured && !facts.annotated[at] && source is .Some(table) && table.kind == .Table && table.child_count == 0 && is_made_table(facts, flow_value(facts.flow, id)) {
+        held = flow_value(facts.flow, id)
+    }
+    flow_assign(mut facts.flow, id, held)
+    facts.flow.slots[at].exact = facts.annotated[at] && is_set_elsewhere(facts, id)
+    if reference.captured {
+        capture_inner_write(mut facts, id, token, value, held)
+    } else {
+        if source is .Some(expression) { hold_binding(mut facts, document, id, expression, value) }
+        capture_write(mut facts, id, token, held)
     }
     if !facts.annotated[at] && kind == .Local && facts.types.bindings[at] is .Value(_) {
         if facts.walked.hiding { facts.walked.widened.push(WidenedLocal { id, token, value }) } else { widen_local(mut facts, document, id, value) }
     }
+}
+
+priv fn is_made_table(facts: Inference, held: Option<TypeId>) -> bool {
+    held is .Some(ty) && facts.types.store.nodes[ty.raw.to_u64()] is .Table(table) && facts.shapes.contains(table)
+}
+
+priv fn declared_table(mut facts: Inference, document: project.Document, id: syntax.BindingId) -> Option<TypeId> {
+    let present = without_nil(mut facts, document, contract_of(facts, id)?, 0)?
+    if opaque_shape(facts.types, present) == GUARD_TABLE { .Some(present) } else { .None }
 }
 
 priv fn widen_local(mut facts: Inference, document: project.Document, id: syntax.BindingId, value: Option<TypeId>) {

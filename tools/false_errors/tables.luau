@@ -30,7 +30,7 @@ local head = nil
 for i = 1, 3 do
 	head = { value = i, next = head }
 end
-print(head.value, head.next.value, head.next.next.value) -- false: optional-value, unknown-property
+print(head.value, head.next.value, head.next.next.value)
 
 local function insert(node, key, value)
 	if node == nil then

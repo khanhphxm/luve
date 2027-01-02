@@ -8,14 +8,18 @@ priv struct Captures {
     late: Map<u32, TypeId> = [],
     getters: Map<u32, syntax.BindingId> = [],
     loops: Vec<OpenLoop> = [],
+    inner_versions: Map<(u32, u32), Vec<CaptureVersion>> = [],
 }
 
 priv struct OpenLoop {
+    first: u32,
     end: u32,
+    start: FlowMark,
     mark: u32,
     nils: Vec<syntax.BindingId>,
     endless: bool,
-    unset: Set<u32> = [],
+    breaks: Vec<FlowDelta> = [],
+    continues: Vec<FlowDelta> = [],
 }
 
 @derive(Copy)
@@ -38,6 +42,7 @@ priv struct CaptureHistory {
 @derive(Copy)
 priv struct CaptureVersion {
     def: u32 = 0,
+    token: u32 = 0,
     ty: Option<TypeId> = .None,
 }
 
@@ -121,13 +126,25 @@ priv fn capture_write(mut facts: Inference, id: syntax.BindingId, token: u32, va
     if token <= facts.captures.histories[i].last_function {
         facts.captures.histories[i].versions.clear()
     }
-    facts.captures.histories[i].versions.push(CaptureVersion { def, ty: value })
+    facts.captures.histories[i].versions.push(CaptureVersion { def, token, ty: value })
 }
 
-priv fn capture_inner_write(mut facts: Inference, id: syntax.BindingId, token: u32, value: Option<TypeId>) {
+priv fn capture_inner_write(mut facts: Inference, id: syntax.BindingId, token: u32, written: Option<TypeId>, held: Option<TypeId>) {
     let .Some(i) = capture_index(facts.captures, id) else { return }
-    facts.captures.histories[i].inner.insert(token, value)
-    if is_plain_nil(facts.types, value) { facts.captures.settable.push(SettableCapture { id, from: 0 }) }
+    facts.captures.histories[i].inner.insert(token, written)
+    let slot = facts.flow.slots[id.raw.to_u64()]
+    let key = (id.raw, facts.returns.body)
+    if !facts.captures.inner_versions.contains(key) { facts.captures.inner_versions.insert(key, []) }
+    let _ = facts.captures.inner_versions.modify(key, { versions => versions.push(CaptureVersion { def: slot.def, token, ty: held }) })
+    if (slot.exact || is_plain_nil(facts.types, written)) && !facts.captures.settable.any({ known => known.id == id && known.from == 0 }) {
+        facts.captures.settable.push(SettableCapture { id, from: 0 })
+    }
+}
+
+priv fn is_set_elsewhere(facts: Inference, id: syntax.BindingId) -> bool {
+    let .Some(i) = capture_index(facts.captures, id) else { return false }
+    let history: view CaptureHistory = facts.captures.histories[i]
+    history.inner_count.to_u64() + history.versions.len() > 2 && history.inner_count > 0
 }
 
 priv fn late_value(mut facts: Inference, ty: Option<TypeId>) -> Option<TypeId> {
@@ -154,14 +171,25 @@ priv fn is_plain_nil(types: LocalTypes, ty: Option<TypeId>) -> bool {
     ty is .Some(known) && types.store.nodes[known.raw.to_u64()] is .Primitive(.Nil)
 }
 
-priv fn forget_nils(mut facts: Inference, document: project.Document, end: u32) {
+priv fn forget_writes(mut facts: Inference, document: project.Document, end: u32) {
     for i in 0..facts.captures.settable.len() {
-        let capture = facts.captures.settable[i]
-        if capture.from >= end { continue }
-        let held = flow_value(facts.flow, capture.id)
-        if !(starts_as_nil(facts, capture.id) && is_plain_nil(facts.types, held)) && !may_be_unset(mut facts, document, capture.id, held) { continue }
-        forget_value(mut facts, capture.id)
+        let SettableCapture { id, from } = facts.captures.settable[i]
+        if from >= end { continue }
+        let held = flow_value(facts.flow, id)
+        if is_plain_nil(facts.types, held) || may_be_unset(mut facts, document, id, held) {
+            forget_value(mut facts, id)
+        } else if facts.flow.slots[id.raw.to_u64()].exact {
+            log_slot(mut facts.flow, id)
+            facts.flow.slots[id.raw.to_u64()].exact = false
+            facts.flow.slots[id.raw.to_u64()].current = present_value(mut facts, document, id, held)
+        }
     }
+}
+
+priv fn present_value(mut facts: Inference, document: project.Document, id: syntax.BindingId, held: Option<TypeId>) -> Option<TypeId> {
+    let contract = contract_of(facts, id)?
+    if held is .Some(ty) && takes_nil(mut facts, document, ty, 0) == .Yes { return .Some(contract) }
+    .Some(narrowed_type(mut facts, document, contract, matching(Scalar { mask: SCALAR_NIL }, false)) ?? contract)
 }
 
 priv fn looped_nils(facts: Inference, document: project.Document, node: syntax.Node) -> Vec<syntax.BindingId> {
@@ -171,11 +199,11 @@ priv fn looped_nils(facts: Inference, document: project.Document, node: syntax.N
     for i in first..references.len() {
         let reference = references[i]
         if reference.token >= node.end { break }
-        if reference.access != .Write || reference.captured { continue }
+        if reference.access != .Write { continue }
         let .Bound(id) = reference.target else { continue }
         let at = id.raw.to_u64()
         let binding = document.resolution.bindings[at]
-        if binding.token < node.first && binding.kind == .Local && starts_as_nil(facts, id) && is_plain_nil(facts.types, facts.flow.slots[at].current)
+        if binding.token < node.first && binding.kind == .Local && is_plain_nil(facts.types, facts.flow.slots[at].current)
             && !found.contains(id)
         {
             found.push(id)
@@ -184,8 +212,8 @@ priv fn looped_nils(facts: Inference, document: project.Document, node: syntax.N
     found
 }
 
-priv fn enter_loop(mut facts: Inference, document: project.Document, node: syntax.Node) {
-    facts.captures.loops.push(OpenLoop { end: node.end, mark: facts.flow.mark, nils: looped_nils(facts, document, node), endless: loops_forever(document, node) })
+priv fn enter_loop(mut facts: Inference, document: project.Document, node: syntax.Node, start: FlowMark) {
+    facts.captures.loops.push(OpenLoop { first: node.first, end: node.end, start, mark: facts.flow.mark, nils: looped_nils(facts, document, node), endless: loops_forever(document, node) })
 }
 
 priv fn sees_earlier_pass(facts: Inference, id: syntax.BindingId) -> bool {
@@ -202,7 +230,7 @@ priv fn sees_earlier_pass(facts: Inference, id: syntax.BindingId) -> bool {
 
 priv fn forget_value(mut facts: Inference, id: syntax.BindingId) {
     log_slot(mut facts.flow, id)
-    let ty: Option<TypeId> = if facts.unset.contains(id.raw) { contract_of(facts, id) } else { .None }
+    let ty: Option<TypeId> = if facts.annotated[id.raw.to_u64()] { contract_of(facts, id) } else { .None }
     facts.flow.slots[id.raw.to_u64()].assigned = ty
     facts.flow.slots[id.raw.to_u64()].current = ty
 }
@@ -224,31 +252,48 @@ priv fn inner_value(mut facts: Inference, document: project.Document, id: syntax
     joined
 }
 
-priv fn capture_value(mut facts: Inference, document: project.Document, id: syntax.BindingId, at: FlowSlot) -> Option<TypeId> {
+priv fn capture_value(mut facts: Inference, document: project.Document, input: CapturedInput) -> Option<TypeId> {
+    let CapturedInput { id, slot, captured_by, at_once } = input
     let i = capture_index(facts.captures, id)?
-    let is_cleared = at.current.is_none() || is_plain_nil(facts.types, at.current)
+    let is_cleared = slot.current.is_none() || is_plain_nil(facts.types, slot.current)
     if is_cleared && is_set_inside(facts, document, id, i) { return inner_value(mut facts, document, id, i) }
-    let last = facts.captures.histories[i].versions.len() - 1
-    if version_of(facts.captures.histories[i].versions, at.def) is .Some(own)
-        && facts.captures.histories[i].versions[own].ty != at.current
-        && !(at.current.is_none() && is_plain_nil(facts.types, facts.captures.histories[i].versions[own].ty))
-    {
-        let ty = at.current
-        if own > 0 {
-            join_before(mut facts, document, id, i)
-            let older = facts.captures.histories[i].before[own - 1]
-            ty = join_versions(mut facts, document, id, older, ty)
+    if at_once { return slot.current }
+    if captured_by is .Some(body) {
+        let joined = slot.current
+        for version in facts.captures.inner_versions.lookup((id.raw, body)) ?? [] {
+            if version.def > slot.def { joined = join_versions(mut facts, document, id, joined, version.ty) }
         }
-        if own < last {
-            join_after(mut facts, document, id, i)
-            let newer = facts.captures.histories[i].after[own + 1]
-            ty = join_versions(mut facts, document, id, ty, newer)
-        }
-        return ty
+        return joined
     }
-    if last == 0 { return facts.captures.histories[i].versions[0].ty }
-    join_before(mut facts, document, id, i)
-    facts.captures.histories[i].before[last]
+    let versions = facts.captures.histories[i].versions.view_of()
+    let next = std.slice.partition_point(versions, { version => version.def <= slot.def })
+    let count = versions.len()
+    let is_replaced = versions[0].def > slot.def
+    let is_joined = next > 0 && versions[next - 1].def != 0 && versions[next - 1].def != slot.def && slot.current.is_some() && slot.current == slot.assigned
+    if is_joined && starts_as_nil(facts, id) {
+        join_before(mut facts, document, id, i)
+        slot.current = facts.captures.histories[i].before[next - 1]
+    }
+    if next == count { return slot.current }
+    join_after(mut facts, document, id, i)
+    let newer = facts.captures.histories[i].after[next]
+    if is_replaced { newer } else { join_versions(mut facts, document, id, slot.current, newer) }
+}
+
+/// A function that a loop makes can still be there in its next pass, which writes the variable again.
+priv fn looped_value(mut facts: Inference, document: project.Document, id: syntax.BindingId, slot: FlowSlot, captured_by: Option<u32>) -> Option<TypeId> {
+    let held = slot.current
+    if facts.captures.loops.is_empty() { return held }
+    let first = facts.captures.loops[0].first
+    if document.resolution.bindings[id.raw.to_u64()].token >= first { return held }
+    let .Some(i) = capture_index(facts.captures, id) else { return held }
+    let versions = if captured_by is .Some(body) {
+        facts.captures.inner_versions.lookup((id.raw, body)) ?? []
+    } else { facts.captures.histories[i].versions.clone() }
+    for version in versions {
+        if version.token >= first && version.def <= slot.def { held = join_versions(mut facts, document, id, held, version.ty) }
+    }
+    held
 }
 
 priv fn join_versions(
@@ -277,13 +322,6 @@ priv fn contract_version(types: LocalTypes, contract: TypeId, ty: TypeId) -> Typ
     let .Some(function) = optional_function(types, contract) else { return ty }
     let .Some(held) = optional_function(types, ty) else { return ty }
     if held == ty { function } else if function != contract { contract } else { ty }
-}
-
-priv fn version_of(versions: [CaptureVersion], def: u32) -> Option<u64> {
-    let end = std.slice.partition_point(versions, { version => version.def <= def })
-    if end == 0 { return .None }
-    let found = versions[end - 1].def
-    if found == def || found == 0 { .Some(end - 1) } else { .None }
 }
 
 priv fn join_before(mut facts: Inference, document: project.Document, id: syntax.BindingId, i: u64) {
