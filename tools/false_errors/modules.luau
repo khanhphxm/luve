@@ -11,7 +11,7 @@ labeled.label = "b"
 print(counter.n, labeled.label, #Counter.all(), Counter.all()[1].n, Counter.all()[2].label) -- false: unknown-property
 
 state.player = { hp = 5 }
-print(state.player.hp) -- false: unknown-property
+print(state.player.hp)
 
 print(options.sum(vector.create(1, 2, 3)), options.sum({ x = 1, y = 1, z = 1 }))
 

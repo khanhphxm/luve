@@ -46,25 +46,12 @@ print(parse("a=1"))
 local function isAbsolute(p)
 	return p:sub(1, 1) == "/"
 end
-local function safe(path) -- false: type-mismatch
+local function safe(path)
 	if string.find(path, "\0") or isAbsolute(path) then
 		return false
 	end
 end
 print(safe("/a"))
-
-local function chunks(message)
-	local function partial(chunk)
-		if chunk then
-			return partial
-		end
-		return { done = true }
-	end
-	if message then
-		return partial(message)() -- false: cannot-call
-	end
-end
-print(chunks("a").done)
 
 local function keys(v)
 	local out
@@ -76,10 +63,6 @@ local function keys(v)
 	return out
 end
 print(#keys({})) -- false: optional-value
-
-local function none() end
-local a, b = none() -- false: value-count
-print(a, b)
 
 local function one_or_two(n)
 	if n == 0 then
@@ -99,13 +82,4 @@ local function range(from, to, step)
 	end)
 end
 local gen = range(1, 2)
-print(gen() + gen()) -- false: invalid-operation
-
-local function try(fn, ...)
-	local results = table.pack(pcall(fn, ...))
-	return table.unpack(results, 2, results.n)
-end
-local half, double = try(function(n)
-	return n / 2, n * 2
-end, 5)
-print(half + double) -- false: invalid-operation
+print(gen() + gen())

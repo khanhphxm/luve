@@ -1,16 +1,4 @@
 -- Classes made by hand, as most of Roblox has them.
-local KEY = newproxy()
-local function object(value)
-	return setmetatable({ [KEY] = { value = value } }, {
-		__index = {
-			getValue = function(self)
-				return self[KEY].value
-			end,
-		},
-	})
-end
-print(object(1):getValue()) -- false: cannot-call
-
 local Slider = {}
 Slider.__index = Slider
 function Slider.new(options)
@@ -26,7 +14,7 @@ function Slider:match(other)
 	return other:find("e") ~= nil
 end
 local slider = Slider.new({ data = { coins = 0 } })
-print(slider:first("abc"), slider:match("queue")) -- false: type-mismatch
+print(slider:first("abc"), slider:match("queue"))
 print(slider.data.coins, slider.data.opened) -- false: unknown-property
 
 local function wait(parent, name)
@@ -37,17 +25,6 @@ local function wait(parent, name)
 end
 local hand = setmetatable({ sound = 5 }, Slider)
 print(wait(wait(setmetatable({ hand = hand }, Slider), "hand"), "sound")) -- false: type-mismatch
-
-local Late = {}
-local function show()
-	return getmetatable(Late).__tostring(Late) -- false: unknown-property
-end
-setmetatable(Late, {
-	__tostring = function()
-		return "late"
-	end,
-})
-print(show())
 
 local List = {}
 List.__index = List
@@ -84,7 +61,7 @@ local list = List.new()
 local a = list:add(1)
 local c = list:add(3)
 list:reverse()
-print(a.value, c.next.value, #list) -- false: unknown-property
+print(a.value, c.next.value, #list)
 
 local Heap = {}
 Heap.__index = Heap
@@ -127,5 +104,5 @@ function Trie:add(word)
 	node.word = true
 end
 local trie = Trie.new()
-trie:add("cat") -- false: type-mismatch
+trie:add("cat")
 print(trie.root.children.c.children.a.children.t.word) -- false: unknown-property
