@@ -24,6 +24,8 @@ priv struct Verdict {
 priv struct SlotBounds {
     lower: Vec<Operand> = [],
     upper: Vec<Operand> = [],
+    /// The widest type that the uses of an alias give for it.
+    stated: Option<Operand> = .None,
     frame: u64,
 }
 
@@ -31,7 +33,8 @@ priv struct SlotBounds {
 priv enum BoundEdit {
     Lower(u64),
     Upper(u64),
-    Pack(u64),
+    Pack(u64, Option<PackView>),
+    Stated(u64, Option<Operand>),
 }
 
 @derive(Copy)
@@ -71,7 +74,7 @@ priv struct RelationWork {
     exact: bool = false,
     helped: bool = false,
     member: bool = false,
-    by_name: bool = false,
+    asks_methods: bool = false,
     origins: TableOrigins = TableOrigins {},
 }
 
@@ -235,7 +238,11 @@ priv fn compare_types(
 ) -> Verdict {
     if sub == sup && sub != Operand.Gap { return verdict(true) }
     if !matching_step(mut work, depth) { return unsure() }
-    if state.by_name && sub is .Type(x) && sup is .Type(y) && binds_alias(types.store, work, mut state, x, y) { return verdict(true) }
+    if sub is .Type(x) && sup is .Type(y) {
+        let a = settled_term(types.store, work, x)
+        let b = settled_term(types.store, work, y)
+        if compare_uses(types, document, mut work, mut state, a, b, depth) is .Some(answer) { return answer }
+    }
     let given = opened_operand(types, document, mut work, sub)
     let a = bound_receiver(types.store, work, state, given)
     if sup is .Type(to) && types.store.nodes[to.ty.raw.to_u64()] is .Late(_) {
@@ -269,6 +276,7 @@ priv fn compare_types(
     if types.store.nodes[y.ty.raw.to_u64()] is .Suppressed(inner) {
         return compare_types(types, document, mut work, mut state, a, .Type(Term { ty: inner, scope: y.scope }), depth + 1)
     }
+    if is_one_type(types, document, mut work, x, y) { return verdict(true) }
     let pair = (x.ty.raw, x.scope, y.ty.raw, y.scope)
     if state.known.lookup(pair) is .Some(known) && (known.answer.relation == .Yes || !state.assumed.contains(pair)) {
         state.leaned = std.num.min(state.leaned, known.leaned)
@@ -283,21 +291,13 @@ priv fn compare_types(
         state.leaned = std.num.min(state.leaned, at)
         return verdict(true)
     }
-    if is_endless(types, document, mut work, x, y, depth) {
-        work.complete = false
-        return unsure()
-    }
     let own = state.open.len() + 1
     state.open.insert(pair, own)
     let receivers = state.receivers.len()
     bind_receiver(types, document, mut work, mut state, x, y)
-    let blurred = state.blurred
     let around = std.mem.replace(mut state.leaned, std.u64.MAX)
     let first = state.leaning.len()
     let answer = compare_shapes(types, document, mut work, mut state, a, b, depth)
-    if !work.complete && work.steps != 0 && answer.relation == .Undetermined && state.blurred == blurred {
-        note_endless(types, document, mut work, x, y, depth)
-    }
     state.receivers.truncate(receivers)
     let _ = state.open.remove(pair)
     keep_answer(mut state, pair, answer, own, first)
@@ -305,27 +305,71 @@ priv fn compare_types(
     answer
 }
 
-/// Equal arguments make equal types. Other arguments can fit too, which only a look inside tells.
-priv fn binds_alias(store: TypeStore, work: GenericMatch, mut state: RelationWork, sub: Term, sup: Term) -> bool {
-    let a = settled_term(store, work, sub)
-    let b = settled_term(store, work, sup)
-    let .Some(pair) = same_alias(store, a, b) else { return false }
+/// Compares two uses of one alias by what its members do with each argument. If that is vague, the members have to tell.
+priv fn compare_uses(
+    types: LocalTypes, document: project.Document, mut work: GenericMatch, mut state: RelationWork, a: Term, b: Term, depth: u64,
+) -> Option<Verdict> {
+    let store: view TypeStore = types.store
+    let (i, j) = same_alias(store, a.ty, b.ty)?
+    let id = store.applications[i.to_u64()].alias
+    let .Alias(index) = types.bindings[id.raw.to_u64()] else { return .None }
+    let generics = store.aliases[index.to_u64()].generics.view_of()
+    let given = alias_scope(store, document, mut work, generics, .Some(i), a.scope).to_u64()
+    let wanted = alias_scope(store, document, mut work, generics, .Some(j), b.scope).to_u64()
+    if given == 0 || wanted == 0 || !matching_step(mut work, depth) { return .None }
+    let uses = alias_uses(types, document, mut work.memory, id)
     let mark = state.edits.len()
-    for at in 0..store.applications[pair.0].arguments.len() {
-        let .Type(given) = store.applications[pair.0].arguments[at] else { return false }
-        let .Type(wanted) = store.applications[pair.1].arguments[at] else { return false }
-        let x = settled_term(store, work, Term { ty: given, scope: a.scope })
-        let y = settled_term(store, work, Term { ty: wanted, scope: b.scope })
-        if x == y || x.ty == y.ty && is_plain(store, x) && is_plain(store, y) { continue }
-        let .Some(slot) = slot_of(store, work, y) else {
-            undo_edits(mut state, mark)
-            return false
+    let all = verdict(true)
+    for at in 0..generics.len() {
+        if !uses[at].gives && !uses[at].takes { continue }
+        let answer = match (work.scopes[given].entries[at].value, work.scopes[wanted].entries[at].value) {
+            (.Type(x), .Type(y)) => compare_type_use(types, document, mut work, mut state, x, y, uses[at], depth + 1),
+            (.Pack(x), .Pack(y)) => compare_pack_use(types, document, mut work, mut state, PackView { part: x }, PackView { part: y }, uses[at], depth + 1),
+            _ => undecided(),
         }
-        let value = if is_plain(store, x) && store.nodes[x.ty.raw.to_u64()] is .Primitive(kind) { Operand.Primitive(kind) } else { Operand.Type(x) }
-        let _ = bind_slot(mut state, value, .Slot(slot.to_u32()))
-        let _ = bind_slot(mut state, .Slot(slot.to_u32()), value)
+        all = both_verdicts(all, answer)
+        if all.relation == .No { break }
     }
-    true
+    if all.relation != .No { return .Some(all) }
+    let binds = state.edits.len() > mark
+    undo_edits(mut state, mark)
+    if binds || all.suppress || all.vague { .None } else { .Some(all) }
+}
+
+priv fn undecided() -> Verdict {
+    Verdict { relation: .No, vague: true }
+}
+
+priv fn compare_type_use(
+    types: LocalTypes, document: project.Document, mut work: GenericMatch, mut state: RelationWork, a: Term, b: Term, alias_use: AliasUse, depth: u64,
+) -> Verdict {
+    let x = slot_operand(types.store, work, a)
+    let y = slot_operand(types.store, work, b)
+    if x == Operand.Gap || y == Operand.Gap { return unsure() }
+    if x == y { return verdict(true) }
+    if y is .Slot(i) && !alias_use.takes && i.to_u64() >= state.first_type {
+        let at = i.to_u64() - state.first_type
+        let before = state.types[at].stated
+        if before.is_none() || compare_types(types, document, mut work, mut state, before ?? x, x, depth).relation == .Yes {
+            state.edits.push(.Stated(at, before))
+            state.types[at].stated = .Some(x)
+        } else if compare_types(types, document, mut work, mut state, x, before ?? x, depth).relation != .Yes {
+            return undecided()
+        }
+    }
+    let all = verdict(true)
+    if alias_use.gives { all = compare_types(types, document, mut work, mut state, x, y, depth) }
+    if alias_use.takes { all = both_verdicts(all, compare_types(types, document, mut work, mut state, y, x, depth)) }
+    all
+}
+
+priv fn slot_operand(store: TypeStore, work: GenericMatch, term: Term) -> Operand {
+    if slot_of(store, work, term) is .Some(slot) { return .Slot(slot.to_u32()) }
+    match store.nodes[term.ty.raw.to_u64()] {
+        .Primitive(kind) => .Primitive(kind),
+        .Unavailable | .Pending(_) => .Gap,
+        _ => .Type(term),
+    }
 }
 
 priv fn keep_answer(mut state: RelationWork, pair: (u32, u32, u32, u32), answer: Verdict, own: u64, first: u64) {
@@ -378,11 +422,21 @@ priv fn compare_shapes(
 ) -> Verdict {
     let left = operand_node(types.store, a)
     let right = operand_node(types.store, b)
+    // Nobody declared what code asks of an object, and a filter before it can have ruled out nil.
+    if left is .Optional(inner) && a is .Type(x) && (state.asks_methods || right is .Table(i) && asks_methods(types.store, state, i)) {
+        state.helped = true
+        return compare_types(types, document, mut work, mut state, .Type(Term { ty: inner, scope: x.scope }), b, depth + 1)
+    }
     if left is .Function(i) && right is .Function(j) && a is .Type(x) && b is .Type(y) {
         return compare_functions(types, document, mut work, mut state, x, i.to_u64(), y, j.to_u64(), depth)
     }
     if left is .Table(i) && right is .Table(j) && a is .Type(x) && b is .Type(y) {
         return compare_tables(types, document, mut work, mut state, x, i.to_u64(), y, j.to_u64(), .None, depth)
+    }
+    // A contract lists what code uses, and any object with that fits.
+    if left is .Table(i) && right is .Metatable(_) && state.origins.contracts.contains(i) {
+        state.helped = true
+        return compare_types(types, document, mut work, mut state, b, a, depth + 1)
     }
     if left is .Metatable(i) && a is .Type(x) && b is .Type(y) {
         let parts = types.store.metatables[i.to_u64()]

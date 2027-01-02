@@ -1,0 +1,115 @@
+namespace analysis
+
+@derive(Copy, Eq)
+priv struct AliasUse {
+    gives: bool = false,
+    takes: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct UsedPart {
+    part: TypeArgument,
+    turned: bool,
+    /// In a field of its own, like `_handler`, only the class can call what is there.
+    own: bool = false,
+}
+
+/// What members of the type do with each generic. What a method takes does not count, as a wider type may write it.
+priv fn alias_uses(types: LocalTypes, document: project.Document, mut memory: TypeMemory, alias: syntax.BindingId) -> Vec<AliasUse> {
+    if memory.uses.get_view(alias.raw) is .Some(known) { return known.to_owned() }
+    let open: Vec<syntax.BindingId> = [alias]
+    memory.uses.insert(alias.raw, Vec.filled(declared_as(types, alias).generics.len(), AliasUse {}))
+    let changed = true
+    while changed {
+        changed = false
+        let at: u64 = 0
+        while at < open.len() {
+            changed = find_uses(types, document, mut memory, open[at], mut open) || changed
+            at += 1
+        }
+    }
+    let uses = memory.uses.get_cloned(alias.raw) ?? []
+    for id in open {
+        if memory.own != .Settled && declared_as(types, id).body.raw >= memory.first_own { let _ = memory.uses.remove(id.raw) }
+    }
+    uses
+}
+
+priv fn declared_as(types: LocalTypes, alias: syntax.BindingId) -> view AliasType from { types } {
+    let .Alias(index) = types.bindings[alias.raw.to_u64()] else { assert false }
+    types.store.aliases[index.to_u64()]
+}
+
+priv fn find_uses(types: LocalTypes, document: project.Document, mut memory: TypeMemory, alias: syntax.BindingId, mut open: Vec<syntax.BindingId>) -> bool {
+    let store: view TypeStore = types.store
+    let generics = declared_as(types, alias).generics
+    let uses = memory.uses.get_cloned(alias.raw) ?? []
+    let before = uses.clone()
+    let next: Vec<UsedPart> = [UsedPart { part: .Type(declared_as(types, alias).body), turned: false }]
+    let seen: Set<UsedPart> = Set.new()
+    while next.try_pop() is .Some(item) {
+        if !seen.insert(item) { continue }
+        let turned = item.turned
+        let name: Option<syntax.BindingId> = .None
+        match item.part {
+            .Pack(pack) => {
+                for entry in store.packs.heads.at(pack.raw.to_u64()) { next.push(UsedPart { part: .Type(entry.ty), turned, own: item.own }) }
+                match store.packs.tails[pack.raw.to_u64()] {
+                    .Variadic(ty) => next.push(UsedPart { part: .Type(ty), turned, own: item.own }),
+                    .Generic(id) => name = .Some(id),
+                    _ => {}
+                }
+            }
+            .Type(ty) => match store.nodes[ty.raw.to_u64()] {
+                .Named(id) => name = .Some(id),
+                .Optional(inner) | .Suppressed(inner) | .Late(inner) | .Negation(inner) => next.push(UsedPart { part: .Type(inner), turned, own: item.own }),
+                .Union(i) | .Intersection(i) => for part in store.joins.at(i.to_u64()) { next.push(UsedPart { part: .Type(part), turned, own: item.own }) },
+                .Metatable(i) => next.push(UsedPart { part: .Type(store.metatables[i.to_u64()].base), turned, own: item.own }),
+                .Function(i) => {
+                    next.push(UsedPart { part: .Pack(store.functions[i.to_u64()].parameters), turned: turned == item.own, own: item.own })
+                    next.push(UsedPart { part: .Pack(store.functions[i.to_u64()].returns), turned, own: item.own })
+                }
+                .Table(i) => for field in store.tables.at(i.to_u64()) {
+                    let own = item.own || field.key is .Name(token) && type_field_name(store, document, token) is .Some(text) && !text.is_empty() && text[0] == '_'
+                    if field.key is .Index(key) { next.push(UsedPart { part: .Type(key), turned, own: item.own }) }
+                    let value = unaliased(types, field.value)
+                    if store.nodes[value.raw.to_u64()] is .Function(j) && takes_object(types, j, alias, ty) {
+                        next.push(UsedPart { part: .Pack(store.functions[j.to_u64()].returns), turned, own: item.own })
+                    } else { next.push(UsedPart { part: .Type(field.value), turned: turned != (field.access == .Write && !own), own }) }
+                },
+                .Applied(i) => {
+                    let applied: view AppliedType = store.applications[i.to_u64()]
+                    if !(types.bindings[applied.alias.raw.to_u64()] is .Alias(_)) { continue }
+                    if !memory.uses.contains(applied.alias.raw) {
+                        memory.uses.insert(applied.alias.raw, Vec.filled(declared_as(types, applied.alias).generics.len(), AliasUse {}))
+                        open.push(applied.alias)
+                    }
+                    let .Some(inner) = memory.uses.get_view(applied.alias.raw) else { assert false }
+                    for at in 0..applied.arguments.len() {
+                        if inner.is_empty() { break }
+                        let its = inner[std.num.min(at, inner.len() - 1)]
+                        if its.gives { next.push(UsedPart { part: applied.arguments[at], turned, own: item.own }) }
+                        if its.takes { next.push(UsedPart { part: applied.arguments[at], turned: turned == item.own, own: item.own }) }
+                    }
+                }
+                _ => {}
+            },
+        }
+        let .Some(id) = name else { continue }
+        for at in 0..generics.len() {
+            if generics[at].binding != id { continue }
+            if turned { uses[at].takes = true } else { uses[at].gives = true }
+        }
+    }
+    if uses == before { return false }
+    memory.uses.insert(alias.raw, uses)
+    true
+}
+
+priv fn takes_object(types: LocalTypes, function: u32, alias: syntax.BindingId, table: TypeId) -> bool {
+    let .Some(first) = pack_type(types.store, types.store.functions[function.to_u64()].parameters, 0) else { return false }
+    match types.store.nodes[first.raw.to_u64()] {
+        .Applied(i) => types.store.applications[i.to_u64()].alias == alias,
+        node => first == table || node is .Table(_) && node == types.store.nodes[table.raw.to_u64()],
+    }
+}

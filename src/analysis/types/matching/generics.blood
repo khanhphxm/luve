@@ -6,6 +6,7 @@ priv const STEPS_PER_ITEM: u64 = 16
 priv struct TypeSlot {
     lower: Vec<Term> = [],
     upper: Vec<Term> = [],
+    stated: Vec<Term> = [],
     solved: Option<TypeId> = .None,
     active: bool = false,
 }
@@ -126,8 +127,7 @@ priv fn slot_of(store: TypeStore, work: GenericMatch, term: Term) -> Option<u64>
 priv fn match_types(mut facts: Inference, document: project.Document, mut work: GenericMatch, sub: Term, sup: Term, depth: u64) {
     let a = settled_term(facts.types.store, work, sub)
     let b = settled_term(facts.types.store, work, sup)
-    if a == b || a.scope == 0 && b.scope == 0 { return }
-    if a.ty == b.ty && !uses_scope(facts.types, document, mut work, a) && !uses_scope(facts.types, document, mut work, b) { return }
+    if a.scope == 0 && b.scope == 0 || is_one_type(facts.types, document, mut work, a, b) { return }
     let left = slot_of(facts.types.store, work, a)
     let right = slot_of(facts.types.store, work, b)
     if right is .Some(i) {
@@ -140,16 +140,28 @@ priv fn match_types(mut facts: Inference, document: project.Document, mut work: 
         limit_slot(mut facts, document, mut work, i, a, b, depth)
         return
     }
-    if same_alias(facts.types.store, a, b) is .Some(pair)
-        && fixes_arguments(facts.types, document, mut work.memory, facts.types.store.applications[pair.0].alias)
+    if paired_uses(facts.types.store, a.ty, b.ty) is .Some(pair)
+        && states_arguments(facts.types.store, pair.0) && states_arguments(facts.types.store, pair.1)
+        && fixes_arguments(facts.types, document, mut work.memory, facts.types.store.applications[pair.0.to_u64()].alias)
     {
-        for at in 0..facts.types.store.applications[pair.0].arguments.len() {
-            let .Type(given) = facts.types.store.applications[pair.0].arguments[at] else { continue }
-            let .Type(wanted) = facts.types.store.applications[pair.1].arguments[at] else { continue }
-            let x = Term { ty: given, scope: a.scope }
-            let y = Term { ty: wanted, scope: b.scope }
-            match_types(mut facts, document, mut work, x, y, depth + 1)
-            match_types(mut facts, document, mut work, y, x, depth + 1)
+        let uses = alias_uses(facts.types, document, mut work.memory, facts.types.store.applications[pair.0.to_u64()].alias)
+        let at: u64 = 0
+        while argument_pair(facts.types.store, pair, a.scope, b.scope, at) is .Some(both) {
+            match both {
+                .Types(x, y) => {
+                    match_types(mut facts, document, mut work, x, y, depth + 1)
+                    let slot = slot_of(facts.types.store, work, settled_term(facts.types.store, work, y))
+                    let known = settled_term(facts.types.store, work, x)
+                    if slot is .Some(i) && at < uses.len() && !uses[at].takes && slot_of(facts.types.store, work, known).is_none() {
+                        work.types[i].stated.push(known)
+                    } else { match_types(mut facts, document, mut work, y, x, depth + 1) }
+                }
+                .Packs(x, y) => {
+                    match_packs(mut facts, document, mut work, x, y, depth + 1)
+                    match_packs(mut facts, document, mut work, y, x, depth + 1)
+                }
+            }
+            at += 1
         }
         return
     }
@@ -161,25 +173,74 @@ priv fn match_types(mut facts: Inference, document: project.Document, mut work: 
         match_types(mut facts, document, mut work, if first { x } else { a }, if second { y } else { b }, depth + 1)
         return
     }
-    if x.ty == y.ty && !uses_scope(facts.types, document, mut work, x) && !uses_scope(facts.types, document, mut work, y) {
+    if is_one_type(facts.types, document, mut work, x, y) {
         match_applications(mut facts, document, mut work, a, b, depth)
         return
     }
     match_shapes(mut facts, document, mut work, x, y, depth)
 }
 
-priv fn states_type(store: TypeStore, argument: TypeArgument) -> bool {
-    argument is .Type(ty) && !(store.nodes[ty.raw.to_u64()] is .Primitive(.Any | .Unknown) | .Unavailable | .Pending(_))
+priv fn states_type(store: TypeStore, ty: TypeId) -> bool {
+    !(store.nodes[ty.raw.to_u64()] is .Primitive(.Any | .Unknown) | .Unavailable | .Pending(_))
 }
 
-priv fn same_alias(store: TypeStore, a: Term, b: Term) -> Option<(u64, u64)> {
-    let .Applied(i) = store.nodes[a.ty.raw.to_u64()] else { return .None }
-    let .Applied(j) = store.nodes[b.ty.raw.to_u64()] else { return .None }
-    let given: view AppliedType = store.applications[i.to_u64()]
-    let wanted: view AppliedType = store.applications[j.to_u64()]
-    if given.alias != wanted.alias || given.arguments.len() != wanted.arguments.len() { return .None }
-    if given.arguments.any({ part => !states_type(store, part) }) || wanted.arguments.any({ part => !states_type(store, part) }) { return .None }
-    .Some((i.to_u64(), j.to_u64()))
+priv fn states_arguments(store: TypeStore, application: u32) -> bool {
+    store.applications[application.to_u64()].arguments.all({ argument => match argument {
+        .Type(ty) => states_type(store, ty),
+        .Pack(id) => {
+            let pack = store.packs.at(id.raw.to_u64())
+            let tail = match pack.tail {
+                .Closed | .Generic(_) | .Inferred(_) => true,
+                .Variadic(ty) => states_type(store, ty),
+                .HiddenAny(_) | .Pending(_) | .Unavailable => false,
+            }
+            tail && pack.head.all({ item => states_type(store, item.ty) })
+        }
+    } })
+}
+
+priv fn same_alias(store: TypeStore, a: TypeId, b: TypeId) -> Option<(u32, u32)> {
+    let .Applied(i) = store.nodes[a.raw.to_u64()] else { return .None }
+    let .Applied(j) = store.nodes[b.raw.to_u64()] else { return .None }
+    if store.applications[i.to_u64()].alias == store.applications[j.to_u64()].alias { .Some((i, j)) } else { .None }
+}
+
+priv fn paired_uses(store: TypeStore, a: TypeId, b: TypeId) -> Option<(u32, u32)> {
+    let pair = same_alias(store, a, b)?
+    if pairs_up(store.applications[pair.0.to_u64()].arguments, store.applications[pair.1.to_u64()].arguments) { .Some(pair) } else { .None }
+}
+
+/// `Signal<A, B>` lists the types of one pack, and `Signal<T...>` names the pack.
+priv fn pairs_up(given: [TypeArgument], wanted: [TypeArgument]) -> bool {
+    for at in 0..std.num.min(given.len(), wanted.len()) {
+        match (given[at], wanted[at]) {
+            (.Type(_), .Pack(_)) => return at + 1 == wanted.len(),
+            (.Pack(_), .Type(_)) => return at + 1 == given.len(),
+            _ => {}
+        }
+    }
+    given.len() == wanted.len()
+}
+
+@derive(Copy)
+priv enum ArgumentPair {
+    Types(Term, Term),
+    Packs(PackPart, PackPart),
+}
+
+priv fn argument_pair(store: TypeStore, pair: (u32, u32), left: u32, right: u32, at: u64) -> Option<ArgumentPair> {
+    let given: [TypeArgument] = store.applications[pair.0.to_u64()].arguments
+    let wanted: [TypeArgument] = store.applications[pair.1.to_u64()].arguments
+    if at >= given.len() || at >= wanted.len() { return .None }
+    if given[at] is .Type(x) && wanted[at] is .Type(y) { return .Some(.Types(Term { ty: x, scope: left }, Term { ty: y, scope: right })) }
+    .Some(.Packs(pack_argument(pair.0, given[at], left, at), pack_argument(pair.1, wanted[at], right, at)))
+}
+
+priv fn pack_argument(application: u32, argument: TypeArgument, scope: u32, at: u64) -> PackPart {
+    match argument {
+        .Type(_) => PackPart { source: .Listed(application), scope, at },
+        .Pack(id) => PackPart { source: .Stored(id), scope },
+    }
 }
 
 /// `type Get<T> = () -> T` also takes a `T` that is wider, and a parameter that the type never uses takes any.
@@ -208,7 +269,12 @@ priv fn fixes_arguments(types: LocalTypes, document: project.Document, mut memor
             .Applied(i) => {
                 let applied: view AppliedType = store.applications[i.to_u64()]
                 if applied.alias == alias { continue }
-                for argument in applied.arguments { if argument is .Type(part) { fixed.push(part) } }
+                for argument in applied.arguments {
+                    match argument {
+                        .Type(part) => fixed.push(part),
+                        .Pack(pack) => if !push_pack(store, pack, mut fixed, mut names) { return false },
+                    }
+                }
             }
             .Metatable(i) => fixed.push(store.metatables[i.to_u64()].base),
             _ => if !push_parts(types, document, ty, mut fixed, mut names) { return false },
@@ -217,6 +283,10 @@ priv fn fixes_arguments(types: LocalTypes, document: project.Document, mut memor
     let answer = store.aliases[index.to_u64()].generics.all({ generic => names.contains(generic.binding.raw.to_u64()) })
     if answer || memory.own == .Settled || body.raw < memory.first_own { memory.fixing.insert(alias.raw, answer) }
     answer
+}
+
+priv fn is_one_type(types: LocalTypes, document: project.Document, mut work: GenericMatch, a: Term, b: Term) -> bool {
+    a == b || a.ty == b.ty && !uses_scope(types, document, mut work, a) && !uses_scope(types, document, mut work, b)
 }
 
 priv fn uses_scope(types: LocalTypes, document: project.Document, mut work: GenericMatch, term: Term) -> bool {
