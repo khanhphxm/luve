@@ -1,19 +1,19 @@
 do
 	local function name(o): string return o.owner or "nobody" end
 	local o: { owner: string? } = {}
-	print(name(o), name({ owner = "x" })) -- false: type-mismatch
+	print(name(o), name({ owner = "x" }))
 end
 
 do
 	local function name(o) return string.upper(o.owner or "nobody") end
 	local o: { owner: string? } = {}
-	print(name(o)) -- false: type-mismatch
+	print(name(o))
 end
 
 do
 	local function name(o) local n: string = o.owner or "nobody" return n end
 	local o: { owner: string? } = {}
-	print(name(o)) -- false: type-mismatch
+	print(name(o))
 end
 
 do
@@ -25,13 +25,13 @@ end
 do
 	local function w(o): number return if o.n then o.n else 0 end
 	local o: { n: number? } = {}
-	print(w(o)) -- false: type-mismatch
+	print(w(o))
 end
 
 do
 	local function w(o) return math.max(o.n or 0, 1) end
 	local o: { n: number? } = {}
-	print(w(o)) -- false: type-mismatch
+	print(w(o))
 end
 
 do
@@ -50,12 +50,12 @@ end
 
 do
 	local function area(s) if not s.size then return 0 end return s.size.w end
-	print(area({ kind = "none" }), area({ size = { w = 1 } })) -- false: missing-field
+	print(area({ kind = "none" }), area({ size = { w = 1 } }))
 end
 
 do
 	local function area(s) local has = s.size ~= nil if not has then return 0 end return s.size.w end
-	print(area({ kind = "none" }), area({ size = { w = 1 } })) -- false: missing-field
+	print(area({ kind = "none" }), area({ size = { w = 1 } }))
 end
 
 do

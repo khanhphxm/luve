@@ -32,7 +32,7 @@ do
 	end
 	function Account:name(): string return self.owner or "nobody" end
 	local a = Account.new()
-	print(a:deposit(5):deposit(1).balance, a:name(), #a.log) -- false: type-mismatch
+	print(a:deposit(5):deposit(1).balance, a:name(), #a.log)
 end
 
 do
@@ -78,7 +78,7 @@ do
 	type C = typeof(setmetatable({} :: { owner: string? }, C))
 	function C.new(): C return setmetatable({ owner = nil :: string? }, C) end
 	function C:name(): string return self.owner or "nobody" end
-	print(C.new():name()) -- false: type-mismatch
+	print(C.new():name())
 end
 
 do

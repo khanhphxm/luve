@@ -9,9 +9,9 @@ local function area(shape)
 	end
 	return shape.size.w * shape.size.h
 end
-print(area({ kind = "circle", r = 2 })) -- false: missing-field
+print(area({ kind = "circle", r = 2 }))
 print(area({ kind = "rect", size = { w = 2, h = 3 } }))
-print(area({ kind = "none" })) -- false: missing-field
+print(area({ kind = "none" }))
 
 local function greet(name, options)
 	options = options or {}
