@@ -148,13 +148,17 @@ priv fn makes_file(how: std.sys.OpenHow) -> bool {
 
 // `pub` because a `priv` layer can only be provided in the file that declares it.
 pub layer std.sys.Fs.Windows: std.sys.Fs needs { std.sys.Fs, std.os.Libc, WindowsFiles } {
+    let by_name: u64 = stat_by_name()
     fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(existing_place(path)?)? }
     fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(existing_place(path)?, mut into)? }
     fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(existing_place(path)?)? }
     fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(new_place(path)?, bytes)? }
     fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(existing_place(dir)?)? }
     fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } { std.sys.Fs.list_lossless(existing_place(dir)?)? }
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(existing_place(path)?)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let place = existing_place(path)?
+        unopened_stat(by_name, place) ?? std.sys.Fs.stat(place)?
+    }
     fn resolve(path: str) -> str fails { std.sys.IoError } {
         let place = existing_place(path)?
         // What Blood does asks for the links in every part of the path.
@@ -173,6 +177,18 @@ pub layer std.sys.Fs.Windows: std.sys.Fs needs { std.sys.Fs, std.os.Libc, Window
                 std.os.open(place, std.os.o_directory() | links, 0) catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
             },
         }
+    }
+    /// Blood opens the file a second time for this, and Defender looks at each opening.
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if len <= MAX_READ_BYTES {
+            let start = into.len()
+            into.resize(start + len, 0)
+            let part = into.slice_mut(start, start + len)
+            let count = std.os.with_win32_handle(fd.borrow(), { file => read_part(file, at, mut part) }) ?? 0
+            into.truncate(start + count)
+            if count > 0 { return count }
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
     }
     fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(new_place(path)?)? }
     fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(new_place(path)?, mode)? }
@@ -215,14 +231,94 @@ pub shareable extern service WindowsFiles {
     ) -> u64 = "CreateFileW"
     @target(os: "windows") fn leads_to(file: u64, @ptr mut path: [u16], room: u32, form: u32) -> u32 = "GetFinalPathNameByHandleW"
     @target(os: "windows") fn close(file: u64) -> i32 = "CloseHandle"
+    @target(os: "windows") fn read(file: u64, @ptr mut into: [u8], room: u32, mut count: u32, mut from: Overlapped) -> i32 = "ReadFile"
+    @target(os: "windows") fn module(name: std.ffi.CStr) -> u64 = "GetModuleHandleA"
+    @target(os: "windows") fn symbol(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    @target(os: "windows") @indirect fn stat(function: u64, @ptr path: [u16], kind: u32, mut found: FileStatBasic, room: u32) -> i32
+    @target(os: "windows") fn about(file: u64, kind: u32, @ptr mut found: [u16], room: u32) -> i32 = "GetFileInformationByHandleEx"
+    @target(os: "windows") fn last_error() -> u32 = "GetLastError"
+    @target(os: "windows") fn device(@ptr name: [u16], @ptr mut device: [u16], room: u32) -> u32 = "QueryDosDeviceW"
     @target(os: "windows") fn read_access(@ptr path: [u16], parts: u32, @ptr mut found: [u8], room: u32, mut needed: u32) -> i32 = "GetFileSecurityW"
     @target(os: "windows") fn set_access(@ptr path: [u16], parts: u32, @ptr wanted: [u8]) -> i32 = "SetFileSecurityW"
+}
+
+priv const STAT_BASIC_BY_NAME: u32 = 3
+priv const HAS_REPARSE_POINT: u32 = 0x400
+priv const IS_FOLDER: u32 = 0x10
+
+/// 0 before Windows 11 24H2.
+priv fn stat_by_name() -> u64 needs { WindowsFiles } {
+    if std.os.target() is .Windows { WindowsFiles.symbol(WindowsFiles.module(c"kernelbase.dll"), c"GetFileInformationByName") } else { 0 }
+}
+
+priv fn unopened_stat(by_name: u64, place: str) -> Option<std.sys.Stat> needs { WindowsFiles } {
+    if by_name == 0 { return .None }
+    let name = std.path.OsPath.from_str(place).to_win32_wide() catch { std.Malformed { .. } => return .None }
+    name.push(0)
+    let found = FileStatBasic {}
+    if std.os.target() is .Windows {
+        if WindowsFiles.stat(by_name, name, STAT_BASIC_BY_NAME, mut found, std.mem.size_of<FileStatBasic>().to_u32()) == 0 { return .None }
+    }
+    // Blood then asks what kind of link it is, or whether the file is not on this machine yet.
+    if found.attributes & HAS_REPARSE_POINT != 0 || found.id_low == 0 && found.id_high == 0 { return .None }
+    let stat = std.sys.zero_stat()
+    std.sys.win_fill_cstat_from_info(mut stat, std.sys.WinByHandleFileInfo {
+        attrs: found.attributes, nlink: found.links, volume_serial: 0, index_lo: 0, index_hi: 0,
+        creation_lo: low_half(found.created), creation_hi: high_half(found.created),
+        access_lo: low_half(found.accessed), access_hi: high_half(found.accessed),
+        write_lo: low_half(found.written), write_hi: high_half(found.written),
+        size_lo: low_half(found.len), size_hi: high_half(found.len),
+    }, .Some(std.sys.FileId { dev: found.volume, low: found.id_low, high: found.id_high }), 0, found.allocated, .Some(found.changed.to_i64()))
+    .Some(std.sys.stat_meta(stat))
+}
+
+priv fn low_half(value: u64) -> u32 { (value & 0xFFFF_FFFF).to_u32() }
+priv fn high_half(value: u64) -> u32 { (value >> 32).to_u32() }
+
+@repr(C)
+priv struct FileStatBasic {
+    short_id: u64 = 0,
+    created: u64 = 0,
+    accessed: u64 = 0,
+    written: u64 = 0,
+    changed: u64 = 0,
+    allocated: u64 = 0,
+    len: u64 = 0,
+    attributes: u32 = 0,
+    tag: u32 = 0,
+    links: u32 = 0,
+    device: u32 = 0,
+    device_traits: u32 = 0,
+    reserved: u32 = 0,
+    volume: u64 = 0,
+    id_low: u64 = 0,
+    id_high: u64 = 0,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Overlapped {
+    status: u64 = 0,
+    count: u64 = 0,
+    at: u64,
+    event: u64 = 0,
+}
+
+priv const MAX_READ_BYTES: u64 = 0x4000_0000
+
+priv fn read_part(file: u64, at: u64, mut into: [u8]) -> u64 needs { WindowsFiles } {
+    let count: u32 = 0
+    let from = Overlapped { at }
+    if std.os.target() is .Windows && WindowsFiles.read(file, mut into, into.len().to_u32(), mut count, mut from) == 0 { return 0 }
+    count.to_u64()
 }
 
 priv const SHARE_ALL: u32 = 7
 priv const OPEN_EXISTING: u32 = 3
 priv const ALSO_FOLDERS: u32 = 0x0200_0000
 priv const USUAL_PATH_UNITS: u64 = 512
+priv const WITH_LETTER: u32 = 0
+priv const WITH_DEVICE: u32 = 2
 
 priv fn final_path(path: str) -> Option<str> needs { WindowsFiles } {
     let name = std.path.OsPath.from_str(path).to_win32_wide() catch { std.Malformed { .. } => return .None }
@@ -230,19 +326,40 @@ priv fn final_path(path: str) -> Option<str> needs { WindowsFiles } {
     if std.os.target() is .Windows {
         let file = WindowsFiles.open(name, 0, SHARE_ALL, 0, OPEN_EXISTING, ALSO_FOLDERS, 0)
         if file == std.u64.MAX { return .None }
-        let found = place_of(file)
+        let found = place_of(file, WITH_LETTER)
         let _ = WindowsFiles.close(file)
         return found
     }
     .None
 }
 
-priv fn place_of(file: u64) -> Option<str> needs { WindowsFiles } {
+// To find the letter, Windows asks a service that answers one thread at a time. With thousands of files, that takes longer
+// than all else.
+priv fn is_at(file: u64, path: str) -> Option<bool> needs { WindowsFiles } {
+    if has_drive(path, 1) && device_of(path[1..3]) is .Some(device) && place_of(file, WITH_DEVICE) is .Some(found)
+        && is_on_device(found, device, path) { return .Some(true) }
+    .Some(std.text.eq_fold(from_windows("/", place_of(file, WITH_LETTER)?), path))
+}
+
+priv fn is_on_device(found: str, device: str, path: str) -> bool {
+    std.text.eq_fold(found.replace("\\", "/"), "${device.replace("\\", "/")}${path[3..]}")
+}
+
+priv fn device_of(drive: str) -> Option<str> needs { WindowsFiles } {
+    let name = [drive.byte(0).to_u16(), drive.byte(1).to_u16(), 0u16]
+    let found: [u16; 512] = [0; 512]
+    let length: u64 = 0
+    if std.os.target() is .Windows { length = WindowsFiles.device(name, mut found, 512).to_u64() }
+    if length == 0 { return .None }
+    (try std.sys.utf16_slice_to_utf8(found[..found.find_index({ unit => unit == 0 }) ?? length])).ok()
+}
+
+priv fn place_of(file: u64, form: u32) -> Option<str> needs { WindowsFiles } {
     let room = USUAL_PATH_UNITS
     loop {
         let found: Vec<u16> = Vec.filled(room, 0u16)
         let length: u64 = 0
-        if std.os.target() is .Windows { length = WindowsFiles.leads_to(file, mut found, room.to_u32(), 0).to_u64() }
+        if std.os.target() is .Windows { length = WindowsFiles.leads_to(file, mut found, room.to_u32(), form).to_u64() }
         if length == 0 { return .None }
         if length < room { return (try std.sys.utf16_slice_to_utf8(found[..length])).ok() }
         room = length + 1
@@ -301,8 +418,8 @@ pub layer ConfigFiles.Windows: ConfigFiles needs { std.sys.Fs, std.os.Libc, Wind
     fn open_real(path: str, directory: bool) -> Option<std.os.Fd> fails { ConfigError } {
         let opened: Option<std.os.Fd> = if directory { open_folder(path)? } else { open_path(path, .ReadNonBlockNoFollow)? }
         let .Some(fd) = move opened else { return .None }
-        let is_there = match std.os.with_win32_handle(fd.borrow(), { file => place_of(file) }) {
-            .Some(.Some(found)) => std.text.eq_fold(from_windows("/", found), path),
+        let is_there = match std.os.with_win32_handle(fd.borrow(), { file => is_at(file, path) }) {
+            .Some(.Some(same)) => same,
             // Some disks don't know, and Wine doesn't if the path is long.
             _ => (try std.sys.Fs.resolve(path)) is .Ok(found) && std.text.eq_fold(found, path) && is_opened_at(path, fd),
         }
@@ -311,14 +428,59 @@ pub layer ConfigFiles.Windows: ConfigFiles needs { std.sys.Fs, std.os.Libc, Wind
         fail .Unavailable
     }
     fn keeps_folders() -> bool { false }
-    fn list_in(directory: std.os.Fd, _path: str, max_entries: u64) -> Listing fails { ConfigError } {
-        list_opened(directory, max_entries)?
+    fn list_in(directory: std.os.Fd, path: str, max_entries: u64) -> Listing fails { ConfigError } {
+        std.os.with_win32_handle(directory.borrow(), { folder => list_folder(folder, path, max_entries)? }) ?? fail .Unavailable
     }
     fn file_clock() -> i64 {
         let ticks: u64 = 0
         if std.os.target() is .Windows { WindowsFiles.now(mut ticks) }
         (ticks.to_i64() - UNIX_EPOCH_TICKS) * 100
     }
+}
+
+priv const FOLDER_ENTRIES: u32 = 14
+priv const NO_MORE_FILES: u32 = 18
+priv const ENTRY_NAME_UNIT: u64 = 34
+
+/// Blood takes 32 KiB for each folder, and for blocks of that size the threads wait for each other.
+priv fn list_folder(folder: u64, path: str, max_entries: u64) -> Listing needs { std.sys.Fs, WindowsFiles } fails { ConfigError } {
+    let listing = Listing { entries: [] }
+    let units: Vec<u16> = Vec.filled(4_096, 0u16)
+    loop {
+        if std.os.target() is .Windows && WindowsFiles.about(folder, FOLDER_ENTRIES, mut units, 8_192) == 0 {
+            if WindowsFiles.last_error() == NO_MORE_FILES { return listing } else { fail .Unavailable }
+        }
+        let at: u64 = 0
+        loop {
+            // `FILE_FULL_DIR_INFO`.
+            let entry = units[at..]
+            let next = long_at(entry, 0).to_u64() / 2
+            at += next
+            if folder_entry(entry, path)? is .Some(found) {
+                if listing.entries.len() == max_entries { fail .Limit }
+                listing.entries.push(found)
+            }
+            if next == 0 { break }
+        }
+    }
+}
+
+priv fn long_at(units: [u16], at: u64) -> u32 { units[at].to_u32() | units[at + 1].to_u32() << 16 }
+
+priv fn folder_entry(entry: [u16], path: str) -> Option<std.sys.DirEntry> needs { std.sys.Fs } fails { ConfigError } {
+    let name = std.sys.utf16_slice_to_utf8(entry[ENTRY_NAME_UNIT..ENTRY_NAME_UNIT + long_at(entry, 30).to_u64() / 2]) catch {
+        std.sys.Utf16Invalid { .. } => return .None,
+    }
+    if name == "." || name == ".." { return .None }
+    let attributes = long_at(entry, 28)
+    let kind: std.sys.FileKind = if attributes & HAS_REPARSE_POINT == 0 {
+        if attributes & IS_FOLDER != 0 { .Dir } else { .File }
+    } else if std.sys.win_is_symlink_or_junction(attributes, long_at(entry, 32)) { .Symlink } else {
+        // A file that is not on this machine yet, for example.
+        let .Some(stat) = entry_stat(child_path(path, name))? else { return .None }
+        stat.kind
+    }
+    .Some(std.sys.DirEntry { name, kind })
 }
 
 priv fn open_folder(path: str) -> Option<std.os.Fd> needs { std.os.Libc } fails { ConfigError } {
