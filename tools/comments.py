@@ -13,7 +13,6 @@ from pathlib import Path
 
 MOST_LINES = 2
 MOST_SHARE = 0.03
-EXCEPTED = {'analysis'}  # Until its redesign is done, which rewrites it anyway.
 GENERATED = '_data.blood'
 
 CHARACTER = re.compile(r"'(\\.[^']*|[^'])'")
@@ -91,7 +90,7 @@ def check_file(path):
 def main():
     root = Path(__file__).parent.parent
     source = Path(sys.argv[1]) if len(sys.argv) > 1 else root / 'src'
-    folders = sorted(path for path in source.iterdir() if path.is_dir() and path.name not in EXCEPTED)
+    folders = sorted(path for path in source.iterdir() if path.is_dir())
     failed, shares = False, []
     for package in folders if len(sys.argv) > 1 else [*folders, root / '.github', root / 'tools']:
         total = commented = 0
