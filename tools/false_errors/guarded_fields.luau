@@ -72,7 +72,7 @@ do
 	local M = {}
 	function M.get(x) if x then return { find = function(self, n) return n end } end return false end
 	local r = M.get(true)
-	print(r and r:find("a")) -- false: missing-union-property
+	print(r and r:find("a"))
 end
 
 do
