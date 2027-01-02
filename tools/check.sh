@@ -112,7 +112,7 @@ step() {
         printf 'ok    %-18s %4ss  %s\n' "$name" $((SECONDS - began)) "$(tail -n 1 "$log" | cut -c 1-160)"
     else
         touch "$logs/failed"
-        printf 'FAIL  %-18s %4ss\n%s\n' "$name" $((SECONDS - began)) "$(tail -n 40 "$log" | cut -c 1-300 | sed 's/^/      /')"
+        printf 'FAIL  %-18s %4ss\n%s\n' "$name" $((SECONDS - began)) "$(grep -v 'target os mismatch' "$log" | tail -n 40 | cut -c 1-300 | sed 's/^/      /')"
     fi
     [ -z "$out" ] || cp "$log" "$out/"
     return $failed
