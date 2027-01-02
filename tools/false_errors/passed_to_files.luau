@@ -1,6 +1,6 @@
 local options = require("./lib/options")
-print(options.get(), options.get({ x = 2 })) -- false: argument-count
-print(#options.take({ 1, 2, 3 }), #options.take({ 1, 2, 3 }, 2)) -- false: argument-count
+print(options.get(), options.get({ x = 2 }))
+print(#options.take({ 1, 2, 3 }), #options.take({ 1, 2, 3 }, 2))
 print(options.capture(function()
 	print("no result")
 end).ok)
