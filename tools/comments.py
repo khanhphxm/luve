@@ -12,7 +12,7 @@ from pathlib import Path
 MOST_LINES = 2
 MOST_SHARE = 0.03
 EXCEPTED = {'analysis'}  # Until its redesign is done, which rewrites it anyway.
-GENERATED = '_data.blood'  # Has the license of the data, which has to be whole.
+GENERATED = '_data.blood'
 
 CHARACTER = re.compile(r"'(\\.[^']*|[^'])'")
 STRING = re.compile(r'(?<![\w.])r(#*)("""|")|()("""|")')

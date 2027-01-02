@@ -86,10 +86,6 @@ The second and third line turn off what luve doesn't need: Rojo writing a `sourc
 - Type functions don't run.
 - Windows isn't supported.
 
-## Credits
+## License
 
-- Tests and standard library types: [Luau](https://github.com/luau-lang/luau)
-- API descriptions and examples: adapted from the [Roblox docs](https://create.roblox.com/docs/reference/engine) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), examples [MIT](NOTICE))
-- Some API types: [luau-lsp](https://github.com/JohnnyMorganz/luau-lsp) ([MIT](NOTICE))
-
-[MIT](LICENSE)
+[MIT](LICENSE). Parts come from Luau, luau-lsp, Blood and Roblox's documentation: see [NOTICE](NOTICE).
