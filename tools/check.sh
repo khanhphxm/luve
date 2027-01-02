@@ -146,7 +146,16 @@ only_messages_print() {
         { echo 'Print through src/cli/report/messages.blood, as AGENTS.md asks under "Command line output".'; return 1; }
 }
 
-run_lint() { blood lint && python3 tools/comments.py && python3 tools/messages.py && only_messages_print; }
+run_lint() { blood lint && python3 tools/comments.py && python3 tools/messages.py && only_messages_print && marks_linux_tests; }
+
+marks_linux_tests() {
+    local missing
+    missing=$(find src -name '*_tests.blood' -exec awk '
+        /^test "/ { free = last !~ /^@target/ ? FILENAME ":" FNR : "" }
+        free && /LinuxFiles|ConfigFiles\.Host/ { print free; free = "" }
+        { last = $0 }' {} +)
+    [ -z "$missing" ] || { printf '%s\n' "$missing" 'These tests need the files of Linux: put @target(os: "linux", os: "macos") above them.'; return 1; }
+}
 
 run_tools() {
     local tool
