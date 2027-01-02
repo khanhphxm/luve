@@ -1,0 +1,417 @@
+namespace editor
+
+priv const TIED_PER_STEP: u64 = 16
+
+/// The search for a field of a declared type. The checker says which keys are the same member, and no syntax does.
+priv struct FieldSearch {
+    query: TieQuery,
+    asked: (str, u64),
+    seeds: Vec<KeyPlace> = [],
+    paths: Map<str, bool> = [],
+    files: Map<u32, TiedFile> = [],
+    ties: Map<KeyPlace, Vec<KeyPlace>> = [],
+    roots: Vec<KeyPlace> = [],
+    group: Set<KeyPlace> = [],
+    rival: Option<KeyPlace> = .None,
+    waiting: Vec<str> = [],
+    apart: Vec<str> = [],
+    is_typed: bool = false,
+    homes: u64 = 0,
+    is_listed: bool = false,
+    learned: u64 = 0,
+    ways: Map<str, CallGifts> = [],
+    seen: project.SeenInputs = project.SeenInputs {},
+}
+
+priv fn start_field_references(mut server: Server, request: NavigationParams, offset: u64) -> Option<WorkspaceSearch>
+    needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError }
+{
+    let mark = project.mark_inputs()
+    let found = try start_fields(mut server, request.uri, offset, .None)
+    let seen = project.seen_since(mark)
+    let started = (move found)?
+    let fields = started?
+    fields.seen = move seen
+    let target = field_target(fields, request.uri)
+    // Like this, an answer that is kept is not taken for that of an export with this name.
+    let origin = MemberOrigin { uri: target.path.clone(), token: if fields.seeds.is_empty() { 0 } else { fields.seeds[0].start }, name: fields.query.name.clone(), range: syntax.Range { start: syntax.TEXT_START.position, end: syntax.TEXT_START.position } }
+    .Some(WorkspaceSearch {
+        target, origin: .Some(origin), include_declaration: request.include_declaration, uris: [], is_listed: false,
+        graph: project.empty_graph(), fields: .Some(move fields),
+    })
+}
+
+/// `is_typed` tells if the member belongs to a field of a declared type.
+priv fn start_fields(mut server: Server, uri: str, offset: u64, new_name: Option<str>) -> Option<FieldSearch>
+    needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError }
+{
+    let path = project.file_path(uri)?
+    if project.workspace_path(server.project.roots, path).is_none() || syntax.parse_mode(uri) == .Definition { return .None }
+    let document = requested_document(mut server.project.documents, uri)?
+    if !document.tree.errors.is_empty() { return .None }
+    let (token, name) = member_key_at(document, offset)?
+    let query = TieQuery { name, new_name: new_name.clone(), encoding: server.project.encoding }
+    let fields = FieldSearch { query: move query, asked: (uri.clone(), document.tokens[token.to_u64()].start.to_u64()) }
+    begin_fields(mut fields, mut server)?
+    settle_group(mut fields)
+    for place in fields.group.items_view() {
+        if fields.files.contains(place.file) || !is_in_file(place) { continue }
+        if declares_field(mut server, fields.paths.keys_view()[place.file.to_u64()], place.start, fields.query.name)? {
+            fields.is_typed = true
+            break
+        }
+    }
+    fields.is_typed = fields.is_typed || !fields.roots.is_empty()
+    if fields.is_typed || fields.seeds.any({ place => is_in_file(place) && !project.data_module_path(fields.paths.keys_view()[place.file.to_u64()]) }) { .Some(move fields) } else { .None }
+}
+
+priv fn begin_fields(mut fields: FieldSearch, mut server: Server) needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError } {
+    let (uri, start) = fields.asked.clone()
+    let _ = tie_open(mut fields, mut server, uri, true)?
+    let at = path_key(mut fields, project.file_path(uri) ?? "")
+    let .Some(file) = fields.files.get_view(at) else { return }
+    let .Some(key) = file.keys.find({ key => key.start.to_u64() == start }) else { return }
+    fields.seeds = key.places.clone()
+}
+
+priv fn field_target(fields: FieldSearch, uri: str) -> ReferenceTarget {
+    let path = if fields.seeds.is_empty() || !is_in_file(fields.seeds[0]) { project.file_path(uri) ?? "" }
+        else { fields.paths.keys_view()[fields.seeds[0].file.to_u64()].clone() }
+    ReferenceTarget { path, member: .Some(project.ExportName { name: fields.query.name.clone(), space: .Value }) }
+}
+
+priv fn asked_range(fields: FieldSearch) -> Option<syntax.Range> {
+    let (uri, start) = fields.asked.clone()
+    for file in fields.files.values_view() {
+        if file.uri != uri { continue }
+        let key = file.keys.find({ key => key.start.to_u64() == start })?
+        return if key.is_spelled { .Some(key.name) } else { .None }
+    }
+    .None
+}
+
+priv fn path_key(mut fields: FieldSearch, path: str) -> u32 { module_id(mut fields.paths, path) }
+
+priv fn declares_field(mut server: Server, path: str, start: u32, name: str) -> bool
+    needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError }
+{
+    if syntax.path_mode(path) == .Definition || project.data_module_path(path) { return false }
+    let uri = source_uri(server.project.documents, path)?
+    if server.project.documents.index_of_str_opt(uri).is_some() {
+        return is_type_key(requested_document(mut server.project.documents, uri)?, start, name)
+    }
+    let .Some(document) = unopened_source(mut server, path, uri)? else { return false }
+    is_type_key(document, start, name)
+}
+
+priv fn is_type_key(document: project.Document, start: u32, name: str) -> bool {
+    keys_named(document, name).any({ key =>
+        document.tokens[key.token.to_u64()].start == start && key.owner != MODULE_EXPORTS && document.tree.nodes[key.owner.to_u64()].kind == .TypeTable
+    })
+}
+
+priv fn unopened_source(mut server: Server, path: str, uri: str) -> Option<project.Document>
+    needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError }
+{
+    let ready = ready_document(server, path)
+    if ready.is_none() {
+        ready = listed_document(server.project.roots, path) catch {
+            project.ModuleError.Limit => fail incomplete_search("$uri exceeds the file size limit"),
+            project.ModuleError.InvalidText => fail incomplete_search(misencoded(uri)),
+            _ => fail incomplete_search("$uri can't be read safely"),
+        }
+    }
+    let .Some(document) = move ready else { return .None }
+    let _ = project.cached_resolution(mut document, syntax.parse_mode(uri), true) catch { std.sys.IoError { .. } => fail random_error() }
+    .Some(move document)
+}
+
+/// Call it again until it is done.
+priv fn advance_fields(mut search: WorkspaceSearch, mut listing: Option<OpenListing>, mut server: Server, mut w: std.json.Writer, stop: () -> bool) -> bool
+    needs { std.sys.Random, std.sys.Fs, FileWorkers, project.ConfigFiles } fails { jsonrpc.RpcError }
+{
+    let .Some(fields) = std.mem.take(mut search.fields) else { assert false }
+    let mark = project.mark_inputs()
+    let stepped = try step_fields(mut fields, mut search, mut listing, mut server, mut w, stop)
+    project.add_seen(mut fields.seen, project.seen_since(mark))
+    let done = (move stepped)?
+    if done && search.rename.is_none() {
+        project.add_seen(mut search.seen, std.mem.replace(mut fields.seen, project.SeenInputs {}))
+        keep_search(mut search, mut server.project)
+    }
+    search.fields = .Some(move fields)
+    done
+}
+
+priv fn step_fields(
+    mut fields: FieldSearch, mut search: WorkspaceSearch, mut listing: Option<OpenListing>, mut server: Server, mut w: std.json.Writer, stop: () -> bool,
+) -> bool needs { std.sys.Random, std.sys.Fs, FileWorkers, project.ConfigFiles } fails { jsonrpc.RpcError } {
+    if !fields.is_listed {
+        if search.rename is .Some(run) {
+            if run.snapshots.len() < search.uris.len() {
+                let snapshot = rename_snapshot(server.project, search.uris[run.snapshots.len()])?
+                let .Some(next) = std.mem.take(mut search.rename) else { assert false }
+                remember_snapshot(mut next, move snapshot)?
+                search.rename = .Some(move next)
+                return false
+            }
+            if !learn_all(mut fields, search.uris, server.project) { return false }
+            // A file could have changed between the choice of the target and its snapshot.
+            let before = fields.seeds.clone()
+            fields.files = []
+            begin_fields(mut fields, mut server)?
+            if fields.seeds != before { fail modified_error() }
+        } else {
+            if search.uris.is_empty() {
+                if !advance_listing(mut listing, mut server.project, true, false) { return false }
+                search.uris = listed_uris(mut server.project, false, mut search.unread, { reason => incomplete_search(reason) })?
+                resume_answer(mut search, mut server.project)
+                if search.answers.all({ answer => answer is .Some(file) && !file.is_partial }) {
+                    write_answer(search, mut w)?
+                    return true
+                }
+            }
+            if !learn_all(mut fields, search.uris, server.project) { return false }
+        }
+        fields.waiting = search.uris.filter({ uri => syntax.parse_mode(uri) != .Definition && !data_uri(uri) && may_spell_any(server.project, uri, .Some([fields.query.name.clone()])) })
+        fields.is_listed = true
+        settle_group(mut fields)
+        return false
+    }
+    if next_needed(fields) is .Some(path) {
+        let uri = source_uri(server.project.documents, path)?
+        if syntax.path_mode(path) == .Definition || project.data_module_path(path) || !fields.waiting.contains(uri) && !fields.apart.contains(uri) {
+            // No edit reaches it.
+            let id = path_key(mut fields, path)
+            fields.files.insert(id, TiedFile { uri, paths: [] })
+            if fields.rival.is_none() { fields.rival = .Some(KeyPlace { file: FIXED_FILE, start: 0 }) }
+            return false
+        }
+        fields.waiting.retain { other => other != uri }
+        fields.apart.retain { other => other != uri }
+        tie_files(mut fields, mut server, [uri], true)?
+        settle_group(mut fields)
+        return false
+    }
+    if fields.waiting.is_empty() {
+        if search.rename.is_some() { write_field_edits(mut fields, mut search, server.project, mut w)? } else { write_field_uses(fields, mut search, mut w)? }
+        return true
+    }
+    let uris: Vec<str> = []
+    while uris.len() < TIED_PER_STEP && fields.waiting.try_pop() is .Some(uri) {
+        if leads_to_member(mut fields, mut server, uri)? { uris.push(uri) } else { fields.apart.push(uri) }
+    }
+    ready_files(mut server, uris, stop)
+    tie_files(mut fields, mut server, uris, false)?
+    settle_group(mut fields)
+    false
+}
+
+/// A file whose words are not known would have to be read to see that it doesn't have the name.
+priv fn learn_all(mut fields: FieldSearch, uris: [str], project_settings: Project) -> bool needs { std.sys.Fs, FileWorkers, project.ConfigFiles } {
+    let start = fields.learned
+    let paths: Vec<str> = []
+    while fields.learned < uris.len() && paths.len() < FILES_PER_STEP {
+        let path = project.file_path(uris[fields.learned])
+        fields.learned += 1
+        if move path is .Some(known) && project.unread_size(known) != 0 { paths.push(known) }
+    }
+    if paths.is_empty() { return fields.learned == uris.len() }
+    if !FileWorkers.learn(project_settings.roots, paths, SCAN_THREADS) { fields.learned = start }
+    false
+}
+
+/// Reads the files and solves what they import on several threads.
+priv fn ready_files(mut server: Server, uris: [str], stop: () -> bool) needs { std.sys.Random, std.sys.Fs, FileWorkers, project.ConfigFiles } {
+    let paths: Vec<str> = []
+    for uri in uris {
+        if server.project.documents.index_of_str_opt(uri).is_none() && project.file_path(uri) is .Some(path) { paths.push(path) }
+    }
+    if paths.len() < 2 { return }
+    let mark = project.mark_inputs()
+    analysis.forget_ready(mut server.types.solved)
+    let warm = analysis.WarmModules {}
+    provide { ModuleThreads } {
+        let _ = analysis.ready_modules(mut warm, mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, paths, false, stop)
+    }
+    let _ = project.seen_since(mark)
+}
+
+/// A file with a place of the member has to be looked at, even if it can't see the declaration.
+priv fn next_needed(fields: FieldSearch) -> Option<str> {
+    for place in fields.group.items_view() {
+        if !is_in_file(place) || fields.files.contains(place.file) { continue }
+        return .Some(fields.paths.keys_view()[place.file.to_u64()].clone())
+    }
+    .None
+}
+
+priv fn tie_files(mut fields: FieldSearch, mut server: Server, uris: [str], is_needed: bool)
+    needs { std.sys.Random, std.sys.Fs, FileWorkers, project.ConfigFiles } fails { jsonrpc.RpcError }
+{
+    let batch: Vec<TiedInput> = []
+    for uri in uris {
+        if server.project.documents.index_of_str_opt(uri).is_some() {
+            if !tie_open(mut fields, mut server, uri, is_needed)? { fields.apart.push(uri.clone()) }
+            continue
+        }
+        let .Some(path) = project.file_path(uri) else { continue }
+        let .Some(document) = unopened_source(mut server, path, uri)? else { continue }
+        if project.first_error_line(document) is .Some(line) { fail incomplete_search(syntax_error_at(uri, line)) }
+        if !may_spell(document.text, fields.query.name) { continue }
+        learn_imports(mut server.project.uses, document)
+        server.types.solved.clear_starved()
+        let inputs = analysis.document_inputs(
+            mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, document, uri, { => false },
+        )
+        if server.types.solved.is_starved() {
+            // What the others in the batch need may be gone.
+            batch.push(TiedInput { uri: uri.clone(), document: move document, inputs })
+            let last = batch.pop() ?? continue
+            tie_closed(mut fields, server, std.mem.take(mut batch))?
+            batch.push(move last)
+            continue
+        }
+        if !is_needed && !sees_member(fields, server.types.solved, path, inputs) {
+            fields.apart.push(uri.clone())
+            continue
+        }
+        batch.push(TiedInput { uri: uri.clone(), document: move document, inputs })
+    }
+    tie_closed(mut fields, server, move batch)?
+}
+
+priv fn member_homes(fields: FieldSearch) -> Vec<str> {
+    let homes: Vec<str> = []
+    for place in fields.group.items_view() {
+        if !is_in_file(place) { continue }
+        let path = fields.paths.keys_view()[place.file.to_u64()]
+        if !homes.contains(path) { homes.push(path.clone()) }
+    }
+    homes
+}
+
+/// Goes by what is known of the imports, and so without reading or solving a file.
+priv fn leads_to_member(mut fields: FieldSearch, mut server: Server, uri: str) -> bool
+    needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError }
+{
+    for path in member_homes(fields) {
+        let home = source_uri(server.project.documents, path)?
+        if home == uri { return true }
+        let way = fields.ways.remove(path) ?? CallGifts {}
+        let leads = finds_required(mut way, mut server.project, home, uri, false)
+        fields.ways.insert(path.clone(), move way)
+        if leads { return true }
+    }
+    false
+}
+
+priv fn sees_member(fields: FieldSearch, typed: analysis.TypedWorkspace, path: str, inputs: analysis.DocumentInputs) -> bool {
+    let homes = member_homes(fields)
+    homes.contains(path) || analysis.uses_module(typed, inputs.dependencies, { other => homes.contains(other) })
+}
+
+priv fn tie_open(mut fields: FieldSearch, mut server: Server, uri: str, is_needed: bool) -> bool
+    needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError }
+{
+    let _ = requested_document(mut server.project.documents, uri)?
+    let .Some(document) = server.project.documents.get_view_str(uri) else { return true }
+    if !document.synced { fail incomplete_search("$uri is out of sync") }
+    if project.first_error_line(document) is .Some(line) { fail incomplete_search(syntax_error_at(uri, line)) }
+    if !may_spell(document.text, fields.query.name) { return true }
+    let inputs = analysis.document_inputs(
+        mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, document, uri, { => false },
+    )
+    if !is_needed && !sees_member(fields, server.types.solved, project.file_path(uri) ?? "", inputs) { return false }
+    let file = tied_file(server.types.solved, server.project.maps, fields.query, uri, document, move inputs)?
+    file.version = .Some(document.version)
+    keep_tied(mut fields, move file)
+    true
+}
+
+priv fn tie_closed(mut fields: FieldSearch, server: Server, move batch: Vec<TiedInput>) needs { FileWorkers } fails { jsonrpc.RpcError } {
+    if batch.is_empty() { return }
+    let results = FileWorkers.tie(server.types.solved, server.project.maps, fields.query, batch)
+    for found in move results { keep_tied(mut fields, (move found)?) }
+}
+
+priv fn is_in_file(place: KeyPlace) -> bool { place.file < LOOSE_FILE }
+
+priv fn moved_place(ids: [u32], place: KeyPlace) -> KeyPlace {
+    if is_in_file(place) { KeyPlace { file: ids[place.file.to_u64()], start: place.start } } else { place }
+}
+
+priv fn keep_tied(mut fields: FieldSearch, move file: TiedFile) {
+    let ids: Vec<u32> = []
+    for path in file.paths { ids.push(path_key(mut fields, path)) }
+    for (a, b) in file.ties { tie_places(mut fields.ties, moved_place(ids, a), moved_place(ids, b)) }
+    for i in 0..file.keys.len() {
+        for j in 0..file.keys[i].places.len() {
+            file.keys[i].places[j] = moved_place(ids, file.keys[i].places[j])
+            if j > 0 { tie_places(mut fields.ties, file.keys[i].places[0], file.keys[i].places[j]) }
+        }
+    }
+    for i in 0..file.listed.len() {
+        for j in 0..file.listed[i].1.len() { file.listed[i].1[j] = moved_place(ids, file.listed[i].1[j]) }
+    }
+    file.ties = []
+    fields.files.insert(ids[0], move file)
+}
+
+priv fn tie_places(mut ties: Map<KeyPlace, Vec<KeyPlace>>, a: KeyPlace, b: KeyPlace) {
+    for (from, to) in [(a, b), (b, a)] {
+        let known = ties.remove(from) ?? []
+        if !known.contains(to) { known.push(to) }
+        ties.insert(from, move known)
+    }
+}
+
+priv fn is_declared_field(fields: FieldSearch, place: KeyPlace) -> bool {
+    let .Some(file) = fields.files.get_view(place.file) else { return false }
+    file.keys.any({ key => key.is_declared && key.start == place.start })
+}
+
+/// What is tied to another declared field belongs to that one too, so the way ends there.
+priv fn settle_group(mut fields: FieldSearch) {
+    fields.roots = []
+    let passed: Set<KeyPlace> = []
+    let next = fields.seeds.clone()
+    while next.try_pop() is .Some(place) {
+        if !is_in_file(place) || !passed.insert(place) { continue }
+        if is_declared_field(fields, place) { fields.roots.push(place) } else if fields.ties.get_view(place) is .Some(others) { next.append_copy(others) }
+    }
+    if !fields.roots.is_empty() { passed = [] }
+    next.append_copy(fields.roots)
+    for place in fields.roots { let _ = passed.insert(place) }
+    while next.try_pop() is .Some(place) {
+        let .Some(others) = fields.ties.get_view(place) else { continue }
+        for other in others {
+            if other.file == LOOSE_FILE { continue }
+            if other.file == FIXED_FILE || !fields.roots.contains(other) && is_declared_field(fields, other) {
+                if fields.rival.is_none() { fields.rival = .Some(other) }
+                continue
+            }
+            if passed.insert(other) { next.push(other) }
+        }
+    }
+    fields.group = move passed
+    let homes = member_homes(fields).len()
+    if homes > fields.homes { fields.waiting.append_move(std.mem.take(mut fields.apart)) }
+    fields.homes = homes
+}
+
+priv fn write_field_uses(fields: FieldSearch, mut search: WorkspaceSearch, mut w: std.json.Writer) fails { jsonrpc.RpcError } {
+    for i in 0..search.uris.len() {
+        let answer = AnsweredFile {}
+        for file in fields.files.values_view() {
+            if file.uri != search.uris[i] { continue }
+            for key in file.keys {
+                if belongs(fields, key) && (search.include_declaration || !key.is_declared) { answer.ranges.push(key.range) }
+            }
+        }
+        search.answers[i] = .Some(move answer)
+    }
+    write_answer(search, mut w)?
+}
+
+priv fn belongs(fields: FieldSearch, key: TiedKey) -> bool { key.places.any({ place => fields.group.contains(place) }) }
