@@ -17,19 +17,35 @@ priv fn note_kinds(mut facts: Inference, document: project.Document, names: synt
     let file = project.parsed_file(document)
     for i in 0..std.num.min(names.child_count, values.child_count) {
         let check = ungrouped(document.tree, syntax.child_at(file, values, i))
-        let call = check
-        if check.kind == .Binary {
-            if !(operator_kind(document, check) is .Equal | .NotEqual) { continue }
-            let right = syntax.last_child(document.tree, check)
-            call = if right.kind == .Call { right } else { syntax.first_child(document.tree, check) }
-        }
-        let .Some(known) = type_check(facts.types, document, call) else { continue }
-        if syntax.bare_value(document.tree, known.target).kind != .Name { continue }
-        let .Some(value) = narrowed_variable(document, known.target) else { continue }
+        let .Some(value) = checked_variable(facts, document, check) else { continue }
         let .Some(name) = name_binding(facts, syntax.first_child(document.tree, syntax.child_at(file, names, i))) else { continue }
         let (name_def, value_def) = (facts.flow.slots[name.raw.to_u64()].def, facts.flow.slots[value.raw.to_u64()].def)
         facts.kinds.insert(name.raw, KindCheck { name, value, name_def, value_def, check })
     }
+}
+
+priv fn checked_variable(facts: Inference, document: project.Document, check: syntax.Node) -> Option<syntax.BindingId> {
+    let tree = document.tree
+    let part = check
+    if check.kind == .Binary {
+        if !(operator_kind(document, check) is .Equal | .NotEqual) { return .None }
+        let right = syntax.last_child(tree, check)
+        part = if right.kind is .Call | .Member { right } else { syntax.first_child(tree, check) }
+    }
+    if !(part.kind is .Call | .Member) { return .None }
+    if type_check(facts.types, document, part) is .Some(known) {
+        if syntax.bare_value(tree, known.target).kind != .Name { return .None }
+        return narrowed_variable(document, known.target)
+    }
+    let callee = syntax.first_child(tree, part)
+    let read = part.kind == .Member
+    if !read && !(check.kind == .Call && callee.kind == .Method && syntax.last_child(tree, part).child_count == 1) { return .None }
+    let holder = syntax.bare_value(tree, if read { callee } else { syntax.first_child(tree, callee) })
+    if holder.kind != .Name { return .None }
+    let id = narrowed_variable(document, holder)?
+    // Code can write to a field of a value that is known, and then what was read of it is out of date.
+    if read && !(flow_value(facts.flow, id) is .Some(ty) && record_owner(facts, ty).is_some()) { return .None }
+    .Some(id)
 }
 
 priv fn kind_check(facts: Inference, document: project.Document, node: syntax.Node) -> Option<syntax.Node> {
@@ -44,11 +60,39 @@ priv fn kind_check(facts: Inference, document: project.Document, node: syntax.No
 priv fn is_choice(facts: Inference, guard: u32) -> bool {
     if facts.solver.required.contains(guard) { return false }
     let values: view Scalar = facts.solver.guards[guard.to_u64()]
-    if values.mask & (GUARD_CLAIM | GUARD_LOST) != 0 { return false }
+    is_choice_of(values)
+}
+
+priv fn is_choice_of(values: Scalar) -> bool {
+    if values.mask & GUARD_LOST != 0 || leaves_classes(values) { return false }
     let empty = values.mask & (SCALAR_ALL ^ (SCALAR_NIL | SCALAR_FALSE) | GUARD_SHAPES | GUARD_VAGUE) == 0
     if empty && !values.excluded && values.strings.is_empty() && values.classes.is_empty() { return false }
     !values.strings.is_empty() || !values.classes.is_empty() || values.mask & GUARD_SHAPES != GUARD_SHAPES
         || values.mask & SCALAR_BOOLEAN == SCALAR_FALSE
+}
+
+priv fn leaves_classes(values: Scalar) -> bool { values.mask & (GUARD_CLAIM | GUARD_TABLE) == GUARD_CLAIM | GUARD_TABLE }
+
+priv fn behind_choice(facts: Inference, owner: TypeId) -> bool {
+    let ty = owner
+    for _ in 0..MAX_TYPE_DEPTH {
+        let .Pending(task) = facts.types.store.nodes[ty.raw.to_u64()] else { return false }
+        let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { return false }
+        ty = match operation {
+            .Property(input, index) => {
+                let guard: view PropertyGuard = facts.solver.properties[index.to_u64()]
+                if !guard.required && is_choice_of(guard.values) { return true }
+                input
+            }
+            .Narrow(input, guard) => {
+                if leaves_classes(facts.solver.guards[guard.to_u64()]) && !facts.solver.required.contains(guard) { return true }
+                input
+            }
+            .Held(input, _) => input,
+            _ => return false,
+        }
+    }
+    false
 }
 
 // A function that throws for a kind does not work for it, so that kind is not among these.

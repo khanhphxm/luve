@@ -45,7 +45,7 @@ do
 		if round then return s.r end
 		return s.size.w
 	end
-	print(area({ kind = "circle", r = 2 }), area({ kind = "rect", size = { w = 1 } })) -- false: missing-field
+	print(area({ kind = "circle", r = 2 }), area({ kind = "rect", size = { w = 1 } }))
 end
 
 do

@@ -5,5 +5,5 @@ print(options.capture(function()
 	print("no result")
 end).ok)
 print(options.sum(vector.create(1, 2, 3)), options.sum({ x = 1, y = 1, z = 1 })) -- false: type-mismatch
-print(options.area({ kind = "circle", r = 2 }), options.area({ kind = "rect", size = { w = 1 } })) -- false: missing-field
+print(options.area({ kind = "circle", r = 2 }), options.area({ kind = "rect", size = { w = 1 } }))
 print(options.code({ slot = 4 }), options.code({ name = "A" }))
