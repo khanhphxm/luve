@@ -4,7 +4,7 @@
   tools/unknowns.py LUVE PROJECT [--show N] [--every N] [--all-modes]
 
 Nothing is reported where a type is unknown, so a type that gets lost makes no test fail. This asks the language server
-for the hover of each name, and counts where it has no type, by what stands before the name:
+for the hover of each name, and counts where that is `any`, also if someone wrote it, by what stands before the name:
 
   known object    a member of an object whose type is known. Nearly always our fault: read these first
   parameter       declared in the list of a function. Without an annotation and a use, this is right
@@ -25,7 +25,7 @@ from pathlib import Path
 
 from answers import FENCE, KEYWORDS, NAMES, Build, sources
 
-UNKNOWN = '*unresolved*'
+UNKNOWN = re.compile(r'\bany\b')
 REASONS = ['known object', 'parameter', 'result', 'name', 'follows']
 
 
@@ -89,7 +89,7 @@ def main():
             code = FENCE.search(result['contents']['value']) if result else None
             says.append(code[1] if code else '')
         build.write({'method': 'textDocument/didClose', 'params': {'textDocument': {'uri': uri}}})
-        unknown = {start: says[i].endswith(': ' + UNKNOWN) or '-- Unresolved type' in says[i] for i, (start, *_) in enumerate(found)}
+        unknown = {start: says[i].endswith(': any') or '-- Unresolved type' in says[i] for i, (start, *_) in enumerate(found)}
         listed = parameters(text)
         for (start, name, owner, called), (line, column), said in zip(found, place, says):
             if not said:
@@ -97,7 +97,7 @@ def main():
             total['names'] += 1
             total['calls'] += called
             if not unknown[start]:
-                partly += UNKNOWN in said
+                partly += UNKNOWN.search(said) is not None
                 continue
             if owner is None:
                 reason = 'parameter' if start in listed else 'name'
