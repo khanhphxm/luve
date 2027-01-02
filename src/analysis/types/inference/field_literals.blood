@@ -1,0 +1,229 @@
+namespace analysis
+
+@derive(Copy)
+priv struct StatedTable {
+    table: syntax.Node,
+    ty: TypeId,
+    /// Its metatable can give what it lacks, also where its type does not show one.
+    classed: bool = false,
+}
+
+priv const NO_LITERAL: u32 = std.u32.MAX
+
+priv fn literal_source(facts: Inference, document: project.Document, expression: syntax.Node, ty: TypeId, mut stated: bool) -> Option<StatedTable> {
+    let value = expression
+    let held = ty
+    let classed = false
+    loop {
+        value = ungrouped(document.tree, value)
+        match value.kind {
+            .Table => return .Some(StatedTable { table: value, ty: held, classed }),
+            .Cast => {
+                value = ungrouped(document.tree, syntax.first_child(document.tree, value))
+                held = facts.flow.paths.casts.lookup(value.first)?
+                stated = true
+            }
+            .Call if metatable_call(document, value) && syntax.last_child(document.tree, value).child_count == 2 => {
+                value = syntax.first_child(document.tree, syntax.last_child(document.tree, value))
+                held = meta_base(facts.types, held)
+                classed = true
+            }
+            _ => return .None,
+        }
+    }
+}
+
+priv fn note_cast(mut facts: Inference, document: project.Document, expression: syntax.Node, ty: Option<TypeId>) {
+    let inner = ungrouped(document.tree, expression)
+    if inner.kind is .Table | .Call && ty is .Some(known) { facts.flow.paths.casts.insert(inner.first, known) }
+}
+
+priv fn hold_table(mut flow: Flow, id: u32, literal: StatedTable) {
+    flow.slots[id.to_u64()].literal = flow.paths.literals.len().to_u32()
+    flow.paths.literals.push(literal)
+    flow.paths.holders.push(id)
+}
+
+priv fn hold_binding(mut facts: Inference, document: project.Document, id: syntax.BindingId, expression: syntax.Node, ty: Option<TypeId>) {
+    let .Some(value) = ty else { return }
+    let stated = facts.annotated[id.raw.to_u64()]
+    let .Some(literal) = literal_source(facts, document, expression, value, mut stated) else { return }
+    if !stated || !(facts.types.store.nodes[literal.ty.raw.to_u64()] is .Table(_)) { return }
+    if facts.flow.paths.field_reads.is_empty() { facts.flow.paths.field_reads = last_field_reads(document) }
+    let last = facts.flow.paths.field_reads[id.raw.to_u64()]
+    if last < expression.end { return }
+    facts.flow.paths.until = std.num.max(facts.flow.paths.until, last)
+    hold_table(mut facts.flow, id.raw, literal)
+}
+
+priv fn stated_type(mut facts: Inference, document: project.Document, declared: BindingType, source: Option<syntax.Node>) -> Option<TypeId> {
+    let .Value(contract) = declared else { return .None }
+    let table = ungrouped(document.tree, source?)
+    if table.kind != .Table { return .None }
+    if !holds_several(mut facts, document, contract) {
+        let open = opened_member(mut facts, document, contract)?
+        return if facts.types.store.nodes[open.raw.to_u64()] is .Table(_) { .Some(contract) } else { .None }
+    }
+    let members: Vec<TypeId> = []
+    if !union_members(mut facts, document, contract, mut members, 0) { return .None }
+    members.retain() { member => !is_plain_nil(facts.types, .Some(member)) }
+    if members.len() != 1 || !(facts.types.store.nodes[members[0].raw.to_u64()] is .Table(_)) { return .None }
+    narrowed_type(mut facts, document, contract, matching(Scalar { mask: SCALAR_NIL }, false))
+}
+
+priv fn last_field_reads(document: project.Document) -> Vec<u32> {
+    let found = Vec.filled<u32>(document.resolution.bindings.len(), 0)
+    let tokens = document.tokens.view_of()
+    for reference in document.resolution.references {
+        let .Bound(id) = reference.target else { continue }
+        let next = reference.token.to_u64() + 1
+        if next < tokens.len() && tokens[next].kind is .Dot | .Colon | .LBracket | .RParen | .DoubleColon { found[id.raw.to_u64()] = reference.token }
+    }
+    found
+}
+
+@derive(Copy)
+priv struct StatedField {
+    value: TypeId,
+    source: Option<syntax.Node>,
+    calls: u32,
+}
+
+priv fn literal_after(mut facts: Inference, document: project.Document, changes: [FlowChange], id: u32) -> Option<(StatedTable, u32)> {
+    let slot = slot_after(facts.flow, changes, id)
+    if slot.literal != NO_LITERAL { return .Some((facts.flow.paths.literals[slot.literal.to_u64()], slot.calls)) }
+    if id < first_field(document) || slot.current.is_some() || slot.lost { return .None }
+    let field = stated_field(mut facts, document, changes, id)?
+    let table = field.source?
+    if table.kind != .Table || !(facts.types.store.nodes[field.value.raw.to_u64()] is .Table(_)) { return .None }
+    .Some((StatedTable { table, ty: field.value }, field.calls))
+}
+
+priv fn stated_field(mut facts: Inference, document: project.Document, changes: [FlowChange], id: u32) -> Option<StatedField> {
+    if facts.flow.paths.literals.is_empty() { return .None }
+    let path = facts.flow.paths.list[(id - first_field(document)).to_u64()]
+    let (literal, calls) = literal_after(mut facts, document, changes, path.owner)?
+    let name = field_name(document, path.token)?
+    let source: Option<syntax.Node> = .None
+    for child in syntax.children_of(document.tree, literal.table) {
+        let field = document.tree.nodes[child.to_u64()]
+        if field.kind != .Field { return .None }
+        if field.child_count == 1 { continue }
+        let key = syntax.first_child(document.tree, field)
+        let bracketed = document.tokens[field.first.to_u64()].kind == .LBracket
+        if key.kind != (if bracketed { syntax.NodeKind.String } else { syntax.NodeKind.Name }) {
+            if key.kind != .Number { return .None }
+            continue
+        }
+        if field_name(document, key.first) == .Some(name.clone()) { source = .Some(ungrouped(document.tree, syntax.last_child(document.tree, field))) }
+    }
+    let none = primitive_type(mut facts.types.store, .Nil)
+    if literal.classed && (source.is_none() || source is .Some(given) && given.kind == .Nil) { return .None }
+    let .Some(value) = source else { return .Some(StatedField { value: none, source, calls }) }
+    if value.kind == .Nil { return .Some(StatedField { value: none, source, calls }) }
+    if value.kind is .String | .Boolean && single_value(mut facts, document, value) is .Some(exact) {
+        return .Some(StatedField { value: scalar_type(mut facts.types.store, move exact), source, calls })
+    }
+    let .Table(table) = facts.types.store.nodes[literal.ty.raw.to_u64()] else { return .None }
+    let ty = match table_member(mut facts, document, table, name) {
+        .Found(known) | .Waiting(known) => known,
+        _ => unavailable_type(mut facts.types.store),
+    }
+    .Some(StatedField { value: ty, source, calls })
+}
+
+priv fn filled_slot(mut facts: Inference, document: project.Document, changes: [FlowChange], id: u32, owner: TypeId) -> FlowSlot {
+    let slot = slot_after(facts.flow, changes, id)
+    if slot.current.is_some() || slot.lost { return slot }
+    let .Some(field) = stated_field(mut facts, document, changes, id) else { return slot }
+    let token = facts.flow.paths.list[(id - first_field(document)).to_u64()].token
+    let value = chosen_value(mut facts, document, owner, token, .Some(field.value), field.source)
+    slot.assigned = .Some(value)
+    slot.current = .Some(value)
+    slot.calls = field.calls
+    slot
+}
+
+priv fn settle_field(mut facts: Inference, document: project.Document, id: u32) {
+    let slot = facts.flow.slots[id.to_u64()]
+    if slot.current.is_some() || slot.lost { return }
+    let .Some(field) = stated_field(mut facts, document, [], id) else { return }
+    let inner = literal_after(mut facts, document, [], id)
+    let value = if record_owner(facts, field.value).is_none() { field.value } else { unavailable_type(mut facts.types.store) }
+    // Not a write, so the definition stays.
+    log_slot(mut facts.flow, syntax.BindingId { raw: id })
+    facts.flow.slots[id.to_u64()].assigned = .Some(value)
+    facts.flow.slots[id.to_u64()].current = .Some(value)
+    facts.flow.slots[id.to_u64()].calls = field.calls
+    if inner is .Some((literal, _)) { hold_table(mut facts.flow, id, literal) }
+}
+
+priv fn settle_path(mut facts: Inference, document: project.Document, id: syntax.BindingId, path: [PropertyKey]) {
+    if facts.flow.paths.literals.is_empty() { return }
+    let at = shared_path(facts.flow.paths, id.raw)
+    for key in path {
+        if literal_after(mut facts, document, [], at).is_none() { return }
+        let .Some(next) = add_field(mut facts.flow, document, at, key.token) else { return }
+        at = next
+        settle_field(mut facts, document, at)
+    }
+}
+
+priv fn spread_literals(mut facts: Inference, document: project.Document, changes: [FlowChange], mut ids: Vec<u32>) {
+    if facts.flow.paths.literals.is_empty() { return }
+    for change in changes {
+        let id = change.id.raw
+        let base = facts.flow.slots[id.to_u64()]
+        if change.slot.def == base.def { continue }
+        for at in [change.slot.literal, base.literal] {
+            if at != NO_LITERAL { add_literal_fields(mut facts, document, id, facts.flow.paths.literals[at.to_u64()].table, mut ids, 0) }
+        }
+    }
+}
+
+priv fn add_literal_fields(mut facts: Inference, document: project.Document, owner: u32, table: syntax.Node, mut ids: Vec<u32>, depth: u64) {
+    if depth == MAX_TYPE_DEPTH { return }
+    for child in syntax.children_of(document.tree, table) {
+        let field = document.tree.nodes[child.to_u64()]
+        if field.kind != .Field || field.child_count != 2 || ids.len() >= 256 { continue }
+        let key = syntax.first_child(document.tree, field)
+        if !(key.kind is .Name | .String) || (key.kind == .Name) == (document.tokens[field.first.to_u64()].kind == .LBracket) { continue }
+        let .Some(id) = add_field(mut facts.flow, document, owner, key.first) else { continue }
+        if !ids.contains(id) { ids.push(id) }
+        let value = ungrouped(document.tree, syntax.last_child(document.tree, field))
+        if value.kind == .Table { add_literal_fields(mut facts, document, id, value, mut ids, depth + 1) }
+    }
+}
+
+priv fn root_of(flow: Flow, id: u32) -> u32 {
+    let bindings = flow.slots.len() - flow.paths.list.len()
+    let at = id
+    while at.to_u64() >= bindings { at = flow.paths.list[at.to_u64() - bindings].owner }
+    at
+}
+
+priv fn has_other_literal(flow: Flow, document: project.Document, target: syntax.Node) -> bool {
+    if flow.paths.holders.is_empty() { return false }
+    let root = place_root(flow.paths, document, target)
+    flow.paths.holders.any({ id => flow.slots[id.to_u64()].literal != NO_LITERAL && root != .Some(root_of(flow, id)) })
+}
+
+priv fn place_root(paths: FieldPaths, document: project.Document, node: syntax.Node) -> Option<u32> {
+    let value = syntax.bare_value(document.tree, node)
+    while value.kind is .Member | .Method | .Index { value = syntax.bare_value(document.tree, syntax.first_child(document.tree, value)) }
+    if value.kind != .Name { return .None }
+    .Some(shared_path(paths, syntax.bound_target(project.target_at(document, value.first)?)?.raw))
+}
+
+/// The first of several variables that stand for one value for as long as they live.
+priv fn shared_path(paths: FieldPaths, id: u32) -> u32 { paths.aliases.lookup(id) ?? id }
+
+priv fn note_alias(mut facts: Inference, document: project.Document, id: syntax.BindingId, expression: syntax.Node) {
+    let value = ungrouped(document.tree, expression)
+    if value.kind != .Name || facts.annotated[id.raw.to_u64()] || facts.written[id.raw.to_u64()] { return }
+    let .Some(.Bound(other)) = project.target_at(document, value.first) else { return }
+    if facts.written[other.raw.to_u64()] { return }
+    let first = shared_path(facts.flow.paths, other.raw)
+    facts.flow.paths.aliases.insert(id.raw, first)
+    let _ = facts.flow.paths.shared.insert(first)
+}
