@@ -69,7 +69,7 @@ do
 		return self
 	end
 	function Dog.learn(self: Dog, t: string) table.insert(self.tricks, t) return self end
-	print(Dog.new("a"):learn("sit"):speak(), Dog.new("b").tricks[1]) -- false: type-mismatch
+	print(Dog.new("a"):learn("sit"):speak(), Dog.new("b").tricks[1])
 end
 
 do
@@ -88,7 +88,7 @@ do
 	local D = setmetatable({}, { __index = A }) D.__index = D
 	type D = typeof(setmetatable({} :: { name: string, n: number }, D))
 	function D.new(): D return setmetatable({ name = "d", n = 1 }, D) end
-	print(D.new():speak(), A.speak(D.new())) -- false: type-mismatch
+	print(D.new():speak(), A.speak(D.new()))
 end
 
 do
@@ -98,7 +98,7 @@ do
 	local D = setmetatable({}, A) D.__index = D
 	type D = typeof(setmetatable({} :: { name: string }, D))
 	function D.new(): D return setmetatable({ name = "d" }, D) end
-	print(D.new():speak()) -- false: type-mismatch
+	print(D.new():speak())
 end
 
 do

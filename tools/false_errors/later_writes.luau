@@ -43,7 +43,7 @@ do
 	function C:render() print(self.n) end
 	function C:destroy() self.render = nil self.n = nil end
 	function C:update() self:render() end
-	C.new():update() -- false: type-mismatch
+	C.new():update()
 end
 
 do
