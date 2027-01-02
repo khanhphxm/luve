@@ -75,11 +75,16 @@ done
 
 # The release is for processors without what Blood expects by default, which is AVX2 on x86-64 and dotprod on
 # arm64. v2 is everything since about 2009, and runs 1 to 4% more instructions than the default.
+exe=''
 case $(uname -sm) in
     'Darwin arm64') backend=arm64 cpu=apple-m1 ;;
     'Linux x86_64') backend=x64 cpu=x86-64-v2 ;;
     # Blood has no direct backend for it.
     'Linux aarch64') backend='' cpu=generic ;;
+    MINGW64*x86_64)
+        backend='' cpu=x86-64-v2 exe=.exe
+        export PYTHONUTF8=1
+        python3() { python "$@"; } ;;
     *) stop "no builds for $(uname -sm)" ;;
 esac
 # Set, it would also change the tests, and what `blood run` makes of tools/gate.
@@ -89,17 +94,19 @@ cd "$(dirname "$0")/.." || exit 2
 # Blood takes a test for failed if it cannot make a file there when the test ends, and only says 'test process exited
 # with status 0 before returning'.
 temporary_room() {
-    python3 -c 'import os, sys
+    python3 -c 'import os, shutil, sys
+free = shutil.disk_usage(sys.argv[1]).free
+if free < 3 << 30: sys.exit(f"{sys.argv[1]} has only {free >> 20} MB left")
+if not hasattr(os, "statvfs"): sys.exit()
 s = os.statvfs(sys.argv[1])
-if s.f_files and s.f_favail < 50000: sys.exit(f"{sys.argv[1]} has room for only {s.f_favail} more files")
-if s.f_bavail * s.f_frsize < 3 << 30: sys.exit(f"{sys.argv[1]} has only {s.f_bavail * s.f_frsize >> 20} MB left")' "${TMPDIR:-/tmp}"
+if s.f_files and s.f_favail < 50000: sys.exit(f"{sys.argv[1]} has room for only {s.f_favail} more files")' "${TMPDIR:-/tmp}"
 }
 room=$(temporary_room 2>&1) || stop "$room, which makes tests fail. Clear it, or set TMPDIR to a directory elsewhere"
 
 logs=$(mktemp -d "${TMPDIR:-/tmp}/luve-check.XXXXXX") || exit 2
 builds=${out:-$logs}
 build_it=1
-if [ -n "$release" ]; then build_it=''; else release=$builds/luve-release; fi
+if [ -n "$release" ]; then build_it=''; else release=$builds/luve-release$exe; fi
 # With job control each job is a process group, so that stopping this stops all that it started.
 set -m
 trap 'for job in $(jobs -p); do kill -- "-$job" 2>/dev/null; done; rm -rf "$logs"' EXIT
@@ -107,7 +114,7 @@ trap 'exit 130' INT TERM
 
 free_gigabytes() {
     if [ -r /proc/meminfo ]; then
-        awk '/^MemAvailable/ { print int($2 / 1048576) }' /proc/meminfo
+        awk '/^(MemFree|MemAvailable)/ { free = $2 } END { print int(free / 1048576) }' /proc/meminfo
     else
         vm_stat | awk '/page size of/ { size = $8 } /^Pages (free|inactive|speculative|purgeable)/ { pages += $NF }
             END { print int(pages * size / 1073741824) }'

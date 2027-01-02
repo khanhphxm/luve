@@ -138,6 +138,8 @@ def main():
         limited = Path(folder, 'luve')
         limited.write_text(f'#!/bin/bash\nulimit -S -s {options.stack} && exec {shlex.quote(luve)} "$@"\n')
         limited.chmod(0o755)
+        if os.name == 'nt':
+            limited, options.stack = luve, 8192
         with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
             for form, (levels, found) in zip(FORMS, pool.map(lambda form: failures(str(limited), form), FORMS)):
                 failed += bool(found)

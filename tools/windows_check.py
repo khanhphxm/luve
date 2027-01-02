@@ -3,8 +3,7 @@
 
   python tools/windows_check.py LUVE [--online]
 
-LUVE is a luve.exe, or the DIR/luve of tools/windows.py, for which it leaves out what Wine can't show. --online also
-downloads a file with 'luve fetch'. Exits with 1 if a check fails.
+Runs on Windows, with Python. --online also downloads a file with 'luve fetch'. Exits with 1 if a check fails.
 """
 import json
 import os
@@ -21,7 +20,6 @@ sys.path.insert(0, str(Path(__file__).parent))
 from lsp import Client  # noqa: E402
 
 LUVE = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith('-') else sys.exit(__doc__)
-REAL = os.name == 'nt'
 UNTIDY, TIDY = b'local  x = 1\r\n-- \xc3\xa9\r\nreturn x\r\n', b'local x = 1\r\n-- \xc3\xa9\r\nreturn x\r\n'
 CHECKS = []
 
@@ -29,10 +27,6 @@ CHECKS = []
 def check(run):
     CHECKS.append(run)
     return run
-
-
-def only_on_windows(run):
-    return check(run) if REAL else run
 
 
 class Project:
@@ -53,8 +47,7 @@ class Project:
         return (self.folder / name).read_bytes()
 
     def whole(self, name=''):
-        path = str(self.folder / name)
-        return path if REAL else 'Z:' + path.replace('/', '\\')
+        return str(self.folder / name)
 
     def luve(self, *words, status=0, given=None):
         done = subprocess.run([LUVE, *map(str, words)], cwd=self.folder, input=given, capture_output=True, timeout=120)
@@ -72,7 +65,7 @@ def holds(part, text):
 
 @check
 def every_spelling_of_a_path(p):
-    for name in ['src\\b.luau', 'src/b.luau', '.\\src\\..\\src\\b.luau', p.whole('src/b.luau'), p.whole('src/b.luau').swapcase() if REAL else 'src\\b.luau',
+    for name in ['src\\b.luau', 'src/b.luau', '.\\src\\..\\src\\b.luau', p.whole('src/b.luau'), p.whole('src/b.luau').swapcase(),
                  '\\\\?\\' + p.whole('src/b.luau')]:
         holds("rc/b.luau:2:19 error[type-mismatch]".lower(), p.luve('analyze', name, status=1).lower())
     said = p.luve('analyze', p.whole('nothing.luau'), status=2)
@@ -108,8 +101,7 @@ def no_devices_and_no_streams(p):
 @check
 def long_paths(p):
     deep = '/'.join(['a' * 50] * 7)
-    prefix = '\\\\?\\' if REAL else ''
-    folder = prefix + os.path.join(p.folder, *deep.split('/'))
+    folder = '\\\\?\\' + os.path.join(p.folder, *deep.split('/'))
     os.makedirs(folder)
     with open(os.path.join(folder, 'long.luau'), 'wb') as out:
         out.write(UNTIDY)
@@ -185,14 +177,14 @@ def language_server(p):
     client.server.kill()
 
 
-@only_on_windows
+@check
 def server_ends_with_its_pipe(p):
     client = Client(LUVE, p.folder)
     client.server.stdin.close()
     client.server.wait(timeout=10)
 
 
-@only_on_windows
+@check
 def a_file_in_use_keeps_its_text(p):
     # Python shares an open file with readers and writers, but lets nobody rename or delete it.
     with open(p.folder / 'src/a.luau', 'rb'):
@@ -202,7 +194,7 @@ def a_file_in_use_keeps_its_text(p):
     assert p.read('src/a.luau') == TIDY
 
 
-@only_on_windows
+@check
 def a_read_only_file_stays(p):
     os.chmod(p.folder / 'src/a.luau', 0o444)
     p.luve('format', '--write', status=2)
@@ -210,7 +202,7 @@ def a_read_only_file_stays(p):
     os.chmod(p.folder / 'src/a.luau', 0o666)
 
 
-@only_on_windows
+@check
 def access_stays(p):
     path = str(p.folder / 'src/a.luau')
     access = lambda: subprocess.run(['icacls', path], capture_output=True, check=True, text=True).stdout
@@ -225,7 +217,7 @@ def access_stays(p):
     assert p.read('src/a.luau') == TIDY and access() == private, f'{private}\n{access()}'
 
 
-@only_on_windows
+@check
 def links_lead_nowhere_outside(p):
     with tempfile.TemporaryDirectory() as outside:
         other = Path(outside) / 'x.luau'
@@ -237,7 +229,7 @@ def links_lead_nowhere_outside(p):
         os.rmdir(p.folder / 'link')
 
 
-@only_on_windows
+@check
 def a_share(p):
     drive, rest = os.path.splitdrive(str(p.folder))
     share = f'\\\\localhost\\{drive[0]}$'
