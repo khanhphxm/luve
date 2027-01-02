@@ -4,10 +4,10 @@ luve is a fast [Luau](https://luau.org) language server, linter, formatter, and 
 
 | Milliseconds | luve | [Luck](https://github.com/esoware/luck) | |
 |---|---:|---:|---:|
-| Type check 1,804 files | **1,060** | 2,507 | [luau-lsp](https://github.com/JohnnyMorganz/luau-lsp): 13,086 |
-| Lint them | **37** | 60 | [Selene](https://github.com/Kampfkarren/selene): 278 |
-| Check their formatting | **32** | 70 | [StyLua](https://github.com/JohnnyMorganz/StyLua): 1,148 |
-| Bundle and minify 1,001 modules | **22** | 32 | [darklua](https://github.com/seaofvoices/darklua): 159 |
+| Type check 1,804 files | **471** | 2,389 | [luau-lsp](https://github.com/JohnnyMorganz/luau-lsp): 13,090 |
+| Lint them | **36** | 63 | [Selene](https://github.com/Kampfkarren/selene): 237 |
+| Check their formatting | **32** | 69 | [StyLua](https://github.com/JohnnyMorganz/StyLua): 1,158 |
+| Bundle and minify 1,001 modules | **31** | 35 | [darklua](https://github.com/seaofvoices/darklua): 161 |
 
 Measured on an M3 Pro.
 
