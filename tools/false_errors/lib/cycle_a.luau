@@ -1,4 +1,4 @@
-local b = require("./cycle_b") -- false: cyclic-require*
+local b = require("./cycle_b")
 local a = {}
 function a.name()
 	return "a"
