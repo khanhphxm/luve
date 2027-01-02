@@ -1,0 +1,108 @@
+namespace analysis
+
+priv const KINDS_NOT_ADDED: u32 = SCALAR_NIL | SCALAR_BOOLEAN | SCALAR_THREAD | SCALAR_BUFFER | GUARD_FUNCTION
+priv const KINDS_NOT_READ: u32 = SCALAR_NIL | SCALAR_BOOLEAN | SCALAR_NUMBER | SCALAR_THREAD | GUARD_FUNCTION
+priv const KINDS_NOT_CALLED: u32 = (SCALAR_ALL ^ SCALAR_OTHER) | KIND_STRING_CHECKED
+priv const KIND_STRING_CHECKED: u32 = 65536
+priv const KINDS_REQUIRED: u32 = 131072
+
+priv fn guard_kinds(values: Scalar) -> u32 {
+    if values.mask & (GUARD_VAGUE | GUARD_LOST | GUARD_CLAIM) != 0 || !values.classes.is_empty() { return 0 }
+    let kinds = values.mask & (SCALAR_ALL ^ SCALAR_OTHER | GUARD_SHAPES)
+    if values.excluded || !values.strings.is_empty() { kinds |= KIND_STRING_CHECKED }
+    // Of these, one is good for everything that is done with a value.
+    let most = GUARD_TABLE | SCALAR_NUMBER | KIND_STRING_CHECKED
+    if kinds & most == most { 0 } else { kinds }
+}
+
+/// The kinds of value that checks left of one whose type is open, or `.None` if they say too little.
+priv fn checked_kinds(facts: Inference, ty: TypeId) -> Option<u32> {
+    let node = facts.types.store.nodes[ty.raw.to_u64()]
+    if !(node is .Unavailable | .Intersection(_) | .Union(_) | .Optional(_) | .Inferred(_) | .Primitive(.Never)) { return .None }
+    let (input, kinds) = facts.narrowed.lookup(ty.raw)?
+    // What comes after `assert(type(x) == "number")` can want a string of `x`, which then has no value left.
+    let clash = node == .Primitive(.Never) && kinds & KINDS_REQUIRED != 0
+    if node != .Unavailable && !clash && !symbolic(facts.types.store, ty) { return .None }
+    if checked_kinds(facts, input) is .Some(before) { kinds &= before | KINDS_REQUIRED }
+    kinds &= KINDS_REQUIRED - 1
+    if kinds == 0 { .None } else { .Some(kinds) }
+}
+
+priv fn kinds_within(facts: Inference, ty: TypeId, some: u32) -> Option<u32> {
+    let kinds = checked_kinds(facts, ty)?
+    if kinds & some == kinds { .Some(kinds) } else { .None }
+}
+
+priv fn kinds_text(kinds: u32) -> str {
+    let names: Vec<str> = []
+    for (kind, name) in [
+        (SCALAR_BOOLEAN, "boolean"), (SCALAR_NUMBER, "number"), (KIND_STRING_CHECKED, "string"), (SCALAR_THREAD, "thread"), (SCALAR_BUFFER, "buffer"),
+        (SCALAR_VECTOR, "vector"), (GUARD_TABLE, "table"), (GUARD_FUNCTION, "function"), (GUARD_EXTERN, "userdata"), (SCALAR_NIL, "nil"),
+    ] {
+        if kinds & kind != 0 { names.push(name.clone()) }
+    }
+    std.text.join(names, " | ")
+}
+
+priv fn refuses_kinds(mut facts: Inference, document: project.Document, value: syntax.Node, given: TypeId, expected: TypeId, related: Option<u32>) -> bool {
+    let .Some(kinds) = checked_kinds(facts, given) else { return false }
+    // `if x == nil then return x end` is fine whatever the function should give.
+    if kinds & SCALAR_NIL != 0 { return false }
+    let taken: Vec<OperandPart> = []
+    if !taken_kinds(mut facts, document, expected, mut taken, 0) || taken.is_empty() { return false }
+    for part in taken {
+        let fits = match part.kind {
+            .Nil => 0,
+            .Boolean => SCALAR_BOOLEAN,
+            // Luau's library reads one as the other.
+            .Number | .String => SCALAR_NUMBER | KIND_STRING_CHECKED,
+            .Thread => SCALAR_THREAD,
+            .Buffer => SCALAR_BUFFER,
+            .Vector | .Table | .Object => SCALAR_VECTOR | GUARD_TABLE | GUARD_EXTERN | KIND_STRING_CHECKED,
+            .Function => GUARD_FUNCTION | GUARD_TABLE,
+            .Unknown => return false,
+        }
+        if kinds & fits != 0 { return false }
+    }
+    let wanted = report_text(facts.types, document, expected)
+    type_problem(mut facts, document, node_span(document, value), .TypeMismatch, "Expected `$wanted`, got `${kinds_text(kinds)}`.", related)
+    true
+}
+
+priv fn report_kind_operator(mut facts: Inference, document: project.Document, entry: OperatorCheck) -> bool {
+    let orders = entry.op is .Less | .LessEqual | .Greater | .GreaterEqual
+    if entry.op is .Equal | .NotEqual || entry.node.kind is .Call { return false }
+    let sides: Vec<TypeId> = [entry.left]
+    if entry.right is .Some(other) { sides.push(other) }
+    let fails = false
+    for i in 0..sides.len() {
+        let some = if entry.op == .Hash { KINDS_NOT_ADDED | SCALAR_NUMBER | SCALAR_VECTOR } else { KINDS_NOT_ADDED }
+        let .Some(kinds) = checked_kinds(facts, sides[i]) else { continue }
+        if sides.len() == 1 {
+            fails = kinds & some == kinds
+            continue
+        }
+        let other: Vec<OperandPart> = []
+        let known = operand_parts(mut facts, document, sides[1 - i], mut other, 0) && !other.is_empty()
+            && !other.any({ part => part.kind is .Table | .Object | .Unknown })
+        if !orders {
+            fails = fails || known && kinds & some == kinds
+            continue
+        }
+        // Only two numbers or two strings can be ordered.
+        if kinds & (GUARD_TABLE | GUARD_EXTERN | SCALAR_VECTOR) != 0 { continue }
+        let right: u32 = 0
+        if checked_kinds(facts, sides[1 - i]) is .Some(others) { right = others } else if known {
+            for part in other { right |= if part.kind == .Number { SCALAR_NUMBER } else if part.kind == .String { KIND_STRING_CHECKED } else { 0 } }
+        } else { continue }
+        if right & (GUARD_TABLE | GUARD_EXTERN | SCALAR_VECTOR) != 0 { continue }
+        fails = fails || kinds & right & (SCALAR_NUMBER | KIND_STRING_CHECKED) == 0
+    }
+    if !fails { return false }
+    let shown = [if checked_kinds(facts, side) is .Some(kinds) { kinds_text(kinds) } else { report_text(facts.types, document, side) } for side in sides]
+    let token = if sides.len() == 2 { syntax.token_before(document.tokens, syntax.last_child(document.tree, entry.node).first) } else { entry.node.first }
+    let text = std.text.from_utf8_slice(syntax.name_text(project.parsed_file(document), token)) ?? ""
+    let message = if sides.len() == 2 { "Can't use `$text` on `${shown[0]}` and `${shown[1]}`." } else { "Can't use `$text` on `${shown[0]}`." }
+    type_problem(mut facts, document, node_span(document, entry.node), .InvalidOperation, message, .None)
+    true
+}
