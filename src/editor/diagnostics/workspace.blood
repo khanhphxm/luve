@@ -7,6 +7,8 @@ priv const MAX_HOLD_MS: u64 = 10_000
 priv const EDIT_PAUSE_MS: u64 = 1_000
 
 priv const MAX_AHEAD_FILES: u64 = 32
+priv const FOLDERS_PER_LOOK: u64 = 8
+priv const MAX_RETRIES: u64 = 100
 priv const MAX_AHEAD_BYTES: u64 = 512 * 1024
 
 priv struct WorkspacePull {
@@ -27,6 +29,10 @@ priv struct WorkspacePull {
     needed_from: u64 = 0,
     told: Set<str> = Set.new(),
     alone: Set<str> = Set.new(),
+    unsettled: Vec<UnsettledFile> = [],
+    paused: Option<PausedPass> = .None,
+    warm: analysis.WarmModules = analysis.WarmModules {},
+    retries: u64 = 0,
     until: u64 = 0,
 }
 
@@ -37,6 +43,17 @@ priv struct AheadFile {
     spent: u64,
     seen: project.SeenInputs,
     moment: project.LinkMoment,
+}
+
+priv struct UnsettledFile {
+    uri: str,
+    problems: Problems,
+    seen: project.SeenInputs,
+}
+
+priv struct PausedPass {
+    moment: project.HeldMoment,
+    told: u64,
 }
 
 @derive(Copy, Eq)
@@ -125,11 +142,48 @@ priv fn advance_pull(mut server: Server, mut out: std.bytes.Bytes, input_ready: 
     }
 }
 
+pub fn pause_pass(mut server: Server) needs { project.ConfigFiles } {
+    let told = server.types.solved.told
+    let .Some(pull) = std.mem.take(mut server.reports.pull) else { return }
+    if pull.stage == .Checking && pull.paused.is_none() && project.hold_moment() is .Some(moment) {
+        pull.paused = .Some(PausedPass { moment, told })
+    }
+    server.reports.pull = .Some(move pull)
+}
+
+priv fn settle_some(mut pull: WorkspacePull, mut server: Server, input_ready: () -> bool) -> bool
+    needs { std.sys.Random, std.sys.Fs, FileWorkers, project.ConfigFiles }
+    fails { jsonrpc.RpcError }
+{
+    while !pull.unsettled.is_empty() {
+        if !advance_outside(mut server, input_ready) { return false }
+        let .Some(UnsettledFile { uri, problems, seen }) = pull.unsettled.try_pop() else { assert false }
+        settle_problems(mut server, mut problems)
+        tell_report(mut pull, mut server, uri, .Some(move problems), move seen)?
+        if input_ready() { return false }
+    }
+    true
+}
+
+priv fn advance_outside(mut server: Server, stop: () -> bool) -> bool needs { std.sys.Random, std.sys.Fs, FileWorkers, project.ConfigFiles } {
+    if server.project.folders.is_empty() && analysis.needs_listing(server.types.solved, server.project.maps, server.project.roots, server.project.documents) {
+        while !advance_listing(mut server.outside, mut server.project, false, true, true, FOLDERS_PER_LOOK) { if stop() { return false } }
+        if known_sources(mut server.project, false, true, true) is .Some(at) {
+            let known: view KnownSources = server.project.listings[at]
+            analysis.take_listing(mut server.types.solved.outer, server.project.roots, known.paths, !known.unread.is_empty(), known.seen)
+        }
+    }
+    analysis.advance_outside(mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, stop)
+}
+
 priv fn step_pull(mut pull: WorkspacePull, mut server: Server, input_ready: () -> bool) -> bool
     needs { std.sys.Random, std.sys.Fs, FileWorkers, std.sys.Clock, project.ConfigFiles }
     fails { jsonrpc.RpcError }
 {
     if pull.until == 0 { pull.until = now_ms() + MAX_HOLD_MS }
+    if std.mem.take(mut pull.paused) is .Some(paused) && paused.told == server.types.solved.told && !server.reports.changed && !server.reports.disk_changed {
+        project.resume_moment(paused.moment)
+    }
     if pull.stage != .Checking {
         // A parked pull goes on for a reason, or because its time is up. Nothing was read then, so what
         // was seen last still counts as current.
@@ -145,6 +199,7 @@ priv fn step_pull(mut pull: WorkspacePull, mut server: Server, input_ready: () -
         pull.reach = 0
         pull.ready_to = 0
         pull.ahead = []
+        pull.unsettled = []
         pull.told = Set.new()
         pull.alone = Set.new()
         pull.remaining = analysis.MAX_SEARCH_BYTES
@@ -158,6 +213,7 @@ priv fn step_pull(mut pull: WorkspacePull, mut server: Server, input_ready: () -
         pull.next += 1
         if advance_file(mut pull, mut server, uri, input_ready)? { return false }
     }
+    if !settle_some(mut pull, mut server, input_ready)? { return false }
     // `textDocument/diagnostic` still answers for a document that is open.
     for report in pull.held.values_view() {
         if !report.met && server.project.documents.index_of_str_opt(report.uri).is_none() {
@@ -231,8 +287,20 @@ priv fn advance_file(mut pull: WorkspacePull, mut server: Server, uri: str, inpu
         step?
         return true
     }
+    if server.types.solved.outer.wanted && !advance_outside(mut server, input_ready) {
+        pull.next -= 1
+        return true
+    }
     let mark = project.mark_inputs()
+    server.types.solved.unfinished = false
+    server.types.solved.outer.patient = true
     let fresh = try check_file(mut pull, mut server, uri, open)
+    server.types.solved.outer.patient = false
+    if server.types.solved.unfinished {
+        project.unmark_inputs(mark)
+        pull.next -= 1
+        return true
+    }
     let seen = project.seen_since(mark)
     tell_report(mut pull, mut server, uri, fresh?, seen)?
     true
@@ -321,13 +389,20 @@ priv fn ready_ahead(mut pull: WorkspacePull, mut server: Server, input_ready: ()
         }
         at += 1
     }
-    pull.ready_to = at
     // Links that were found without this do not count for a file whose inputs are collected.
     let mark = project.mark_inputs()
+    if pull.retries == 0 { analysis.forget_ready(mut server.types.solved) }
+    let done = false
     provide { ModuleThreads } {
-        analysis.ready_modules(mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, paths, true, input_ready)
+        done = analysis.ready_modules(mut pull.warm, mut server.types.solved, mut server.project.maps, server.project.roots, server.project.documents, paths, true, input_ready)
     }
     let _ = project.seen_since(mark)
+    pull.retries += 1
+    if done || pull.retries == MAX_RETRIES {
+        pull.warm = analysis.WarmModules {}
+        pull.ready_to = at
+        pull.retries = 0
+    }
 }
 
 priv enum AheadStep {
@@ -370,7 +445,7 @@ priv fn solve_ahead(mut pull: WorkspacePull, mut server: Server, uri: str, bytes
 }
 
 priv fn finish_ahead(mut pull: WorkspacePull, mut server: Server)
-    needs { std.sys.Random, std.sys.Fs, FileWorkers, project.ConfigFiles }
+    needs { FileWorkers, project.ConfigFiles }
     fails { jsonrpc.RpcError }
 {
     let files = std.mem.take(mut pull.ahead)
@@ -397,11 +472,14 @@ priv fn finish_ahead(mut pull: WorkspacePull, mut server: Server)
         let .Some(checked) = move result else { continue }
         let AheadFile { uri, imports, spent, seen, .. } = move file
         let problems = with_imports((move checked)?, move imports)
-        if problems is .Some(_) { settle_found(mut server, mut problems) }
         pull.remaining -= std.num.min(spent, pull.remaining)
-        tell_report(mut pull, mut server, uri, move problems, move seen)?
-        let _ = pull.told.insert(uri)
+        let _ = pull.told.insert(uri.clone())
         done += 1
+        if problems is .Some(asking) && asking.diagnostics.any({ problem => problem.outside.is_some() }) {
+            pull.unsettled.push(UnsettledFile { uri, problems: asking.clone(), seen })
+            continue
+        }
+        tell_report(mut pull, mut server, uri, move problems, move seen)?
     }
     server.types.solved.inferences += done
     pull.room = if done == count { std.num.min(pull.room * 2, MAX_AHEAD_FILES) } else if done == 0 { std.num.max(pull.room / 2, 1) } else { pull.room }

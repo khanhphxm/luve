@@ -49,52 +49,60 @@ pub fn ready_source(typed: TypedWorkspace, path: str, stat: std.sys.Stat) -> Opt
 
 pub fn forget_ready(mut typed: TypedWorkspace) { typed.ready = [] }
 
+pub struct WarmModules {
+    graph: InputGraph = InputGraph {},
+    work: ImportWork = ImportWork {},
+    next: u64 = 0,
+    moment: Option<project.LinkMoment> = .None,
+    released: u64 = 0,
+}
+
 /// Fills `typed` with what the files at `paths` import, on several threads. This decides nothing: each file looks at
 /// all of it again when it is prepared.
 pub fn ready_modules(
-    mut typed: TypedWorkspace, mut maps: project.SourcemapCache, roots: [str], documents: std.SecureMap<str, project.Document>, paths: [str],
+    mut warm: WarmModules, mut typed: TypedWorkspace, mut maps: project.SourcemapCache, roots: [str], documents: std.SecureMap<str, project.Document>, paths: [str],
     may_stop: bool, stop: () -> bool,
-) needs { std.sys.Random, std.sys.Fs, project.ConfigFiles, ModuleWorkers } {
-    forget_ready(mut typed)
+) -> bool needs { std.sys.Random, std.sys.Fs, project.ConfigFiles, ModuleWorkers } {
     let room = MAX_READY_BYTES
-    if !read_all(mut typed, roots, documents, paths, mut room, may_stop) { return }
+    let unread: Vec<str> = [path.clone() for path in paths if !typed.ready.contains(path)]
+    if !read_all(mut typed, roots, documents, unread, mut room, may_stop) { return false }
     typed.request += 1
     typed.moment = project.link_moment(typed.told)
-    let graph = InputGraph {}
-    for path in paths {
-        if stop() { return }
-        let .Some(source) = typed.ready.get_view(path) else { continue }
-        let sites = typed_sites(source.document)
-        let refused: Vec<project.ModuleFault> = []
-        let _ = link_sites(mut graph, mut typed, mut maps, roots, documents, project.file_uri(path), sites, mut refused)
+    if warm.moment.is_none() || warm.moment != typed.moment || warm.released != typed.released {
+        warm = WarmModules { moment: typed.moment, released: typed.released }
+        for path in paths {
+            let .Some(source) = typed.ready.get_view(path) else { continue }
+            let sites = typed_sites(source.document)
+            let refused: Vec<project.ModuleFault> = []
+            let _ = link_sites(mut warm.graph, mut typed, mut maps, roots, documents, project.file_uri(path), sites, mut refused)
+        }
     }
-    let work = ImportWork {}
-    let next: u64 = 0
-    while next < graph.nodes.len() {
-        let end = graph.nodes.len()
+    for index in warm.graph.nodes.keys_view() { typed.entries[index.to_u64()].touched = typed.request }
+    while warm.next < warm.graph.nodes.len() {
+        let end = warm.graph.nodes.len()
         let wanted: Vec<str> = []
-        for index in graph.nodes.keys_view()[next..end] {
+        for index in warm.graph.nodes.keys_view()[warm.next..end] {
             let entry: view TypedModule = typed.entries[index.to_u64()]
             if entry.stamp.is_none() && !typed.ready.contains(entry.path) { wanted.push(entry.path.clone()) }
         }
         room = MAX_READY_BYTES
-        if !read_all(mut typed, roots, documents, wanted, mut room, may_stop) { return }
-        while next < end {
-            if stop() { return }
-            let part = std.num.min(next + 4, end)
-            follow_some(mut graph, mut typed, mut maps, roots, documents, mut work, mut next, part)
+        if !read_all(mut typed, roots, documents, wanted, mut room, may_stop) { return false }
+        while warm.next < end {
+            let part = std.num.min(warm.next + 4, end)
+            follow_some(mut warm.graph, mut typed, mut maps, roots, documents, mut warm.work, mut warm.next, part)
+            if stop() { return false }
         }
         // The graph has them now. Trees take ten times as much as their text.
         for path in wanted { let _ = typed.ready.remove(path) }
     }
-    settle_profiles(mut graph, mut typed, mut maps, roots, documents)
-    for level in component_levels(graph) {
-        if stop() { return }
+    settle_profiles(mut warm.graph, mut typed, mut maps, roots, documents)
+    for level in component_levels(warm.graph) {
+        if stop() { return false }
         let jobs: Vec<ModuleJob> = []
         for component in level {
             if component.cyclic {
-                solve_members(mut graph, mut typed, maps, roots, documents, component.members)
-            } else if module_job(mut graph, typed, roots, documents, component.members[0]) is .Some(job) {
+                solve_members(mut warm.graph, mut typed, maps, roots, documents, component.members)
+            } else if module_job(mut warm.graph, typed, roots, documents, component.members[0]) is .Some(job) {
                 jobs.push(move job)
             }
         }
@@ -105,16 +113,26 @@ pub fn ready_modules(
         for job in move jobs {
             let result = std.mem.take(mut solved[at])
             at += 1
-            let .Some(public) = move result else { continue }
+            let .Some(public) = move result else {
+                if warm.graph.nodes.index_of_opt(job.index) is .Some(place) {
+                    warm.graph.retained += source_bytes(job.document)
+                    let nodes = warm.graph.nodes.values_view_mut()
+                    nodes[place].source = .Some(job.document)
+                }
+                continue
+            }
             done += 1
             // There is no more room, which a file that needs the module finds out itself.
             let stored = try store_solution(mut typed, job.index, job.stamp.clone(), move public, job.inputs.clone(), 0)
-            if stored is .Err(_) { return }
+            if stored is .Err(_) { return true }
         }
         typed.inferences += done
-        if done != count { return }
+        if done != count {
+            return false
+        }
     }
-    settle_links(mut typed, graph)
+    settle_links(mut typed, warm.graph)
+    true
 }
 
 /// Returns false if a message waits.

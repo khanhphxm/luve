@@ -1,0 +1,83 @@
+namespace editor
+
+priv const STALL_FILES: u64 = 120
+
+priv fn write_asking_project() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/w")?
+    std.sys.write_text("/w/Shared.luau", "return {}")?
+    for i in 0..STALL_FILES {
+        let before = if i == 0 { "Shared" } else { "F${i - 1}" }
+        std.sys.write_text("/w/F$i.luau", "--!strict\nlocal _ = require('./$before')\nlocal shared = require('./Shared')\nprint(shared.x$i)\nreturn {}")?
+    }
+}
+
+priv fn interrupted_pass(has_messages: bool) -> (u64, u64, str)
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, project.ConfigFiles }
+    fails { std.sys.IoError, jsonrpc.RpcError, jsonrpc.Error, std.json.Bad } {
+    let memory = project.new_project_memory()
+    defer std.sync.Shared.release_mutex(move memory)
+    let used = std.sync.Shared.new_mutex(project.DiskUse {})
+    defer std.sync.Shared.release_mutex(move used)
+    write_asking_project()?
+    provide { std.sys.Fs.Counted(used.share()), std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } {
+        let server = server_in(.Running)?
+        server.project.roots = ["/w"]
+        let (shown, out) = (ShownReports {}, std.bytes.Bytes.new())
+        begin_pass(mut server, shown)?
+        let (most, looks): (u64, u64) = (0, 0)
+        loop {
+            let now = project.disk_use(used)
+            most = std.num.max(most, now.opens)
+            looks += now.looks
+            if server.reports.pull.is_none() { break }
+            provide { FileWorkers.Inline } { advance_pull(mut server, mut out, { => has_messages }) }
+            if has_messages {
+                pause_pass(mut server)
+                project.start_timed_epoch()
+            }
+        }
+        show_answer(mut shown, out)?
+        (most, looks, shown_lines(shown))
+    }
+}
+
+test "a pass opens few files in one step and looks at few of them again after a message" {
+    let passes: Vec<(u64, u64, str)> = []
+    for has_messages in [false, true] {
+        provide { std.sys.Random.Fixed, std.sys.MemFs, std.sys.Clock.Test, project.ConfigFiles.Memory } { passes.push(interrupted_pass(has_messages)?) }
+    }
+    let (_, looks, whole) = passes[0]
+    let (most, again, reports) = passes[1]
+    assert reports == whole && reports.split("unknown-property").len() == STALL_FILES + 1
+    assert most <= 2 * MAX_AHEAD_FILES
+    assert again < 2 * looks
+}
+
+test "a step that prepares a search looks at few files, also once all of them were read" {
+    let memory = project.new_project_memory()
+    defer std.sync.Shared.release_mutex(move memory)
+    let used = std.sync.Shared.new_mutex(project.DiskUse {})
+    defer std.sync.Shared.release_mutex(move used)
+    provide { std.sys.Random.Fixed, std.sys.MemFs, project.ConfigFiles.Memory } {
+        write_asking_project()?
+        provide { std.sys.Fs.Counted(used.share()), std.sys.Fs.Known(memory.share()), project.ConfigFiles.Remembered(memory.share()) } {
+            let server = relayed_server("/w")?
+            server.client.pull_diagnostics = true
+            let out = std.bytes.Bytes.new()
+            assert handle_message(std.bytes.of_str(request_for(1, "diagnostic", "file:///w/Module.luau")), mut server, mut out).is_none()
+            let most: u64 = 0
+            for _ in 0..2 {
+                server.ready = ReadySearch {}
+                project.start_epoch()
+                provide { FileWorkers.Inline } {
+                    while prepare_search(mut server) {
+                        let now = project.disk_use(used)
+                        if server.ready.stage is .Reading && server.ready.next != 0 { most = std.num.max(most, now.looks) }
+                    }
+                    most = std.num.max(most, project.disk_use(used).looks)
+                }
+            }
+            assert most > 0 && most <= 3 * READY_FILES_PER_STEP
+        }
+    }
+}
