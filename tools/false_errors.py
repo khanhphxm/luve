@@ -120,7 +120,7 @@ def execute(args, pool, scratch, root, files, entries):
     return runs
 
 
-def analyze(args, scratch, files):
+def analyze(args, scratch, root, files):
     """Each report once, with the modes that have it."""
     found = {}
     for mode in MODES:
@@ -130,6 +130,9 @@ def analyze(args, scratch, files):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f'--!{mode}\n{text}', encoding='utf-8')
         (folder / 'luve.jsonc').write_text('{}')
+        for config in [*root.rglob('.luaurc'), *root.rglob('luve.jsonc')]:
+            if (folder / config.relative_to(root)).parent.is_dir():
+                shutil.copy(config, folder / config.relative_to(root))
         ran = subprocess.run([args.luve, 'analyze', '--offline', '--output-format', 'json', '.'], cwd=folder, capture_output=True, text=True)
         if not ran.stdout.startswith('{'):
             sys.exit(f'luve analyze failed: {ran.stderr or ran.stdout}')
@@ -177,7 +180,10 @@ def evaluate(args, pool, scratch, root, files, entries, places):
         for (name, line), spans in taken.items():
             probed[name][line - 1] = wrapped(probed[name][line - 1], spans)
         runs = execute(args, pool, scratch, root, {name: '\n'.join(lines) for name, lines in probed.items()}, entries)
-        values.update({at: runs.values[at] for at in left if at not in later})
+        for at in left:
+            if at not in later:
+                # If nothing of its line ran, a probe broke the program, and this tells nothing.
+                values[at] = runs.values[at] if runs.values[at] or runs.hits[places[at][0], places[at][1] + 1] else None
         left = later
     return values
 
@@ -187,7 +193,7 @@ def check(args, pool, scratch, root, only):
     entries = [name for name in entries if Path(name).match(args.match)]
     runs = execute(args, pool, scratch, root, files, entries)
     found = []
-    for (place, code, message), modes in analyze(args, scratch, files).items():
+    for (place, code, message), modes in analyze(args, scratch, root, files).items():
         name, line, _, end, _ = place
         ran = line + 1
         # No instruction belongs to the `end` that this is reported at.
