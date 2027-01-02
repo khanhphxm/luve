@@ -8,6 +8,7 @@ priv struct PassedValue {
 priv struct PassedValues {
     values: Vec<PassedValue> = [],
     at: u64 = 0,
+    callback: Option<PassedCallback> = .None,
 }
 
 priv enum FirstUse {
@@ -17,13 +18,18 @@ priv enum FirstUse {
 }
 
 priv fn check_passed_values(mut facts: Inference, document: project.Document, call: syntax.Node) {
-    let file = project.parsed_file(document)
-    let callee = ungrouped(file.tree, syntax.first_child(file.tree, call))
+    let callee = ungrouped(document.tree, syntax.first_child(document.tree, call))
     if callee.kind != .Name { return }
     let .Some(.Bound(function)) = project.target_at(document, callee.first) else { return }
-    if facts.written[function.raw.to_u64()] { return }
-    if facts.types.mode == .Nocheck || !file.tree.errors.is_empty() { return }
+    if facts.written[function.raw.to_u64()] || !(document.resolution.bindings[function.raw.to_u64()].kind is .Local | .Function) { return }
+    if facts.types.mode == .Nocheck || !document.tree.errors.is_empty() { return }
+    let file = project.parsed_file(document)
     let list = syntax.last_child(file.tree, call)
+    if facts.types.bindings[function.raw.to_u64()] is .Value(ty) && signature_of(facts.types.store, ty) is .Some(known) {
+        // To find the body takes longer than all this.
+        if list.child_count.to_u64() >= declared_parameters(facts.types.store, known)
+            && !syntax.children_of(file.tree, list).any({ id => syntax.bare_value(file.tree, file.tree.nodes[id.to_u64()]).kind is .Nil | .Table }) { return }
+    }
     let open = list.child_count > 0 && syntax.last_child(file.tree, list).kind is .Call | .Vararg
     let .Some(body) = local_body(document, function) else { return }
     let .Some(parameters) = syntax.find_child(file.tree, body, .Parameters) else { return }
@@ -101,7 +107,7 @@ priv fn given_field(document: project.Document, table: syntax.Node, name: [u8]) 
 priv fn first_use(facts: Inference, document: project.Document, passed: PassedValues, node: syntax.Node) -> FirstUse {
     let file = project.parsed_file(document)
     let tree = file.tree
-    if !mentions_parameter(document, passed.values[passed.at].parameter, node) {
+    if !mentions_passed(document, passed, node) {
         let leaves = document.tokens[node.first.to_u64()..node.end.to_u64()].any({ token => token.kind == .ReservedReturn })
         return if leaves { .Harmless } else { .Absent }
     }
@@ -124,6 +130,10 @@ priv fn first_use(facts: Inference, document: project.Document, passed: PassedVa
         }
         .Call => {
             let callee = syntax.first_child(tree, node)
+            if passed.callback is .Some(callback) && is_passed(document, passed, callee) {
+                let found = first_use(facts, document, passed, syntax.last_child(tree, node))
+                return if found is .Absent && callback.gives.is_none() { .Fails(node) } else { found }
+            }
             if lacks(document, passed, callee) { return .Fails(callee) }
             let list = syntax.last_child(tree, node)
             if list.child_count > 0 && (project.names_global(document, callee, b"ipairs") || project.names_global(document, callee, b"pairs")) {
@@ -173,21 +183,20 @@ priv fn first_use(facts: Inference, document: project.Document, passed: PassedVa
     }
 }
 
-/// The argument without which a function of this file fails, if nothing else in the call comes first.
 priv fn needed_by_callee(facts: Inference, document: project.Document, passed: PassedValues, call: syntax.Node) -> Option<syntax.Node> {
     let callee = syntax.bare_value(document.tree, syntax.first_child(document.tree, call))
     if callee.kind != .Name { return .None }
     let .Some(.Bound(id)) = project.target_at(document, callee.first) else { return .None }
     if facts.written[id.raw.to_u64()] { return .None }
     let .Value(ty) = facts.types.bindings[id.raw.to_u64()] else { return .None }
-    let needed = facts.types.store.functions[signature_of(facts.types.store, ty)?].needed.always
+    let needed = facts.types.store.functions[signature_of(facts.types.store, ty)?].needed.always.to_u32()
     let list = syntax.last_child(document.tree, call)
     if needed == 0 || needed > list.child_count { return .None }
     let value = syntax.child_at(project.parsed_file(document), list, needed - 1)
     if !lacks(document, passed, value) { return .None }
     for i in 0..needed - 1 {
         let other = syntax.child_at(project.parsed_file(document), list, i)
-        if mentions_parameter(document, passed.values[passed.at].parameter, other) { return .None }
+        if mentions_passed(document, passed, other) { return .None }
     }
     .Some(value)
 }
@@ -237,6 +246,9 @@ priv fn is_passed(document: project.Document, passed: PassedValues, node: syntax
 priv fn lacks(document: project.Document, passed: PassedValues, node: syntax.Node) -> bool {
     let value = syntax.bare_value(document.tree, node)
     if passed.at >= passed.values.len() { return false }
+    if passed.callback is .Some(callback) {
+        return callback.gives is .Some(count) && result_of(document, passed, callback, value) is .Some(i) && i >= count
+    }
     let .Some(table) = passed.values[passed.at].value else { return is_passed(document, passed, value) }
     if is_nil(document, .Some(table)) { return is_passed(document, passed, value) }
     if value.kind != .Member || !is_passed(document, passed, syntax.first_child(document.tree, value)) { return false }
@@ -244,11 +256,18 @@ priv fn lacks(document: project.Document, passed: PassedValues, node: syntax.Nod
     is_nil(document, given_field(document, syntax.bare_value(document.tree, table), name))
 }
 
-priv fn mentions_parameter(document: project.Document, parameter: u32, node: syntax.Node) -> bool {
+priv fn mentions_passed(document: project.Document, passed: PassedValues, node: syntax.Node) -> bool {
+    let parameter = passed.values[passed.at].parameter
     let references = document.resolution.references.view_of()
     for i in std.slice.partition_point(references, { reference => reference.token < node.first })..references.len() {
         if references[i].token >= node.end { return false }
-        if references[i].target is .Bound(id) && document.resolution.bindings[id.raw.to_u64()].token == parameter { return true }
+        let .Bound(id) = references[i].target else { continue }
+        let token = document.resolution.bindings[id.raw.to_u64()].token
+        if token == parameter || passed.callback is .Some(callback) && callback.gives is .Some(count)
+            && callback.results.any({ result => result.token == token && result.index >= count })
+        {
+            return true
+        }
     }
     false
 }
@@ -279,7 +298,7 @@ priv fn is_primitive(facts: Inference, document: project.Document, passed: Passe
             if facts.written[at] { return false }
             for entry in passed.values {
                 if entry.parameter != document.resolution.bindings[at].token { continue }
-                return if entry.value is .Some(given) { is_primitive(facts, document, PassedValues {}, given) } else { true }
+                return if entry.value is .Some(given) { is_primitive(facts, document, PassedValues {}, given) } else { passed.callback.is_none() }
             }
             project.initializer(document, id) is .Some(first) && is_primitive(facts, document, PassedValues {}, first)
         }

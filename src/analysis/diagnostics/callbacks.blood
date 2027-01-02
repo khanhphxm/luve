@@ -1,0 +1,165 @@
+namespace analysis
+
+priv const CALLBACKS: u64 = 4
+
+priv struct PassedCallback {
+    gives: Option<u64>,
+    results: Vec<CallbackResult>,
+}
+
+@derive(Copy)
+priv struct CallbackResult {
+    token: u32,
+    index: u64,
+}
+
+priv fn result_of(document: project.Document, passed: PassedValues, callback: PassedCallback, value: syntax.Node) -> Option<u64> {
+    if value.kind == .Call { return if is_passed(document, passed, syntax.first_child(document.tree, value)) { .Some(0) } else { .None } }
+    if value.kind != .Name { return .None }
+    let .Some(.Bound(id)) = project.target_at(document, value.first) else { return .None }
+    let token = document.resolution.bindings[id.raw.to_u64()].token
+    for result in callback.results {
+        if result.token == token { return .Some(result.index) }
+    }
+    .None
+}
+
+priv fn find_results(facts: Inference, document: project.Document, passed: PassedValues, block: syntax.Node, mut found: Vec<CallbackResult>) {
+    let file = project.parsed_file(document)
+    for id in syntax.children_of(document.tree, block) {
+        let node = document.tree.nodes[id.to_u64()]
+        if node.kind == .Do && syntax.find_child(document.tree, node, .Block) is .Some(inner) { find_results(facts, document, passed, inner, mut found) }
+        if node.kind != .Local { continue }
+        let .Some(names) = syntax.find_child(document.tree, node, .Bindings) else { continue }
+        let .Some(values) = syntax.find_child(document.tree, node, .Values) else { continue }
+        if values.child_count == 0 { continue }
+        let call = syntax.last_child(document.tree, values)
+        if call.kind != .Call || !is_passed(document, passed, syntax.first_child(document.tree, call)) { continue }
+        for i in values.child_count - 1..names.child_count {
+            let name = syntax.child_at(file, names, i).first
+            if name_binding(facts, syntax.first_child(document.tree, syntax.child_at(file, names, i))) is .Some(binding)
+                && !facts.written[binding.raw.to_u64()]
+            {
+                found.push(CallbackResult { token: name, index: (i + 1 - values.child_count).to_u64() })
+            }
+        }
+    }
+}
+
+priv fn note_callback(facts: Inference, document: project.Document, parameter: u32, index: u64, block: syntax.Node, mut needs: BodyNeeds) {
+    if index >= CALLBACKS { return }
+    let passed = PassedValues { values: [PassedValue { parameter, value: .None }], callback: .Some(PassedCallback { gives: .None, results: [] }) }
+    let .Fails(call) = first_use(facts, document, passed, block) else { return }
+    let given = packed_call(facts, document, call)
+    let count: u64 = 0
+    if result_used(document, parameter, block) { count = needed_results(facts, document, mut passed, block) }
+    needs.callbacks |= (count << 4 | given).to_u32() << (index * 8).to_u32()
+}
+
+priv fn needed_results(facts: Inference, document: project.Document, mut passed: PassedValues, block: syntax.Node) -> u64 {
+    let results: Vec<CallbackResult> = []
+    find_results(facts, document, passed, block, mut results)
+    let count: u64 = 1
+    for result in results { count = std.num.max(count, std.num.min(result.index + 1, 15)) }
+    while count > 0 {
+        passed.callback = .Some(PassedCallback { gives: .Some(count - 1), results: results.clone() })
+        if first_use(facts, document, passed, block) is .Fails(_) { break }
+        count -= 1
+    }
+    count
+}
+
+priv fn result_used(document: project.Document, parameter: u32, block: syntax.Node) -> bool {
+    let references = document.resolution.references.view_of()
+    for i in std.slice.partition_point(references, { reference => reference.token < block.first })..references.len() {
+        let token = references[i].token.to_u64()
+        if token >= block.end.to_u64() { return false }
+        if !(references[i].target is .Bound(id)) || document.resolution.bindings[id.raw.to_u64()].token != parameter { continue }
+        let gap: [u8] = project.parsed_file(document).source[document.tokens[token - 1].end.to_u64()..document.tokens[token].start.to_u64()]
+        if !gap.any({ byte => byte == '\n' }) { return true }
+    }
+    false
+}
+
+/// The number of arguments, twice, and 1 more if they are plain values. 1 is added to all of that, as 0 is for a number
+/// that is not known.
+priv fn packed_call(facts: Inference, document: project.Document, call: syntax.Node) -> u64 {
+    let list = syntax.last_child(document.tree, call)
+    let count = list.child_count.to_u64()
+    if count > 6 || count > 0 && syntax.last_child(document.tree, list).kind is .Call | .Vararg { return 0 }
+    let plain = !syntax.children_of(document.tree, list).any({ id => !is_primitive(facts, document, PassedValues {}, document.tree.nodes[id.to_u64()]) })
+    count * 2 + (if plain { 1 } else { 0 }) + 1
+}
+
+priv fn after_first(callbacks: u32) -> u32 { (callbacks & 0xff_ffff) << 8 }
+
+priv fn check_callback(mut facts: Inference, document: project.Document, call: syntax.Node, function: u64, index: u64, value: syntax.Node, ty: TypeId) {
+    if index >= CALLBACKS { return }
+    let packed = (facts.types.store.functions[function].needed.callbacks >> (index * 8).to_u32() & 0xff).to_u64()
+    let least = packed >> 4
+    let passes = packed & 15
+    if packed == 0 { return }
+    let .Some(given) = signature_of(facts.types.store, unaliased(facts.types, ty)) else { return }
+    if !facts.types.store.functions[given].has_body { return }
+    let code: project.ProblemCode = if facts.types.mode == .Strict { .TypeMismatch } else { .CheckedCall }
+    let place = node_span(document, ungrouped(document.tree, value))
+    if passes > 0 {
+        let count = (passes - 1) / 2
+        let own = facts.types.store.functions[given].needed
+        let wanted = (if (passes - 1) % 2 == 1 { own.by_plain } else { own.always }).to_u64()
+        if count < wanted { return type_problem(mut facts, document, place, code, too_few_text(count, wanted), .None) }
+    }
+    if least == 0 || may_not_return(facts, document, value) { return }
+    let returns = facts.types.store.functions[given].returns
+    let what: str = match expected_item(facts.types.store, returns, least - 1) {
+        .Some(item) if facts.types.store.nodes[item.raw.to_u64()] == .Primitive(.Nil) => "nil",
+        .None if facts.types.store.packs.tails[returns.raw.to_u64()] == .Closed => "nothing",
+        _ => return,
+    }
+    let name = syntax.quoted_word(std.text.from_utf8_slice(syntax.name_text(project.parsed_file(document), callee_token(document.tree, syntax.first_child(document.tree, call)) ?? return)) ?? "")
+    let needed = if least == 1 { "a value" } else { "$least values" }
+    type_problem(mut facts, document, place, code, "$name needs $needed from this function, but it returns $what.", .None)
+}
+
+/// Whether the function can end with an endless loop or a call that throws, which its type does not show.
+priv fn may_not_return(facts: Inference, document: project.Document, value: syntax.Node) -> bool {
+    let tree = document.tree
+    let node = ungrouped(tree, value)
+    let body: Option<syntax.Node> = if node.kind == .FunctionExpr { syntax.find_child(tree, node, .FunctionBody) } else if node.kind == .Name
+        && project.target_at(document, node.first) is .Some(.Bound(id)) { local_body(document, id) } else { .None }
+    let block = syntax.find_child(tree, body ?? return false, .Block) ?? return false
+    if block.child_count == 0 { return false }
+    let last = syntax.last_child(tree, block)
+    if last.kind is .While | .Repeat { return true }
+    if last.kind != .CallStatement { return false }
+    let callee = syntax.first_child(tree, syntax.first_child(tree, last))
+    if callee.kind != .Name { return false }
+    let .Some(.Bound(id)) = project.target_at(document, callee.first) else { return false }
+    let .Value(ty) = facts.types.bindings[id.raw.to_u64()] else { return false }
+    let .Some(called) = signature_of(facts.types.store, ty) else { return false }
+    facts.types.store.packs.tails[facts.types.store.functions[called].returns.raw.to_u64()] != .Closed
+}
+
+/// Outside strict mode, the types of a call are not kept. Only a function of this file is looked at then.
+priv fn check_passed_functions(mut facts: Inference, document: project.Document, call: syntax.Node) {
+    let callee = ungrouped(document.tree, syntax.first_child(document.tree, call))
+    if callee.kind != .Name { return }
+    let .Some(.Bound(id)) = project.target_at(document, callee.first) else { return }
+    let .Value(called) = facts.types.bindings[id.raw.to_u64()] else { return }
+    let .Some(function) = signature_of(facts.types.store, called) else { return }
+    if facts.types.store.functions[function].needed.callbacks == 0 || local_function(facts, document, callee).is_none() { return }
+    let list = syntax.last_child(document.tree, call)
+    for i in 0..list.child_count {
+        let value = syntax.child_at(project.parsed_file(document), list, i)
+        let node = ungrouped(document.tree, value)
+        let ty = if node.kind == .FunctionExpr { body_signature(facts, document, node) } else { local_function(facts, document, node) }
+        if ty is .Some(known) { check_callback(mut facts, document, call, function, i.to_u64(), value, known) }
+    }
+}
+
+priv fn local_function(facts: Inference, document: project.Document, node: syntax.Node) -> Option<TypeId> {
+    if node.kind != .Name { return .None }
+    let .Some(.Bound(id)) = project.target_at(document, node.first) else { return .None }
+    let .Value(ty) = facts.types.bindings[id.raw.to_u64()] else { return .None }
+    if facts.written[id.raw.to_u64()] || local_body(document, id).is_none() { .None } else { .Some(ty) }
+}

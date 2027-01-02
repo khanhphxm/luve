@@ -6,8 +6,8 @@ print(d:hello(), d.name, d:getObject())
 print(a.go())
 print(helpers.stored().n)
 print(helpers.default().n, helpers.default(2).n)
-print(helpers.assigned().n) -- false: argument-count
-print(helpers.try(function() -- false: type-mismatch
+print(helpers.assigned().n)
+print(helpers.try(function()
 	print("no result")
 end))
 for _, name in ("red blue green"):split(" ") do
