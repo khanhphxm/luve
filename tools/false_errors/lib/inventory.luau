@@ -66,13 +66,13 @@ function Inventory.add(self: Inventory, item: Item): (boolean, string?)
 		table.insert(self.order, item.id)
 	end
 	record(self, item, item.amount)
-	return true -- false: return-count
+	return true
 end
 
 function Inventory.remove(self: Inventory, id: string, amount: number?): Item?
 	local item = self.items[id]
 	if not item then
-		return -- false: return-count
+		return
 	end
 	local taken = math.min(amount or item.amount, item.amount)
 	item.amount -= taken

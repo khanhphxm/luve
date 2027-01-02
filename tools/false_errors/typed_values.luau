@@ -13,7 +13,7 @@ end
 
 do
 	local function check(x: any): (boolean, string?)
-		if x then return true end -- false: return-count
+		if x then return true end
 		return false, "missing"
 	end
 	print(check(1))
@@ -266,23 +266,23 @@ do
 end
 
 do
-	local function a(x: number): (string?, number?) if x > 0 then return end return "a", 1 end -- false: return-count
+	local function a(x: number): (string?, number?) if x > 0 then return end return "a", 1 end
 	print(a(1))
 end
 
 do
-	local function a(x: number): string? if x > 0 then return end return "a" end -- false: return-count
+	local function a(x: number): string? if x > 0 then return end return "a" end
 	print(a(1))
 end
 
 do
 	type Check = (v: any) -> (boolean, string?)
-	local isNum: Check = function(v) if type(v) == "number" then return true end return false, "no" end -- false: return-count
+	local isNum: Check = function(v) if type(v) == "number" then return true end return false, "no" end
 	print(isNum(1), isNum("a"))
 end
 
 do
-	local function a(x: number): string? if x > 0 then return "a" end end -- false: missing-return
+	local function a(x: number): string? if x > 0 then return "a" end end
 	print(a(0))
 end
 

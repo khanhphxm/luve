@@ -1,6 +1,6 @@
 do
 	local function iter(n: number): () -> number?
-		return coroutine.wrap(function() -- false: type-mismatch
+		return coroutine.wrap(function()
 			for i = 1, n do coroutine.yield(i) end
 		end)
 	end
@@ -88,7 +88,7 @@ do
 end
 
 do
-	local function trim(s: string): string return s:gsub("a", "") end -- false: return-count
+	local function trim(s: string): string return s:gsub("a", "") end
 	print(trim("abc"))
 end
 
@@ -127,7 +127,7 @@ do
 end
 
 do
-	local function it(): () -> number? return coroutine.wrap(function() coroutine.yield(1) end) end -- false: type-mismatch
+	local function it(): () -> number? return coroutine.wrap(function() coroutine.yield(1) end) end
 	print(it()())
 end
 
@@ -145,5 +145,5 @@ end
 do
 	local function run(cb: (any) -> ()) cb(1) end
 	run(function(x) return x end)
-	run(tostring) -- false: type-mismatch
+	run(tostring)
 end
