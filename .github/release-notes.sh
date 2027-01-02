@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# release-notes.sh VERSION: prints the notes of this release, with what changed since the last tag.
 set -eu
 repository=https://github.com/khanhphxm/luve
 files=$repository/releases/download/v$1
@@ -27,6 +26,7 @@ Or see [all the ways]($repository/tree/v$1#install).
 | macOS 15 or newer, Apple silicon | [luve-macos-aarch64.zip]($files/luve-macos-aarch64.zip) |
 | Linux x86-64 | [luve-linux-x86_64.zip]($files/luve-linux-x86_64.zip) |
 | Linux arm64 | [luve-linux-aarch64.zip]($files/luve-linux-aarch64.zip) |
+| Windows 10 or 11, x86-64 | [luve-windows-x86_64.zip]($files/luve-windows-x86_64.zip) |
 
 Linux needs glibc 2.34, which Ubuntu 22.04, Debian 12 and Fedora 35 have. Alpine doesn't work.
 
