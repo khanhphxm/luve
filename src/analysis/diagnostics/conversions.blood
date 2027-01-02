@@ -1,0 +1,140 @@
+namespace analysis
+
+// https://create.roblox.com/docs/luau/type-coercion: a property that expects an enum or a text also takes the name or the
+// number of an item, or a number. It does not mention arguments, but the gear that its authors published passes names there.
+
+/// Whether `value` fits after the host converts it. `.None` if the host does not convert it. Reports what names no item.
+priv fn host_converts(mut facts: Inference, document: project.Document, value: syntax.Node, given: TypeId, expected: TypeId) -> Option<bool> {
+    let host = facts.types.store.host.clone()?
+    let enumeration = expected_enum(facts.types.store, expected, 0)
+    if enumeration.is_none() && !expects_text(facts.types.store, expected) { return .None }
+    let to_host = host_place(facts, document, host, value)?
+    if enumeration.is_none() && to_host != .Property { return .None }
+    let number = primitive_type(mut facts.types.store, .Number)
+    let text = primitive_type(mut facts.types.store, .String)
+    let wider = flow_union(mut facts, document, .Some(expected), .Some(number))?
+    if enumeration.is_some() { wider = flow_union(mut facts, document, .Some(wider), .Some(text))? }
+    if settled_subtype(mut facts, document, given, wider).relation == .No { return .None }
+    let name = enumeration ?? return .Some(true)
+    let shown = ""
+    let hint = ""
+    if value.kind == .String {
+        let item = literal_name(document, value) ?? return .Some(true)
+        // A text with a number in it can be one too.
+        if !syntax.is_identifier(item) || names_item(host, name, item) { return .Some(true) }
+        shown = item.clone()
+        if syntax.likely_name(item, item_names(host, name)) is .Some(known) { hint = syntax.similar_hint(known) }
+    } else if value.kind == .Number {
+        let token = document.tokens[value.first.to_u64()]
+        let number = std.text.from_utf8_slice(document.text.view_of()[token.start.to_u64()..token.end.to_u64()]) ?? return .Some(true)
+        let wanted = std.num.parse_u64(number) ?? return .Some(true)
+        if has_item_value(host, name, wanted) { return .Some(true) }
+        shown = number
+    } else { return .Some(true) }
+    type_problem(mut facts, document, node_span(document, value), .UnknownEngineName, "`Enum.$name` has no item `$shown`.$hint", .None)
+    .Some(false)
+}
+
+priv fn expected_enum(store: TypeStore, ty: TypeId, depth: u64) -> Option<str> {
+    match store.nodes[ty.raw.to_u64()] {
+        .Extern(i) => {
+            let class: view ExternClass = store.classes[i.to_u64()]
+            let known = class.source is .Host(_) && class.name.starts_with("Enum.") && !class.name.ends_with(".Items")
+            if known { .Some(class.name["Enum.".len()..].clone()) } else { .None }
+        }
+        .Optional(inner) => if depth < MAX_TYPE_DEPTH { expected_enum(store, inner, depth + 1) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn expects_text(store: TypeStore, ty: TypeId) -> bool {
+    let node = store.nodes[ty.raw.to_u64()]
+    node == .Primitive(.String) || node is .Optional(inner) && store.nodes[inner.raw.to_u64()] == .Primitive(.String)
+}
+
+priv fn item_names(host: project.Host, name: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let row = project.engine_row(host.enums.rows, name) ?? return names
+    let at = name.len() + 1
+    while at < row.len() {
+        let cell = project.next_cell(row, mut at)
+        if !cell.starts_with("~") { names.push(cell.to_owned()) }
+    }
+    names
+}
+
+priv fn names_item(host: project.Host, name: str, item: str) -> bool {
+    let row = project.engine_row(host.enums.rows, name) ?? return true
+    let cells = "$row|"
+    cells.contains("|$item|") || cells.contains("|~$item|")
+}
+
+priv fn has_item_value(host: project.Host, name: str, value: u64) -> bool {
+    if project.engine_row(host.enums.values, name) is .Some(row) { return "$row|".contains("|$value|") }
+    value < item_names(host, name).len()
+}
+
+@derive(Copy, Eq)
+priv enum HostPlace {
+    Property,
+    Argument,
+}
+
+/// What of the host gets `value`, if anything.
+priv fn host_place(facts: Inference, document: project.Document, host: project.Host, value: syntax.Node) -> Option<HostPlace> {
+    let tree: view syntax.Tree = document.tree
+    let path = syntax.nodes_over(tree, value.first)
+    let at = path.len()
+    while at > 0 {
+        at -= 1
+        let node = tree.nodes[path[at].to_u64()]
+        if node.first > value.first || node.end < value.end || node == value { continue }
+        if node.kind == .Call {
+            let callee = syntax.first_child(tree, node)
+            if value.first < callee.end || !is_host_function(facts.types, document, host, callee) { return .None }
+            return .Some(.Argument)
+        }
+        if node.kind == .Assign {
+            let names = syntax.first_child(tree, node)
+            let values = syntax.last_child(tree, node)
+            for i in 0..std.num.min(names.child_count, values.child_count) {
+                let given = syntax.child_at(project.parsed_file(document), values, i)
+                if given.first > value.first || given.end < value.end { continue }
+                let target = ungrouped(tree, syntax.child_at(project.parsed_file(document), names, i))
+                if target.kind != .Member { return .None }
+                let owner = expression_type(document, facts.types, syntax.first_child(tree, target))?
+                return if host_class(facts.types, host, owner, 0) { .Some(.Property) } else { .None }
+            }
+            return .None
+        }
+        if node.kind is .FunctionExpr | .FunctionBody | .Table | .Unary { return .None }
+    }
+    .None
+}
+
+priv fn is_host_function(types: LocalTypes, document: project.Document, host: project.Host, callee: syntax.Node) -> bool {
+    if !(callee.kind is .Member | .Method) { return false }
+    let owner = syntax.first_child(document.tree, callee)
+    if owner.kind == .Name && project.target_at(document, owner.first) == .Some(.Global) {
+        let name = std.text.from_utf8_slice(syntax.name_text(project.parsed_file(document), owner.first)) ?? return false
+        if project.engine_row(host.datatypes, name).is_some() { return true }
+    }
+    expression_type(document, types, owner) is .Some(ty) && host_class(types, host, ty, 0)
+}
+
+priv fn host_class(types: LocalTypes, host: project.Host, ty: TypeId, depth: u64) -> bool {
+    match types.store.nodes[unaliased(types, ty).raw.to_u64()] {
+        .Optional(inner) => depth < MAX_TYPE_DEPTH && host_class(types, host, inner, depth + 1),
+        .Extern(i) => {
+            let at = i
+            for _ in 0..MAX_TYPE_DEPTH {
+                let class: view ExternClass = types.store.classes[at.to_u64()]
+                if class.source is .Host(_) && (project.engine_row(host.classes, class.name).is_some() || project.engine_row(host.datatypes, class.name).is_some()) { return true }
+                let .Some(above) = class_ancestor(types, at) else { return false }
+                at = above
+            }
+            false
+        }
+        _ => false,
+    }
+}
