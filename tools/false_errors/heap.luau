@@ -112,8 +112,8 @@ local function bfs(grid, sx, sy, tx, ty)
 			end
 		end
 	end
-	return nil -- false: type-mismatch
+	return nil
 end
 local grid = { { 0, 0, 1 }, { 1, 0, 1 }, { 1, 0, 0 } }
-print(bfs(grid, 1, 1, 3, 3) + 0)
+print(bfs(grid, 1, 1, 3, 3) + 0) -- false: optional-value
 print(bfs(grid, 1, 1, 3, 1))

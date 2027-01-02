@@ -37,7 +37,7 @@ function Parser:accept(token)
 		self:advance()
 		return true, value
 	end
-	return false -- false: return-count
+	return false
 end
 
 function Parser:factor()

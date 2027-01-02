@@ -18,7 +18,7 @@ local function risky(n)
 	return n, n * 2
 end
 for i = 0, 3 do
-	local ok, err, extra = pcall(risky, i) -- false: value-count
+	local ok, err, extra = pcall(risky, i)
 	if ok then
 		print("ok", err + extra)
 	elseif type(err) == "table" then
@@ -44,7 +44,7 @@ local function try(fn, ...)
 	if not r[1] then
 		return nil, r[2]
 	end
-	return table.unpack(r, 2, r.n) -- false: return-count
+	return table.unpack(r, 2, r.n)
 end
 print(try(risky, 1))
 local a, b = try(risky, 5)
@@ -53,12 +53,12 @@ local function open(name)
 	if name == "" then
 		return nil, "empty name"
 	end
-	return { name = name, closed = false } -- false: return-count
+	return { name = name, closed = false }
 end
 local f, why = open("")
 print(f, why)
 f, why = open("x")
-print(f.name, f.closed, why) -- false: optional-value
+print(f.name, f.closed, why)
 local g = assert(open("y"))
 print(g.name)
 print(select(2, pcall(function() return assert(open("")) end)))

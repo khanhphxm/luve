@@ -1,0 +1,410 @@
+namespace analysis
+
+priv struct GivenReturn {
+    target: PackId,
+    node: syntax.Node,
+    body: u32,
+    pack: TypePack,
+    last: Option<PackId> = .None,
+}
+
+priv struct ReturnJoin {
+    ranges: Map<u32, (u64, u64)> = [],
+    active: Set<u32> = [],
+    skipped: Set<u32> = [],
+    /// While callbacks wait to be walked, a call of one that no walk has reached says nothing yet.
+    partial: bool = false,
+}
+
+priv fn always_throws(facts: Inference, pack: PackId) -> bool {
+    let fuel: u64 = 64
+    let .Some((source, before)) = traced_end(facts, pack, mut fuel) else { return false }
+    before == 0 && facts.types.store.packs.heads.at(source.raw.to_u64()).is_empty()
+        && facts.types.store.packs.tails[source.raw.to_u64()] is .Variadic(ty)
+        && facts.types.store.nodes[ty.raw.to_u64()] == TypeNode.Primitive(.Unknown)
+}
+
+priv struct ReturnEnd {
+    count: u64 = 0,
+    tail: PackTail = .Closed,
+    waits: bool = false,
+}
+
+priv const MAX_JOIN_DEPTH: u64 = 32
+priv const MAX_SIGNS: u64 = 32
+priv const MAX_CHECKS: u64 = 8
+
+priv fn plain_nil(store: TypeStore, ty: TypeId) -> bool {
+    store.nodes[ty.raw.to_u64()] == TypeNode.Primitive(.Nil)
+}
+
+/// To run when all calls in the bodies are known, and before parameters are grouped.
+priv fn join_returns(mut facts: Inference, document: project.Document, partial: bool) {
+    let join = ReturnJoin { partial }
+    let targets: Vec<PackId> = []
+    let first = facts.solver.joined
+    while first < facts.solver.given.len() {
+        let target = facts.solver.given[first].target
+        let end = first + 1
+        while end < facts.solver.given.len() && facts.solver.given[end].target == target { end += 1 }
+        if !facts.solver.joined_packs.contains(target.raw) {
+            let ends = facts.solver.given[end - 1].last is .Some(pack) && always_throws(facts, pack)
+            join.ranges.insert(target.raw, (first, if ends { end - 1 } else { end }))
+            targets.push(target)
+        }
+        first = end
+    }
+    for target in targets { join_function(mut facts, document, mut join, target, 0) }
+    if !partial { facts.solver.joined = first }
+}
+
+priv fn join_function(mut facts: Inference, document: project.Document, mut join: ReturnJoin, target: PackId, depth: u64) {
+    let .Some((first, end)) = join.ranges.lookup(target.raw) else { return }
+    if depth == MAX_JOIN_DEPTH || !join.active.insert(target.raw) { return }
+    // What this one passes on has to be joined before, or each call in a circle would wait for the next.
+    for i in first..end {
+        let pack = facts.solver.given[i].pack.clone()
+        for item in pack.head {
+            if item_source(facts, item.ty) is .Some((source, _)) { join_source(mut facts, document, mut join, source, depth) }
+        }
+        if pack.tail is .Pending(task) {
+            let source = produced_pack(facts.solver, task)
+            join_source(mut facts, document, mut join, source, depth)
+        }
+    }
+    let finish = return_end(mut facts, document, join, target)
+    if join.partial && finish.waits {
+        let _ = join.skipped.insert(target.raw)
+        return
+    }
+    let head: Vec<PackItem> = Vec.with_capacity(finish.count)
+    for slot in 0..finish.count {
+        let ty = type_or_unavailable(mut facts, joined_slot(mut facts, document, join, target, slot))
+        let teller: u8 = 0
+        for other in slot + 1..std.num.min(finish.count, 8) {
+            if teller == 0 && tells(mut facts, document, join, target, slot, other, other + 1, false) { teller = other.to_u8() }
+        }
+        head.push(PackItem { label: .None, ty, teller })
+    }
+    let pack = TypePack { head, tail: finish.tail }
+    if pending_pack(facts.types.store, target) is .Some(task) {
+        facts.solver.tasks[task.to_u64()].work = .Body(target)
+        if join.partial { facts.walked.hidden.push((target, task)) }
+    }
+    facts.types.store.packs.set(target.raw.to_u64(), pack)
+    let _ = facts.solver.joined_packs.insert(target.raw)
+    let _ = join.active.remove(target.raw)
+    let _ = join.ranges.remove(target.raw)
+}
+
+priv fn join_source(mut facts: Inference, document: project.Document, mut join: ReturnJoin, source: PackId, depth: u64) {
+    if open_function(mut facts, document, join, source, WHOLE_PACK) is .Some((next, _)) && !join.active.contains(next.raw) {
+        join_function(mut facts, document, mut join, next, depth + 1)
+    }
+}
+
+priv fn open_function(mut facts: Inference, document: project.Document, join: ReturnJoin, pack: PackId, slot: u64) -> Option<(PackId, u64)> {
+    let next = Option.Some((pack, slot))
+    let checkpoint = next
+    let span: u64 = 1
+    let left = span
+    while next is .Some((source, at)) {
+        if join.ranges.contains(source.raw) { return next }
+        if facts.solver.return_steps == 0 { return .None }
+        facts.solver.return_steps -= 1
+        next = return_source(facts, document, source, at)
+        if next == checkpoint { return .None }
+        left -= 1
+        if left == 0 {
+            checkpoint = next
+            span *= 2
+            left = span
+        }
+    }
+    .None
+}
+
+priv struct PassedEnd {
+    count: u64,
+    tail: PackTail = .Closed,
+    open: Option<PackId> = .None,
+    waits: bool = false,
+}
+
+priv fn passed_end(facts: Inference, document: project.Document, join: ReturnJoin, pack: PackId, before: u64) -> PassedEnd {
+    let source = pack
+    let count = before
+    let called = false
+    for _ in 0..MAX_RECURSIVE_COPIES {
+        if join.skipped.contains(source.raw) { return PassedEnd { count, waits: true } }
+        if join.ranges.contains(source.raw) { return PassedEnd { count, open: .Some(source) } }
+        let .Pending(task) = facts.types.store.packs.tails[source.raw.to_u64()] else {
+            count += facts.types.store.packs.heads.at(source.raw.to_u64()).len()
+            let tail = facts.types.store.packs.tails[source.raw.to_u64()]
+            if tail is .Variadic(ty) && called && !(facts.types.store.nodes[ty.raw.to_u64()] is .Primitive(_)) {
+                // `...V` of `table.unpack` names a type of its own, which only the arguments of this call decide.
+                return PassedEnd { count: count + 1, tail: .Unavailable }
+            }
+            return PassedEnd { count, tail: if tail is .Generic(_) | .Inferred(_) { .Unavailable } else { tail } }
+        }
+        source = match facts.solver.tasks[task.to_u64()].work {
+            .Forward { source: next, prefix, .. } => {
+                count += facts.solver.prefixes[prefix.to_u64()].len()
+                next
+            }
+            _ => {
+                called = true
+                let .Some((next, _)) = return_source(facts, document, source, WHOLE_PACK) else { return PassedEnd { count: count + 1, waits: true } }
+                next
+            }
+        }
+    }
+    PassedEnd { count, tail: .Unavailable }
+}
+
+priv fn return_end(mut facts: Inference, document: project.Document, join: ReturnJoin, target: PackId) -> ReturnEnd {
+    let most: u64 = 0
+    let waits = false
+    let unknown = false
+    let variadic: Option<Option<TypeId>> = .None
+    let rest: Option<(PackTail, u64)> = .None
+    let rests = true
+    let others: u64 = 0
+    let filled: u64 = 0
+    let seen: Map<u32, u64> = []
+    seen.insert(target.raw, 0)
+    let left: Vec<(PackId, u64)> = [(target, 0)]
+    while left.try_pop() is .Some((pack, before)) {
+        let .Some((first, end)) = join.ranges.lookup(pack.raw) else { continue }
+        for i in first..end {
+            let given: view TypePack = facts.solver.given[i].pack
+            let found = PassedEnd { count: before + given.head.len(), tail: given.tail }
+            let valued = given.head.len()
+            while valued > 0 && plain_nil(facts.types.store, given.head[valued - 1].ty) { valued -= 1 }
+            if given.tail is .Pending(task) {
+                found = passed_end(facts, document, join, produced_pack(facts.solver, task), found.count)
+                valued = found.count - before
+            }
+            most = std.num.max(most, found.count)
+            waits = waits || found.waits
+            if found.open is .Some(source) {
+                if seen.lookup(source.raw) is .Some(known) {
+                    // It would get longer with each call.
+                    unknown = unknown || found.count > known
+                } else {
+                    seen.insert(source.raw, found.count)
+                    left.push((source, found.count))
+                }
+                continue
+            }
+            match found.tail {
+                .Closed => {
+                    others = std.num.max(others, found.count)
+                    filled = std.num.max(filled, before + valued)
+                }
+                .Variadic(ty) | .HiddenAny(ty) => {
+                    let other = available_type(facts.types.store, ty)
+                    variadic = .Some(if variadic is .Some(known) { flow_union(mut facts, document, known, other) } else { other })
+                }
+                .Generic(_) | .Inferred(_) => {
+                    let end = (found.tail, found.count)
+                    rests = rests && (rest ?? end) == end
+                    rest = .Some(end)
+                }
+                .Pending(_) | .Unavailable => unknown = true,
+            }
+        }
+    }
+    if rest is .Some((tail, count)) {
+        let taken = if tail is .Generic(_) { filled } else { others }
+        if rests && !unknown && !waits && variadic.is_none() && taken <= count { return ReturnEnd { count, tail } }
+        unknown = true
+    }
+    if unknown || waits {
+        // Shown, a tail without a type says no more than this.
+        let tail: PackTail = if most == 0 { .Unavailable } else { .HiddenAny(primitive_type(mut facts.types.store, .Any)) }
+        return ReturnEnd { count: most, tail, waits }
+    }
+    let tail: PackTail = if variadic is .Some(known) {
+        if known is .Some(ty) { .Variadic(ty) } else if most == 0 { .Unavailable } else { .HiddenAny(primitive_type(mut facts.types.store, .Any)) }
+    } else { .Closed }
+    ReturnEnd { count: most, tail }
+}
+
+priv fn joined_slot(mut facts: Inference, document: project.Document, join: ReturnJoin, target: PackId, slot: u64) -> Option<TypeId> {
+    let values: Vec<TypeId> = []
+    let empty = false
+    let known = true
+    let seen: Set<(u32, u64)> = []
+    let _ = seen.insert((target.raw, slot))
+    let left: Vec<(PackId, u64)> = [(target, slot)]
+    while left.try_pop() is .Some((pack, at)) {
+        let (first, end) = join.ranges.lookup(pack.raw)?
+        for i in first..end {
+            if facts.solver.return_steps == 0 { return .None }
+            facts.solver.return_steps -= 1
+            let .Some(ty) = given_value(mut facts, i, at) else {
+                known = false
+                continue
+            }
+            if is_any(facts.types.store, ty) { return .Some(ty) }
+            if plain_nil(facts.types.store, ty) {
+                empty = true
+                continue
+            }
+            if item_source(facts, ty) is .Some((source, index)) && open_function(mut facts, document, join, source, index) is .Some((next, place)) {
+                // The types of a caller's arguments would be lost if its values were taken over.
+                if next == target || !join.skipped.contains(next.raw) && !takes_types(facts, join, next) {
+                    if seen.insert((next.raw, place)) { left.push((next, place)) }
+                    continue
+                }
+            }
+            add_returned_value(facts, mut values, ty)
+        }
+    }
+    if !known { return .None }
+    let nothing = primitive_type(mut facts.types.store, .Nil)
+    if values.is_empty() { return if empty { .Some(nothing) } else { .None } }
+    let ty = values[0]
+    for i in 1..values.len() { ty = join_value(mut facts, document, ty, values[i])? }
+    let member = slot == 0 && reads_members(document, facts.solver.given[join.ranges.lookup(target.raw)?.0].body)
+    if values.len() > 1 && (member || tells(mut facts, document, join, target, slot, 0, slot, true)) {
+        return told_value(mut facts, if empty { join_value(mut facts, document, ty, nothing)? } else { ty })
+    }
+    if !empty { return .Some(ty) }
+    if member || tells(mut facts, document, join, target, slot, 0, slot, false) { return late_value(mut facts, .Some(ty)) }
+    join_value(mut facts, document, ty, nothing)
+}
+
+priv fn reads_members(document: project.Document, body: u32) -> bool {
+    let at = document.tree.nodes[body.to_u64()].first.to_u64()
+    if at < 3 { return false }
+    let tokens = document.tokens.view_of()
+    let name = if tokens[at - 1].kind != .ReservedFunction { at - 1 } else if tokens[at - 2].kind == .Assign { at - 3 } else { return false }
+    tokens[name].kind == .Name && syntax.name_text(project.parsed_file(document), name.to_u32()) == b"__index"
+}
+
+/// `ty`, of which another value tells the part that it is. Only what fits no part of it can be wrong.
+priv fn told_value(mut facts: Inference, ty: TypeId) -> Option<TypeId> {
+    if blocked(facts.types.store, ty).is_some() || !facts.parameters_settled && symbolic(facts.types.store, ty) {
+        return .Some(pending_value(mut facts, .Told(ty)))
+    }
+    match facts.types.store.nodes[ty.raw.to_u64()] {
+        .Union(_) => .Some(add_type(mut facts.types.store, .Suppressed(ty))),
+        .Optional(inner) => if facts.types.store.nodes[inner.raw.to_u64()] is .Union(_) {
+            .Some(add_type(mut facts.types.store, .Suppressed(ty)))
+        } else {
+            late_value(mut facts, .Some(inner))
+        },
+        _ => available_type(facts.types.store, ty),
+    }
+}
+
+priv fn add_returned_value(facts: Inference, mut values: Vec<TypeId>, ty: TypeId) {
+    for i in 0..values.len() {
+        if shared_source(facts, values[i], ty) is .Some(source) {
+            values[i] = source
+            return
+        }
+    }
+    values.push(ty)
+}
+
+priv fn shared_source(facts: Inference, a: TypeId, b: TypeId) -> Option<TypeId> {
+    let left = a
+    for _ in 0..MAX_CHECKS {
+        let right = b
+        for _ in 0..MAX_CHECKS {
+            if left == right { return .Some(left) }
+            right = checked_source(facts, right) ?? break
+        }
+        left = checked_source(facts, left)?
+    }
+    .None
+}
+
+priv fn checked_source(facts: Inference, ty: TypeId) -> Option<TypeId> {
+    let .Value { operation, .. } = facts.solver.tasks[blocked(facts.types.store, ty)?.to_u64()].work else { return .None }
+    if operation is .Narrow(source, _) | .Property(source, _) { .Some(source) } else { .None }
+}
+
+priv fn join_value(mut facts: Inference, document: project.Document, a: TypeId, b: TypeId) -> Option<TypeId> {
+    let ty = return_union(mut facts, document, a, b)?
+    if blocked(facts.types.store, ty) is .Some(task) { let _ = facts.solver.return_joins.insert(task) }
+    .Some(ty)
+}
+
+priv fn given_value(mut facts: Inference, entry: u64, slot: u64) -> Option<TypeId> {
+    let pack: view TypePack = facts.solver.given[entry].pack
+    let count = pack.head.len()
+    if slot < count { return available_type(facts.types.store, pack.head[slot].ty) }
+    let tail = pack.tail
+    tail_item(mut facts, tail, slot - count)
+}
+
+priv fn takes_types(facts: Inference, join: ReturnJoin, target: PackId) -> bool {
+    let .Some((first, _)) = join.ranges.lookup(target.raw) else { return true }
+    let .Some(function) = signature_index(facts, facts.solver.given[first].body) else { return true }
+    let signature: view Signature = facts.types.store.functions[function]
+    !signature.inferred.is_empty() || !signature.packs.is_empty() || !signature.generics.is_empty()
+}
+
+@derive(Copy, Eq)
+priv enum ReturnSign {
+    Falsy,
+    Truthy,
+    /// A string or a number, by its token.
+    Literal(u32),
+    Unknown,
+}
+
+/// As `return true` and `return false, message` do for the message. With `kinds`, also each type from the others.
+priv fn tells(
+    mut facts: Inference, document: project.Document, join: ReturnJoin, target: PackId, slot: u64, from: u64, to: u64, kinds: bool,
+) -> bool {
+    let .Some((first, end)) = join.ranges.lookup(target.raw) else { return false }
+    for at in from..to {
+        let seen: Vec<(ReturnSign, Option<TypeNode>)> = []
+        let told = for i in first..end {
+            let sign = return_sign(facts, document, i, at)
+            let value = given_value(mut facts, i, slot)
+            let empty = value is .Some(ty) && plain_nil(facts.types.store, ty)
+            let node: Option<TypeNode> = if kinds || empty { .Some(facts.types.store.nodes[(value ?? unavailable_type(mut facts.types.store)).raw.to_u64()]) } else { .None }
+            if seen.len() == MAX_SIGNS || seen.any({ other => other.1 != node && same_sign(document, other.0, sign) }) { break false }
+            if !seen.contains((sign, node)) { seen.push((sign, node)) }
+        } else { true }
+        if told { return true }
+    }
+    false
+}
+
+priv fn same_sign(document: project.Document, a: ReturnSign, b: ReturnSign) -> bool {
+    if a is .Literal(x) && b is .Literal(y) {
+        let text = document.text.view_of()
+        let first = document.tokens[x.to_u64()]
+        let second = document.tokens[y.to_u64()]
+        return text[first.start.to_u64()..first.end.to_u64()] == text[second.start.to_u64()..second.end.to_u64()]
+    }
+    a == b || a is .Literal(_) && b == .Truthy || a == .Truthy && b is .Literal(_)
+}
+
+priv fn return_sign(facts: Inference, document: project.Document, entry: u64, slot: u64) -> ReturnSign {
+    let GivenReturn { node, pack, .. } = facts.solver.given[entry]
+    if slot >= pack.head.len() { return if pack.tail == .Closed { .Falsy } else { .Unknown } }
+    if node.kind == .Return {
+        let values = syntax.first_child(document.tree, node)
+        if slot < values.child_count.to_u64() {
+            let value = ungrouped(document.tree, syntax.child_at(project.parsed_file(document), values, slot.to_u32()))
+            match value.kind {
+                .Boolean => return if document.tokens[value.first.to_u64()].kind == .ReservedTrue { .Truthy } else { .Falsy },
+                .String | .Number => return .Literal(value.first),
+                _ => {}
+            }
+        }
+    }
+    match facts.types.store.nodes[pack.head[slot].ty.raw.to_u64()] {
+        .Primitive(.Nil) | .BooleanLiteral(false) => .Falsy,
+        .BooleanLiteral(true) | .Primitive(.Number | .String | .Thread | .Buffer) | .StringLiteral(_) | .Table(_) | .Metatable(_) | .Function(_) | .Extern(_) => .Truthy,
+        _ => .Unknown,
+    }
+}

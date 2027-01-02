@@ -5,14 +5,13 @@ namespace analysis
 priv struct BodyReturns {
     body: u32 = std.u32.MAX,
     inline: bool = false,
-    /// The pack to infer, until something decides it. An annotated function never has one.
+    /// The pack to infer. An annotated function never has one.
     target: Option<PackId> = .None,
-    /// The pack that any further `return` has to fit: the annotation, or the first one.
+    first: Option<syntax.Node> = .None,
+    several: bool = false,
+    last_call: Option<(PackId, u32)> = .None,
+    /// The pack that each `return` has to fit, from an annotation or the place of a callback.
     expected: Option<PackId> = .None,
-    /// The pack of the first `return`, while that and each later one still wait for some value.
-    waiting: Option<PackId> = .None,
-    open: bool = false,
-    nils: bool = false,
     /// The value of `...`, if the function takes any.
     varargs: Option<PackTail> = .None,
     /// What the file itself returns, which outlives the walk of any body.
@@ -28,7 +27,6 @@ priv fn begin_returns(mut facts: Inference, document: project.Document, body: u3
         let pack = store.functions[i].returns
         if store.packs.tails[pack.raw.to_u64()] is .Pending(_) {
             returns.target = .Some(pack)
-            returns.open = true
         } else {
             returns.expected = .Some(pack)
         }
@@ -49,94 +47,80 @@ priv fn body_varargs(facts: Inference) -> Option<PackTail> {
     facts.returns.varargs
 }
 
-/// Takes a `Return`. As in Luau, the first one in source order decides what the function returns,
-/// even if its own values are not known. The others limit parameters, and are kept as evidence
-/// while the first one waits, which could be for the function itself.
 priv fn observe_return(mut facts: Inference, document: project.Document, node: syntax.Node) {
     if facts.returns.module is .Waiting | .Nil {
         observe_module_return(mut facts, document, node)
         return
     }
-    let context = facts.expected_returns.lookup(facts.returns.body)
-    let expected_pack = facts.returns.expected
-    // A callback passed as an argument gets result constraints only after the inner lambdas
-    // have been inferred. Only an annotated return supplies context to the expressions inside it.
-    if node.child_count > 0 && expected_pack is .Some(pack) && !(context is .Some(t) && t.origin == .Argument) {
-        expect_list(mut facts, document, syntax.first_child(document.tree, node), pack, 0, .Annotation, .None)
-    }
-    let .Some(target) = facts.returns.target else {
-        observe_later_return(mut facts, document, node)
-        return
-    }
-    facts.returns.target = .None
-    facts.returns.expected = .Some(target)
-    if node.child_count == 0 {
+    if facts.returns.target is .Some(target) {
         // In a function without its `end`, the values may still be to come.
-        if body_closed(document, facts.returns.body) {
-            finish_pack(mut facts, target, TypePack { head: [], tail: .Closed })
+        let pack = TypePack { head: [], tail: if body_closed(document, facts.returns.body) { .Closed } else { .Unavailable } }
+        if node.child_count > 0 {
+            let values = syntax.first_child(document.tree, node)
+            pack = expression_list(mut facts, document, values)
+            if has_broken_value(project.parsed_file(document), values) { pack.tail = .Unavailable }
         }
+        give_return(mut facts, target, node, move pack)
         return
     }
-    let values = syntax.first_child(document.tree, node)
-    let pack = expression_list(mut facts, document, values)
-    if has_broken_value(project.parsed_file(document), values) {
-        pack.tail = .Unavailable
-    }
-    if awaits_value(facts, pack) { facts.returns.waiting = .Some(target) }
-    facts.returns.nils = gives_nil(facts.types.store, pack)
-    finish_pack(mut facts, target, move pack)
-    // A call of the function in its own body must not take the nil for all that it gives.
-    if facts.returns.nils { hide_fresh(mut facts) }
+    observe_declared_return(mut facts, document, node)
 }
 
-priv fn observe_later_return(mut facts: Inference, document: project.Document, node: syntax.Node) {
-    let waiting = facts.returns.waiting
+priv fn give_return(mut facts: Inference, target: PackId, node: syntax.Node, move pack: TypePack) {
+    let body = facts.returns.body
+    let .Some(first) = facts.returns.first else {
+        facts.returns.first = .Some(node)
+        finish_pack(mut facts, target, move pack)
+        // A call of the function in its own body must not take this for all that it gives.
+        hide_fresh(mut facts)
+        return
+    }
+    if !facts.returns.several {
+        facts.returns.several = true
+        let before = hidden_pack(facts, target)
+        facts.solver.given.push(GivenReturn { target, node: first, body, pack: before })
+    }
+    let count = pack.head.len()
+    if count > 1 && !spend_items(mut facts.solver, count - 1) { pack = TypePack { head: [], tail: .Unavailable } }
+    facts.solver.given.push(GivenReturn { target, node, body, pack })
+}
+
+priv fn hidden_pack(facts: Inference, pack: PackId) -> TypePack {
+    let known = facts.types.store.packs.at(pack.raw.to_u64()).to_pack()
+    let .Pending(task) = known.tail else { return known }
+    let .Forward { source, prefix, .. } = facts.solver.tasks[task.to_u64()].work else { return known }
+    let head = facts.solver.prefixes[prefix.to_u64()].clone()
+    let tail = facts.types.store.packs.tails[source.raw.to_u64()]
+    if !(tail is .Pending(_)) {
+        for item in facts.types.store.packs.heads.at(source.raw.to_u64()) { head.push(item) }
+    }
+    TypePack { head, tail }
+}
+
+priv fn observe_declared_return(mut facts: Inference, document: project.Document, node: syntax.Node) {
+    let context = facts.expected_returns.lookup(facts.returns.body)
+    // A callback passed as an argument gets result constraints only after the inner lambdas
+    // have been inferred. Only an annotated return supplies context to the expressions inside it.
+    if node.child_count > 0 && facts.returns.expected is .Some(pack) && !(context is .Some(t) && t.origin == .Argument) {
+        expect_list(mut facts, document, syntax.first_child(document.tree, node), pack, 0, .Annotation, .None)
+    }
     let checked = checks_returns(facts, document)
     if node.child_count == 0 {
         if checked { record_return_check(mut facts, node, TypePack { head: [], tail: .Closed }) }
-        if facts.returns.expected is .Some(expected) && body_closed(document, facts.returns.body)
-            && facts.types.store.packs.tails[expected.raw.to_u64()] is .Inferred(_)
-        {
-            limit_forwarded_results(mut facts, expected, TypePack { head: [], tail: .Closed })
-        }
-        if waiting is .Some(target) {
-            let tail: PackTail = if body_closed(document, facts.returns.body) { .Closed } else { .Unavailable }
-            record_return(mut facts, target, TypePack { head: [], tail })
-        }
         return
     }
     let limits = facts.returns.expected.is_some() && !facts.parameters.variables.is_empty()
-    if !limits && waiting.is_none() && !checked && !facts.returns.open {
+    if !limits && !checked {
         visit_values(mut facts, document, node)
         return
     }
     let values = syntax.first_child(document.tree, node)
     let pack = expression_list(mut facts, document, values)
     if limits && facts.returns.expected is .Some(expected) {
-        if !facts.method_results.is_empty() {
-            if facts.returns.nils {
-                let known = hidden_pack(facts, expected)
-                close_forwarded_results(mut facts, known, mut pack)
-            } else {
-                limit_forwarded_results(mut facts, expected, pack)
-            }
-        }
+        if !facts.method_results.is_empty() { limit_forwarded_results(mut facts, expected, pack) }
+        constrain_return(mut facts, document, values, pack, expected)
     }
-    facts.returns.nils = facts.returns.nils || facts.returns.open && gives_nil(facts.types.store, pack)
-    if facts.returns.expected is .Some(expected) {
-        if facts.returns.nils {
-            facts.solver.nil_returns.push(NilReturn { target: expected, body: facts.returns.body, values, pack: pack.clone() })
-        } else if limits {
-            constrain_return(mut facts, document, values, pack, expected)
-        }
-    }
-    if waiting is .Some(target) {
-        if has_broken_value(project.parsed_file(document), values) { pack.tail = .Unavailable }
-        if checked { record_return_check(mut facts, node, pack.clone()) }
-        record_return(mut facts, target, move pack)
-    } else if checked {
-        record_return_check(mut facts, node, move pack)
-    }
+    if checked { record_return_check(mut facts, node, move pack) }
 }
 
 /// `pack` is what `values`, the `Values` of a `Return`, gives. It has to fit `expected`.
@@ -153,70 +137,44 @@ priv fn constrain_return(mut facts: Inference, document: project.Document, value
     }
     // Neither gives a value that could limit what is still expected.
     if pack.tail is .Closed | .Generic(_) | .Inferred(_) { return }
-    for i in count..known_returns(facts, expected) {
+    for i in count..facts.types.store.packs.heads.at(expected.raw.to_u64()).len() {
         let .Some(ty) = wanted_return(mut facts, expected, i) else { break }
         let actual = tail_item(mut facts, pack.tail, i - count) ?? unavailable_type(mut facts.types.store)
         expect_parameter(mut facts, document, actual, ty)
     }
 }
 
-/// How many types are in the head of a pack that might still wait for its tail.
-priv fn known_returns(facts: Inference, pack: PackId) -> u64 {
-    let known = facts.types.store.packs.at(pack.raw.to_u64())
-    if known.tail is .Pending(task) && facts.solver.tasks[task.to_u64()].work is .Forward { prefix, .. } {
-        return facts.solver.prefixes[prefix.to_u64()].len()
-    }
-    known.head.len()
-}
-
 /// What `pack` expects at `i`, or `.None` past its end. No single value fits a generic pack.
 priv fn wanted_return(mut facts: Inference, pack: PackId, i: u64) -> Option<TypeId> {
     if expected_item(facts.types.store, pack, i) is .Some(ty) { return .Some(ty) }
-    match facts.types.store.packs.tails[pack.raw.to_u64()] {
-        .Closed | .Generic(_) | .Inferred(_) => .None,
-        .Pending(task) => {
-            let .Forward { prefix, .. } = facts.solver.tasks[task.to_u64()].work else {
-                return .Some(unavailable_type(mut facts.types.store))
-            }
-            if i < facts.solver.prefixes[prefix.to_u64()].len() {
-                return .Some(facts.solver.prefixes[prefix.to_u64()][i].ty)
-            }
-            // Not a slot of what it forwards, since a later `return` can replace that.
-            project_type(mut facts, pack, i)
-        }
-        _ => .Some(unavailable_type(mut facts.types.store)),
-    }
+    if facts.types.store.packs.tails[pack.raw.to_u64()] is .Closed | .Generic(_) | .Inferred(_) { return .None }
+    .Some(unavailable_type(mut facts.types.store))
 }
 
 /// Ends what `begin_returns` started. `exit` is that of the function's block.
 priv fn finish_returns(mut facts: Inference, document: project.Document, exit: FlowExit) {
     let returns = facts.returns
-    if exit is .Next | .RepeatExit && returns.expected is .Some(expected)
-        && facts.types.store.packs.tails[expected.raw.to_u64()] is .Inferred(_)
-        && body_closed(document, returns.body)
-    {
-        limit_forwarded_results(mut facts, expected, TypePack { head: [], tail: .Closed })
-    }
+    let node = document.tree.nodes[returns.body.to_u64()]
     if exit == .Next && checks_returns(facts, document) {
-        let site = document.tree.nodes[returns.body.to_u64()]
-        record_return_check(mut facts, site, TypePack { head: [], tail: .Closed })
+        record_return_check(mut facts, node, TypePack { head: [], tail: .Closed })
+    }
+    // What is broken might have been a `return`.
+    if returns.target is .Some(target) && body_closed(document, returns.body) && !has_syntax_error(project.parsed_file(document), node.first, node.end) {
+        let reaches = exit is .Next | .RepeatExit
+        if returns.first.is_some() {
+            if reaches && syntax.find_child(document.tree, node, .Block) is .Some(block) && !never_ends(facts.types, document, block) {
+                give_return(mut facts, target, node, TypePack { head: [], tail: .Closed })
+                if returns.last_call is .Some((pack, end)) && end == block.end { facts.solver.given[facts.solver.given.len() - 1].last = .Some(pack) }
+            }
+        } else if reaches {
+            finish_pack(mut facts, target, TypePack { head: [], tail: .Closed })
+        } else if exit == .Throw {
+            // Nothing constrains the returns of a function that always throws.
+            let anything = primitive_type(mut facts.types.store, .Unknown)
+            finish_pack(mut facts, target, TypePack { head: [], tail: .Variadic(anything) })
+        }
     }
     facts.returns = BodyReturns { module: returns.module }
-    let decided = returns.target.is_none()
-    let .Some(target) = (if decided { returns.waiting } else { returns.target }) else { return }
-    let node = document.tree.nodes[returns.body.to_u64()]
-    // What is broken might have been a `return`.
-    if !body_closed(document, returns.body) || has_syntax_error(project.parsed_file(document), node.first, node.end) {
-        return
-    }
-    let tail: PackTail = match exit {
-        .Next | .RepeatExit => .Closed,
-        // Nothing constrains the returns of a function that always throws.
-        .Throw => .Variadic(primitive_type(mut facts.types.store, .Unknown)),
-        .Return | .Break | .Continue => return,
-    }
-    let pack = TypePack { head: [], tail }
-    if decided { record_return(mut facts, target, move pack) } else { finish_pack(mut facts, target, move pack) }
 }
 
 /// Whether the `FunctionBody` at index `body` has its own `end`, not only that of a statement in it.

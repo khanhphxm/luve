@@ -40,7 +40,7 @@ local root
 for i, k in { 5, 2, 8, 1, 9 } do
 	root = insert(root, k, "v" .. i)
 end
-print(root.key, root.left.key, root.right.right.key) -- false: optional-value, unknown-property
+print(root.key, root.left.key, root.right.right.key) -- false: optional-value
 print(find(root, 8), find(root, 7), depth(root))
 local out = {}
 walk(root, function(k, v)

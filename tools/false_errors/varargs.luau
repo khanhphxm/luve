@@ -72,12 +72,12 @@ local function varret(n)
 	if n == 0 then
 		return
 	elseif n == 1 then
-		return 1 -- false: return-count
+		return 1
 	end
-	return 1, 2 -- false: return-count
+	return 1, 2
 end
-local r1, r2 = varret(2) -- false: value-count
-print(r1 + r2) -- false: invalid-operation
+local r1, r2 = varret(2)
+print(r1 + r2) -- false: optional-value
 print(varret(0))
 print(varret(1))
 
