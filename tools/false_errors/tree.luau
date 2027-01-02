@@ -105,7 +105,7 @@ for _, k in { 4, 2, 6, 1 } do
 	t:insert(k)
 end
 print(t:min(), t.count, table.concat(t:inorder(), ","))
-print(t.root.key, t.root.left.parent == t.root, t.root.left.left.key) -- false: unknown-property
+print(t.root.key, t.root.left.parent == t.root, t.root.left.left.key)
 
 local Trie = {}
 Trie.__index = Trie

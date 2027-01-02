@@ -70,7 +70,7 @@ l:reverse()
 for v in l:each() do
 	print(v)
 end
-print(l.head.value, l.tail.value, l.head.next.value) -- false: unknown-property
+print(l.head.value, l.tail.value, l.head.next.value)
 print(a.value, c.next.value) -- false: unknown-property
 
 local head = nil

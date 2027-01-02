@@ -21,8 +21,8 @@ local function class(name, parent)
 	end
 	function cls.new(...)
 		local obj = setmetatable({}, cls)
-		if obj.init then -- false: unknown-property
-			obj:init(...) -- false: unknown-property
+		if obj.init then
+			obj:init(...)
 		end
 		return obj
 	end
@@ -41,36 +41,36 @@ end
 
 local Shape = class("Shape")
 local nextId = 0
-function Shape:init() -- false: unknown-property
+function Shape:init()
 	nextId += 1
 	self.id = nextId
 end
-function Shape:area() -- false: unknown-property
+function Shape:area()
 	return 0
 end
 
 local Square = class("Square", Shape)
-function Square:init(size) -- false: unknown-property
+function Square:init(size)
 	Square.parent.init(self)
 	self.size = size
 end
-function Square:area() -- false: unknown-property
+function Square:area()
 	return self.size * self.size
 end
 
 local Circle = class("Circle", Shape)
-function Circle:init(r) -- false: unknown-property
+function Circle:init(r)
 	self.parent.init(self)
 	self.r = r
 end
-function Circle:area() -- false: unknown-property
+function Circle:area()
 	return math.floor(math.pi * self.r ^ 2)
 end
 
 local s = Square(3)
 local c = Circle.new(2)
-print(tostring(s), s:area(), s.size, s:is(Shape), s:is(Circle)) -- false: unknown-property
-print(tostring(c), c:area(), c.r) -- false: unknown-property
+print(tostring(s), s:area(), s.size, s:is(Shape), s:is(Circle))
+print(tostring(c), c:area(), c.r)
 for _, shape in { s, c, Shape() } do
-	print(shape.className, shape:area(), shape.id) -- false: unknown-property
+	print(shape.className, shape:area(), shape.id)
 end

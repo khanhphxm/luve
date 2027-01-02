@@ -26,8 +26,8 @@ Dog.super = Animal
 
 function Dog.new(name)
 	local self = setmetatable(Animal.new(name, "woof"), Dog)
-	self.legs = 4 -- false: unknown-property
-	self.tricks = {} -- false: unknown-property
+	self.legs = 4
+	self.tricks = {}
 	return self
 end
 
@@ -47,7 +47,7 @@ Puppy.__index = Puppy
 function Puppy.new(name)
 	local self = Dog.new(name)
 	setmetatable(self, Puppy)
-	self.age = 1 -- false: unknown-property
+	self.age = 1
 	return self
 end
 
@@ -64,7 +64,7 @@ print(d:describe())
 print(Dog.super.speak(d))
 local p = Puppy.new("Bit")
 p:learn("nap")
-print(p:describe(), p:grow(), p:grow()) -- false: type-mismatch
+print(p:describe(), p:grow(), p:grow())
 print(getmetatable(p) == Dog)
 local zoo = { d, p, Animal.new("Cat", "meow") }
 for i, animal in zoo do

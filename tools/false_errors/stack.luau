@@ -36,17 +36,17 @@ end
 
 local s = Stack.new()
 s:push({ name = "a" }):push({ name = "b" })
-print(s:peek().name) -- false: unknown-property
-print(s.top.name) -- false: unknown-property
+print(s:peek().name)
+print(s.top.name)
 local last = s:pop()
-print(last.name) -- false: unknown-property
-s.onPush = function(v) -- false: unknown-property
+print(last.name)
+s.onPush = function(v)
 	print("pushed", v.name)
 end
 s:push({ name = "c" })
 print(s.size, #s.items)
 while s.size > 0 do
 	local item = s:pop()
-	print(item.name) -- false: unknown-property
+	print(item.name)
 end
 print(s:pop())

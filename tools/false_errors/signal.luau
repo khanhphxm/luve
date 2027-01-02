@@ -86,6 +86,6 @@ c2:Disconnect()
 print(sig._head)
 sig:Connect(print)
 sig:Fire("x")
-print(sig._head.connected) -- false: unknown-property
+print(sig._head.connected)
 sig:DisconnectAll()
 sig:Fire("y")

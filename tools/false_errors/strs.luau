@@ -76,7 +76,7 @@ end
 for _, t in tokens do
 	print(t.type, t.value)
 end
-print(tokens[1].value + 1, tokens[3].value:upper()) -- false: optional-value, unknown-property
+print(tokens[1].value + 1, tokens[3].value:upper())
 print(`{s} has {#s} chars, {1 + 1}`)
 print(utf8.char(8364), utf8.len("aé"))
 for p, c in utf8.codes("aé") do

@@ -3,7 +3,7 @@ local Derived = setmetatable({}, Base)
 Derived.__index = Derived
 function Derived.new(name)
 	local self = setmetatable(Base.new(), Derived)
-	self.name = name -- false: unknown-property
+	self.name = name
 	return self
 end
 function Derived:hello()

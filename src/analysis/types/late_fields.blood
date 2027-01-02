@@ -1,0 +1,286 @@
+namespace analysis
+
+priv const MAX_LATE_ROUNDS: u64 = 8
+priv const MAX_NESTED_CALLS: u64 = 4
+
+@derive(Copy)
+priv struct LateWrite {
+    root: VariableId,
+    key: FieldKey,
+    token: u32,
+    value: TypeId,
+    body: u32,
+    stated: bool = false,
+}
+
+@derive(Copy)
+priv struct FieldParent {
+    root: VariableId,
+    key: FieldKey,
+}
+
+/// Writes to parameters. They reach every table that can arrive there, which only shows once all bodies are walked.
+priv struct LateFields {
+    writes: Vec<LateWrite> = [],
+    /// By the variable of a field, where it was read.
+    parents: Map<u32, FieldParent> = [],
+    calls: Vec<LateCall> = [],
+    names: LateNames = LateNames {},
+    parts: FileParts = FileParts {},
+}
+
+/// The names of the fields that some function sets, and whether one sets any field of a parameter.
+priv struct LateNames {
+    ready: bool = false,
+    /// By hash. Two that share one only make a read wait.
+    fixed: Set<u64> = [],
+    computed: bool = false,
+}
+
+/// A call whose result did not have to wait, so that the solver does not have it.
+priv struct LateCall {
+    function: TypeId,
+    given: Vec<TypeId>,
+}
+
+@derive(Copy)
+priv enum LateValue {
+    /// It comes from that same field.
+    Same,
+    Anything,
+    /// A number if the field holds one.
+    Numeric,
+    Known(TypeId),
+}
+
+priv fn late_names(document: project.Document, move parts: FileParts) -> LateNames {
+    let names = LateNames { ready: true }
+    let file = project.parsed_file(document)
+    let FileParts { assigns, bodies, .. } = move parts
+    if bodies.is_empty() || assigns.is_empty() { return names }
+    bodies.sort()
+    let outer: Vec<(u32, u32)> = []
+    for body in bodies { if outer.is_empty() || body.0 >= outer[outer.len() - 1].1 { outer.push(body) } }
+    for node in assigns {
+        let at = std.slice.partition_point(outer, { body => body.1 <= node.first })
+        if at == outer.len() || outer[at].0 > node.first { continue }
+        for child in syntax.children_of(document.tree, syntax.first_child(document.tree, node)) {
+            let target = document.tree.nodes[child.to_u64()]
+            if !(target.kind is .Member | .Index) { continue }
+            let name = syntax.last_child(document.tree, target)
+            if name.kind is .Name | .String && (target.kind == .Member || name.kind == .String) {
+                let _ = names.fixed.insert(name_hash(file, name.first))
+            } else if project.target_at(document, target.first) is .Some(.Bound(id)) && document.resolution.bindings[id.raw.to_u64()].kind is .Parameter | .Receiver {
+                names.computed = true
+            }
+        }
+    }
+    names
+}
+
+/// Whether a function can give the field another kind of value than what it holds now.
+priv fn can_change(mut facts: Inference, document: project.Document, owner: TypeId, token: u32, known: TypeId) -> bool {
+    if !facts.growing || !(facts.types.store.nodes[known.raw.to_u64()] is .Primitive(.Nil | .String | .Number | .Boolean) | .StringLiteral(_) | .BooleanLiteral(_)) {
+        return false
+    }
+    let .Table(table) = facts.types.store.nodes[unaliased(facts.types, owner).raw.to_u64()] else { return false }
+    if !facts.shapes.contains(table) { return false }
+    if !facts.late.names.ready { facts.late.names = late_names(document, std.mem.replace(mut facts.late.parts, FileParts {})) }
+    if facts.late.names.computed { return true }
+    !facts.late.names.fixed.is_empty() && facts.late.names.fixed.contains(name_hash(project.parsed_file(document), token))
+}
+
+@overflow(wrap)
+priv fn name_hash(file: syntax.ParsedFile, token: u32) -> u64 {
+    let hash: u64 = 14695981039346656037
+    for byte in syntax.name_text(file, token) {
+        // A name can also stand in quotes.
+        if byte != '"' && byte != '\'' && byte != '`' { hash = (hash ^ byte.to_u64()) * 1099511628211 }
+    }
+    hash
+}
+
+priv fn late_write(mut facts: Inference, root: VariableId, key: FieldKey, token: u32, value: TypeId, stated: bool) {
+    if !facts.growing { return }
+    facts.late.writes.push(LateWrite { root, key, token, value, body: facts.returns.body, stated })
+}
+
+priv fn late_call(mut facts: Inference, function: TypeId, args: TypePack) {
+    if !facts.growing || !args.head.any({ item => can_hold_parameter(facts.types.store, item.ty) }) { return }
+    facts.late.calls.push(LateCall { function, given: [item.ty for item in args.head] })
+}
+
+priv fn finish_late_writes(mut facts: Inference, document: project.Document, mut work: ShapeGrowth) {
+    read_calls(mut facts, document)
+    for variable in facts.arrivals.wanted.items_view().to_vec() { want_sources(mut facts, variable) }
+    for _ in 0..MAX_LATE_ROUNDS {
+        link_classes(mut facts, document)
+        link_receivers(mut facts, document)
+        resolve_calls(mut facts, document)
+        for i in 0..facts.arrivals.passed.len() {
+            let call = facts.arrivals.passed[i]
+            if facts.arrivals.wanted.contains(call.variable) { link_value(mut facts, document, call.variable, call.value, call.call) }
+        }
+        for i in 0..facts.arrivals.outer_passed.len() {
+            let (value, formal) = facts.arrivals.outer_passed[i]
+            if !outer_writes_to(facts, formal) { continue }
+            let tables: Vec<u32> = []
+            arriving_tables(mut facts, document, value, mut tables)
+            for table in tables { lend(mut facts, table, formal) }
+        }
+        spread_tables(mut facts, document)
+        let wrote = write_arrived(mut facts, document, mut work)
+        if !write_lent(mut facts, document, mut work) && !wrote { return }
+    }
+}
+
+priv fn held_field(mut facts: Inference, document: project.Document, table: u32, key: FieldKey) -> Option<TypeId> {
+    if !index_shape(mut facts, document, table) { return .None }
+    let read = if key is .Name(token) { table_member(mut facts, document, table, type_field_name(facts.types.store, document, token)?) } else { table_index(mut facts, document, table, IndexRead {}) }
+    if read is .Found(value) { .Some(value) } else { .None }
+}
+
+/// Returns whether any table is new to a parameter.
+priv fn write_arrived(mut facts: Inference, document: project.Document, mut work: ShapeGrowth) -> bool {
+    let writes: Vec<(u32, u32)> = []
+    if facts.arrivals.fresh.is_empty() { return false }
+    for (variable, table) in std.mem.take(mut facts.arrivals.fresh) {
+        let .Some(own) = facts.arrivals.writes.get_view(variable) else { continue }
+        for at in own { writes.push((at, table)) }
+    }
+    std.slice.sort_by_key(mut writes, { write => write })
+    // What only builds on the field itself comes after what gives it a value.
+    for last in [false, true] {
+        for (at, table) in writes {
+            let write = facts.late.writes[at.to_u64()]
+            if !facts.shapes.contains(table) {
+                note_outer_write(mut facts, document, table, write.key)
+                continue
+            }
+            if !spend_shape(mut facts, 1) { return false }
+            let given: Vec<TypeId> = []
+            if !given_values(mut facts, document, write.root.raw, table, write.value, mut given, 0) { given = [write.value] }
+            for value in given { write_late(mut facts, document, mut work, write, table, value, last) }
+        }
+    }
+    true
+}
+
+priv fn write_late(
+    mut facts: Inference, document: project.Document, mut work: ShapeGrowth, write: LateWrite, table: u32, given: TypeId, last: bool,
+) {
+    let value = weigh_value(mut facts, document, write, given, MAX_WRITTEN_PARTS)
+    if last != (value is .Same | .Numeric) { return }
+    let ty = match value {
+        .Same => return,
+        .Anything => primitive_type(mut facts.types.store, .Any),
+        .Numeric => {
+            let held = held_field(mut facts, document, table, write.key)
+            if held is .Some(known) && kind_name(facts, known_source(mut facts, document, known)) == .Some("a number") { return }
+            primitive_type(mut facts.types.store, .Any)
+        }
+        .Known(known) => known,
+    }
+    let key = write.key
+    if key is .Index(index) {
+        key = match weigh_value(mut facts, document, write, index, MAX_WRITTEN_PARTS) {
+            .Known(known) => .Index(known),
+            .Numeric => .Index(primitive_type(mut facts.types.store, .Number)),
+            _ => .Index(primitive_type(mut facts.types.store, .Any)),
+        }
+    }
+    let owner = add_type(mut facts.types.store, .Table(table))
+    add_write(mut facts, document, mut work, ShapeWrite { owner, key, token: write.token, value: ty, body: write.body, written: .None, late: true, stated: write.stated })
+}
+
+/// What the calls that bring `table` to the parameter `root` give the one that `value` is. Returns false if it is none, or
+/// if there can be other calls.
+priv fn given_values(
+    mut facts: Inference, document: project.Document, root: u32, table: u32, value: TypeId, mut found: Vec<TypeId>, depth: u64,
+) -> bool {
+    if depth == MAX_NESTED_CALLS || facts.arrivals.open_calls.contains((root, table)) || !spend_shape(mut facts, 1) { return false }
+    if facts.late.parents.lookup(root) is .Some(parent) {
+        for holder in facts.arrivals.holders.get_cloned((root, table)) ?? return false {
+            if !given_values(mut facts, document, parent.root.raw, holder, value, mut found, depth + 1) { return false }
+        }
+        return true
+    }
+    let .Some(variable) = variable_of(facts, value) else { return false }
+    let field = facts.late.parents.lookup(variable)
+    let source = if field is .Some(parent) { parent.root.raw } else { variable }
+    let .Some(place) = facts.arrivals.places.lookup(source) else { return false }
+    let .Some(own) = facts.arrivals.places.lookup(root) else { return false }
+    for call in facts.arrivals.bringers.get_cloned((root, table)) ?? return false {
+        let given = facts.arrivals.calls[call.to_u64()].clone()
+        if own >= given.len() { return false }
+        // Without this argument, it is nil.
+        if place >= given.len() { continue }
+        if field is .Some(parent) {
+            let owners: Vec<u32> = []
+            arriving_tables(mut facts, document, given[place], mut owners)
+            if owners.is_empty() { return false }
+            for owner in owners { found.push(held_field(mut facts, document, owner, parent.key) ?? return false) }
+        } else if variable_of(facts, given[place]).is_none() {
+            if !found.contains(given[place]) { found.push(given[place]) }
+        } else {
+            let .Some(outer) = variable_of(facts, given[own]) else { return false }
+            if !given_values(mut facts, document, outer, table, given[place], mut found, depth + 1) { return false }
+        }
+    }
+    true
+}
+
+/// What a write gives a table, where the parameters of the function around it can be anything.
+priv fn weigh_value(mut facts: Inference, document: project.Document, write: LateWrite, ty: TypeId, limit: u64) -> LateValue {
+    if limit == 0 || !spend_shape(mut facts, 1) { return .Anything }
+    if variable_of(facts, ty) is .Some(variable) {
+        let .Some(parent) = facts.late.parents.lookup(variable) else { return .Anything }
+        return if parent.root == write.root && same_field_key(facts, document, parent.key, write.key) { .Same } else { .Anything }
+    }
+    let source = known_source(mut facts, document, ty)
+    let .Some(task) = blocked(facts.types.store, source) else {
+        return if facts.types.store.nodes[source.raw.to_u64()] is .Named(_) | .Inferred(_) | .Unavailable { .Anything } else { .Known(ty) }
+    }
+    let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { return .Known(ty) }
+    match operation {
+        .Member(from, _) | .Index(from, _) | .Iterator(from, _, _) | .Narrow(from, _) | .Property(from, _) | .Late(from) | .Told(from) | .Copy(from) => {
+            if weigh_value(mut facts, document, write, from, limit - 1) is .Known(_) { .Known(ty) } else { .Anything }
+        }
+        .Binary(.ReservedOr, a, b) | .Join(a, b) => {
+            let first = weigh_value(mut facts, document, write, a, limit / 2)
+            let second = weigh_value(mut facts, document, write, b, limit / 2)
+            if first is .Anything || second is .Anything { return .Anything }
+            if first is .Same { return second }
+            if second is .Same { return first }
+            if first is .Numeric || second is .Numeric { .Numeric } else { .Known(ty) }
+        }
+        .Binary(.ReservedAnd, a, b) => {
+            let first = weigh_value(mut facts, document, write, a, limit / 2)
+            let second = weigh_value(mut facts, document, write, b, limit / 2)
+            if first is .Known(_) && second is .Known(_) { .Known(ty) } else { .Anything }
+        }
+        .Binary(.Dot2, _, _) => .Known(primitive_type(mut facts.types.store, .String)),
+        .Binary(.Equal | .NotEqual | .Less | .LessEqual | .Greater | .GreaterEqual, _, _) | .Unary(.ReservedNot, _) => {
+            .Known(primitive_type(mut facts.types.store, .Boolean))
+        }
+        .Unary(.Hash, _) => .Known(primitive_type(mut facts.types.store, .Number)),
+        .Binary(_, a, b) => {
+            let first = weigh_value(mut facts, document, write, a, limit / 2)
+            let second = weigh_value(mut facts, document, write, b, limit / 2)
+            if first is .Known(_) && second is .Known(_) { return .Known(ty) }
+            if first is .Anything | .Numeric || second is .Anything | .Numeric { .Numeric } else { .Same }
+        }
+        .Unary(_, from) => match weigh_value(mut facts, document, write, from, limit - 1) {
+            .Known(_) => .Known(ty),
+            .Same => .Same,
+            _ => .Numeric,
+        },
+        _ => .Known(ty),
+    }
+}
+
+priv fn same_field_key(facts: Inference, document: project.Document, a: FieldKey, b: FieldKey) -> bool {
+    if a is .Name(left) && b is .Name(right) { type_field_name(facts.types.store, document, left) == type_field_name(facts.types.store, document, right) } else {
+        !(a is .Name(_)) && !(b is .Name(_))
+    }
+}

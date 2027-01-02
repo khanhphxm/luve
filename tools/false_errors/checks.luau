@@ -4,13 +4,13 @@ function job:work()
 	self.busy = true
 end
 if not job.busy then
-	job:work() -- false: unknown-property
-	print(job.count) -- false: unknown-property
+	job:work()
+	print(job.count)
 end
 if job.state == "idle" then
-	print(job.count) -- false: unknown-property
+	print(job.count)
 end
-local count = job.busy and job.count -- false: unknown-property
+local count = job.busy and job.count
 print(count)
 
 local KINDS = table.freeze({ A = true, B = true })
@@ -52,7 +52,7 @@ function Slider:set(value)
 end
 local slider = Slider.new()
 slider:set("x")
-print(slider.value:upper(), slider.target.name) -- false: unknown-property
+print(slider.value:upper(), slider.target.name)
 function Slider:first(word)
 	return word:sub(1, 1)
 end

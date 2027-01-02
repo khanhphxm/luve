@@ -1,0 +1,485 @@
+namespace analysis
+
+priv const MAX_ARRIVING: u64 = 32
+priv const MAX_ARRIVING_TYPES: u64 = 256
+priv const MAX_NESTED_CLASSES: u64 = 4
+
+/// A call whose function is a member of a parameter.
+priv struct OpenCall {
+    owner: TypeId,
+    token: u32,
+    given: Vec<TypeId>,
+}
+
+@derive(Copy)
+priv struct ArrivingValue {
+    variable: u32,
+    value: TypeId,
+    call: u32,
+}
+
+/// Which tables arrive in which parameters. Variables are indexes in `parameters.variables`.
+priv struct Arrivals {
+    /// By the node of its type, and by the table that it became.
+    nodes: Map<u32, u32> = [],
+    contracts: Map<u32, u32> = [],
+    writes: Map<u32, Vec<u32>> = [],
+    parts: Map<u32, Vec<u32>> = [],
+    wanted: Set<u32> = [],
+    /// By parameter, those that it is passed to, and by which call.
+    passes: Map<u32, Vec<(u32, u32)>> = [],
+    /// By parameter, those that calls pass to it, until it is wanted.
+    givers: Map<u32, Vec<(u32, u32)>> = [],
+    passed: Vec<ArrivingValue> = [],
+    /// The arguments of each call that passes something to a parameter.
+    calls: Vec<Vec<TypeId>> = [],
+    /// By parameter, its place in those.
+    places: Map<u32, u64> = [],
+    /// By parameter and table, the calls that bring the table there.
+    bringers: Map<(u32, u32), Vec<u32>> = [],
+    /// By the variable of a field and the table in it, the tables that have that field.
+    holders: Map<(u32, u32), Vec<u32>> = [],
+    /// Methods and the objects that calls outside of what is seen can bring there.
+    open_calls: Set<(u32, u32)> = [],
+    seen: Set<(u32, u32, u32)> = [],
+    open: Vec<OpenCall> = [],
+    targets: Map<u32, Vec<u32>> = [],
+    /// By table, the tables that it looks up names in, and by those the tables that do so.
+    classes: Map<u32, Vec<u32>> = [],
+    objects: Map<u32, Vec<u32>> = [],
+    /// By table, the indexes in `store.metatables` that it has.
+    dressed: Map<u32, Vec<u32>> = [],
+    /// The first of those that this file makes.
+    first_pair: u64 = 0,
+    fresh: Vec<(u32, u32)> = [],
+    /// Objects, with the classes whose methods were looked at for what they give `self`.
+    taught: Set<(u32, u32)> = [],
+    /// A table, and the type of a parameter in another file that it is given to.
+    lent: Set<(u32, u32)> = [],
+    lent_done: u64 = 0,
+    /// A metatable can have a metatable, and that one the first.
+    nested: u64 = 0,
+    outer_passed: Vec<(TypeId, TypeId)> = [],
+}
+
+priv fn begin_arrivals(mut facts: Inference) {
+    let store: view TypeStore = facts.types.store
+    if facts.late.writes.is_empty() && !facts.writes.any({ write => blocked(store, write.owner).is_some() }) { return }
+    for i in 0..facts.parameters.variables.len() {
+        let node = facts.parameters.variables[i].ty
+        facts.arrivals.nodes.insert(node.raw, i.to_u32())
+        if facts.types.store.nodes[node.raw.to_u64()] is .Table(table) { facts.arrivals.contracts.insert(table, i.to_u32()) }
+    }
+    add_maybe_writes(mut facts)
+    std.slice.sort_by_key(mut facts.late.writes, { write => write.token })
+    for i in 0..facts.late.writes.len() {
+        let root = facts.late.writes[i].root.raw
+        facts.arrivals.writes.push_entry(root, i.to_u32())
+        want_variable(mut facts, root)
+    }
+}
+
+/// In `self = given or {}`, a write to `self` can be one to the parameter.
+priv fn add_maybe_writes(mut facts: Inference) {
+    for i in 0..facts.writes.len() {
+        let write = facts.writes[i]
+        if blocked(facts.types.store, write.owner).is_none() { continue }
+        let variables: Vec<u32> = []
+        add_variables(facts, write.owner, mut variables, 0)
+        for root in variables {
+            facts.late.writes.push(LateWrite { root: VariableId { raw: root }, key: write.key, token: write.token, value: write.value, body: write.body })
+        }
+    }
+}
+
+priv fn add_variables(facts: Inference, ty: TypeId, mut found: Vec<u32>, depth: u64) {
+    if depth == MAX_TYPE_DEPTH || found.len() == MAX_ARRIVING { return }
+    if variable_of(facts, ty) is .Some(variable) {
+        if !found.contains(variable) { found.push(variable) }
+        return
+    }
+    match facts.types.store.nodes[ty.raw.to_u64()] {
+        .Metatable(i) => add_variables(facts, facts.types.store.metatables[i.to_u64()].base, mut found, depth + 1),
+        .Pending(task) => {
+            let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { return }
+            match operation {
+                .Join(a, b) | .Binary(.ReservedOr | .ReservedAnd, a, b) => {
+                    add_variables(facts, a, mut found, depth + 1)
+                    add_variables(facts, b, mut found, depth + 1)
+                }
+                .Narrow(input, _) | .Property(input, _) | .Copy(input) | .Late(input) | .Told(input) => add_variables(facts, input, mut found, depth + 1),
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Tables have to be known for `variable`, and so for the parameter that it is a field of.
+priv fn want_variable(mut facts: Inference, variable: u32) {
+    let at = variable
+    while facts.arrivals.wanted.insert(at) {
+        let .Some(parent) = facts.late.parents.lookup(at) else { return }
+        facts.arrivals.parts.push_entry(parent.root.raw, at)
+        at = parent.root.raw
+    }
+}
+
+priv fn variable_of(facts: Inference, ty: TypeId) -> Option<u32> {
+    let at = ty
+    for _ in 0..MAX_TYPE_DEPTH {
+        if facts.arrivals.nodes.lookup(at.raw) is .Some(variable) { return .Some(variable) }
+        match facts.types.store.nodes[at.raw.to_u64()] {
+            .Table(table) => return facts.arrivals.contracts.lookup(table),
+            .Pending(task) => {
+                let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { return .None }
+                at = match operation {
+                    .Narrow(input, _) | .Property(input, _) | .Copy(input) | .Late(input) | .Told(input) => input,
+                    _ => return .None,
+                }
+            }
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// Notes what each call in the file passes to parameters.
+priv fn read_calls(mut facts: Inference, document: project.Document) {
+    // A call of a field of a parameter made a function of what it was given.
+    let called: Map<u32, FieldParent> = []
+    for i in 0..facts.late.parents.len() {
+        let parent = facts.late.parents.values_view()[i]
+        let node = facts.parameters.variables[facts.late.parents.keys_view()[i].to_u64()].ty
+        let .Function(function) = facts.types.store.nodes[node.raw.to_u64()] else { continue }
+        if !facts.called_fields.contains(function) { continue }
+        called.insert(function, parent)
+        let formals = facts.types.store.functions[function.to_u64()].parameters.raw.to_u64()
+        let given: Vec<TypeId> = [item.ty for item in facts.types.store.packs.heads.at(formals)]
+        open_call(mut facts, parent, move given)
+    }
+    let calls = std.mem.take(mut facts.late.calls)
+    while calls.try_pop() is .Some(call) {
+        if signature_of(facts.types.store, call.function) is .Some(function) { read_call(mut facts, called, function, call.given.clone()) }
+    }
+    for place in 0..facts.solver.tasks.len() {
+        let i = ordered_index(facts.walked.tasks, place)
+        let .Invoke { callee, arguments, .. } = facts.solver.tasks[i].work else { continue }
+        let head: view Vec<PackItem> = facts.solver.arguments[arguments.to_u64()].head
+        if !head.any({ item => can_hold_parameter(facts.types.store, item.ty) }) { continue }
+        if signature_of(facts.types.store, callee) is .Some(function) {
+            if !called.contains(function.to_u32()) && !takes_written(facts, function) { continue }
+        } else if facts.arrivals.wanted.is_empty() { continue }
+        let given: Vec<TypeId> = [item.ty for item in head]
+        let source = known_source(mut facts, document, callee)
+        if signature_of(facts.types.store, source) is .Some(function) {
+            read_call(mut facts, called, function, move given)
+        } else if blocked(facts.types.store, source) is .Some(task)
+            && facts.solver.tasks[task.to_u64()].work is .Value { operation: .Member(owner, token), .. }
+        {
+            want_owner(mut facts, owner)
+            facts.arrivals.open.push(OpenCall { owner, token, given })
+        }
+    }
+}
+
+/// Whether the function sets fields of what it gets, as far as its own type shows.
+priv fn takes_written(facts: Inference, function: u64) -> bool {
+    let formals = facts.types.store.functions[function].parameters.raw.to_u64()
+    facts.types.store.packs.heads.at(formals).any({ item => facts.arrivals.nodes.contains(item.ty.raw) || outer_writes_to(facts, item.ty) })
+}
+
+priv fn read_call(mut facts: Inference, called: Map<u32, FieldParent>, function: u64, move given: Vec<TypeId>) {
+    if called.lookup(function.to_u32()) is .Some(parent) { open_call(mut facts, parent, move given) } else { pass_arguments(mut facts, function, given) }
+}
+
+priv fn open_call(mut facts: Inference, parent: FieldParent, move given: Vec<TypeId>) {
+    let .Name(token) = parent.key else { return }
+    let owner = facts.parameters.variables[parent.root.raw.to_u64()].ty
+    want_owner(mut facts, owner)
+    facts.arrivals.open.push(OpenCall { owner, token, given })
+}
+
+priv fn want_owner(mut facts: Inference, owner: TypeId) {
+    let owners: Vec<u32> = []
+    add_variables(facts, owner, mut owners, 0)
+    for variable in owners { want_variable(mut facts, variable) }
+}
+
+/// Finds the functions of calls like `self:add(x)`, once more is known of `self`.
+priv fn resolve_calls(mut facts: Inference, document: project.Document) {
+    let left: Vec<OpenCall> = []
+    let rest = std.mem.take(mut facts.arrivals.open)
+    while rest.try_pop() is .Some(call) {
+        let tables: Vec<u32> = []
+        arriving_tables(mut facts, document, call.owner, mut tables)
+        let found = false
+        if type_field_name(facts.types.store, document, call.token) is .Some(name) {
+            for table in tables {
+                let .Some(value) = found_field(mut facts, document, table, name) else { continue }
+                let .Some(function) = signature_of(facts.types.store, known_source(mut facts, document, value)) else { continue }
+                found = true
+                pass_arguments(mut facts, function, call.given)
+            }
+        }
+        if !found { left.push(move call) }
+    }
+    facts.arrivals.open = move left
+}
+
+priv fn found_field(mut facts: Inference, document: project.Document, table: u32, name: Vec<u8>) -> Option<TypeId> {
+    let places: Vec<u32> = [table]
+    if facts.arrivals.classes.get_view(table) is .Some(known) { for class in known { places.push(class) } }
+    for place in places {
+        if !index_shape(mut facts, document, place) { return .None }
+        if table_member(mut facts, document, place, name) is .Found(value) { return .Some(value) }
+    }
+    .None
+}
+
+priv fn pass_arguments(mut facts: Inference, function: u64, given: [TypeId]) {
+    let formals = facts.types.store.functions[function].parameters.raw.to_u64()
+    let count = std.num.min(given.len(), facts.types.store.packs.heads.at(formals).len())
+    let index = facts.arrivals.calls.len().to_u32()
+    facts.arrivals.calls.push(given.to_vec())
+    for k in 0..count {
+        let formal = facts.types.store.packs.heads.at(formals)[k].ty
+        let value = given[k]
+        let .Some(variable) = facts.arrivals.nodes.lookup(formal.raw) else {
+            facts.arrivals.outer_passed.push((value, formal))
+            continue
+        }
+        facts.arrivals.places.insert(variable, k)
+        facts.arrivals.passed.push(ArrivingValue { variable, value, call: index })
+        if !facts.arrivals.seen.insert((variable, value.raw, index)) { continue }
+        let sources: Vec<u32> = []
+        add_variables(facts, value, mut sources, 0)
+        for source in sources {
+            if source == variable { continue }
+            facts.arrivals.givers.push_entry(variable, (source, index))
+            if facts.arrivals.wanted.contains(variable) { want_sources(mut facts, variable) }
+        }
+    }
+}
+
+/// A parameter that is passed on matters if the one that gets it does.
+priv fn want_sources(mut facts: Inference, variable: u32) {
+    let rest: Vec<u32> = [variable]
+    while rest.try_pop() is .Some(next) {
+        for (source, call) in facts.arrivals.givers.remove(next) ?? [] {
+            facts.arrivals.passes.push_entry(source, (next, call))
+            for table in facts.arrivals.targets.get_cloned(source) ?? [] { bring(mut facts, next, table, call) }
+            let at = source
+            while !facts.arrivals.wanted.contains(at) {
+                rest.push(at)
+                let .Some(parent) = facts.late.parents.lookup(at) else { break }
+                at = parent.root.raw
+            }
+            want_variable(mut facts, source)
+        }
+    }
+}
+
+/// Finds the objects of each class. A class can be one only after the first writes, and get its parent from a later one.
+priv fn link_classes(mut facts: Inference, document: project.Document) {
+    for i in facts.arrivals.first_pair..facts.types.store.metatables.len() {
+        let pair = facts.types.store.metatables[i]
+        let bases: Vec<u32> = []
+        arriving_tables(mut facts, document, pair.base, mut bases)
+        for base in bases {
+            if facts.arrivals.dressed.get_view(base) is .Some(known) && known.contains(i.to_u32()) { continue }
+            facts.arrivals.dressed.push_entry(base, i.to_u32())
+        }
+        let chain = class_chain(mut facts, document, pair.meta)
+        // What another file made can't grow here, so the class has what its objects get.
+        if !bases.any({ base => facts.shapes.contains(base) }) { bases = own_class(facts, chain) }
+        for class in chain {
+            if facts.shapes.contains(class) { continue }
+            for base in bases { lend_methods(mut facts, document, base, class) }
+        }
+        for base in bases {
+            for class in chain {
+                if class == base && bases.len() > 1 { continue }
+                if facts.arrivals.classes.get_view(base) is .Some(known) && known.contains(class) { continue }
+                facts.arrivals.classes.push_entry(base, class)
+                facts.arrivals.objects.push_entry(class, base)
+            }
+        }
+    }
+}
+
+/// The tables that a value with the metatable `meta` looks up names in.
+priv fn class_chain(mut facts: Inference, document: project.Document, meta: TypeId) -> Vec<u32> {
+    let chain: Vec<u32> = []
+    let at = meta
+    for _ in 0..MAX_TYPE_DEPTH {
+        let tables: Vec<u32> = []
+        arriving_tables(mut facts, document, at, mut tables)
+        if tables.len() != 1 || !index_shape(mut facts, document, tables[0]) { return chain }
+        let .Found(value) = table_member(mut facts, document, tables[0], b"__index") else { return chain }
+        let source = known_source(mut facts, document, value)
+        let .Some(class) = class_base(mut facts, document, source) else { return chain }
+        if chain.contains(class) { return chain }
+        chain.push(class)
+        let .Metatable(i) = facts.types.store.nodes[source.raw.to_u64()] else { return chain }
+        at = facts.types.store.metatables[i.to_u64()].meta
+    }
+    chain
+}
+
+/// Does a write that no statement of the file shows.
+priv fn add_write(mut facts: Inference, document: project.Document, mut work: ShapeGrowth, write: ShapeWrite) {
+    let at = facts.writes.len().to_u32()
+    facts.writes.push(write)
+    apply_write(mut facts, document, mut work, at)
+    while work.ready.pop() is .Some(earlier) { apply_write(mut facts, document, mut work, earlier.value) }
+}
+
+priv fn own_class(facts: Inference, chain: [u32]) -> Vec<u32> {
+    if chain.is_empty() || !facts.shapes.contains(chain[0]) { [] } else { [chain[0]] }
+}
+
+/// Each table that code made and that a value of type `ty` can be.
+priv fn arriving_tables(mut facts: Inference, document: project.Document, ty: TypeId, mut found: Vec<u32>) {
+    match facts.types.store.nodes[ty.raw.to_u64()] {
+        .Table(own) if !facts.arrivals.contracts.contains(own) => {
+            if made_table(facts, own) is .Some(table) { note_table(mut found, table) }
+            return
+        }
+        .Primitive(_) | .Function(_) | .Extern(_) | .StringLiteral(_) | .BooleanLiteral(_) | .Unavailable => return,
+        _ => {}
+    }
+    let seen: Set<u32> = []
+    search_tables(mut facts, document, ty, mut found, mut seen)
+}
+
+priv fn search_tables(mut facts: Inference, document: project.Document, ty: TypeId, mut found: Vec<u32>, mut seen: Set<u32>) {
+    if seen.len() == MAX_ARRIVING_TYPES || found.len() == MAX_ARRIVING || !spend_shape(mut facts, 1) || !seen.insert(ty.raw) { return }
+    if variable_of(facts, ty) is .Some(variable) {
+        if facts.arrivals.targets.get_view(variable) is .Some(known) { for table in known { note_table(mut found, table) } }
+        return
+    }
+    if open_table(mut facts, document, ty) is .Some(known) {
+        if made_table(facts, known) is .Some(table) { note_table(mut found, table) }
+        return
+    }
+    let source = known_source(mut facts, document, ty)
+    match facts.types.store.nodes[source.raw.to_u64()] {
+        .Optional(inner) | .Suppressed(inner) | .Late(inner) => search_tables(mut facts, document, inner, mut found, mut seen),
+        .Metatable(i) => {
+            let pair = facts.types.store.metatables[i.to_u64()]
+            let bases: Vec<u32> = []
+            search_tables(mut facts, document, pair.base, mut bases, mut seen)
+            if facts.arrivals.nested < MAX_NESTED_CLASSES && !bases.any({ base => facts.shapes.contains(base) }) {
+                facts.arrivals.nested += 1
+                let chain = class_chain(mut facts, document, pair.meta)
+                facts.arrivals.nested -= 1
+                let own = own_class(facts, chain)
+                if !own.is_empty() { bases = move own }
+            }
+            for base in bases { note_table(mut found, base) }
+        }
+        .Union(join) => {
+            let parts = facts.types.store.joins.at(join.to_u64()).to_vec()
+            for part in parts { search_tables(mut facts, document, part, mut found, mut seen) }
+        }
+        .Pending(task) => {
+            let .Value { operation, .. } = facts.solver.tasks[task.to_u64()].work else { return }
+            match operation {
+                .Join(a, b) | .Binary(.ReservedOr | .ReservedAnd, a, b) => {
+                    search_tables(mut facts, document, a, mut found, mut seen)
+                    search_tables(mut facts, document, b, mut found, mut seen)
+                }
+                .Narrow(input, _) | .Property(input, _) | .Copy(input) | .Late(input) | .Told(input) => {
+                    search_tables(mut facts, document, input, mut found, mut seen)
+                }
+                .Iterator(from, _, 1) | .Index(from, _) => {
+                    let owners: Vec<u32> = []
+                    search_tables(mut facts, document, from, mut owners, mut seen)
+                    for owner in owners {
+                        for field in facts.types.store.tables.at(owner.to_u64()).to_vec() {
+                            search_tables(mut facts, document, field.value, mut found, mut seen)
+                        }
+                    }
+                }
+                _ => if source != ty { search_tables(mut facts, document, source, mut found, mut seen) },
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn class_base(mut facts: Inference, document: project.Document, ty: TypeId) -> Option<u32> {
+    if open_table(mut facts, document, ty) is .Some(table) { return .Some(table) }
+    let .Table(table) = facts.types.store.nodes[direct_base(facts.types.store, ty).raw.to_u64()] else { return .None }
+    .Some(table)
+}
+
+priv fn note_table(mut found: Vec<u32>, table: u32) { if !found.contains(table) { found.push(table) } }
+
+/// A method gets each object of its class, whoever calls it. Without any, it gets the table that it is in.
+priv fn link_receivers(mut facts: Inference, document: project.Document) {
+    if facts.method_owners.is_empty() { return }
+    for i in 0..facts.parameters.variables.len() {
+        let variable = i.to_u32()
+        if facts.parameters.variables[i].field || !facts.arrivals.wanted.contains(variable) { continue }
+        let .Some(owner) = facts.method_owners.lookup(facts.parameters.variables[i].binding.raw) else { continue }
+        let .Some(class) = open_table(mut facts, document, owner) else { continue }
+        let objects: Vec<u32> = facts.arrivals.objects.get_cloned(class) ?? [class]
+        for table in objects {
+            let _ = facts.arrivals.open_calls.insert((variable, table))
+            arrive(mut facts, variable, table)
+        }
+    }
+}
+
+priv fn link_value(mut facts: Inference, document: project.Document, variable: u32, value: TypeId, call: u32) {
+    if variable_of(facts, value).is_some() { return }
+    let tables: Vec<u32> = []
+    arriving_tables(mut facts, document, value, mut tables)
+    for table in tables { bring(mut facts, variable, table, call) }
+}
+
+priv fn link_field(mut facts: Inference, document: project.Document, part: u32, value: TypeId, holder: u32) {
+    if variable_of(facts, value).is_some() { return }
+    let tables: Vec<u32> = []
+    arriving_tables(mut facts, document, value, mut tables)
+    for table in tables {
+        let known = facts.arrivals.holders.get_view((part, table)) is .Some(list) && list.contains(holder)
+        if !known { facts.arrivals.holders.push_entry((part, table), holder) }
+        arrive(mut facts, part, table)
+    }
+}
+
+priv fn bring(mut facts: Inference, variable: u32, table: u32, call: u32) {
+    let known = facts.arrivals.bringers.get_view((variable, table)) is .Some(list) && list.contains(call)
+    if !known { facts.arrivals.bringers.push_entry((variable, table), call) }
+    arrive(mut facts, variable, table)
+}
+
+priv fn arrive(mut facts: Inference, variable: u32, table: u32) {
+    if facts.arrivals.targets.get_view(variable) is .Some(known) && known.contains(table) { return }
+    if !spend_shape(mut facts, 1) { return }
+    facts.arrivals.targets.push_entry(variable, table)
+    facts.arrivals.fresh.push((variable, table))
+}
+
+priv fn spread_tables(mut facts: Inference, document: project.Document) {
+    let next: u64 = 0
+    while next < facts.arrivals.fresh.len() {
+        let (variable, table) = facts.arrivals.fresh[next]
+        next += 1
+        for (other, call) in facts.arrivals.passes.get_cloned(variable) ?? [] { bring(mut facts, other, table, call) }
+    }
+    // What a field holds can change with each round.
+    for variable in facts.arrivals.parts.keys_view().to_vec() {
+        let .Some(tables) = facts.arrivals.targets.get_cloned(variable) else { continue }
+        let .Some(parts) = facts.arrivals.parts.get_cloned(variable) else { continue }
+        for part in parts {
+            let .Some(parent) = facts.late.parents.lookup(part) else { continue }
+            for table in tables {
+                if held_field(mut facts, document, table, parent.key) is .Some(value) { link_field(mut facts, document, part, value, table) }
+            }
+        }
+    }
+}

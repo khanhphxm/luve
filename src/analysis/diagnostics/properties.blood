@@ -59,6 +59,7 @@ priv struct AccessWork {
     open: Set<u32> = [],
     /// Whether the owner is an intersection that the source states. Then a write to it extends no member.
     joined: bool = false,
+    outside: OutsideFields = OutsideFields {},
     /// Whether the user knows how to get what only plugins may use.
     told: bool = false,
     /// What `needs_plugin` found.
@@ -79,6 +80,13 @@ priv fn check_properties(mut facts: Inference, document: project.Document) {
     let budget = facts.budget
     facts.member_left = 262_144
     let work = AccessWork { access: accesses[0], name: [] }
+    for access in accesses {
+        if !access.write || !(access.key is .Name(_)) { continue }
+        let base = opened_context(mut facts, document, meta_base(facts.types, access.owner))
+        let .Table(table) = facts.types.store.nodes[base.raw.to_u64()] else { continue }
+        let source = made_table(facts, table) ?? continue
+        if !facts.shapes.contains(source) { note_outer_write(mut facts, document, source, access.key) }
+    }
     // Writes come first, because one that inference lost makes every read of its table uncertain.
     for write in [true, false] {
         for i in 0..accesses.len() {
@@ -92,6 +100,7 @@ priv fn check_properties(mut facts: Inference, document: project.Document) {
                 let repeated = write && i > 0 && !accesses[i - 1].write && accesses[i - 1].node == access.node
                 check_property(mut facts, document, mut work, repeated)
             } else if access.key is .Index(key) {
+                work.name = []
                 check_index(mut facts, document, mut work, key)
             }
         }
@@ -279,33 +288,34 @@ priv fn intersected_property(
 
 /// Whether something that inference did not follow can have added fields to the table. Only one that the file
 /// makes can get some: a type that is declared, or comes from another module, says all that its values have.
-priv fn unsure_table(facts: Inference, work: AccessWork, table: u32) -> bool {
-    facts.contract_tables.contains(table) || facts.escaped_tables.contains(table) && facts.shapes.contains(table)
-        || work.open.contains(table)
-}
-
-/// Whether a write at `node` extends the table. Like Luau, only the function that made it can.
-priv fn grows_at(facts: Inference, document: project.Document, table: u32, node: syntax.Node) -> bool {
-    let .Some(shape) = facts.shapes.lookup(table) else { return false }
-    if shape.body == std.u32.MAX { return true }
-    let around = document.tree.nodes[shape.body.to_u64()]
-    around.first <= node.first && node.end <= around.end
+priv fn unsure_table(mut facts: Inference, document: project.Document, mut work: AccessWork, table: u32) -> bool {
+    let source = facts.copies.source(table)
+    if facts.contract_tables.contains(source) || facts.types.store.asked.contains(source) || work.open.contains(source)
+        || facts.escaped_tables.contains(table) && facts.shapes.contains(table)
+    {
+        return true
+    }
+    if work.name.is_empty() { return false }
+    gains_elsewhere(mut facts, document, table, work.name, work.access.node.first)
+        || !work.access.write && may_be_added(mut facts, document, mut work.outside, table, work.name)
 }
 
 /// Notes a write that did not extend the table although it can. Returns whether it is one.
 priv fn lost_write(facts: Inference, document: project.Document, mut work: AccessWork, table: u32) -> bool {
-    if !work.access.write || work.joined || !grows_at(facts, document, table, work.access.node) { return false }
-    let _ = work.open.insert(table)
+    if !work.access.write || work.joined || made_table(facts, table).is_none() { return false }
+    let _ = work.open.insert(facts.copies.source(table))
     true
 }
 
 priv fn table_property(mut facts: Inference, document: project.Document, mut work: AccessWork, ty: TypeId, table: u32, mut parts: AccessParts) {
     match declared_access(mut facts, document, table, work.name, work.access.write, true) {
         .Usable => parts.found = true,
+        // A check can copy a table before all of its fields are known.
+        .Denied(_) if made_table(facts, table).is_some() => parts.vague = true,
         .Denied(reason) => parts.denied = .Some(reason),
         .Unknown => parts.vague = true,
         .Absent => {
-            if unsure_table(facts, work, table) || lost_write(facts, document, mut work, table) {
+            if awaits_fields(facts, table) || unsure_table(mut facts, document, mut work, table) || lost_write(facts, document, mut work, table) {
                 parts.vague = true
             } else if !work.access.write && facts.proved_parts.lookup(ty.raw) is .Some(whole)
                 && read_member(mut facts, document, whole, work.name, 0) is .Found(_)
@@ -562,8 +572,16 @@ priv fn object_property(
     let meta = facts.types.store.metatables[index.to_u64()].meta
     let hooks = opened_context(mut facts, document, meta_base(facts.types, meta))
     let unsure = write && meta_field(mut facts, document, meta, b"__newindex") != .Absent
-    if own is .Table(table) && (unsure_table(facts, work, table) || lost_write(facts, document, mut work, table)) { unsure = true }
-    if facts.types.store.nodes[hooks.raw.to_u64()] is .Table(table) && unsure_table(facts, work, table) { unsure = true }
+    let base = opened_context(mut facts, document, meta_base(facts.types, ty))
+    if facts.types.store.nodes[base.raw.to_u64()] is .Table(table) && (unsure_table(mut facts, document, mut work, table) || lost_write(facts, document, mut work, table)) { unsure = true }
+    if facts.types.store.nodes[hooks.raw.to_u64()] is .Table(table) {
+        // Without an index, what the metatable has itself does not matter, but another function may give it one.
+        let indexed = meta_field(mut facts, document, meta, b"__index") != .Absent
+        let name = if indexed { work.name.clone() } else { b"__index".to_vec() }
+        std.mem.swap(mut work.name, mut name)
+        if unsure_table(mut facts, document, mut work, table) { unsure = true }
+        work.name = move name
+    }
     if unsure { parts.vague = true } else { add_gap(mut parts, ty) }
 }
 
@@ -677,8 +695,9 @@ priv fn check_table_index(mut facts: Inference, document: project.Document, mut 
         return
     }
     // Any computed key gives an open table an indexer.
-    if unsure_table(facts, work, table) || grows_at(facts, document, table, node) || write && can_fill(facts.types.store, table) {
-        if write { let _ = work.open.insert(table) }
+    let grows = if write { can_fill(facts.types.store, table) } else { facts.shapes.contains(facts.copies.source(table)) }
+    if grows || unsure_table(mut facts, document, mut work, table) {
+        if write { let _ = work.open.insert(facts.copies.source(table)) }
         return
     }
     if !write && facts.types.store.unstated_tables.contains(table) && !misses_every_name(mut facts, document, table, given) { return }

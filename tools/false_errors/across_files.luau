@@ -2,7 +2,7 @@ local Derived = require("./lib/derived")
 local a = require("./lib/cycle_a")
 local helpers = require("./lib/helpers")
 local d = Derived.new("x")
-print(d:hello(), d.name, d:getObject()) -- false: unknown-property
+print(d:hello(), d.name, d:getObject())
 print(a.go())
 print(helpers.stored().n)
 print(helpers.default().n, helpers.default(2).n)

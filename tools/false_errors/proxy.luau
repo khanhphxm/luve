@@ -10,7 +10,7 @@ local function readonly(t)
 	})
 end
 local days = readonly({ "mon", "tue", first = "mon" })
-print(days[1], days.first, #days, days.nope) -- false: unknown-property
+print(days[1], days.first, #days, days.nope)
 print(pcall(function()
 	days.x = 1
 end))

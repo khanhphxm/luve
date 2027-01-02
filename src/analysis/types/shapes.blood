@@ -15,6 +15,9 @@ priv struct ShapeWrite {
     value: TypeId,
     body: u32,
     written: Option<WrittenValue>,
+    /// From a function other than the one that made the table, so it can come before any read.
+    late: bool = false,
+    stated: bool = false,
 }
 
 /// What a write to a field has to fit. `indexer` is the key of the indexer that supplied `ty`,
@@ -30,20 +33,15 @@ priv struct FieldContract {
 priv fn new_shape(mut facts: Inference, move fields: Vec<TypeField>) -> TypeId {
     let index = facts.types.store.tables.len().to_u32()
     facts.types.store.tables.push(fields)
-    let _ = facts.types.store.unstated_tables.insert(index)
-    // Strict diagnostics ask who made a table even if nothing in the file writes to one.
-    if facts.growing || facts.types.mode == .Strict { facts.shapes.insert(index, OpenShape { body: facts.returns.body }) }
+    facts.types.store.unstated_tables.insert(index)
+    facts.shapes.insert(index, OpenShape { body: facts.returns.body })
     add_type(mut facts.types.store, .Table(index))
-}
-
-priv fn can_extend(facts: Inference, document: project.Document, table: u32, body: u32) -> bool {
-    let .Some(shape) = facts.shapes.lookup(table) else { return false }
-    shape.body == std.u32.MAX || inside(document, shape.body, body)
 }
 
 priv fn spend_shape(mut facts: Inference, count: u64) -> bool {
     if count > facts.shape_left {
         facts.types.exhausted = true
+        facts.shape_left = 0
         return false
     }
     facts.shape_left -= count
@@ -87,8 +85,7 @@ priv fn flow_field_write(mut facts: Inference, document: project.Document, targe
         expect_expression(mut facts, document, rhs.expression, contract.ty, .Annotation, .None)
     }
     let source = written
-    if source is .Some(rhs) && meta_base(facts.types, ty) == ty {
-        // An object of a class is no such table.
+    if source is .Some(rhs) && !is_stated(facts, document, target) {
         let own = rhs
         own.guessed = .Some(if target.kind == .Index && name.kind != .String { target } else { name })
         source = .Some(own)
@@ -115,7 +112,9 @@ priv fn assign_field(
     if waiting != owner && blocked(facts.types.store, waiting).is_some() { owner = waiting }
     need_value(mut facts, owner)
     let actual = value ?? unavailable_type(mut facts.types.store)
+    let stated = written is .Some(given) && ungrouped(document.tree, given.expression).kind == .Cast
     if record_owner(facts, owner) is .Some(root) {
+        late_write(mut facts, root, key, token, actual, stated)
         let field = require_field(mut facts, document, root, key, .Some(actual))
         if field is .Some(ty) && key is .Name(_) && document.tokens[token.to_u64()].kind == .Name {
             record_member(mut facts.types, token, ty)
@@ -129,10 +128,15 @@ priv fn assign_field(
                 let _ = facts.shapes.modify(index, { shape => shape.indexed = true })
             }
         }
-        facts.writes.push(ShapeWrite { owner, key, token, value: actual, body: facts.returns.body, written })
+        // Without a table of its own in this file, an object leaves its fields to its class.
+        let place = if blocked(facts.types.store, owner).is_some() { receiver } else { owner }
+        facts.writes.push(ShapeWrite { owner: place, key, token, value: actual, body: facts.returns.body, written, stated })
         return
     }
     let .Some(contract) = field_contract(mut facts, document, owner, key) else {
+        if facts.types.store.nodes[owner.raw.to_u64()] is .Table(table) && made_table(facts, table).is_some() {
+            facts.writes.push(ShapeWrite { owner: receiver, key, token, value: actual, body: facts.returns.body, written: .None })
+        }
         if written is .Some(source) && object_contract(mut facts, document, owner, key) is .Some(own) {
             require_field_value(mut facts, document, source, key, actual, own)
         }
@@ -155,20 +159,25 @@ priv fn object_contract(mut facts: Inference, document: project.Document, owner:
     match facts.types.store.nodes[open.raw.to_u64()] {
         .Metatable(_) => {
             let base = meta_base(facts.types, open)
-            let found = field_contract(mut facts, document, base, key)?
-            // An object of a class has the fields that its class gives it.
-            .Some(FieldContract { ty: found.ty, indexer: found.indexer })
+            field_contract(mut facts, document, base, key)
         }
         .Intersection(join) => {
             for i in 0..facts.types.store.joins.at(join.to_u64()).len() {
                 let member = facts.types.store.joins.at(join.to_u64())[i]
                 let found = field_contract(mut facts, document, member, key) ?? object_contract(mut facts, document, member, key, depth + 1) ?? continue
-                return .Some(FieldContract { ty: found.ty, indexer: found.indexer })
+                return .Some(found)
             }
             .None
         }
         _ => .None,
     }
+}
+
+/// Whether the source gives the type of what `target` is read from, even if as `typeof` of a table that code made.
+priv fn is_stated(facts: Inference, document: project.Document, target: syntax.Node) -> bool {
+    let at = target
+    while at.kind is .Member | .Index { at = ungrouped(document.tree, syntax.first_child(document.tree, at)) }
+    at.kind == .Cast || at.kind == .Name && project.target_at(document, at.first) is .Some(.Bound(id)) && facts.annotated[id.raw.to_u64()]
 }
 
 priv fn require_field_value(
@@ -207,7 +216,8 @@ priv fn field_contract(mut facts: Inference, document: project.Document, owner: 
     let .Table(index) = facts.types.store.nodes[open.raw.to_u64()] else { return .None }
     let fields = facts.types.store.tables.at(index.to_u64())
     let indexer: Option<FieldContract> = .None
-    let guessed = facts.shapes.contains(index)
+    let guessed = made_table(facts, index) is .Some(source) && !(key is .Name(token) && !facts.stated_fields.is_empty()
+        && type_field_name(facts.types.store, document, token) is .Some(name) && facts.stated_fields.contains((source, name)))
     for field in fields {
         if !spend_shape(mut facts, 1) { return .None }
         if field.access == .Read { continue }
@@ -230,7 +240,7 @@ priv fn visible_field(facts: Inference, table: u64, field: TypeField) -> bool {
 
 priv fn close_shapes(mut facts: Inference, document: project.Document) {
     facts.growing = false
-    if facts.writes.is_empty() && facts.index_reads.is_empty() { return }
+    if facts.writes.is_empty() && facts.index_reads.is_empty() && facts.late.writes.is_empty() && facts.types.store.metatables.is_empty() { return }
     finish_writes(mut facts, document)
     facts.members.joined = []
     // These were copied before the last fields were added.
@@ -269,7 +279,8 @@ priv fn first_type(facts: Inference, document: project.Document, write: ShapeWri
 
 priv fn guessed_contract(mut facts: Inference, document: project.Document, table: u32, write: ShapeWrite) -> Option<FieldContract> {
     let found = shape_contract(mut facts, document, table, write)?
-    .Some(FieldContract { ty: found.ty, indexer: found.indexer, guessed: !is_prototype(mut facts, document, table) })
+    let guessed = !(field_name(document, write.token) is .Some(name) && facts.stated_fields.contains((table, name)))
+    .Some(FieldContract { ty: found.ty, indexer: found.indexer, guessed })
 }
 
 /// `field_contract` for an open table, which can have too many fields to search for each write.
