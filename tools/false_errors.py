@@ -35,9 +35,8 @@ LIMIT = 10
 FACTS = {'table-operations', 'unreachable-code', 'mismatched-arg-count', 'incorrect-standard-library-use', 'format-string',
          'uninitialized-local', 'misleading-and-or', 'ifs-same-cond'}
 MARK = re.compile(r'[ \t]*-- false: ([\w-]+\*?(?:, [\w-]+\*?)*)$', re.M)
-# One line before the program, which has the mode comment there when luve checks it, so that the lines agree. Coverage
-# counts a line that failed inside of pcall like any other. So this tells of each error the lines that it went through,
-# and the line of the pcall, as luve is right to complain there about `pcall(f, nil)`.
+# In one line, so that luve and the run count lines alike. Coverage also counts a line that failed inside of pcall, so this
+# tells which lines each error went through.
 HEADER = (
     'local pcall, xpcall, coroutine, __value = (function() local xpcall, coroutine, info, print, type = xpcall, coroutine, debug.info, print, type '
     'local guard, handled, told = nil, nil, {} '
