@@ -1,0 +1,536 @@
+namespace analysis
+
+@derive(Copy)
+priv struct FieldPath {
+    owner: u32,
+    token: u32,
+    alike: u32,
+    beside: u32,
+}
+
+@derive(Copy)
+priv struct FieldTarget {
+    node: syntax.Node,
+    present: bool,
+}
+
+priv struct FieldPaths {
+    list: Vec<FieldPath> = [],
+    hashes: Map<u64, u32> = [],
+    fields: Map<u32, u32> = [],
+    reads: Option<Map<u64, u32>> = .None,
+    /// No token after this one in the function being walked reads a field that has a slot.
+    until: u32 = 0,
+    targets: Option<Vec<FieldTarget>> = .None,
+}
+
+@derive(Copy)
+priv struct HeldValue {
+    owner: TypeId,
+    token: u32,
+    value: TypeId,
+    stale: bool,
+    cleared: bool = false,
+}
+
+priv fn first_field(document: project.Document) -> u32 { document.resolution.bindings.len().to_u32() }
+
+priv fn field_hash(document: project.Document, token: u32) -> Option<u64> {
+    if document.tokens[token.to_u64()].kind == .Name {
+        return .Some(std.hash.xxh64(syntax.name_text(project.parsed_file(document), token), 0))
+    }
+    .Some(std.hash.xxh64(field_name(document, token)?, 0))
+}
+
+priv fn constant_key(document: project.Document, node: syntax.Node) -> Option<u32> {
+    let key = syntax.last_child(document.tree, node)
+    if key.kind == (if node.kind == .Index { syntax.NodeKind.String } else { syntax.NodeKind.Name }) { .Some(key.first) } else { .None }
+}
+
+priv fn field_of(paths: FieldPaths, document: project.Document, owner: u32, hash: u64) -> Option<u32> {
+    let at = paths.hashes.lookup(hash) ?? std.u32.MAX
+    while at != std.u32.MAX {
+        let path = paths.list[(at - first_field(document)).to_u64()]
+        if path.owner == owner { return .Some(at) }
+        at = path.alike
+    }
+    .None
+}
+
+priv fn path_key(document: project.Document, node: syntax.Node) -> Option<u64> {
+    let value = syntax.bare_value(document.tree, node)
+    if value.kind == .Name { return .Some(syntax.bound_target(project.target_at(document, value.first)?)?.raw.to_u64()) }
+    if !(value.kind is .Member | .Method | .Index) { return .None }
+    let token = constant_key(document, value)?
+    .Some(joined_key(path_key(document, syntax.first_child(document.tree, value))?, field_hash(document, token)?))
+}
+
+@overflow(wrap)
+priv fn joined_key(owner: u64, name: u64) -> u64 { (owner ^ (owner >> 29)) * 0x9E37_79B9_7F4A_7C15 + name }
+
+priv fn last_reads(document: project.Document) -> Map<u64, u32> {
+    let found: Map<u64, u32> = []
+    let tokens = document.tokens.view_of()
+    let writes = first_writes(document)
+    for reference in document.resolution.references {
+        let .Bound(id) = reference.target else { continue }
+        if reference.token < writes[id.raw.to_u64()] { continue }
+        let key = id.raw.to_u64()
+        let at = reference.token.to_u64() + 1
+        while at + 2 < tokens.len() {
+            let kind = tokens[at].kind
+            if !(kind is .Dot | .Colon && tokens[at + 1].kind == .Name || kind == .LBracket && tokens[at + 1].kind is .QuotedString | .RawString) { break }
+            let .Some(name) = field_hash(document, (at + 1).to_u32()) else { break }
+            key = joined_key(key, name)
+            at += if kind == .LBracket { 3 } else { 2 }
+            if at < tokens.len() && tokens[at].kind != .Assign { found.insert(key, reference.token) }
+        }
+    }
+    found
+}
+
+priv fn first_writes(document: project.Document) -> Vec<u32> {
+    let found = Vec.filled(document.resolution.bindings.len(), std.u32.MAX)
+    let tokens = document.tokens.view_of()
+    for reference in document.resolution.references {
+        let .Bound(id) = reference.target else { continue }
+        let binding = id.raw.to_u64()
+        if found[binding] != std.u32.MAX { continue }
+        let first = reference.token.to_u64()
+        let at = first + 1
+        while at + 2 < tokens.len() && tokens[at].kind is .Dot | .LBracket { at += if tokens[at].kind == .Dot { 2 } else { 3 } }
+        if at == first + 1 || at >= tokens.len() { continue }
+        let defines = first > 0 && tokens[first - 1].kind == .ReservedFunction && document.resolution.bindings[binding].scope.raw != 0
+        if defines || tokens[at].kind is .Assign | .Comma { found[binding] = reference.token }
+    }
+    found
+}
+
+priv fn field_slot(paths: FieldPaths, document: project.Document, node: syntax.Node) -> Option<u32> {
+    let value = syntax.bare_value(document.tree, node)
+    if value.kind == .Name { return .Some(syntax.bound_target(project.target_at(document, value.first)?)?.raw) }
+    if !(value.kind is .Member | .Method | .Index) { return .None }
+    let token = constant_key(document, value)?
+    let owner = field_slot(paths, document, syntax.first_child(document.tree, value))?
+    if !paths.fields.contains(owner) { return .None }
+    field_of(paths, document, owner, field_hash(document, token)?)
+}
+
+priv fn add_slot(mut flow: Flow, document: project.Document, node: syntax.Node) -> Option<u32> {
+    let value = syntax.bare_value(document.tree, node)
+    if value.kind == .Name { return .Some(syntax.bound_target(project.target_at(document, value.first)?)?.raw) }
+    if !(value.kind is .Member | .Method | .Index) { return .None }
+    let token = constant_key(document, value)?
+    let owner = add_slot(mut flow, document, syntax.first_child(document.tree, value))?
+    let hash = field_hash(document, token)?
+    if field_of(flow.paths, document, owner, hash) is .Some(known) { return .Some(known) }
+    let id = flow.slots.len().to_u32()
+    flow.slots.push(FlowSlot {})
+    let path = FieldPath { owner, token, alike: flow.paths.hashes.lookup(hash) ?? std.u32.MAX, beside: flow.paths.fields.lookup(owner) ?? std.u32.MAX }
+    flow.paths.list.push(path)
+    flow.paths.hashes.insert(hash, id)
+    flow.paths.fields.insert(owner, id)
+    .Some(id)
+}
+
+priv fn forget_fields(mut flow: Flow, owner: u32) {
+    let bindings = flow.slots.len() - flow.paths.list.len()
+    let at = flow.paths.fields.lookup(owner) ?? std.u32.MAX
+    while at != std.u32.MAX {
+        if flow.slots[at.to_u64()].current.is_some() { set_field(mut flow, at, .None) }
+        forget_fields(mut flow, at)
+        at = flow.paths.list[at.to_u64() - bindings].beside
+    }
+}
+
+priv fn set_field(mut flow: Flow, id: u32, ty: Option<TypeId>) {
+    let slot = syntax.BindingId { raw: id }
+    log_slot(mut flow, slot)
+    flow_declare(mut flow, slot, ty)
+}
+
+/// Whether another field of this name holds something. Two names can lead to one table.
+priv fn has_namesake(flow: Flow, document: project.Document, token: u32, except: Option<u32>) -> bool {
+    let .Some(hash) = field_hash(document, token) else { return true }
+    let at = flow.paths.hashes.lookup(hash) ?? std.u32.MAX
+    while at != std.u32.MAX {
+        if except != .Some(at) && flow.slots[at.to_u64()].current.is_some() { return true }
+        at = flow.paths.list[(at - first_field(document)).to_u64()].alike
+    }
+    false
+}
+
+priv fn hold_field(
+    mut facts: Inference, document: project.Document, target: syntax.Node, owner: TypeId, value: Option<TypeId>, source: Option<syntax.Node>,
+) {
+    let .Some(token) = constant_key(document, target) else {
+        facts.flow.calls += 1
+        return
+    }
+    let tracked = target.first <= facts.flow.paths.until
+    let known = if tracked { field_slot(facts.flow.paths, document, target) } else { Option<u32>.None }
+    if tracked && has_namesake(facts.flow, document, token, known) { facts.flow.calls += 1 }
+    if known is .Some(id) { forget_fields(mut facts.flow, id) } else if source is .Some(function) && function.kind is .FunctionExpr | .FunctionBody && awaiting_write(facts, owner) { return }
+    if known.is_none() && !is_read_later(mut facts, document, target) { return }
+    if !can_hold(mut facts, document, owner, token, value) {
+        if known is .Some(id) { set_field(mut facts.flow, id, .None) }
+        return
+    }
+    let .Some(id) = add_slot(mut facts.flow, document, target) else { return }
+    let given = if value is .Some(ty) && record_owner(facts, ty).is_none() { ty } else { unavailable_type(mut facts.types.store) }
+    if source is .Some(table) && table.kind == .Table && !awaits_type(facts, owner) {
+        let base = meta_base(facts.types, owner)
+        if field_contract(mut facts, document, base, .Name(token)) is .Some(contract) {
+            given = literal_members(mut facts, document, table, contract.ty) ?? given
+        }
+    }
+    set_field(mut facts.flow, id, .Some(given))
+}
+
+priv fn is_read_later(mut facts: Inference, document: project.Document, target: syntax.Node) -> bool {
+    let .Some(key) = path_key(document, target) else { return false }
+    let reads = std.mem.take(mut facts.flow.paths.reads) ?? last_reads(document)
+    let last = reads.lookup(key) ?? 0
+    facts.flow.paths.reads = .Some(move reads)
+    if last < target.first { return false }
+    facts.flow.paths.until = std.num.max(facts.flow.paths.until, last)
+    true
+}
+
+priv fn can_hold(mut facts: Inference, document: project.Document, owner: TypeId, token: u32, value: Option<TypeId>) -> bool {
+    if is_plain_nil(facts.types, value) { return true }
+    if record_owner(facts, owner).is_some() { return false }
+    if awaits_type(facts, owner) || awaiting_field(facts, owner) || waiting_metatable(facts, owner) { return true }
+    let base = meta_base(facts.types, owner)
+    let .Some(contract) = field_contract(mut facts, document, base, .Name(token)) else { return true }
+    if reads_apart(mut facts, document, base, token, contract.ty) { return false }
+    holds_several(mut facts, document, contract.ty) || annotated_member(mut facts, document, owner, token) != .Some(contract.ty)
+}
+
+/// Whether the type of a table states another type for reads of a field than for writes. A check does not count.
+priv fn reads_apart(mut facts: Inference, document: project.Document, owner: TypeId, token: u32, written: TypeId) -> bool {
+    let open = opened_context(mut facts, document, owner)
+    let .Table(table) = facts.types.store.nodes[open.raw.to_u64()] else { return false }
+    while facts.viewed.lookup(table) is .Some(source) { table = source }
+    let .Some(name) = type_field_name(facts.types.store, document, token) else { return false }
+    table_member(mut facts, document, table, name) is .Found(read) && read != written
+}
+
+priv fn holds_several(mut facts: Inference, document: project.Document, ty: TypeId) -> bool {
+    let .Some(open) = opened_member(mut facts, document, ty) else { return true }
+    facts.types.store.nodes[open.raw.to_u64()] is .Optional(_) | .Union(_) | .Late(_) | .Pending(_)
+}
+
+priv fn held_member(mut facts: Inference, document: project.Document, node: syntax.Node, owner: TypeId, member: Option<TypeId>) -> Option<TypeId> {
+    if node.first > facts.flow.paths.until { return member }
+    let .Some(id) = field_slot(facts.flow.paths, document, node) else { return member }
+    held_type_of(mut facts, document, facts.flow.slots[id.to_u64()], owner, syntax.last_child(document.tree, node).first, member)
+}
+
+priv fn held_type_of(
+    mut facts: Inference, document: project.Document, slot: FlowSlot, owner: TypeId, token: u32, member: Option<TypeId>,
+) -> Option<TypeId> {
+    let .Some(value) = slot.current else { return member }
+    if slot.checked { return available_type(facts.types.store, value) }
+    let known = member?
+    if record_owner(facts, owner) is .Some(variable) {
+        if !is_plain_nil(facts.types, .Some(value)) || slot.calls != facts.flow.calls { return member }
+        let .Some(class) = facts.method_owners.lookup(facts.parameters.variables[variable.raw.to_u64()].binding.raw) else { return member }
+        let index = facts.solver.held_values.len().to_u32()
+        facts.solver.held_values.push(HeldValue { owner: class, token, value, stale: false, cleared: true })
+        // With `member` in place of `value`, reads of its fields would ask the parameter for them.
+        let result = pending_value(mut facts, .Held(value, index))
+        let _ = facts.solver.cleared.insert(result.raw)
+        return .Some(result)
+    }
+    let held = HeldValue { owner, token, value, stale: slot.calls != facts.flow.calls }
+    let open = awaits_type(facts, known) || awaits_type(facts, owner) || awaiting_field(facts, owner) || waiting_metatable(facts, owner)
+        || facts.growing && is_plain_nil(facts.types, .Some(value)) && meta_parts(facts.types, owner).is_some()
+    if !open {
+        let result = read_held(mut facts, document, known, held)
+        if !awaits_type(facts, result) { return .Some(result) }
+    }
+    let index = facts.solver.held_values.len().to_u32()
+    facts.solver.held_values.push(held)
+    .Some(pending_value(mut facts, .Held(known, index)))
+}
+
+@derive(Copy, Eq)
+priv enum NilShare {
+    None,
+    Some,
+    All,
+}
+
+/// How much of a written value is nil. A value that nothing is known of counts as present, since the code may be right.
+priv fn nil_share(mut facts: Inference, document: project.Document, ty: TypeId, present: TypeId) -> NilShare {
+    if ty == present || facts.types.store.nodes[ty.raw.to_u64()] is .Late(_) | .Suppressed(_) | .Unavailable { return .None }
+    let members: Vec<TypeId> = []
+    let known = union_members(mut facts, document, ty, mut members, 0)
+    let empty = false
+    let other = !known
+    for member in members {
+        let node = facts.types.store.nodes[member.raw.to_u64()]
+        match node {
+            .Primitive(.Nil) => empty = true,
+            .Primitive(.Any) | .Suppressed(_) | .Unavailable | .Late(_) => return .None,
+            .Primitive(.Unknown) => return .Some,
+            .Primitive(.Never) => {}
+            // A generic can stand for nil.
+            .Named(_) | .Inferred(_) | .Operation(_) | .Applied(_) | .Pending(_) if member != present => {
+                empty = true
+                other = true
+            }
+            _ => other = true,
+        }
+    }
+    if !empty { .None } else if other { .Some } else { .All }
+}
+
+priv fn read_held(mut facts: Inference, document: project.Document, member: TypeId, held: HeldValue) -> TypeId {
+    if is_never(facts.types.store, held.value) { return held.value }
+    let empty = is_plain_nil(facts.types, .Some(held.value))
+    if held.cleared {
+        return if supplies_member(mut facts, document, held) { unavailable_type(mut facts.types.store) } else { held.value }
+    }
+    let base = meta_base(facts.types, held.owner)
+    let contract = field_contract(mut facts, document, base, .Name(held.token))
+    let declared = if contract is .Some(known) && !known.guessed { known.ty } else { member }
+    if contract is .Some(known) && reads_apart(mut facts, document, base, held.token, known.ty) { return member }
+    if empty && held.stale { return member }
+    let changed_by_engine = class_index(facts.types, held.owner).is_some()
+    if empty && !changed_by_engine {
+        if supplies_member(mut facts, document, held) { return member }
+        let refused = contract is .Some(known) && !known.guessed && known.indexer.is_none()
+            && allows_nil(mut facts, document, declared) == .No
+        return if refused { declared } else { held.value }
+    }
+    if !holds_several(mut facts, document, declared) { return declared }
+    if awaits_type(facts, held.value) { return held.value }
+    let present = narrowed_type(mut facts, document, declared, matching(Scalar { mask: SCALAR_NIL }, false)) ?? declared
+    match nil_share(mut facts, document, held.value, present) {
+        .None => {}
+        .Some | .All => return if held.stale { member } else { declared },
+    }
+    if changed_by_engine || diverts_writes(mut facts, document, held.owner) { return present }
+    written_part(mut facts, document, present, held)
+}
+
+priv fn written_part(mut facts: Inference, document: project.Document, present: TypeId, held: HeldValue) -> TypeId {
+    let work = ScalarWork {}
+    if bounded_scalar(facts.types, document, present, mut facts.budget, mut work) is .Some(allowed) {
+        if held.stale { return present }
+        let .Some(given) = bounded_scalar(facts.types, document, held.value, mut facts.budget, mut work) else { return present }
+        if given.suppress || scalar_subset(allowed, given) { return present }
+        let kept = combine_scalars(move given, move allowed, .Intersection)
+        return if no_values(kept) { present } else { scalar_type(mut facts.types.store, move kept) }
+    }
+    if class_index(facts.types, present) is .Some(parent) {
+        return if class_index(facts.types, held.value) is .Some(child) && class_extends(facts.types, child, parent) { held.value } else { present }
+    }
+    if held.stale || facts.types.store.nodes[held.value.raw.to_u64()] == .Unavailable { return present }
+    let members: Vec<TypeId> = []
+    if !union_members(mut facts, document, present, mut members, 0) || members.len() < 2 { return present }
+    let count = members.len()
+    let given: Vec<TypeId> = []
+    if !union_members(mut facts, document, held.value, mut given, 0) { return present }
+    members.retain() { member => given.any({ part => may_be(mut facts, document, part, member) }) }
+    if members.is_empty() || members.len() == count { present } else { union_of(mut facts.types.store, move members) }
+}
+
+priv fn may_be(mut facts: Inference, document: project.Document, given: TypeId, member: TypeId) -> bool {
+    let work = new_match(0, [], .Closed, given)
+    relate_terms(facts.types, document, mut work, mut facts.budget, Term { ty: given }, Term { ty: member }).relation != .No
+}
+
+priv fn diverts_writes(mut facts: Inference, document: project.Document, owner: TypeId) -> bool {
+    let .Some(parts) = meta_parts(facts.types, owner) else { return false }
+    meta_field(mut facts, document, parts.meta, b"__newindex") != .Absent
+}
+
+priv fn supplies_member(mut facts: Inference, document: project.Document, held: HeldValue) -> bool {
+    let .Some(name) = type_field_name(facts.types.store, document, held.token) else { return true }
+    let meta = if held.cleared {
+        if gives_default(mut facts, document, held.owner, name) { return true }
+        held.owner
+    } else {
+        let .Some(parts) = meta_parts(facts.types, held.owner) else { return false }
+        parts.meta
+    }
+    if meta_field(mut facts, document, meta, b"__newindex") != .Absent { return true }
+    match meta_field(mut facts, document, meta, b"__index") {
+        .Absent => false,
+        .Found(source) => gives_default(mut facts, document, source, name) || opaque_shape(facts.types, source) == GUARD_FUNCTION,
+        _ => true,
+    }
+}
+
+/// A class also has the fields that its methods give `self`, but no object finds those in it.
+priv fn gives_default(mut facts: Inference, document: project.Document, class: TypeId, name: Vec<u8>) -> bool {
+    if read_member(mut facts, document, class, name, 0) is .Absent | .Nothing { return false }
+    let .Table(table) = facts.types.store.nodes[unaliased(facts.types, class).raw.to_u64()] else { return true }
+    let .Some(known) = facts.members.tables.get_view(table) else { return true }
+    let .Some(slot) = known.names.lookup(name) else { return true }
+    if slot.token < 2 || slot.token.to_u64() >= document.tokens.len() || document.tokens[slot.token.to_u64() - 1].kind != .Dot { return true }
+    let .Some(.Bound(id)) = project.target_at(document, slot.token - 2) else { return true }
+    if !facts.method_owners.contains(id.raw) { return true }
+    facts.writes.any({ write => facts.types.store.nodes[write.owner.raw.to_u64()] == .Table(table)
+        && write.key is .Name(token) && type_field_name(facts.types.store, document, token) == .Some(name.clone()) })
+}
+
+priv fn finish_held(mut facts: Inference, document: project.Document, member: TypeId, index: u32) -> TypeId {
+    read_held(mut facts, document, member, facts.solver.held_values[index.to_u64()])
+}
+
+priv fn slot_after(flow: Flow, changes: [FlowChange], id: u32) -> FlowSlot {
+    let at = std.slice.partition_point(changes, { change => change.id.raw < id })
+    if at < changes.len() && changes[at].id.raw == id { changes[at].slot } else { flow.slots[id.to_u64()] }
+}
+
+priv fn value_after(mut facts: Inference, document: project.Document, changes: [FlowChange], id: u32) -> Option<TypeId> {
+    let slot = slot_after(facts.flow, changes, id)
+    if id < first_field(document) { return slot.current }
+    if slot.checked && slot.current is .Some(value) { return available_type(facts.types.store, value) }
+    let path = facts.flow.paths.list[(id - first_field(document)).to_u64()]
+    let owner = value_after(mut facts, document, changes, path.owner)?
+    if record_owner(facts, owner).is_some() {
+        return .None
+    }
+    let member: Option<TypeId> = if awaits_type(facts, owner) || waiting_metatable(facts, owner) {
+        .None
+    } else {
+        annotated_member(mut facts, document, owner, path.token)
+    }
+    if member.is_none() && (awaits_type(facts, owner) || waiting_metatable(facts, owner) || awaiting_field(facts, owner)) {
+        member = .Some(pending_value(mut facts, .Member(owner, path.token)))
+    }
+    held_type_of(mut facts, document, slot, owner, path.token, member)
+}
+
+priv fn joined_fields(
+    mut facts: Inference, document: project.Document, left: [FlowChange], right: [FlowChange], branches: bool,
+) -> Vec<FlowChange> {
+    let found: Vec<FlowChange> = []
+    if facts.flow.paths.list.is_empty() { return found }
+    let first = first_field(document)
+    let i = std.slice.partition_point(left, { change => change.id.raw < first })
+    let j = std.slice.partition_point(right, { change => change.id.raw < first })
+    while i < left.len() || j < right.len() {
+        let id = if j == right.len() || i < left.len() && left[i].id.raw <= right[j].id.raw { left[i].id } else { right[j].id }
+        if i < left.len() && left[i].id == id { i += 1 }
+        if j < right.len() && right[j].id == id { j += 1 }
+        let base = facts.flow.slots[id.raw.to_u64()]
+        let a = slot_after(facts.flow, left, id.raw)
+        let b = slot_after(facts.flow, right, id.raw)
+        if a.def == base.def && b.def == base.def { continue }
+        let slot = FlowSlot { oldest: if branches { std.num.min(a.oldest, b.oldest) } else { a.oldest } }
+        if a.current.is_some() || branches && b.current.is_some() {
+            let one = value_after(mut facts, document, left, id.raw)
+            let other = if branches { value_after(mut facts, document, right, id.raw) } else { one }
+            slot.current = if one.is_some() && other.is_some() { flow_union(mut facts, document, other, one) } else { .None }
+            if slot.oldest <= base.def && a.def != base.def && (b.def != base.def || !branches) && slot.current.is_some() {
+                let before = value_after(mut facts, document, [], id.raw)
+                slot.current = if before.is_some() { flow_union(mut facts, document, before, slot.current) } else { .None }
+            }
+        }
+        found.push(FlowChange { id, slot })
+    }
+    found
+}
+
+priv fn hold_joined(mut flow: Flow, fields: [FlowChange]) {
+    for field in fields {
+        set_field(mut flow, field.id.raw, field.slot.current)
+        flow.slots[field.id.raw.to_u64()].oldest = field.slot.oldest
+    }
+}
+
+priv fn refine_held(mut facts: Inference, document: project.Document, id: syntax.BindingId, path: [PropertyKey], values: Scalar) -> bool {
+    let (slot, count) = held_prefix(facts, document, id, path)
+    if count == 0 { return false }
+    let .Some(current) = value_after(mut facts, document, [], slot) else { return true }
+    let rest = path[count..]
+    let narrowed = if rest.is_empty() {
+        narrowed_type(mut facts, document, current, values.clone())
+    } else {
+        let keys: Vec<PropertyKey> = Vec.with_capacity(rest.len())
+        for key in rest { keys.push(PropertyKey { token: key.token, name: key.name.clone() }) }
+        narrowed_owner(mut facts, document, current, move keys, values.clone())
+    }
+    let ty = type_or_unavailable(mut facts, narrowed)
+    log_slot(mut facts.flow, syntax.BindingId { raw: slot })
+    facts.flow.slots[slot.to_u64()].current = .Some(ty)
+    facts.flow.slots[slot.to_u64()].checked = true
+    true
+}
+
+priv fn held_prefix(facts: Inference, document: project.Document, id: syntax.BindingId, path: [PropertyKey]) -> (u32, u64) {
+    let found: (u32, u64) = (id.raw, 0)
+    let at = id.raw
+    for i in 0..path.len() {
+        if !facts.flow.paths.fields.contains(at) { break }
+        let .Some(next) = field_of(facts.flow.paths, document, at, std.hash.xxh64(path[i].name, 0)) else { break }
+        at = next
+        if facts.flow.slots[at.to_u64()].current.is_some() { found = (at, i + 1) }
+    }
+    found
+}
+
+priv fn loop_fields(mut facts: Inference, document: project.Document, node: syntax.Node) {
+    facts.flow.calls += 1
+    if facts.flow.paths.list.is_empty() { return }
+    let references = document.resolution.references.view_of()
+    for i in std.slice.partition_point(references, { reference => reference.token < node.first })..references.len() {
+        let reference = references[i]
+        if reference.token >= node.end { break }
+        if reference.access != .Read && reference.target is .Bound(id) { forget_fields(mut facts.flow, id.raw) }
+    }
+    let targets = std.mem.take(mut facts.flow.paths.targets) ?? field_targets(document)
+    for i in std.slice.partition_point(targets, { target => target.node.first < node.first })..targets.len() {
+        let target = targets[i]
+        if target.node.first >= node.end { break }
+        let .Some(id) = field_slot(facts.flow.paths, document, target.node) else { continue }
+        forget_fields(mut facts.flow, id)
+        let slot = facts.flow.slots[id.to_u64()]
+        if target.present || slot.checked || slot.current.is_none() { continue }
+        let none = primitive_type(mut facts.types.store, .Nil)
+        let before = value_after(mut facts, document, [], id)
+        let either: Option<TypeId> = if before.is_some() { flow_union(mut facts, document, before, .Some(none)) } else { .None }
+        set_field(mut facts.flow, id, either)
+    }
+    facts.flow.paths.targets = .Some(move targets)
+}
+
+priv fn field_targets(document: project.Document) -> Vec<FieldTarget> {
+    let found: Vec<FieldTarget> = []
+    for node in document.tree.nodes {
+        if node.kind != .Assign { continue }
+        let targets = syntax.first_child(document.tree, node)
+        let values = syntax.last_child(document.tree, node)
+        for i in 0..targets.child_count {
+            let target = document.tree.nodes[syntax.children_of(document.tree, targets)[i.to_u64()].to_u64()]
+            if !(target.kind is .Member | .Index) { continue }
+            let present = i < values.child_count
+                && is_literal(ungrouped(document.tree, document.tree.nodes[syntax.children_of(document.tree, values)[i.to_u64()].to_u64()]).kind)
+            found.push(FieldTarget { node: target, present })
+        }
+    }
+    std.slice.sort_by_key(mut found, { target => target.node.first })
+    found
+}
+
+/// Whether a call can write to a field. What Luau itself has only reads, unless it is given a function.
+priv fn can_write_fields(facts: Inference, document: project.Document, call: syntax.Node) -> bool {
+    let callee = ungrouped(document.tree, syntax.first_child(document.tree, call))
+    let file = project.parsed_file(document)
+    let inside = callee.kind == .Member
+    let root = if inside { syntax.first_child(document.tree, callee) } else { callee }
+    if root.kind != .Name || project.target_at(document, root.first) != .Some(.Global) { return true }
+    let name = syntax.name_text(file, root.first)
+    if !inside {
+        return !(name == b"type" || name == b"typeof" || name == b"print" || name == b"warn" || name == b"tostring" || name == b"tonumber"
+            || name == b"assert" || name == b"select" || name == b"ipairs" || name == b"pairs" || name == b"next" || name == b"rawget")
+    }
+    !(name == b"math" || name == b"bit32" || name == b"buffer" || name == b"utf8" || name == b"os"
+        || name == b"string" && syntax.name_text(file, syntax.last_child(document.tree, callee).first) != b"gsub")
+}
