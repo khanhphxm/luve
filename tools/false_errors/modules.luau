@@ -13,7 +13,7 @@ print(counter.n, labeled.label, #Counter.all(), Counter.all()[1].n, Counter.all(
 state.player = { hp = 5 }
 print(state.player.hp) -- false: unknown-property
 
-print(options.sum(vector.create(1, 2, 3)), options.sum({ x = 1, y = 1, z = 1 })) -- false: type-mismatch
+print(options.sum(vector.create(1, 2, 3)), options.sum({ x = 1, y = 1, z = 1 }))
 
 local derived = Derived.new("x")
 print(derived:hello(), derived.name, derived:getObject())
