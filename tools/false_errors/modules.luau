@@ -18,7 +18,7 @@ end)
 print(config.emit("hi", "Bo"))
 print(config.emit("no"))
 config.handlers.bye = print
-config.handlers.bye("x") -- false: cannot-call
+config.handlers.bye("x")
 config.limits.min = 1 -- false: unknown-property
 print(config.limits.min + config.limits.max) -- false: unknown-property
 print(state.get())
