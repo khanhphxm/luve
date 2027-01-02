@@ -1,0 +1,297 @@
+namespace project
+
+/// What a file does with the result of one `require`, apart from reading it.
+@derive(Eq)
+pub struct ModuleUse {
+    /// `.None` if nothing tells which module it is.
+    site: Option<Import>,
+    names: Vec<str> = [],
+    /// Whether it writes a field whose name only shows when it runs.
+    computed: bool = false,
+    /// Whether something gets the result that is not followed from here.
+    handed: bool = false,
+    /// Whether the file returns it, so that whoever requires the file gets the same.
+    returned: bool = false,
+}
+
+/// A place where the result of a `require` stands: a name, or the call itself.
+@derive(Copy)
+priv struct Occurrence {
+    token: u32,
+    /// The token after it.
+    after: u32,
+    use: u32,
+}
+
+priv struct UseSearch {
+    uses: Vec<ModuleUse> = [],
+    rest: Vec<Occurrence> = [],
+    followed: Map<u32, u32> = [],
+    /// Whether something in the file sets several places at once, so that a comma can follow one.
+    several: Option<bool> = .None,
+}
+
+/// From the text of `document` alone, which has to be resolved. Most files only read what they require and give nothing.
+pub fn module_uses(document: Document) -> Vec<ModuleUse> {
+    let file = parsed_file(document)
+    let tokens = document.tokens.view_of()
+    let search = UseSearch {}
+    let calls: Vec<u32> = []
+    let loader: Option<(u32, bool)> = .None
+    for reference in document.resolution.references {
+        let token = tokens[reference.token.to_u64()]
+        if token.end - token.start != 7 || syntax.name_text(file, reference.token) != b"require" { continue }
+        match reference.target {
+            // With another `require`, any module can come from a call.
+            .Global if reference.access != .Read => return [ModuleUse { site: .None, handed: true }],
+            .Global => {}
+            .Bound(id) => {
+                if !(loader is .Some((known, _)) && known == id.raw) { loader = .Some((id.raw, is_loader_binding(document, id))) }
+                if !(loader is .Some((_, true))) { continue }
+            }
+            _ => continue,
+        }
+        let after = end_of_call(tokens, reference.token.to_u64() + 1)
+        if after == 0 {
+            // `pcall(require, x)` gives it to nobody that is seen here.
+            search.uses.push(ModuleUse { site: .None, handed: true })
+            calls.push(reference.token)
+            continue
+        }
+        // The id of an asset is no file.
+        if after - reference.token.to_u64() == 4 && tokens[reference.token.to_u64() + 2].kind == .Number { continue }
+        search.rest.push(Occurrence { token: reference.token, after: after.to_u32(), use: search.uses.len().to_u32() })
+        search.uses.push(ModuleUse { site: .None })
+        calls.push(reference.token)
+    }
+    see_all(document, mut search)
+    for i in 0..calls.len() {
+        if !does_more(search.uses[i]) { continue }
+        search.uses[i].names.sort()
+        let .Some(call) = call_at(document, calls[i]) else { continue }
+        let .Some(argument) = module_argument(document, call) else { continue }
+        if import_site(document, call.first, argument) is .Some(known) { search.uses[i].site = .Some(known.import) }
+    }
+    [found for found in move search.uses if does_more(found)]
+}
+
+priv fn does_more(use: ModuleUse) -> bool { !use.names.is_empty() || use.computed || use.handed || use.returned }
+
+/// What the file of a module itself does with the table that it returns. `.None` if that is no table that can be followed.
+pub fn own_use(document: Document) -> Option<ModuleUse> {
+    let value = syntax.bare_value(document.tree, returned_value(document.tree)?)
+    if value.kind == .Table { return .Some(ModuleUse { site: .None }) }
+    if value.kind != .Name { return .None }
+    let .Bound(id) = target_at(document, value.first)? else { return .None }
+    let search = UseSearch { uses: [ModuleUse { site: .None }] }
+    if !follow_result(document, mut search, document.resolution.bindings[id.raw.to_u64()].token, 0) { return .None }
+    see_all(document, mut search)
+    if search.uses[0].handed { return .None }
+    let known: Option<ModuleUse> = search.uses.try_pop()
+    known
+}
+
+priv fn see_all(document: Document, mut search: UseSearch) {
+    while search.rest.try_pop() is .Some(place) {
+        if !reads_member(document, mut search.several, place) { see_use(document, mut search, place) }
+    }
+}
+
+/// The token after the arguments that start at `first`, or 0 if that is no plain call.
+priv fn end_of_call(tokens: [syntax.Token], first: u64) -> u64 {
+    if first >= tokens.len() { return 0 }
+    if tokens[first].kind is .QuotedString | .RawString { return first + 1 }
+    if tokens[first].kind != .LParen { return 0 }
+    let depth: u64 = 0
+    for at in first..tokens.len() {
+        if tokens[at].kind == .LParen { depth += 1 }
+        if tokens[at].kind != .RParen { continue }
+        depth -= 1
+        if depth == 0 { return at + 1 }
+    }
+    0
+}
+
+/// Whether the tokens alone show that a member is read, as nearly always.
+priv fn reads_member(document: Document, mut several: Option<bool>, place: Occurrence) -> bool {
+    let tokens = document.tokens.view_of()
+    let after = place.after.to_u64()
+    if after + 2 >= tokens.len() || !(tokens[after].kind is .Dot | .Colon) { return false }
+    let before: Option<syntax.TokenKind> = if place.token == 0 { .None } else { .Some(tokens[place.token.to_u64() - 1].kind) }
+    if before == .Some(.ReservedFunction) { return false }
+    let next = tokens[after + 2].kind
+    if next == .Comma {
+        if several.is_none() {
+            let tree = document.tree
+            several = .Some(tree.nodes.any({ node => node.kind == .Assign && syntax.first_child(tree, node).child_count > 1 }))
+        }
+        return several == .Some(false)
+    }
+    // After a colon, it is a type.
+    next != .Assign && !syntax.is_compound_assign(next) || before == .Some(.Colon)
+}
+
+priv fn call_at(document: Document, token: u32) -> Option<syntax.Node> {
+    let node = document.tree.nodes[document.tree.root.to_u64()]
+    while !(node.kind == .Call && node.first == token && syntax.first_child(document.tree, node).kind == .Name) { node = syntax.child_over(document.tree, node, token)? }
+    .Some(node)
+}
+
+priv fn see_use(document: Document, mut search: UseSearch, place: Occurrence) {
+    let tree = document.tree
+    let way: Vec<syntax.Node> = [tree.nodes[tree.root.to_u64()]]
+    while syntax.child_over(tree, way[way.len() - 1], place.token) is .Some(next) { way.push(next) }
+    let at = way.len() - 1
+    if place.after != place.token + 1 {
+        while at > 0 && way[at].kind != .Call { at -= 1 }
+    }
+    while at > 0 && way[at - 1].kind is .Group | .Cast { at -= 1 }
+    let use = place.use.to_u64()
+    if at == 0 || !is_followed(document, mut search, way, at, use) { search.uses[use].handed = true }
+}
+
+/// Notes what happens to the value `way[at]`, which the nodes before it lead to. Returns false if something gets it.
+priv fn is_followed(document: Document, mut search: UseSearch, way: [syntax.Node], at: u64, use: u64) -> bool {
+    let tree = document.tree
+    let (value, parent) = (way[at], way[at - 1])
+    let is_first = syntax.first_child(tree, parent) == value
+    match parent.kind {
+        .TypeName | .Unary | .CallStatement | .Interpolation | .Repeat => true,
+        .Member | .Index | .Method => {
+            if is_first && is_target(tree, way, at - 1) { write_key(document, mut search, use, syntax.last_child(tree, parent), parent.kind == .Index) }
+            true
+        }
+        .If | .ElseIf | .While | .IfExpr => is_first,
+        .Binary => {
+            let word = document.tokens[syntax.token_before(document.tokens, syntax.last_child(tree, parent).first).to_u64()].kind
+            if word == .ReservedAnd { is_first } else { word != .ReservedOr }
+        }
+        // Whoever has an object of a class reads the class, and does not write to it.
+        .Field => {
+            let key = syntax.first_child(tree, parent)
+            !is_first && key.kind == .Name && syntax.name_text(parsed_file(document), key.first) == b"__index"
+        }
+        .Values if at > 1 => {
+            let owner = way[at - 2]
+            if owner.kind == .ForIn { return parent.child_count == 1 }
+            if owner.kind == .Return { return returns_from_file(mut search, way, at - 2, use, parent.child_count == 1) }
+            let names = if owner.kind == .Local { syntax.find_child(tree, owner, .Bindings) ?? return false } else { return false }
+            let i = child_place(tree, parent, value)
+            i < names.child_count && follow_result(document, mut search, syntax.child_at(parsed_file(document), names, i).first, use)
+        }
+        .Return => returns_from_file(mut search, way, at - 1, use, parent.child_count == 1),
+        .Arguments if at > 1 => see_argument(document, mut search, way[at - 2], child_place(tree, parent, value).to_u64(), use),
+        _ => false,
+    }
+}
+
+priv fn returns_from_file(mut search: UseSearch, way: [syntax.Node], at: u64, use: u64, alone: bool) -> bool {
+    if at != 1 || !alone { return false }
+    search.uses[use].returned = true
+    true
+}
+
+priv fn child_place(tree: syntax.Tree, parent: syntax.Node, child: syntax.Node) -> u32 {
+    let children = syntax.children_of(tree, parent)
+    for i in 0..children.len() { if tree.nodes[children[i].to_u64()] == child { return i.to_u32() } }
+    std.u32.MAX
+}
+
+/// Whether the member `way[at]` is set, or declared as a function.
+priv fn is_target(tree: syntax.Tree, way: [syntax.Node], at: u64) -> bool {
+    let above = way[at - 1]
+    if above.kind == .Function { return syntax.declared_name(tree, above) == way[at] }
+    if above.kind is .Assign | .CompoundAssign { return syntax.first_child(tree, above) == way[at] }
+    at > 1 && way[at - 2].kind == .Assign && syntax.first_child(tree, way[at - 2]) == above
+}
+
+priv fn write_key(document: Document, mut search: UseSearch, at: u64, key: syntax.Node, is_value: bool) {
+    let name: Option<str> = if is_value {
+        if key.kind is .Number | .Boolean { return }
+        if key.kind == .String { syntax.string_value(document.text, document.tokens[key.first.to_u64()]) } else { .None }
+    } else { (try std.text.from_utf8_slice(syntax.name_text(parsed_file(document), key.first))).ok() }
+    let .Some(known) = name else {
+        search.uses[at].computed = true
+        return
+    }
+    if !search.uses[at].names.contains(known) { search.uses[at].names.push(known) }
+}
+
+/// Has the variable that `token` declares stand for the result, unless it can be another one.
+priv fn follow_result(document: Document, mut search: UseSearch, token: u32, at: u64) -> bool {
+    let .Some(id) = document.resolution.bindings.find_index({ binding => binding.token == token }) else { return false }
+    if search.followed.lookup(id.to_u32()) is .Some(known) { return known == at.to_u32() }
+    if is_reassigned(document, id) { return false }
+    search.followed.insert(id.to_u32(), at.to_u32())
+    for reference in document.resolution.references {
+        if reference.target is .Bound(bound) && bound.raw.to_u64() == id {
+            search.rest.push(Occurrence { token: reference.token, after: reference.token + 1, use: at.to_u32() })
+        }
+    }
+    true
+}
+
+priv fn is_reassigned(document: Document, id: u64) -> bool {
+    document.resolution.references.any({ reference => reference.access != .Read && reference.target is .Bound(bound) && bound.raw.to_u64() == id })
+}
+
+/// The result is argument `i` of `call`.
+priv fn see_argument(document: Document, mut search: UseSearch, call: syntax.Node, i: u64, at: u64) -> bool {
+    let tree = document.tree
+    if call.kind != .Call { return false }
+    let given = syntax.children_of(tree, syntax.last_child(tree, call))
+    let callee = syntax.bare_value(tree, syntax.first_child(tree, call))
+    if called_global(document, callee) is .Some(name) {
+        return match name {
+            "rawset" if i == 0 && given.len() > 1 => {
+                write_key(document, mut search, at, tree.nodes[given[1].to_u64()], true)
+                true
+            }
+            "print" | "type" | "typeof" | "tostring" | "pairs" | "ipairs" | "next" | "rawget" | "rawequal" | "rawlen" | "getmetatable"
+                | "table.clone" | "table.freeze" | "table.isfrozen" | "table.unpack" | "table.concat" | "table.find" => true,
+            "setmetatable" => i == 1,
+            "table.insert" => i == 0,
+            _ => false,
+        }
+    }
+    if callee.kind != .Name { return false }
+    let .Some(.Bound(id)) = target_at(document, callee.first) else { return false }
+    if is_reassigned(document, id.raw.to_u64()) { return false }
+    let .Some(token) = parameter_token(document, id, i) else { return false }
+    follow_result(document, mut search, token, at)
+}
+
+/// Like `print` or `table.clone`.
+priv fn called_global(document: Document, callee: syntax.Node) -> Option<str> {
+    let file = parsed_file(document)
+    if callee.kind == .Name {
+        if target_at(document, callee.first) != .Some(.Global) { return .None }
+        return (try std.text.from_utf8_slice(syntax.name_text(file, callee.first))).ok()
+    }
+    if callee.kind != .Member { return .None }
+    let library = syntax.first_child(file.tree, callee)
+    if !names_global(document, library, b"table") { return .None }
+    let name = (try std.text.from_utf8_slice(syntax.name_text(file, syntax.last_child(file.tree, callee).first))).ok()?
+    .Some("table.$name")
+}
+
+/// Where the local function `id` declares its parameter `at`.
+priv fn parameter_token(document: Document, id: syntax.BindingId, at: u64) -> Option<u32> {
+    let tree = document.tree
+    let binding = document.resolution.bindings[id.raw.to_u64()]
+    let body: Option<syntax.Node> = .None
+    if binding.kind == .Local {
+        let value = initializer(document, id)?
+        if value.kind != .FunctionExpr { return .None }
+        body = syntax.find_child(tree, value, .FunctionBody)
+    } else {
+        for node in tree.nodes {
+            if node.kind == .LocalFunction && syntax.declared_name(tree, node).first == binding.token { body = syntax.find_child(tree, node, .FunctionBody) }
+        }
+    }
+    let parameters = syntax.find_child(tree, body?, .Parameters)?
+    let children = syntax.children_of(tree, parameters)
+    if at >= children.len() { return .None }
+    let parameter = tree.nodes[children[at].to_u64()]
+    if parameter.kind == .Binding { .Some(parameter.first) } else { .None }
+}

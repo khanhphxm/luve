@@ -1,0 +1,337 @@
+namespace analysis
+
+/// What all files below the roots do with the modules that they require. Only filled once a report has a question.
+pub struct OuterUses {
+    listing: Option<SourceListing> = .None,
+    /// By path, as of its stamp. Files that only read what they require are here too, with nothing.
+    files: Map<str, KnownUses> = [],
+    /// By URI, what the open documents do, and the hash of their text.
+    open: Map<str, (u64, Vec<project.ModuleUse>)> = [],
+    seen: project.SeenInputs = project.SeenInputs {},
+    answers: Map<str, ModuleWrites> = [],
+    moment: Option<project.LinkMoment> = .None,
+    maps: u64 = 0,
+    settings: Option<u64> = .None,
+    /// Whether the client tells when a file changes. Then closed files are only looked at again once it did.
+    watched: bool = false,
+    doubted: bool = true,
+}
+
+priv struct SourceListing {
+    roots: Vec<str>,
+    settings: Option<u64>,
+    seen: project.SeenInputs,
+    paths: Vec<str>,
+    /// Whether something below the roots could not be read.
+    partial: bool,
+    /// Whether a command listed them for this run, so that nothing needs to be looked at again.
+    given: bool = false,
+}
+
+priv struct KnownUses {
+    stamp: Option<std.sys.Stat>,
+    uses: Vec<project.ModuleUse>,
+    /// The modules that `uses` are of, if a command that found them for its report says so.
+    targets: Vec<Option<str>> = [],
+    read: bool = true,
+}
+
+/// What other files do with the table that one module returns.
+priv struct ModuleWrites {
+    names: Set<str> = [],
+    computed: bool = false,
+    unsure: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutsideAnswer {
+    Written,
+    Unsure,
+    Never,
+}
+
+/// A question and what the report took for the answer.
+@derive(Eq)
+pub struct AskedOutside {
+    field: project.OutsideField,
+    answer: OutsideAnswer,
+}
+
+/// Inference only knows a module by its place in `typed`.
+pub fn name_outside(typed: TypedWorkspace, mut issues: Vec<project.Diagnostic>) {
+    for i in 0..issues.len() {
+        let .Some(field) = issues[i].outside else { continue }
+        let at = std.num.parse_u64(field.module) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        let (name, doubtful) = (field.name.clone(), field.doubtful)
+        issues[i].outside = .Some(project.OutsideField { module: typed.entries[at].path.clone(), name, doubtful })
+    }
+}
+
+/// Takes out the problems that do not stand, and returns what was asked.
+pub fn settle_outside(
+    mut typed: TypedWorkspace, mut maps: project.SourcemapCache, roots: [str], documents: std.SecureMap<str, project.Document>, mut found: Vec<project.Diagnostic>,
+) -> Vec<AskedOutside> needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
+    let asked: Vec<AskedOutside> = []
+    if !found.any({ problem => problem.outside.is_some() }) { return asked }
+    let kept: Vec<project.Diagnostic> = []
+    for problem in move std.mem.take(mut found) {
+        if problem.outside is .Some(field) {
+            let answer = outside_answer(mut typed, mut maps, roots, documents, field)
+            asked.push(AskedOutside { field: field.clone(), answer })
+            if !outside_stands(field, answer) { continue }
+        }
+        kept.push(move problem)
+    }
+    found = move kept
+    asked
+}
+
+/// Whether all that was asked still has the same answer.
+pub fn outside_holds(
+    mut typed: TypedWorkspace, mut maps: project.SourcemapCache, roots: [str], documents: std.SecureMap<str, project.Document>, asked: [AskedOutside],
+) -> bool needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
+    for known in asked { if outside_answer(mut typed, mut maps, roots, documents, known.field) != known.answer { return false } }
+    true
+}
+
+/// Whether a problem stands, given what other files do.
+pub fn outside_stands(field: project.OutsideField, answer: OutsideAnswer) -> bool {
+    match answer {
+        .Written => false,
+        .Unsure => !field.doubtful,
+        .Never => true,
+    }
+}
+
+/// Keeps what `document` does for `outside_answer`. It has to be resolved, and as it is on disk.
+pub fn learn_uses(mut outer: OuterUses, path: str, stamp: Option<std.sys.Stat>, move uses: Vec<project.ModuleUse>, move targets: Vec<Option<str>>) {
+    outer.files.insert(path.clone(), KnownUses { stamp, uses, targets })
+}
+
+/// The module of each of `uses` in the document of `inputs`, as far as it was found for its types.
+pub fn known_targets(typed: TypedWorkspace, inputs: DocumentInputs, uses: [project.ModuleUse]) -> Vec<Option<str>> {
+    [known_target(typed, inputs, use) for use in uses]
+}
+
+priv fn known_target(typed: TypedWorkspace, inputs: DocumentInputs, use: project.ModuleUse) -> Option<str> {
+    let .Some(import) = use.site else { return .None }
+    let at = inputs.sites.find_index({ site => site.import == import }) ?? return .None
+    if inputs.dependencies[at] is .Some(module) { .Some(typed.entries[module.to_u64()].path.clone()) } else { .None }
+}
+
+/// Has `paths` stand for all files of the project until this is called again.
+pub fn give_sources(mut outer: OuterUses, roots: [str], paths: [str]) needs { project.ConfigFiles } {
+    let same = !forget_others(mut outer, paths) && outer.listing is .Some(known) && known.paths.view_of() == paths
+    outer.listing = .Some(SourceListing {
+        roots: [root.clone() for root in roots], settings: project.settings_moment(), seen: project.SeenInputs {}, paths: [path.clone() for path in paths], partial: false, given: true,
+    })
+    outer.moment = .None
+    outer.seen = project.SeenInputs {}
+    if !same { outer.answers = [] }
+}
+
+pub fn outside_answer(
+    mut typed: TypedWorkspace, mut maps: project.SourcemapCache, roots: [str], documents: std.SecureMap<str, project.Document>, field: project.OutsideField,
+) -> OutsideAnswer needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
+    refresh_uses(mut typed, maps, roots, documents)
+    if typed.outer.answers.get_view(field.module).is_none() {
+        let writes = module_writes(mut typed.outer, mut maps, roots, documents, field.module)
+        typed.outer.answers.insert(field.module.clone(), writes)
+    }
+    let .Some(writes) = typed.outer.answers.get_view(field.module) else { assert false }
+    if writes.computed || writes.names.contains(field.name) { return .Written }
+    if writes.unsure { .Unsure } else { .Never }
+}
+
+priv fn refresh_uses(mut typed: TypedWorkspace, maps: project.SourcemapCache, roots: [str], documents: std.SecureMap<str, project.Document>)
+    needs { std.sys.Random, std.sys.Fs, project.ConfigFiles }
+{
+    let mark = project.mark_inputs()
+    // Not for the report that asks: an answer is asked again rather than looked up in its inputs.
+    defer project.unmark_inputs(mark)
+    let moment = project.link_moment(typed.told)
+    if moment.is_some() && typed.outer.moment == moment && typed.outer.maps == maps.revision { return }
+    let settings = project.settings_moment()
+    let changed = typed.outer.maps != maps.revision || typed.outer.settings != settings
+    typed.outer.maps = maps.revision
+    typed.outer.settings = settings
+    if refresh_open(mut typed.outer, documents) { changed = true }
+    if changed || typed.outer.doubted || !typed.outer.watched {
+        typed.outer.doubted = false
+        if look_at_closed(mut typed.outer, roots, documents) { changed = true }
+    }
+    if changed { typed.outer.answers = [] }
+    typed.outer.moment = project.link_moment(typed.told)
+}
+
+/// Returns whether any closed file does something else than before.
+priv fn look_at_closed(mut outer: OuterUses, roots: [str], documents: std.SecureMap<str, project.Document>) -> bool needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
+    let changed = false
+    if !holds_listing(outer.listing, roots, documents) {
+        let listing = list_all(roots, documents)
+        changed = forget_others(mut outer, listing.paths)
+        outer.listing = .Some(move listing)
+        outer.seen = project.SeenInputs {}
+    }
+    refresh_closed(mut outer, roots, documents) || changed
+}
+
+priv fn holds_listing(known: Option<SourceListing>, roots: [str], documents: std.SecureMap<str, project.Document>) -> bool needs { std.sys.Fs, project.ConfigFiles } {
+    let .Some(listing) = known else { return false }
+    if listing.given { return listing.roots.view_of() == roots }
+    listing.roots.view_of() == roots && listing.settings == project.settings_moment()
+        && project.changed_files(documents, listing.seen) is .Some(changed) && changed.is_empty()
+}
+
+/// Also files that the settings exclude, as they still run. Not packages, which have no business with the project's tables.
+priv fn list_all(roots: [str], documents: std.SecureMap<str, project.Document>) -> SourceListing needs { std.sys.Fs, project.ConfigFiles } {
+    let settings = project.settings_moment()
+    let mark = project.mark_inputs()
+    let found: Option<project.SourceSearch> = try project.search_sources(
+        documents, roots, roots, project.SearchRules { heeds_settings: false, forgives_settings: true, keeps_unread: true, only_own: true },
+    )
+    let seen = project.seen_since(mark)
+    let .Some(search) = move found else { return SourceListing { roots: [root.clone() for root in roots], settings, seen, paths: [], partial: true } }
+    let partial = !search.unread.is_empty()
+    search.paths.sort()
+    SourceListing { roots: [root.clone() for root in roots], settings, seen, paths: std.mem.take(mut search.paths), partial }
+}
+
+/// Returns whether anything is other than before.
+priv fn refresh_closed(mut outer: OuterUses, roots: [str], documents: std.SecureMap<str, project.Document>) -> bool needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
+    let changed = false
+    let doubted = project.changed_files(documents, outer.seen)
+    if doubted is .Some(paths) && paths.is_empty() { return false }
+    let paths: Vec<str> = if outer.listing is .Some(listing) { listing.paths.clone() } else { [] }
+    let mark = project.mark_inputs()
+    for path in paths {
+        let now = project.lasting_stamp(path)
+        let stamp: Option<std.sys.Stat> = if now is .Some((stat, true)) { .Some(stat) } else { .None }
+        if stamp.is_some() && outer.files.get_view(path) is .Some(known) && known.stamp == stamp { continue }
+        let fresh = read_uses(roots, documents, path)
+        let old = outer.files.get_view(path)
+        if !(old is .Some(before) && before.uses == fresh.uses && before.read == fresh.read) { changed = true }
+        fresh.stamp = stamp
+        outer.files.insert(path.clone(), move fresh)
+    }
+    outer.seen = project.seen_since(mark)
+    changed
+}
+
+priv fn read_uses(roots: [str], documents: std.SecureMap<str, project.Document>, path: str) -> KnownUses needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
+    let unread = KnownUses { stamp: .None, uses: [], read: false }
+    let .Some(source) = read_ready(roots, documents, path) else { return unread }
+    let ReadySource { document, .. } = move source
+    if !resolves(mut document, path) { return unread }
+    KnownUses { stamp: .None, uses: project.module_uses(document) }
+}
+
+priv fn refresh_open(mut outer: OuterUses, documents: std.SecureMap<str, project.Document>) -> bool needs { std.sys.Random } {
+    let changed = false
+    for i in 0..documents.len() {
+        let uri = documents.keys_view()[i]
+        let document: view project.Document = documents.values_view()[i]
+        let hash = document.hash ?? std.hash.xxh64(document.text, 0)
+        if outer.open.get_view(uri) is .Some(known) && known.0 == hash { continue }
+        let uses = open_uses(document, uri)
+        if !(outer.open.get_view(uri) is .Some(known) && known.1 == uses) { changed = true }
+        outer.open.insert(uri.clone(), (hash, uses))
+    }
+    if outer.open.len() > documents.len() {
+        changed = true
+        outer.doubted = true
+        for uri in outer.open.keys() { if documents.index_of_str_opt(uri).is_none() { let _ = outer.open.remove(uri) } }
+    }
+    changed
+}
+
+priv fn open_uses(document: project.Document, uri: str) -> Vec<project.ModuleUse> needs { std.sys.Random } {
+    if !document.tree.nodes.is_empty() && !document.resolution.scopes.is_empty() { return project.module_uses(document) }
+    let copy = project.closed_document(document.text.clone())
+    if resolves(mut copy, uri) { project.module_uses(copy) } else { [] }
+}
+
+priv fn module_writes(
+    mut outer: OuterUses, mut maps: project.SourcemapCache, roots: [str], documents: std.SecureMap<str, project.Document>, module: str,
+) -> ModuleWrites needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
+    let found = ModuleWrites {}
+    // What a package does to its own modules is not looked at.
+    if !(outer.listing is .Some(listing) && !listing.partial && is_listed(listing.paths, module)) || own_table_handed(roots, documents, module) {
+        found.unsure = true
+    }
+    let targets: Vec<str> = [module.clone()]
+    let next: u64 = 0
+    let resolved: Vec<(str, project.ModuleUse, Option<str>)> = []
+    let covered: Set<str> = []
+    for i in 0..outer.open.len() {
+        let uri = outer.open.keys_view()[i].clone()
+        if project.file_path(uri) is .Some(path) { covered.insert(path) }
+        for use in outer.open.values_view()[i].1 { resolved.push((uri.clone(), use.clone(), use_target(mut maps, roots, documents, uri, use))) }
+    }
+    for i in 0..outer.files.len() {
+        let known: view KnownUses = outer.files.values_view()[i]
+        let path = outer.files.keys_view()[i]
+        if covered.contains(path) { continue }
+        if !known.read { found.unsure = true }
+        if known.uses.is_empty() { continue }
+        let uri = project.file_uri(path)
+        for at in 0..known.uses.len() {
+            let use = known.uses[at].clone()
+            let target: Option<str> = if at < known.targets.len() { known.targets[at].clone() } else { .None }
+            if target.is_none() { target = use_target(mut maps, roots, documents, uri, use) }
+            resolved.push((uri.clone(), use, target))
+        }
+    }
+    while next < targets.len() {
+        let target = targets[next].clone()
+        next += 1
+        for (uri, use, place) in resolved {
+            let loose = use.site.is_none()
+            if !loose && !(place is .Some(known) && known == target) { continue }
+            for name in use.names { let _ = found.names.insert(name.clone()) }
+            if loose { found.unsure = found.unsure || use.computed || use.handed || use.returned } else {
+                found.computed = found.computed || use.computed
+                found.unsure = found.unsure || use.handed
+                if use.returned && project.file_path(uri) is .Some(path) && !targets.contains(path) { targets.push(path) }
+            }
+        }
+    }
+    found
+}
+
+/// Returns whether any file is gone.
+priv fn forget_others(mut outer: OuterUses, paths: [str]) -> bool {
+    let gone = [path.clone() for path in outer.files.keys_view() if !is_listed(paths, path)]
+    for path in gone { let _ = outer.files.remove(path) }
+    !gone.is_empty()
+}
+
+priv fn is_listed(paths: [str], path: str) -> bool {
+    let at = std.slice.partition_point(paths, { known => known < path })
+    at < paths.len() && paths[at] == path
+}
+
+priv fn use_target(
+    mut maps: project.SourcemapCache, roots: [str], documents: std.SecureMap<str, project.Document>, uri: str, use: project.ModuleUse,
+) -> Option<str> needs { std.sys.Fs, project.ConfigFiles } {
+    let import = use.site?
+    let found: Option<Option<str>> = try project.resolve_import(mut maps, roots, documents, uri, import, .Pass)
+    let .Some(.Some(target)) = move found else { return .None }
+    project.file_path(target)
+}
+
+priv fn resolves(mut document: project.Document, name: str) -> bool needs { std.sys.Random } {
+    let known = project.cached_resolution(mut document, syntax.parse_mode(name), true) catch { std.sys.IoError { .. } => return false }
+    known.is_some()
+}
+
+/// Whether the file of `module` itself hands its table to something that is not followed.
+priv fn own_table_handed(roots: [str], documents: std.SecureMap<str, project.Document>, module: str) -> bool needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } {
+    let text: Option<std.bytes.Bytes> = .None
+    for document in documents.values_view() { if document.path is .Some(path) && path == module { text = .Some(document.text.clone()) } }
+    let document = if move text is .Some(known) { project.closed_document(move known) } else {
+        let .Some(source) = read_ready(roots, documents, module) else { return true }
+        source.document
+    }
+    !resolves(mut document, module) || project.own_use(document).is_none()
+}
