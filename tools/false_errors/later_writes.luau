@@ -12,7 +12,7 @@ do
 		if opts == nil then return { strict = false } end
 		if opts.strict == nil then
 			local copy = table.clone(opts)
-			if copy.strict == nil then copy.strict = false end -- false: property-access
+			if copy.strict == nil then copy.strict = false end
 			return copy
 		end
 		return opts
