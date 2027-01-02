@@ -1,9 +1,17 @@
 namespace editor
 
+priv const MAX_CALLERS: u64 = 64
+
 priv struct MemberLook {
     files: HierarchyFiles = HierarchyFiles { purpose: .Definition },
     remaining: u64 = analysis.MAX_SEARCH_BYTES,
     other: Option<analysis.FocusedTypes> = .None,
+    seen: Set<(str, u32, str)> = [],
+}
+
+priv enum TypedMember {
+    Name(u32),
+    Value(u32, Vec<str>),
 }
 
 priv fn note_member(mut found: Vec<MemberOrigin>, move origin: MemberOrigin) {
@@ -18,14 +26,19 @@ priv fn member_places(mut look: MemberLook, mut project_settings: Project, mut t
     let .Some(index) = analyzed_source(mut look.files, mut project_settings, uri, mut look.remaining)? else { return found }
     let document = hierarchy_source(look.files.closed[index], project_settings.documents, uri)
     let .Some((token, name)) = member_key_at(document, offset) else { return found }
-    add_typed(mut look, mut project_settings, mut types, uri, token, name, mut found)?
+    let .Some(key) = keys_named(document, name).find({ key => key.token == token }) else { return found }
+    let is_built_in = add_typed(mut look, mut project_settings, mut types, uri, .Name(token), name, mut found)?
+    if is_built_in || !found.is_empty() || key.owner == MODULE_EXPORTS { return found }
+    look.seen.clear()
+    add_given(mut look, mut project_settings, mut types, uri, key.owner, [], name, mut found)?
+    if found.is_empty() { add_first_write(mut look, mut project_settings, uri, key, name, mut found)? }
     found
 }
 
 priv fn add_typed(
-    mut look: MemberLook, mut project_settings: Project, mut types: Types, uri: str, token: u32, name: str, mut found: Vec<MemberOrigin>,
-) needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError } {
-    let .Some(index) = analyzed_source(mut look.files, mut project_settings, uri, mut look.remaining)? else { return }
+    mut look: MemberLook, mut project_settings: Project, mut types: Types, uri: str, member: TypedMember, name: str, mut found: Vec<MemberOrigin>,
+) -> bool needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError } {
+    let .Some(index) = analyzed_source(mut look.files, mut project_settings, uri, mut look.remaining)? else { return false }
     let document = hierarchy_source(look.files.closed[index], project_settings.documents, uri)
     let is_active = types.active is .Some(active) && active.uri == uri && project_settings.documents.index_of_str_opt(uri).is_some()
     let known = if is_active {
@@ -34,7 +47,14 @@ priv fn add_typed(
         analysis.active_types(mut look.other, mut types.solved, mut project_settings.maps, project_settings.roots, project_settings.documents, document, uri)
     }
     let keys: Vec<(str, u64)> = []
-    for source in analysis.member_sources(known, document, token) {
+    let sources = match member {
+        .Name(token) => analysis.member_sources(known, document, token),
+        .Value(node, steps) => if analysis.value_type(known, document, document.tree.nodes[node.to_u64()]) is .Some(ty) {
+            analysis.sources_in(known, document, ty, steps, name)
+        } else { [] },
+    }
+    let is_built_in = member is .Name(token) && sources.is_empty() && analysis.hover_symbol(known, document, token).is_some()
+    for source in sources {
         if source.is_asked { continue }
         if source.token.to_u64() < document.tokens.len() {
             keys.push((uri.clone(), document.tokens[source.token.to_u64()].start.to_u64()))
@@ -47,6 +67,7 @@ priv fn add_typed(
         let origin = traced ?? written_origin(mut look.files, mut project_settings, file, start, mut look.remaining)? ?? continue
         if origin.name == name { note_member(mut found, move origin) }
     }
+    is_built_in
 }
 
 priv fn written_origin(mut files: HierarchyFiles, mut project_settings: Project, uri: str, offset: u64, mut remaining: u64) -> Option<MemberOrigin>
@@ -57,4 +78,110 @@ priv fn written_origin(mut files: HierarchyFiles, mut project_settings: Project,
     let document = hierarchy_source(files.closed[index], project_settings.documents, uri)
     let (token, name) = member_key_at(document, offset)?
     .Some(origin_here(document, uri, token, name, project_settings.encoding)?)
+}
+
+priv fn add_given(
+    mut look: MemberLook, mut project_settings: Project, mut types: Types, uri: str, node: u32, rest: [str], name: str, mut found: Vec<MemberOrigin>,
+) needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError } {
+    if look.seen.len() == MAX_CALLERS || !look.seen.insert((uri.clone(), node, std.text.join(rest.to_vec(), "."))) { return }
+    let .Some(index) = analyzed_source(mut look.files, mut project_settings, uri, mut look.remaining)? else { return }
+    let document = hierarchy_source(look.files.closed[index], project_settings.documents, uri)
+    let .Some((binding, steps)) = rooted_value(document, node) else { return }
+    for step in rest { steps.push(step.clone()) }
+    let .Some((function, position)) = parameter_place(look.files.facts[index], document, binding) else { return }
+    let arguments = arguments_for(mut look.files.facts[index], document, function, position)
+    check_analyzed(look.files, index)?
+    for argument in arguments { add_member_of(mut look, mut project_settings, mut types, uri, argument, steps, name, mut found)? }
+}
+
+priv fn add_member_of(
+    mut look: MemberLook, mut project_settings: Project, mut types: Types, uri: str, node: u32, steps: [str], name: str, mut found: Vec<MemberOrigin>,
+) needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError } {
+    let before = found.len()
+    let .Some(index) = analyzed_source(mut look.files, mut project_settings, uri, mut look.remaining)? else { return }
+    let document = hierarchy_source(look.files.closed[index], project_settings.documents, uri)
+    let value = settle_goal(mut look.files.facts[index], document, .Node(node))
+    for step in steps { value = member_value(mut look.files.facts[index], document, value, step) }
+    let (key, lead) = {
+        let slot = member_slot(mut look.files.facts[index], document, value, name)
+        split_slot(look.files.facts[index], document, slot)
+    }
+    check_analyzed(look.files, index)?
+    let here: Option<MemberOrigin> = if key is .Some(token) { .Some(origin_here(document, uri, token, name, project_settings.encoding)?) } else { .None }
+    let onward: Option<MemberOrigin> = if lead is .Some(next) {
+        followed_origin(mut look.files, mut project_settings, uri, next.site, next.steps.clone(), name, mut look.remaining)?
+    } else { .None }
+    let nearest: Option<MemberOrigin> = if onward.is_some() { move onward } else { move here }
+    if move nearest is .Some(origin) {
+        note_member(mut found, move origin)
+        return
+    }
+    let _ = add_typed(mut look, mut project_settings, mut types, uri, .Value(node, steps.to_vec()), name, mut found)?
+    if found.len() > before { return }
+    add_given(mut look, mut project_settings, mut types, uri, node, steps, name, mut found)?
+}
+
+priv fn add_first_write(mut look: MemberLook, mut project_settings: Project, uri: str, key: MemberKey, name: str, mut found: Vec<MemberOrigin>)
+    needs { std.sys.Random, std.sys.Fs, project.ConfigFiles } fails { jsonrpc.RpcError }
+{
+    let .Some(index) = analyzed_source(mut look.files, mut project_settings, uri, mut look.remaining)? else { return }
+    let document = hierarchy_source(look.files.closed[index], project_settings.documents, uri)
+    let .Some((binding, steps)) = rooted_value(document, key.owner) else { return }
+    for other in keys_named(document, name) {
+        if !other.declares || other.owner == MODULE_EXPORTS { continue }
+        if rooted_value(document, other.owner) is .Some((root, path)) && root == binding && path == steps {
+            note_member(mut found, origin_here(document, uri, other.token, name, project_settings.encoding)?)
+            return
+        }
+    }
+}
+
+priv fn rooted_value(document: project.Document, node: u32) -> Option<(syntax.BindingId, Vec<str>)> {
+    let file = project.parsed_file(document)
+    let steps: Vec<str> = []
+    let at = syntax.bare_value(file.tree, file.tree.nodes[node.to_u64()])
+    for _ in 0..analysis.MAX_TYPE_DEPTH {
+        if at.kind is .Member | .Index {
+            steps.push(member_name(file, at)?)
+            at = syntax.bare_value(file.tree, syntax.first_child(file.tree, at))
+            continue
+        }
+        let binding = named_binding(document, at)?
+        let source = project.initializer(document, binding).filter { value => syntax.bare_value(file.tree, value).kind is .Name | .Member | .Index }
+        if source is .Some(value) && !is_reassigned(document, binding) {
+            at = syntax.bare_value(file.tree, value)
+            continue
+        }
+        steps.reverse()
+        return .Some((binding, steps))
+    }
+    .None
+}
+
+priv fn parameter_place(facts: HierarchyFacts, document: project.Document, binding: syntax.BindingId) -> Option<(u32, u32)> {
+    let known = document.resolution.bindings[binding.raw.to_u64()]
+    if known.kind != .Parameter { return .None }
+    let file = project.parsed_file(document)
+    let function = function_around(facts, known.token)?
+    let list = syntax.find_child(file.tree, facts.functions[function.to_u64()].body, .Parameters)?
+    for i in 0..list.child_count {
+        if syntax.child_at(file, list, i).first == known.token { return .Some((function, first_input(facts, function) + i)) }
+    }
+    .None
+}
+
+priv fn arguments_for(mut facts: HierarchyFacts, document: project.Document, function: u32, position: u32) -> Vec<u32> {
+    let file = project.parsed_file(document)
+    let found: Vec<u32> = []
+    for i in 0..facts.calls.len() {
+        if found.len() == MAX_CALLERS { break }
+        let call = file.tree.nodes[facts.calls[i].to_u64()]
+        let callee = child_id(file, call, 0)
+        if settle_goal(mut facts, document, .Node(callee)) != .Function(function) { continue }
+        let list = syntax.last_child(file.tree, call)
+        let target = syntax.bare_value(file.tree, file.tree.nodes[callee.to_u64()])
+        let before: u32 = if target.kind == .Method { 1 } else { 0 }
+        if position < before { found.push(child_id(file, target, 0)) } else if position - before < list.child_count { found.push(child_id(file, list, position - before)) }
+    }
+    found
 }
