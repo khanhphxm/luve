@@ -46,7 +46,7 @@ local function letters(n)
 	end
 	return out
 end
-print(letters(2)[1], letters()[1]) -- false: invalid-index
+print(letters(2)[1], letters()[1])
 local function positive(x)
 	if x > 0 then
 		return x

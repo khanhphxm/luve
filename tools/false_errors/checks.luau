@@ -15,7 +15,7 @@ print(count)
 
 local KINDS = table.freeze({ A = true, B = true })
 for _, name in ("A C"):split(" ") do
-	print(KINDS[name]) -- false: invalid-index
+	print(KINDS[name])
 end
 
 local events = { { type = "hit", from = 1 }, { type = "tick", share = 5 } }

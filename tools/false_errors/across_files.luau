@@ -11,7 +11,7 @@ print(helpers.try(function() -- false: type-mismatch
 	print("no result")
 end))
 for _, name in ("red blue green"):split(" ") do
-	print(helpers.colors[name]) -- false: invalid-index
+	print(helpers.colors[name])
 end
 helpers.list[1] = "a"
 helpers.byId[1001] = { price = 2 }
