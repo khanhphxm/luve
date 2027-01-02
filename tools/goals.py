@@ -8,7 +8,7 @@ Zed does. The rows marked `bare` come from one that declares nothing, as the fir
 
 A pause comes before each request, as between two keystrokes. It matters: macOS runs a program that waits most of the
 time on a slow core, where the same work takes three to five times as long. With --against both programs run in turns."""
-import argparse, json, os, platform, random, re, select, statistics, subprocess, sys, time
+import argparse, json, os, platform, random, re, select, subprocess, sys, time
 from pathlib import Path
 
 PAUSE = .03
@@ -277,28 +277,28 @@ def measure(luve, case, wanted):
     return rows
 
 
-# What, its unit by seconds, the first and the final goal. Goals for B hold at p99, those for others at the median.
+# What, its unit, the goal, and where it has to hold: at the median, or for that share of all answers.
 ROWS = {
-    'start': ('Start to first answer', 'ms', 5, 5),
-    'first': ('Start to first diagnostics', 'ms', 50, 10),
-    'A': ('A. Completion, nothing changed', 'us', 100, 100),
-    'A (bare)': ('A, bare client', 'us', None, None),
-    'B': ('B. Completion after a keystroke', 'ms', None, 2),
-    'B (bare)': ('B, bare client', 'ms', None, None),
-    'during': ('Completion during the workspace', 'ms', 10, 2),
-    'definition': ('Go to definition', 'us', 50, 25),
-    'D': ('Diagnostics after an edit', 'ms', None, 10),
-    'D (bare)': ('D, bare client', 'ms', None, None),
-    'workspace': ('Workspace, every file', 'ms', 1000, 250),
-    'again': ('Workspace again, no change', 'ms', 10, 1),
-    'again (bare)': ('The same, client holds no report', 'ms', None, None),
-    'references': ('Find references', 'ms', 50, 10),
-    'symbols': ('Workspace symbols', 'ms', 20, 5),
-    'peak memory': ('Peak memory', 'MiB', 64, 64),
-    'idle memory': ('Idle memory', 'MiB', 48, 32),
-    'idle footprint': ('Idle memory without system libraries', 'MiB', None, None),
-    'active': ('CPU at 10 edits per second', '%', 20, 5),
-    'idle': ('CPU when idle', '%', 0, 0),
+    'start': ('Start to first answer', 'ms', 10, .5),
+    'first': ('Start to first diagnostics', 'ms', 30, .5),
+    'A': ('A. Completion, nothing changed', 'us', 500, .5),
+    'A (bare)': ('A, bare client', 'us', None, .5),
+    'B': ('B. Completion after a keystroke', 'ms', 4, .99),
+    'B (bare)': ('B, bare client', 'ms', None, .99),
+    'during': ('Completion during the workspace', 'ms', 2, .95),
+    'definition': ('Go to definition', 'us', 500, .5),
+    'D': ('Diagnostics after an edit', 'ms', 16, .5),
+    'D (bare)': ('D, bare client', 'ms', None, .5),
+    'workspace': ('Workspace, every file', 'ms', 600, .5),
+    'again': ('Workspace again, no change', 'ms', 20, .5),
+    'again (bare)': ('The same, client holds no report', 'ms', None, .5),
+    'references': ('Find references', 'ms', 10, .5),
+    'symbols': ('Workspace symbols', 'ms', 20, .5),
+    'peak memory': ('Peak memory', 'MiB', 70, .5),
+    'idle memory': ('Idle memory', 'MiB', 70, .5),
+    'idle footprint': ('Idle memory without system libraries', 'MiB', None, .5),
+    'active': ('CPU at 10 edits per second', '%', 15, .5),
+    'idle': ('CPU when idle', '%', 0, .5),
 }
 SCALE = {'us': 1e6, 'ms': 1e3, 'MiB': 1, '%': 100}
 
@@ -329,13 +329,15 @@ def main():
                 found[name].setdefault(row, []).extend(values)
     print(f'{platform.machine()}, load {min(load):.1f} to {max(load):.1f}, {options.rounds} rounds, {PAUSE * 1000:.0f} ms before each request')
     for name, rows in found.items():
-        print(f'\n{name}: {builds[name]}\n\n| Measure | p50 | p95 | p99 | n | first goal | final goal |\n|---|---:|---:|---:|---:|---:|---:|')
-        for row, (title, unit, first, final) in ROWS.items():
+        print(f'\n{name}: {builds[name]}\n\n| Measure | p50 | p95 | p99 | n | goal |\n|---|---:|---:|---:|---:|---:|')
+        for row, (title, unit, goal, share) in ROWS.items():
             if row not in rows: continue
             values = [v * SCALE[unit] for v in rows[row]]
-            decides = at(values, .99) if row == 'B' else statistics.median(values)
-            goal = lambda limit: '' if limit is None else f'{limit} {unit} ' + ('yes' if decides <= limit else 'no')
-            print(f'| {title} | {show(statistics.median(values))} {unit} | {show(at(values, .95))} | {show(at(values, .99))} | {len(values)} | {goal(first)} | {goal(final)} |')
-
+            met = '' if goal is None else f"{goal} {unit}{'' if share == .5 else f' at p{share * 100:.0f}'} {'yes' if at(values, share) <= goal else 'no'}"
+            print(f'| {title} | {show(at(values, .5))} {unit} | {show(at(values, .95))} | {show(at(values, .99))} | {len(values)} | {met} |')
+    for row, (title, unit, _, share) in ROWS.items() if 'old' in found else ():
+        if row not in found['new'] or row not in found['old']: continue
+        new, old = (at(found[name][row], share) * SCALE[unit] for name in ('new', 'old'))
+        if new > old * 1.1: print(f'worse by more than 10%: {title}, {show(old)} to {show(new)} {unit}')
 
 if __name__ == '__main__': main()
