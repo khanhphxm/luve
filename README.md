@@ -45,7 +45,7 @@ lava.server.luau:2:26 warning[roblox-incorrect-color3-new-bounds] `Color3.new` t
 Checked 1 file in 6ms, 2 warnings
 ```
 
-Rojo projects work without any setup. For other Roblox code, or to change the defaults, run `luve init`.
+Rojo projects work without any setup. Without a `luve.jsonc`, luve also uses the type files that `.vscode/settings.json` names for Luau Language Server. For other Roblox code, or to change the defaults, run `luve init`.
 
 More on [checking your code](docs/checking.md), also in CI, and on [bundling and minifying](docs/bundling.md).
 
