@@ -26,6 +26,7 @@ import luau_tests
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 BUILD = ['--release', '--lto', 'full']
+EXE = '.exe' if os.name == 'nt' else ''
 PROGRAMS = 150
 # Counting threads overwrite each other's counts, so a fixed number of them keeps profiles alike.
 THREADS = {'BLOOD_THREADS': '4'}
@@ -169,7 +170,7 @@ def use(luve, folder, project):
 def find_profdata(raw, merged):
     """The `llvm-profdata` that reads what the Clang of Blood writes."""
     clangs = [os.environ.get('BLOOD_CC'), *sorted(
-        (path for folder in os.environ['PATH'].split(':') for path in glob.glob(f'{folder}/clang-[0-9]*') if path.rsplit('-', 1)[1].isdigit()),
+        (path for folder in os.environ['PATH'].split(os.pathsep) for path in glob.glob(f'{folder}/clang-[0-9]*') if path.rsplit('-', 1)[1].isdigit()),
         key=lambda path: -int(path.rsplit('-', 1)[1])), 'clang']
     for clang in filter(None, clangs):
         try:
@@ -193,7 +194,7 @@ def check_tools(folder):
                 'It comes with Xcode and with its command line tools: xcode-select --install' if platform.system() == 'Darwin' else
                 "On Debian and Ubuntu it is in libclang-rt-N-dev, where N is the version of Clang: 'apt-get install libclang-rt-19-dev'."))
         stop(f'Blood cannot build a program that counts what it runs:\n{built.stdout}{built.stderr}')
-    subprocess.run([os.path.join(folder, 'probe')], cwd=folder, check=True)
+    subprocess.run([os.path.join(folder, f'probe{EXE}')], cwd=folder, check=True)
     return find_profdata(os.path.join(folder, 'counts'), os.path.join(folder, 'merged'))
 
 
@@ -218,12 +219,12 @@ def main():
                 stop('the build failed')
 
         profdata = step('look for the tools', check_tools, place('probe'))
-        plain = place('plain')
+        plain, counting = place(f'plain{EXE}'), place(f'counting{EXE}')
         step('plain build', build, plain)
-        step('build that counts', build, place('counting'), '--pgo', f"generate={place('counts')}")
+        step('build that counts', build, counting, '--pgo', f"generate={place('counts')}")
         project = make_project()
         os.environ.update(THREADS)
-        step('run of everything', use, place('counting'), place('project'), project)
+        step('run of everything', use, counting, place('project'), project)
         for name in THREADS:
             del os.environ[name]
         subprocess.run([profdata, 'merge', '-o', place('profile'), place('counts')], check=True)
